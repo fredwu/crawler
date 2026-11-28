@@ -267,6 +267,79 @@ defmodule Crawler.Export.RunnerTest do
     end
   end
 
+  test "a render that outgrows its sized workspace retries once under the full budget", c do
+    # Resolving a link holds 512 bytes per byte of its fragment, which the
+    # sized workspace does not foresee.
+    fragment = String.duplicate("f", 1536)
+    html = ~s|<meta charset="utf-8"><a href="https://example.test/away##{fragment}">away</a>|
+    opts = stage(c.opts, "/document", "text/html", html, :rewrite)
+    closed = close(opts)
+    test = self()
+
+    watch = fn
+      nil, {:in, {:"$gen_call", {executor, _}, {:resources, _, ops, _}}}, _name ->
+        with [{:reserve, :snapshot, bytes, helper} | _] when helper != executor <- ops,
+             true <- Enum.any?(ops, &match?({:funding, _, ^helper}, &1)),
+             do: send(test, {:render_reserved, bytes})
+
+        nil
+
+      nil, _event, _name ->
+        nil
+    end
+
+    :ok = :sys.install(Store, {watch, nil})
+    on_exit(fn -> :sys.remove(Store, watch) end)
+    assert Runner.finalize(opts, closed) == {:ok, :committed}
+    :ok = :sys.remove(Store, watch)
+
+    assert_receive {:render_reserved, sized}
+    assert_receive {:render_reserved, full}
+    refute_receive {:render_reserved, _}, 0
+    # The retry reserves the whole analysis budget above the unavailable lineage.
+    assert sized * 10 < full
+    assert full <= opts.max_analysis_bytes and full > div(opts.max_analysis_bytes, 2)
+
+    [artifact] = manifest(c)["resources"]
+    output = File.read!(Path.join([c.root, "archive", artifact["path"]]))
+    assert output == <<239, 187, 191>> <> html
+    assert_no_run_grants(opts)
+  end
+
+  test "two renders run at once, each with its own hold, and both release their credit", c do
+    with_cycle(c, ["a", "b"], 1_048_576, fn opts, base, _failed ->
+      closed = close(opts)
+      watch = hold_renders(self())
+      :ok = :sys.install(Store, {watch, nil})
+      on_exit(fn -> :sys.remove(Store, watch) end)
+      task = Task.async(fn -> Runner.finalize(opts, closed) end)
+
+      # Each render helper is suspended before its workspace is reserved.
+      first = suspend_render()
+      # The first render cannot finish, so the second can only start beside it.
+      second = suspend_render()
+      :ok = :sys.remove(Store, watch)
+      executor = held_executor(first)
+
+      for helper <- [first, second] do
+        assert {:status, :suspended} = Process.info(helper, :status)
+        assert [_workspace, _slice] = receipts = held(helper)
+        # The helper's hold is a second holder of the executor's receipt.
+        assert Enum.all?(receipts, &(&1 in held(executor)))
+      end
+
+      assert held(first) -- held(second) == held(first)
+      Enum.each([first, second], &:erlang.resume_process/1)
+
+      assert Task.await(task, 10_000) == {:ok, :committed}
+      wait(fn -> assert held(first) == [] and held(second) == [] end)
+      refute Process.alive?(first) or Process.alive?(second)
+      urls = Enum.map(manifest(c)["resources"], & &1["url"])
+      assert Enum.sort(urls) == [base <> "/a", base <> "/b"]
+      assert_no_run_grants(opts)
+    end)
+  end
+
   test "a small body cap permits cyclic rendering with one command workspace", c do
     with_cycle(c, ["a", "b"], 4096, fn opts, base, failed ->
       assert opts.max_body == 4096
@@ -391,6 +464,46 @@ defmodule Crawler.Export.RunnerTest do
       send(executor, {:bind, child_name, child})
     end
   end
+
+  # A Store debug hook: when an executor reserves a workspace for a linked
+  # render helper, the Store waits until the test has suspended that helper.
+  defp hold_renders(test) do
+    fn
+      nil, {:in, {:"$gen_call", {executor, _}, {:resources, _, ops, _}}}, _name ->
+        with [{:reserve, :snapshot, _, helper} | _] when helper != executor <- ops,
+             true <- Enum.any?(ops, &match?({:funding, _, ^helper}, &1)) do
+          ref = make_ref()
+          send(test, {:render_held, helper, executor, ref, self()})
+
+          receive do
+            {^ref, :suspended} -> nil
+          after
+            5000 -> nil
+          end
+        else
+          _ -> nil
+        end
+
+      nil, _event, _name ->
+        nil
+    end
+  end
+
+  defp suspend_render do
+    assert_receive {:render_held, helper, executor, ref, store}, 5000
+    true = :erlang.suspend_process(helper)
+    Process.put({:render_executor, helper}, executor)
+    send(store, {ref, :suspended})
+    helper
+  end
+
+  defp held_executor(helper), do: Process.get({:render_executor, helper})
+
+  defp held(holder),
+    do:
+      Crawler.Store.Resources
+      |> :ets.match({{:grant, :"$1", holder}, :_, :_, :_})
+      |> List.flatten()
 
   defp hold_seal(owned, closed, filesystem, parent) do
     assert {:ok, scratch} = Store.reserve_resource(owned, :scratch, 98_304)

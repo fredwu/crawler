@@ -946,6 +946,13 @@ defmodule Crawler.Store do
     end)
   end
 
+  @doc false
+  # Like `resources/3`, without the credit wait: a batch that current credit
+  # cannot pay fails at once, for a caller that holds credit it can release
+  # before it asks again.
+  def try_resources(opts, ops),
+    do: GenServer.call(__MODULE__, {:resources, resource_authority(opts), ops, []})
+
   @credit_backoff 2
   @credit_wait 5_000
 

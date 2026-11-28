@@ -11,7 +11,9 @@ defmodule Crawler.Export.Runtime do
   caller timeout or exit, so no credit is refunded while queued work can run.
 
   Render and preparation require a finalizer Job; the Store proves the current
-  claim, closed admission and sealed immutable snapshot.
+  claim, closed admission and sealed immutable snapshot. `render_output/5` makes
+  no Store call, so a render helper can run it under its own hold;
+  `stage_output/5` stages that output from the executor.
   """
 
   alias Crawler.Deadline
@@ -48,15 +50,26 @@ defmodule Crawler.Export.Runtime do
   def stage_metadata(runtime, %Plan{kind: :metadata} = plan, bytes, %Funding{} = funding),
     do: write_plan(runtime, plan, bytes, funding)
 
-  @doc "Render one rewritten artifact, narrow its overlap to the output, and stage it."
-  def render(runtime, snapshot, target, staged, rendered, %Funding{} = funding) do
-    with :ok <- finalizer(runtime),
-         {:ok, bytes, stats} <-
-           Finalizer.render(snapshot, target, staged, runtime.recovery_receipt, funding),
+  @doc """
+  Render one rewritten artifact to its output bytes and archive plan, as
+  `{:ok, plan, bytes, stats}`. It makes no Store call, so the holder of
+  `funding` may be a render helper of the finalizer. `receipt` is the
+  recovery receipt that locates the staged files.
+  """
+  def render_output(receipt, snapshot, target, staged, %Funding{} = funding) do
+    with {:ok, bytes, stats} <- Finalizer.render(snapshot, target, staged, receipt, funding),
          {:ok, plan} <- Finalizer.plan_output(snapshot, target, bytes),
-         :ok <- narrow(funding, bytes),
-         {:ok, operation} <- write_plan(runtime, plan, bytes, funding, rendered),
-         do: {:ok, operation, stats}
+         :ok <- StagedIO.authorized(funding, :binary.referenced_byte_size(bytes)),
+         do: {:ok, plan, bytes, stats}
+  end
+
+  @doc """
+  Stage output from `render_output/5`. `credit` names the workspace that paid
+  for the output as its overlap; the executor holds it, and has already
+  narrowed it to the output size.
+  """
+  def stage_output(runtime, %Plan{kind: :archive} = plan, bytes, credit, rendered) do
+    with :ok <- finalizer(runtime), do: write_credit(runtime, plan, bytes, credit, rendered)
   end
 
   @doc """
@@ -124,24 +137,21 @@ defmodule Crawler.Export.Runtime do
   defp finalizer(_runtime), do: {:error, :wrong_job_kind}
 
   # Custody costs the receipt's committed size, so the Store never doubles a
-  # render workspace that is larger than its output.
+  # workspace that is larger than its output.
   defp narrow(%Funding{} = funding, bytes) do
     with :ok <- StagedIO.authorized(funding, :binary.referenced_byte_size(bytes)),
          do: Store.commit_resource(funding.overlap, :binary.referenced_byte_size(bytes))
   end
 
-  defp write_plan(runtime, %Plan{} = plan, bytes, funding, rendered \\ nil) do
+  defp write_plan(runtime, %Plan{} = plan, bytes, funding) do
+    with :ok <- StagedIO.authorized(funding, 0),
+         do: write_credit(runtime, plan, bytes, StagedIO.credit_spec(funding), nil)
+  end
+
+  defp write_credit(runtime, plan, bytes, credit, rendered) do
     operation = make_ref()
 
-    with :ok <- StagedIO.authorized(funding, 0),
-         :ok <-
-           Client.write(
-             runtime.opts,
-             runtime.epoch,
-             operation,
-             plan,
-             StagedIO.credit_spec(funding)
-           ) do
+    with :ok <- Client.write(runtime.opts, runtime.epoch, operation, plan, credit) do
       runtime.filesystem
       |> Filesystem.stage(operation, plan.area, plan.path, bytes, timeout(runtime))
       |> written(runtime, operation, rendered)

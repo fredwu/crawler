@@ -4,7 +4,10 @@ defmodule Crawler.Store.ResourceOps do
 
   A batch is a list of operations. Each operation sees the ledger that the
   operations before it produced, and `{:op, index}` names the receipt that an
-  earlier `:reserve` or `:reserve_up_to` produced. The batch is atomic: when an
+  earlier `:reserve` or `:reserve_up_to` produced. `{:funding, credit}` validates
+  a funding token for the worker; `{:funding, credit, holder}` validates one for
+  another holder of every receipt in `credit`, such as a process that a
+  `:reserve` with that holder gave its own hold. The batch is atomic: when an
   operation fails, the receipts that the batch reserved are released before the
   error is returned, so a failed batch leaves no charge.
 
@@ -161,14 +164,19 @@ defmodule Crawler.Store.ResourceOps do
     )
   end
 
-  defp operate(state, %{work?: true} = context, {:funding, credit}, results) do
+  defp operate(state, context, {:funding, credit}, results),
+    do: operate(state, context, {:funding, credit, context.worker}, results)
+
+  defp operate(state, %{work?: true} = context, {:funding, credit, holder}, results) do
     credit = %{
       credit
-      | overlap: resolve(credit.overlap, results),
+      | retained: resolve_all(credit.retained, results),
+        backing: resolve_all(credit.backing, results),
+        overlap: resolve(credit.overlap, results),
         unavailable: unavailable(credit.unavailable, results)
     }
 
-    case Funding.validate(state.resources, credit, context.lease, context.worker) do
+    case Funding.validate(state.resources, credit, context.lease, holder) do
       {:ok, funding} -> {{:ok, funding}, state, nil}
       error -> {error, state}
     end
@@ -198,6 +206,10 @@ defmodule Crawler.Store.ResourceOps do
   end
 
   defp resolve(ref, _results), do: ref
+
+  # `Funding.validate/4` rejects a role that is not a list.
+  defp resolve_all(refs, results) when is_list(refs), do: Enum.map(refs, &resolve(&1, results))
+  defp resolve_all(refs, _results), do: refs
 
   defp unavailable({:shortfall, base, maximum, index}, results) do
     {_receipt, capacity} = Enum.at(results, index)

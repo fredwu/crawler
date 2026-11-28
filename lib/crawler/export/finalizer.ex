@@ -48,21 +48,22 @@ defmodule Crawler.Export.Finalizer do
                source.source_revision == metadata.source_revision or
                  {:error, :source_revision_mismatch},
              true <- source.digest == metadata.source_digest or {:error, :source_digest_mismatch},
-             :ok <-
-               StagedIO.authorized(funding, metadata.bound_budget.limit - metadata.unavailable),
+             room = room(metadata, funding),
+             :ok <- StagedIO.authorized(funding, room),
              {:ok, payload} <- StagedIO.replay(metadata, receipt, funding),
              true <-
                byte_size(payload.analysis.regions[payload.analysis.root].source) == source.bytes or
                  {:error, :source_size_mismatch},
+             {:ok, bound, blocked} <- confine(payload.bound, metadata, room),
              {:ok, bytes, stats} <-
                Analysis.render_with_stats(
                  payload.analysis,
-                 payload.bound,
+                 bound,
                  &Manifest.resolve(snapshot, target, &1)
                ),
-             :ok <-
-               StagedIO.authorized(funding, metadata.bound_budget.limit - metadata.unavailable) do
-          output(bytes, artifact.content_type, stats)
+             {:ok, bytes, stats} <- output(bytes, artifact.content_type, stats),
+             :ok <- StagedIO.authorized(funding, room) do
+          {:ok, bytes, release(stats, payload.bound.budget, blocked)}
         else
           %Plan{} -> {:error, :analysis_revision_mismatch}
           nil -> {:error, :unstaged_metadata}
@@ -72,6 +73,70 @@ defmodule Crawler.Export.Finalizer do
       _copy_or_missing ->
         {:error, :ineligible_target}
     end
+  end
+
+  @doc """
+  The render workspace of one rewritten artifact, above its metadata's
+  unavailable lineage, as `{:ok, sized, full}`. `full` is the complete
+  analysis budget, which no render can exceed. `sized` is the exact replay need
+  plus a calibrated render increment, measured from the staged source size, the
+  occurrence count, and the longest bound URL in `edges`. A render under the
+  sized workspace that reaches its limit can retry under `full`.
+  """
+  def workspace(%Plan{kind: :metadata} = metadata, edges) when is_map(edges) do
+    full = max(metadata.bound_budget.limit - metadata.unavailable, metadata.read_capacity + 1)
+    longest = Enum.reduce(edges, 0, fn {_id, edge}, longest -> max(longest, url_bytes(edge)) end)
+    sized = metadata.read_capacity + 1 + increment(metadata, longest)
+    {:ok, min(sized, full), full}
+  end
+
+  def workspace(%Plan{}, _edges), do: {:error, :analysis_revision_mismatch}
+  def workspace(nil, _edges), do: {:error, :unstaged_metadata}
+
+  # Calibrated against the render budget peak above the replayed retained
+  # bytes, and against `:erts_debug.flat_size/1` of the replayed and rendered
+  # terms, over the export and snapshot suites: the increment never exceeded
+  # this bound, and the charged workspace never fell below the live heap. The
+  # output copies the source once (4x covers nested region batches and quote
+  # mappings), each occurrence keeps its selection, edits and replacement, and
+  # one resolution at a time holds 512 bytes per byte of its URL.
+  defp increment(metadata, longest),
+    do:
+      4 * metadata.source_bytes + 4_096 * metadata.bound_budget.counts.occurrences +
+        1_024 * longest + 32_768
+
+  defp url_bytes(%{url: url}) when is_binary(url), do: byte_size(url)
+  defp url_bytes(_edge), do: 0
+
+  # The funding's overlap pays every analysis allocation above the unavailable
+  # lineage, so a render may use only the smaller of the budget and the funding.
+  defp room(metadata, funding),
+    do: min(metadata.bound_budget.limit - metadata.unavailable, funding.overlap_capacity)
+
+  # Charges the budget room that the funding does not cover before the render
+  # starts, so the render fails with the budget's own limit error instead of
+  # allocating past its workspace.
+  defp confine(bound, metadata, room) do
+    case metadata.bound_budget.limit - metadata.unavailable - room do
+      0 ->
+        {:ok, bound, 0}
+
+      blocked ->
+        with {:ok, budget} <- Budget.charge(bound.budget, blocked),
+             do: {:ok, %{bound | budget: budget}, blocked}
+    end
+  end
+
+  defp release(stats, _replayed, 0), do: stats
+
+  defp release(stats, replayed, blocked) do
+    budget = %{
+      stats.budget
+      | retained: stats.budget.retained - blocked,
+        peak: max(replayed.peak, stats.budget.peak - blocked)
+    }
+
+    %{stats | budget: budget}
   end
 
   def plan_output(snapshot, target, bytes) do

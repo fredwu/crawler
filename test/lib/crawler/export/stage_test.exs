@@ -927,14 +927,30 @@ defmodule Crawler.Export.StageTest do
                          plan.bound_budget.limit - plan.unavailable,
                          plan.unavailable,
                          fn funding ->
-                           assert {:ok, operation, stats} =
-                                    Runtime.render(
-                                      runtime,
+                           assert {:ok, output_plan, bytes, stats} =
+                                    Runtime.render_output(
+                                      runtime.recovery_receipt,
                                       snapshot,
                                       target,
                                       staged,
-                                      {snapshot.seal_token, target},
                                       funding
+                                    )
+
+                           size = :binary.referenced_byte_size(bytes)
+                           assert :ok = Store.commit_resource(funding.overlap, size)
+
+                           assert {:ok, operation} =
+                                    Runtime.stage_output(
+                                      runtime,
+                                      output_plan,
+                                      bytes,
+                                      Map.take(funding, [
+                                        :retained,
+                                        :backing,
+                                        :overlap,
+                                        :unavailable
+                                      ]),
+                                      {snapshot.seal_token, target}
                                     )
 
                            output =

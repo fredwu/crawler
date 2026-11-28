@@ -5,12 +5,14 @@ defmodule Crawler.Export.Runner do
   The caller supplies the original normalized options and the Store export closure
   result. Preparation registers each target's recorded discovery in bounded
   Store batches; it does not discover new targets or change bindings. Rendering
-  links copied artifacts to their staged sources and renders rewritten ones.
-  Store retains publication and readiness authority.
+  links copied artifacts to their staged sources and renders rewritten ones, at
+  most the run's `:workers` at once. Store retains publication and readiness
+  authority.
   """
 
   alias Crawler.Execution
   alias Crawler.Export.Client
+  alias Crawler.Export.Renders
   alias Crawler.Export.Runtime
   alias Crawler.Store
 
@@ -23,7 +25,7 @@ defmodule Crawler.Export.Runner do
           receipt = export.context_receipt
 
           try do
-            consume_context(owned, closed, export)
+            consume_context(owned, closed, export, Map.get(original_opts, :workers, 1))
           after
             Store.release_resource(receipt)
           end
@@ -34,12 +36,13 @@ defmodule Crawler.Export.Runner do
     end)
   end
 
-  defp consume_context(owned, closed, export) do
+  defp consume_context(owned, closed, export, workers) do
     with true <- export.epoch === closed.epoch or {:error, :stale_export},
          true <- export.job.id === closed.target_handle or {:error, :stale_finalizer},
          {:ok, filesystem} <- Client.filesystem(owned, closed.epoch),
          :ok <- prepare_all(owned, closed, nil) do
-      seal_and_render(owned, closed, Runtime.new(owned, closed.epoch, export.job, filesystem))
+      runtime = Runtime.new(owned, closed.epoch, export.job, filesystem)
+      seal_and_render(owned, closed, runtime, workers)
     end
   end
 
@@ -59,11 +62,11 @@ defmodule Crawler.Export.Runner do
     end
   end
 
-  defp seal_and_render(owned, closed, runtime) do
+  defp seal_and_render(owned, closed, runtime, workers) do
     case Client.seal(owned, closed.epoch, closed.close_token) do
       {:ok, payload, receipt} ->
         try do
-          render_and_commit(owned, closed, runtime, payload)
+          render_and_commit(owned, closed, runtime, payload, workers)
         after
           Store.release_resource(receipt)
         end
@@ -73,8 +76,8 @@ defmodule Crawler.Export.Runner do
     end
   end
 
-  defp render_and_commit(owned, closed, runtime, %{snapshot: snapshot} = payload) do
-    with :ok <- render_all(owned, runtime, payload),
+  defp render_and_commit(owned, closed, runtime, %{snapshot: snapshot} = payload, workers) do
+    with :ok <- Renders.run(owned, runtime, payload, workers),
          {:ok, manifest_operation} <- public_manifest(owned, runtime, snapshot),
          {:ok, prepared} <- Runtime.prepare(runtime) do
       Client.commit(
@@ -88,33 +91,6 @@ defmodule Crawler.Export.Runner do
     end
   end
 
-  defp render_all(owned, runtime, %{snapshot: snapshot, staged: staged}) do
-    Enum.reduce_while(snapshot.artifacts, :ok, fn {target, artifact}, :ok ->
-      case render_one(owned, runtime, snapshot, staged, target, artifact) do
-        {:ok, _operation} -> {:cont, :ok}
-        {:ok, _operation, _stats} -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
-  end
-
-  defp render_one(owned, runtime, snapshot, staged, target, %{render_mode: :copy} = artifact) do
-    with_workspace(owned, staged[artifact.source_handle].bytes, 0, fn funding ->
-      Runtime.link(runtime, snapshot, target, staged, {snapshot.seal_token, target}, funding)
-    end)
-  end
-
-  defp render_one(owned, runtime, snapshot, staged, target, artifact) do
-    metadata = staged[artifact.analysis_handle]
-
-    capacity =
-      max(metadata.bound_budget.limit - metadata.unavailable, metadata.read_capacity + 1)
-
-    with_workspace(owned, capacity, metadata.unavailable, fn funding ->
-      Runtime.render(runtime, snapshot, target, staged, {snapshot.seal_token, target}, funding)
-    end)
-  end
-
   defp public_manifest(owned, runtime, snapshot) do
     with {:ok, receipt, capacity} <-
            Store.reserve_resource_up_to(owned, :snapshot, owned.max_manifest_bytes) do
@@ -123,17 +99,6 @@ defmodule Crawler.Export.Runner do
 
         with {:ok, funding} <- Store.resource_funding(owned, credit),
              do: Runtime.public_manifest(runtime, snapshot, capacity, funding)
-      after
-        Store.release_resource(receipt)
-      end
-    end
-  end
-
-  defp with_workspace(owned, bytes, unavailable, callback) do
-    with {:ok, receipt} <- Store.reserve_resource(owned, :snapshot, bytes) do
-      try do
-        credit = %{retained: [], backing: [], overlap: receipt, unavailable: unavailable}
-        with {:ok, funding} <- Store.resource_funding(owned, credit), do: callback.(funding)
       after
         Store.release_resource(receipt)
       end

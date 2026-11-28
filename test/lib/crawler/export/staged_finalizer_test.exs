@@ -693,6 +693,50 @@ defmodule Crawler.Export.StagedFinalizerTest do
     end)
   end
 
+  test "a sized render workspace renders the same bytes, and a smaller one fails at its own limit" do
+    with_context(fn c ->
+      first = job(c)
+      second = job(c)
+      pipeline = c.pipeline |> admit(first) |> admit(second)
+      source = ~s|<a href="/second#section">next</a><a href="/absent">online</a>|
+
+      pipeline =
+        resource(c, pipeline, first, source, "text/html", "a", fn ref ->
+          if String.starts_with?(ref.value, "/second"), do: second.id, else: nil
+        end)
+
+      pipeline =
+        resource(c, pipeline, second, ~s|<a href="/first">back</a>|, "text/html", "b", fn _ ->
+          first.id
+        end)
+
+      {:ok, snapshot, _manifest} = Manifest.seal(pipeline.manifest, c.epoch, make_ref())
+      metadata = pipeline.staged[snapshot.artifacts[first.id].analysis_handle]
+
+      assert {:ok, sized, full} = Finalizer.workspace(metadata, snapshot.edges[first.id])
+      assert full == metadata.bound_budget.limit - metadata.unavailable
+      assert sized < div(full, 10)
+
+      assert {:ok, expected, full_stats} =
+               Finalizer.render(snapshot, first.id, pipeline.staged, c.receipt, c.funding)
+
+      with_overlap(c, sized, metadata.unavailable, fn funding ->
+        assert {:ok, ^expected, stats} =
+                 Finalizer.render(snapshot, first.id, pipeline.staged, c.receipt, funding)
+
+        assert stats.budget.limit == full_stats.budget.limit
+        assert stats.budget.retained == full_stats.budget.retained
+      end)
+
+      # Replay fits, but the render does not: it stops at the budget limit
+      # that a full workspace would also report.
+      with_overlap(c, metadata.read_capacity + 1, metadata.unavailable, fn funding ->
+        assert {:error, {:limit, :analysis_bytes}} =
+                 Finalizer.render(snapshot, first.id, pipeline.staged, c.receipt, funding)
+      end)
+    end)
+  end
+
   test "response MIME controls copy paths, copies link to sources and cancelled finalization never promotes" do
     with_context(fn c ->
       target = job(c)
@@ -1007,6 +1051,18 @@ defmodule Crawler.Export.StagedFinalizerTest do
   defp job(c),
     do:
       Job.new(:fetch, c.authority, %{representation_id: make_ref(), interpretation_id: make_ref()})
+
+  defp with_overlap(c, bytes, unavailable, consume) do
+    assert {:ok, overlap} = Store.reserve_resource(c.opts, :snapshot, bytes)
+
+    try do
+      credit = %{retained: [], backing: [], overlap: overlap, unavailable: unavailable}
+      assert {:ok, funding} = Store.resource_funding(c.opts, credit)
+      consume.(funding)
+    after
+      Store.release_resource(overlap)
+    end
+  end
 
   defp with_context(callback) do
     caller = self()
