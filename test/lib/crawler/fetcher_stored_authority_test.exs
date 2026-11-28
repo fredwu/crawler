@@ -5,6 +5,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
   alias Crawler.Options
   alias Crawler.Store
   alias Crawler.StoreGate
+  alias Crawler.StoreInspection
 
   defmodule HeldStore do
     def add_page_data(key, body, opts) do
@@ -33,7 +34,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
       url = context.url <> "/response-metadata-authority"
       generation = Store.generation(scope)
       queue = self()
-      Store.note_enqueued(scope, generation, queue)
+      StoreInspection.note_enqueued(scope, generation, queue)
 
       survivor =
         if unquote(retirement) == :queue_retirement, do: survivor_queue(scope, generation)
@@ -55,11 +56,12 @@ defmodule Crawler.FetcherStoredAuthorityTest do
       supervisor = start_supervised!(Task.Supervisor)
       old = Task.Supervisor.async_nolink(supervisor, fn -> queued_fetch(opts) end)
       assert_receive {:custom_store_written, worker}, 2_000
-      gate = install_validation_gate(worker, scope, generation)
+      gate = install_storage_gate(worker, scope, generation)
       send(worker, :continue_store)
 
       assert_receive {:store_call_held, ^worker,
-                      {:execution, lease, {:current?, ^scope, ^generation, _}}},
+                      {:execution, lease,
+                       {:finish_custom_storage, %{scope: ^scope, generation: ^generation}, _}}},
                      2_000
 
       assert is_reference(lease)
@@ -108,7 +110,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     assert %Store.Page{body: "OLD SVG", opts: %{content_type: "image/svg+xml"}} =
              page = Fetcher.fetch(seed)
 
-    assert :ok = Store.release_page(page)
+    assert :ok = StoreInspection.release_page(page)
     assert {_, _} = Store.processed({url, scope}, generation)
 
     opts =
@@ -119,11 +121,12 @@ defmodule Crawler.FetcherStoredAuthorityTest do
 
     old = Task.async(fn -> Fetcher.fetch(opts) end)
     assert_receive {:upgrade_admitted, worker}, 2_000
-    gate = install_validation_gate(worker, scope, generation)
+    gate = install_response_gate(worker, scope, generation)
     send(worker, :continue_upgrade)
 
     assert_receive {:store_call_held, ^worker,
-                    {:execution, lease, {:current?, ^scope, ^generation, _}}},
+                    {:execution, lease,
+                     {:note_response, %{scope: ^scope, generation: ^generation}, nil}}},
                    2_000
 
     assert is_reference(lease)
@@ -145,7 +148,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     scope = unique_scope("stored-retired-queue")
     generation = Store.generation(scope)
     queue = self()
-    Store.note_enqueued(scope, generation, queue)
+    StoreInspection.note_enqueued(scope, generation, queue)
     survivor = survivor_queue(scope, generation)
     on_exit(fn -> Store.dispose_scope(scope) end)
     url = context.url <> "/stored-retired-queue"
@@ -159,7 +162,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     assert %Store.Page{body: "<svg/>", opts: %{queue: ^queue, content_type: "image/svg+xml"}} =
              page = queued_fetch(seed)
 
-    assert :ok = Store.release_page(page)
+    assert :ok = StoreInspection.release_page(page)
     assert {_, _} = Store.processed({url, scope}, generation)
     assert Store.find_processed({url, scope}).opts.queue == queue
 
@@ -170,7 +173,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     assert %Store.Page{body: "<svg/>", opts: %{queue: ^survivor, content_type: "image/svg+xml"}} =
              page = queued_fetch(opts)
 
-    assert :ok = Store.release_page(page)
+    assert :ok = StoreInspection.release_page(page)
     assert Store.find_processed({url, scope}).opts.html_tag == "a"
   end
 
@@ -185,12 +188,31 @@ defmodule Crawler.FetcherStoredAuthorityTest do
   defp survivor_queue(scope, generation) do
     queue = spawn(fn -> receive do: (:stop -> :ok) end)
     on_exit(fn -> Process.exit(queue, :kill) end)
-    assert :ok = Store.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
     queue
   end
 
-  defp install_validation_gate(worker, scope, generation) do
-    StoreGate.hold(worker, &match?({:execution, _, {:current?, ^scope, ^generation, _}}, &1))
+  # Currentness is an Authority read, so each gate holds the Store call next to
+  # it: the reset lands between the custom write and its completion, and between
+  # the response note and the fetch's currentness check.
+  defp install_storage_gate(worker, scope, generation) do
+    StoreGate.hold(
+      worker,
+      &match?(
+        {:execution, _, {:finish_custom_storage, %{scope: ^scope, generation: ^generation}, _}},
+        &1
+      )
+    )
+  end
+
+  defp install_response_gate(worker, scope, generation) do
+    StoreGate.hold(
+      worker,
+      &match?(
+        {:execution, _, {:note_response, %{scope: ^scope, generation: ^generation}, nil}},
+        &1
+      )
+    )
   end
 
   defp put_page(url, scope, generation, body, metadata) do

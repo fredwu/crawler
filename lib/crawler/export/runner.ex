@@ -2,7 +2,7 @@ defmodule Crawler.Export.Runner do
   @moduledoc """
   Finalizes one closed managed export through its admitted canonical Job.
 
-  The caller supplies the original normalized options and `Store.close_export/1`
+  The caller supplies the original normalized options and the Store export closure
   result. Preparation registers each target's recorded discovery in bounded
   Store batches; it does not discover new targets or change bindings. Rendering
   links copied artifacts to their staged sources and renders rewritten ones.

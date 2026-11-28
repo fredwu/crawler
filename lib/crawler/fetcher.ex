@@ -27,6 +27,8 @@ defmodule Crawler.Fetcher do
   alias Crawler.Store.Page
   alias Crawler.URL
 
+  @measure_workspace 98_304
+
   @doc """
   Fetches a URL by:
 
@@ -184,24 +186,21 @@ defmodule Crawler.Fetcher do
                {:ok, copy_bytes} <-
                  Crawler.Store.Retained.bytes(%{source | body: nil}, opts.max_body + 16_384),
                :ok <-
-                 Store.commit_response_resource(
+                 Store.publish_source(
+                   opts,
                    receipt,
-                   bytes,
-                   copy_bytes + min(byte_size(source.body || <<>>), 64)
-                 ),
-               :ok <- Store.publish_source(opts, receipt, source) do
+                   source,
+                   {bytes, copy_bytes + min(byte_size(source.body || <<>>), 64)}
+                 ) do
             {:ok, source}
           end
 
         {:status, status, reuse, headers} ->
-          release_reservation(receipt)
-
-          with :ok <- Store.note_response(opts, reuse),
+          with :ok <- Store.note_response(opts, reuse, reservation(receipt)),
                do: {:ok, Req.Response.new(status: status, headers: headers)}
 
         error ->
-          release_reservation(receipt)
-          Store.note_response(opts, nil)
+          Store.note_response(opts, nil, reservation(receipt))
           error
       end
     end
@@ -221,10 +220,8 @@ defmodule Crawler.Fetcher do
     end
   end
 
-  defp release_reservation(receipt) do
-    Store.release_resource(receipt, Process.whereis(Store))
-    Store.release_resource(receipt)
-  end
+  # Release entries for an unpublished reservation that Store and this process hold.
+  defp reservation(receipt), do: [{receipt, Process.whereis(Store)}, receipt]
 
   defp fetch_url_200(body, response, opts) do
     opts = HeaderPreparer.prepare(Req.get_headers_list(response), opts)
@@ -235,8 +232,8 @@ defmodule Crawler.Fetcher do
     opts =
       Map.put(opts, :body_resource, Req.Response.get_private(response, :crawler_response_receipt))
 
-    with {:ok, bound} <- key_bound(opts),
-         {:ok, opts} <- retain_page_metadata(nil, response, opts),
+    with {:ok, bound, workspace} <- key_bound(opts),
+         {:ok, opts} <- retain_page_metadata(nil, response, opts, [workspace]),
          {:ok, body, opts, pipeline} <- decode_page(body, opts, bound),
          :ok <- Store.witness_source(opts, body, pipeline.decoder_seed),
          :ok <- note_picture_type(opts),
@@ -293,10 +290,11 @@ defmodule Crawler.Fetcher do
   defp prepare_analysis(_body, opts, analysis, pipeline) do
     with {:ok, receipt, budget, pipeline} <- reserve_analysis(opts, analysis.budget, pipeline),
          {:ok, groups} <- Analysis.css_groups_result(%{analysis | budget: budget}, opts),
-         :ok <- Store.commit_resource(receipt, groups.budget.retained - budget.retained),
+         commit = {:commit, receipt, groups.budget.retained - budget.retained},
          pipeline = %{pipeline | retained: pipeline.retained ++ [receipt]},
-         {:ok, context} <- stylesheet_context(groups.groups, opts),
-         {:ok, receipt, budget, pipeline} <- reserve_analysis(opts, groups.budget, pipeline),
+         {:ok, context, prefix} <- stylesheet_context(groups.groups, opts, commit),
+         {:ok, receipt, budget, pipeline} <-
+           reserve_analysis(opts, groups.budget, pipeline, prefix),
          {:ok, prepared} <-
            Parser.prepare_collection(analysis, opts, context, %{groups | budget: budget}),
          :ok <-
@@ -322,14 +320,22 @@ defmodule Crawler.Fetcher do
     }
   end
 
-  defp stylesheet_context([], _opts), do: {:ok, %{}}
-  defp stylesheet_context(groups, opts), do: CssSheets.resolve_groups(opts, groups)
+  # Without stylesheet groups no work separates the commit from the next
+  # reservation, so they share one Store turn.
+  defp stylesheet_context([], _opts, commit), do: {:ok, %{}, [commit]}
+
+  defp stylesheet_context(groups, opts, {:commit, receipt, bytes}) do
+    with :ok <- Store.commit_resource(receipt, bytes),
+         {:ok, context} <- CssSheets.resolve_groups(opts, groups),
+         do: {:ok, context, []}
+  end
 
   defp key_bound(opts) do
     workspace = DecodedSource.context_workspace()
     credit = %{retained: [], backing: [opts.body_resource], unavailable: 0}
 
-    with_workspace(opts, credit, workspace, fn _funding ->
+    # The workspace stays held until the page metadata is funded.
+    with_workspace(opts, credit, workspace, fn _funding, [receipt] ->
       with {:ok, bytes} <-
              DecodedSource.context_bytes(
                Map.take(opts, [:content_type, :headers]),
@@ -340,7 +346,7 @@ defmodule Crawler.Fetcher do
         bound = 1_088 + 256 * type_bytes + max(type_bytes, 9) + 3 * bytes
 
         if bound <= opts.max_retained_bytes,
-          do: {:ok, bound},
+          do: {:consumed, {:ok, bound, receipt}},
           else: {:error, {:limit, :max_retained_bytes}}
       end
     end)
@@ -369,9 +375,15 @@ defmodule Crawler.Fetcher do
 
   defp acquire_lexical(opts, pipeline) do
     result =
-      with_workspace(opts, pipeline, pipeline.key_bound, fn _funding ->
-        key_acquire_frame(opts, pipeline.budget)
-      end)
+      with_workspace(
+        opts,
+        pipeline,
+        pipeline.key_bound,
+        fn _funding, [workspace, measure] ->
+          key_acquire_frame(opts, pipeline.budget, %{measure: measure, release: [workspace]})
+        end,
+        extra: [@measure_workspace]
+      )
 
     with {:ok, acquired, budget} <- result,
          {:ok, budget} <- Budget.refund(budget, budget.retained - pipeline.budget.retained) do
@@ -389,10 +401,10 @@ defmodule Crawler.Fetcher do
     end
   end
 
-  defp key_acquire_frame(opts, budget) do
+  defp key_acquire_frame(opts, budget, held) do
     with :ok <- Deadline.check(opts.crawler_deadline),
          {:ok, key, budget} <- Analysis.lexical_key_result(opts, budget),
-         do: {:ok, Store.acquire_analysis(opts, key, make_ref()), budget}
+         do: {:consumed, {:ok, Store.acquire_analysis(opts, key, make_ref(), held), budget}}
   end
 
   defp lexical_source({:compute, token}, body, opts, pipeline) do
@@ -445,21 +457,13 @@ defmodule Crawler.Fetcher do
   defp decode_source(body, opts, pipeline, token) do
     available = Budget.available(pipeline.budget)
 
-    with {:ok, receipt, capacity} <-
-           Store.reserve_resource_up_to(opts, :response, available, Process.whereis(Store)),
+    with {:ok, receipt, capacity} <- reserve_staged(opts, pipeline, :response, available, false),
          {:ok, seed} <- Budget.charge(pipeline.budget, available - capacity),
-         {:ok, _funding} <- stage_funding(opts, pipeline, receipt, capacity),
-         {:ok, decoded, budget, ownership} <- Charset.decode_owned_result(body, opts, seed),
-         :ok <-
-           Store.commit_response_resource(
-             receipt,
-             max(
-               budget.retained - seed.retained,
-               if(ownership == :retained, do: 128 + min(byte_size(decoded), 64), else: 0)
-             ),
-             if(ownership == :retained, do: 128 + min(byte_size(decoded), 64), else: 0)
-           ) do
+         {:ok, decoded, budget, ownership} <- Charset.decode_owned_result(body, opts, seed) do
+      copy = if ownership == :retained, do: 128 + min(byte_size(decoded), 64), else: 0
+      commit = {:commit_response, receipt, max(budget.retained - seed.retained, copy), copy}
       backing = if ownership == :borrowed, do: opts.body_resource, else: receipt
+      hold = if ownership == :borrowed, do: reservation(receipt), else: []
 
       # Backing has its own receipt; preserve the decoder charge as the semantic floor.
       decoded_pipeline = %{
@@ -471,20 +475,29 @@ defmodule Crawler.Fetcher do
       }
 
       result =
-        with_workspace(opts, decoded_pipeline, publication_workspace(token), fn _funding ->
-          if token == nil,
-            do: :ok,
-            else:
-              Store.publish_decoded(
-                opts,
-                token,
-                decoded,
-                %{budget: budget, unavailable: seed.retained},
-                ownership
-              )
-        end)
+        with_workspace(
+          opts,
+          decoded_pipeline,
+          publication_workspace(token),
+          fn
+            _funding, _receipts when token == nil ->
+              :ok
 
-      if ownership == :borrowed, do: release_reservation(receipt)
+            _funding, [workspace, context, measure | hold] ->
+              {:consumed,
+               Store.publish_decoded(
+                 opts,
+                 token,
+                 decoded,
+                 %{budget: budget, unavailable: seed.retained},
+                 ownership,
+                 %{context: context, measure: measure, release: [workspace | hold]}
+               )}
+          end,
+          prefix: [commit],
+          extra: if(token, do: [DecodedSource.context_workspace(), @measure_workspace], else: []),
+          hold: hold
+        )
 
       with :ok <- result,
            do: {:ok, decoded, Map.put(opts, :body_resource, backing), decoded_pipeline}
@@ -494,12 +507,12 @@ defmodule Crawler.Fetcher do
   defp lexical_analysis(_body, opts, %{lexical: {:cached, cached}} = pipeline) do
     with {:ok, seed} <- historical_seed(cached.allocation.seed, pipeline.budget),
          {:ok, analysis} <-
-           with_workspace(opts, pipeline, pipeline.key_bound + Budget.cost(:context), fn _ ->
+           with_workspace(opts, pipeline, pipeline.key_bound + Budget.cost(:context), fn _, _ ->
              Analysis.cached_result(cached, opts, seed)
            end) do
       pipeline = %{pipeline | budget: analysis.budget, unavailable: seed.retained}
 
-      with_workspace(opts, pipeline, 0, fn funding ->
+      with_workspace(opts, pipeline, 0, fn funding, _receipts ->
         if funding.retained_capacity >= analysis.budget.retained - seed.retained,
           do: {:ok, analysis, pipeline},
           else: {:error, {:limit, :receipt_capacity}}
@@ -524,7 +537,7 @@ defmodule Crawler.Fetcher do
     with {:ok, receipt, seed, pipeline} <- reserve_analysis(opts, pipeline.budget, pipeline) do
       case Analysis.analyze(body, opts, seed) do
         {:error, :invalid_json} when opts.fetch_kind == :source_map ->
-          release_reservation(receipt)
+          Store.release_resources(opts, reservation(receipt))
           :copy
 
         {:ok, analysis} ->
@@ -537,28 +550,63 @@ defmodule Crawler.Fetcher do
   end
 
   defp publish_analysis(opts, token, receipt, seed, analysis, pipeline) do
-    with :ok <- Store.commit_resource(receipt, analysis.budget.retained - seed.retained) do
-      pipeline = %{pipeline | retained: [receipt], budget: analysis.budget}
+    commit = {:commit, receipt, analysis.budget.retained - seed.retained}
+    pipeline = %{pipeline | retained: [receipt], budget: analysis.budget}
 
-      with :ok <-
-             with_workspace(opts, pipeline, publication_workspace(token), fn _funding ->
-               if token == nil,
-                 do: :ok,
-                 else: Store.publish_analysis(opts, token, analysis, :borrowed)
-             end),
-           do: {:ok, analysis, pipeline}
-    end
+    with :ok <-
+           with_workspace(
+             opts,
+             pipeline,
+             publication_workspace(token),
+             fn
+               _funding, _receipts when token == nil ->
+                 :ok
+
+               _funding, [workspace, measure] ->
+                 {:consumed,
+                  Store.publish_analysis(opts, token, analysis, :borrowed, %{
+                    measure: measure,
+                    release: [workspace]
+                  })}
+             end,
+             prefix: [commit],
+             extra: if(token, do: [@measure_workspace], else: [])
+           ),
+         do: {:ok, analysis, pipeline}
   end
 
-  defp reserve_analysis(opts, budget, pipeline) do
+  defp reserve_analysis(opts, budget, pipeline, prefix \\ []) do
     available = Budget.available(budget)
 
     with {:ok, receipt, capacity} <-
-           Store.reserve_resource_up_to(opts, :analysis, available, Process.whereis(Store)),
+           reserve_staged(opts, pipeline, :analysis, available, true, prefix),
          {:ok, budget} <- Budget.charge(budget, available - capacity),
          pipeline = %{pipeline | unavailable: pipeline.unavailable + available - capacity},
-         {:ok, _funding} <- stage_funding(opts, pipeline, receipt, capacity),
          do: {:ok, receipt, budget, pipeline}
+  end
+
+  # Reserves up to `maximum` of Store-held `kind` credit and checks the pipeline
+  # funding with that reservation as its overlap, in one Store turn. With
+  # `shortfall?`, the unreserved part counts as unavailable.
+  defp reserve_staged(opts, pipeline, kind, maximum, shortfall?, prefix \\ []) do
+    offset = length(prefix)
+
+    unavailable =
+      if shortfall?,
+        do: {:shortfall, pipeline.unavailable, maximum, offset},
+        else: pipeline.unavailable
+
+    ops =
+      prefix ++
+        [
+          {:reserve_up_to, kind, maximum, Process.whereis(Store)},
+          {:funding, %{credit(pipeline, {:op, offset}) | unavailable: unavailable}}
+        ]
+
+    with {:ok, results} <- Store.resources(opts, ops),
+         [{receipt, capacity}, funding] = Enum.drop(results, offset),
+         :ok <- StagedIO.authorized(funding, capacity),
+         do: {:ok, receipt, capacity}
   end
 
   defp historical_seed(history, current) do
@@ -579,28 +627,62 @@ defmodule Crawler.Fetcher do
   defp publication_workspace(nil), do: 0
   defp publication_workspace(_token), do: DecodedSource.context_workspace()
 
-  defp with_workspace(opts, pipeline, bytes, callback) do
-    with {:ok, receipt} <- Store.reserve_resource(opts, :scratch, bytes) do
-      try do
-        with {:ok, funding} <- stage_funding(opts, pipeline, receipt, bytes),
-             do: callback.(funding)
-      after
-        Store.release_resource(receipt)
-      end
+  # Reserves a `bytes` scratch workspace and checks the pipeline funding with it,
+  # in one Store turn that first applies `:prefix` and also reserves the
+  # `:extra` scratch workspaces. `callback.(funding, receipts)` receives the
+  # workspace, the extra receipts, and the `:hold` release entries. It returns
+  # `{:consumed, result}` when it took over all of them; otherwise they are
+  # released here.
+  defp with_workspace(opts, pipeline, bytes, callback, options \\ []) do
+    prefix = Keyword.get(options, :prefix, [])
+    hold = Keyword.get(options, :hold, [])
+
+    ops =
+      prefix ++
+        [
+          {:reserve, :scratch, bytes, self()},
+          {:funding, credit(pipeline, {:op, length(prefix)})}
+          | Enum.map(Keyword.get(options, :extra, []), &{:reserve, :scratch, &1, self()})
+        ]
+
+    case Store.resources(opts, ops) do
+      {:ok, results} ->
+        [workspace, funding | extra] = Enum.drop(results, length(prefix))
+        run_workspace(opts, funding, bytes, [workspace | extra] ++ hold, callback)
+
+      error ->
+        Store.release_resources(opts, hold)
+        error
     end
   end
 
-  defp stage_funding(opts, pipeline, receipt, bytes) do
-    credit = %{
+  defp run_workspace(opts, funding, bytes, receipts, callback) do
+    result =
+      try do
+        with :ok <- StagedIO.authorized(funding, bytes), do: callback.(funding, receipts)
+      catch
+        kind, reason ->
+          Store.release_resources(opts, receipts)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    case result do
+      {:consumed, result} ->
+        result
+
+      result ->
+        Store.release_resources(opts, receipts)
+        result
+    end
+  end
+
+  defp credit(pipeline, overlap) do
+    %{
       retained: pipeline.retained,
       backing: pipeline.backing,
-      overlap: receipt,
+      overlap: overlap,
       unavailable: pipeline.unavailable
     }
-
-    with {:ok, funding} <- Store.resource_funding(opts, credit),
-         :ok <- StagedIO.authorized(funding, bytes),
-         do: {:ok, funding}
   end
 
   defp await_source(opts, kind) do
@@ -622,24 +704,30 @@ defmodule Crawler.Fetcher do
     end
   end
 
-  defp retain_page_metadata(body, response, %{execution_lease: _} = opts) do
+  defp retain_page_metadata(body, response, %{execution_lease: _} = opts, release) do
     final = final_url(response, opts.url)
 
     metadata =
       opts |> Store.page_metadata() |> Map.merge(%{referrer_url: final, alias_url: final})
 
-    with {:ok, bytes} <-
-           Crawler.Store.Retained.bytes(
-             if(opts[:body_resource], do: metadata, else: {body, metadata}),
-             opts.max_analysis_bytes
-           ),
-         {:ok, receipt} <- Store.reserve_resource(opts, :source, bytes, Process.whereis(Store)),
-         :ok <- Store.commit_resource(receipt, bytes) do
-      {:ok, Map.put(opts, :page_resource, receipt)}
+    case Crawler.Store.Retained.bytes(
+           if(opts[:body_resource], do: metadata, else: {body, metadata}),
+           opts.max_analysis_bytes
+         ) do
+      {:ok, bytes} ->
+        with {:ok, receipt} <- Store.fund_copy(opts, :source, bytes, nil, release),
+             do: {:ok, Map.put(opts, :page_resource, receipt)}
+
+      error ->
+        Store.release_resources(opts, release)
+        error
     end
   end
 
-  defp retain_page_metadata(_body, _response, opts), do: {:ok, opts}
+  defp retain_page_metadata(_body, _response, opts, release) do
+    Store.release_resources(opts, release)
+    {:ok, opts}
+  end
 
   defp fetch_url_retryable(response, opts) do
     msg = "Failed to fetch #{Diagnostics.url(opts[:url])}, status code: #{response.status}"

@@ -5,7 +5,9 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
   import Crawler.ManagedSnapshotHelpers
 
   alias Crawler.Store
+
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   test "prefetch, prerender, and next links stay on the site", context do
     page = context.url <> "/nav"
@@ -1028,7 +1030,7 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
   end
 
   defp ready_root(opts) do
-    result = Store.await_direct(opts.target_handle, Crawler.Deadline.after_ms(5_000))
+    result = StoreInspection.await_direct(opts.target_handle, Crawler.Deadline.after_ms(5_000))
 
     assert {:terminal, %Crawler.Job.Outcome{status: :succeeded}, _} = result,
            "root canonical outcome: #{inspect(result)}"

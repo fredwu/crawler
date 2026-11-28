@@ -9,6 +9,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
   alias Crawler.Store
   alias Crawler.Store.Execution
   alias Crawler.Store.Retained
+  alias Crawler.StoreInspection
 
   setup do
     Req.Test.set_req_test_to_shared()
@@ -647,7 +648,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
 
     assert_receive {:refreshed_owner, owned}
     opts = Map.drop(owned, [:execution_lease, :scheduler_claim, :crawler_deadline])
-    assert {:ok, _closed} = Store.close_export(opts)
+    assert {:ok, _closed} = StoreInspection.close_export(opts)
   end
 
   for privacy <- [:candidate, :private] do

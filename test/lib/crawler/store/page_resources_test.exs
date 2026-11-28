@@ -2,7 +2,9 @@ defmodule Crawler.Store.PageResourcesTest do
   use ExUnit.Case, async: false
 
   alias Crawler.Store
+
   alias Crawler.Store.Execution
+  alias Crawler.StoreInspection
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -63,7 +65,7 @@ defmodule Crawler.Store.PageResourcesTest do
     kept = Store.find_processed(kept_key)
     generation = Store.generation(scope)
     queue = idle_queue()
-    assert :ok = Store.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
     opts = options(scope, "/retired") |> Map.merge(%{generation: generation, queue: queue})
     key = {opts.url, scope}
     assert :ok = Execution.run(opts, &store_page(&1, key, "RETIRE"))

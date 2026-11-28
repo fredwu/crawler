@@ -1,4 +1,5 @@
 defmodule Crawler.ReqTestSite.Lifecycle do
+  alias Crawler.StoreInspection
   @moduledoc false
 
   @settle_timeout 5_000
@@ -308,7 +309,7 @@ defmodule Crawler.ReqTestSite.Lifecycle do
     agent
     |> Agent.get(& &1.crawls)
     |> Enum.all?(fn {scope, generation, queue} ->
-      not Crawler.Store.work_pending?(scope, generation, queue)
+      not StoreInspection.work_pending?(scope, generation, queue)
     end)
   end
 

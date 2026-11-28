@@ -3,13 +3,15 @@ defmodule Crawler.Store.AliasesTest do
 
   alias Crawler.Store
 
+  alias Crawler.StoreInspection
+
   import Crawler.TestHelpers, only: [unique_scope: 1]
 
   setup do
     scope = unique_scope("alias-ownership")
     generation = Store.generation(scope)
     queue = self()
-    :ok = Store.note_enqueued(scope, generation, queue)
+    :ok = StoreInspection.note_enqueued(scope, generation, queue)
     on_exit(fn -> Store.drop_scope(scope) end)
 
     %{scope: scope, generation: generation, queue: queue}
@@ -132,8 +134,8 @@ defmodule Crawler.Store.AliasesTest do
       Store.drop_scope(float_scope)
     end)
 
-    assert :ok = Store.note_enqueued(integer_scope, integer_generation, context.queue)
-    assert :ok = Store.note_enqueued(float_scope, float_generation, context.queue)
+    assert :ok = StoreInspection.note_enqueued(integer_scope, integer_generation, context.queue)
+    assert :ok = StoreInspection.note_enqueued(float_scope, float_generation, context.queue)
     assert {:ok, _} = Store.add({url, float_scope}, float_generation, context.queue)
     worker = start_claim(integer_context, url)
 
@@ -228,12 +230,15 @@ defmodule Crawler.Store.AliasesTest do
 
     on_exit(fn -> Process.exit(owner, :kill) end)
     key = {"http://example.com/other-queue", context.scope}
-    assert :ok = Store.note_enqueued(context.scope, context.generation, owner)
+    assert :ok = StoreInspection.note_enqueued(context.scope, context.generation, owner)
     assert {:ok, _} = Store.add(key, context.generation, owner)
 
     assert {:ok, :skip} = Store.register_alias(key, context.generation, context.queue)
     assert Store.find(key)
-    assert :ok = Store.finish_work(context.scope, context.generation, false, context.queue)
+
+    assert :ok =
+             StoreInspection.finish_work(context.scope, context.generation, false, context.queue)
+
     assert Store.find(key)
   end
 

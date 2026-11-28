@@ -15,6 +15,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.Parser
   alias Crawler.Store
   alias Crawler.Store.Execution
+  alias Crawler.StoreInspection
 
   defmodule GateParser do
     def parse(%Crawler.Store.Page{opts: opts} = page) do
@@ -206,7 +207,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   end
 
   def finalize_copy(opts, before_commit \\ fn _ -> :ok end) do
-    with {:ok, closed} <- Store.close_export(opts) do
+    with {:ok, closed} <- StoreInspection.close_export(opts) do
       Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
         with_context(owned, &finalize_copy_context(owned, closed, &1, before_commit))
       end)

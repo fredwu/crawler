@@ -11,7 +11,7 @@ defmodule Crawler.Store.PageCandidates do
 
   def stage(state, key, body, opts, worker, lease) do
     with {:ok, claim, slot} <- recording_slot(state, key, opts, worker, lease),
-         [{_, %Page{storage_revision: revision} = previous}] <- Registry.lookup(DB, key),
+         [{_, %Page{storage_revision: revision} = previous}] <- DB.lookup(key),
          true <- is_reference(revision) and Aliases.completed?(state, key) do
       page = %Page{
         url: previous.url,
@@ -85,10 +85,10 @@ defmodule Crawler.Store.PageCandidates do
   end
 
   defp promote_candidate(state, %{key: key, expected: expected, page: page} = candidate) do
-    case Registry.lookup(DB, key) do
+    case DB.lookup(key) do
       [{_, %Page{storage_revision: ^expected, opts: old_opts}}] ->
         state = retain(state, candidate, :ordinary)
-        Registry.update_value(DB, key, fn _ -> %{page | storage_revision: make_ref()} end)
+        DB.update(key, fn _ -> %{page | storage_revision: make_ref()} end)
 
         Enum.reduce(
           ResourceManager.page_receipts(old_opts),

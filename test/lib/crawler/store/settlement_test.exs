@@ -6,6 +6,7 @@ defmodule Crawler.Store.SettlementTest do
   alias Crawler.Queue
   alias Crawler.QueueTickets
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   defmodule ObservedStore do
     def add_page_data({url, _scope}, body, opts) do
@@ -146,7 +147,7 @@ defmodule Crawler.Store.SettlementTest do
 
     actor =
       spawn(fn ->
-        assert {:ok, token, _options, bytes} = Store.start_settlement(rig.ref)
+        assert {:ok, token, _options, bytes} = StoreInspection.start_settlement(rig.ref)
         send(observer, {:settlement_issued, self(), token, bytes})
 
         receive do
@@ -305,7 +306,7 @@ defmodule Crawler.Store.SettlementTest do
 
     actor =
       spawn(fn ->
-        assert {:ok, token, _options, _bytes} = Store.start_settlement(rig.ref)
+        assert {:ok, token, _options, _bytes} = StoreInspection.start_settlement(rig.ref)
         send(observer, {:settlement_issued, self(), token})
 
         receive do
@@ -394,7 +395,7 @@ defmodule Crawler.Store.SettlementTest do
     assert source_outcome(rig) == nil
     finish_landing(rig)
     assert candidate(rig).status == :waiting
-    assert :skip = Store.start_settlement(rig.ref)
+    assert :skip = StoreInspection.start_settlement(rig.ref)
     OPQ.resume(context.queue)
     refute_receive {:fallback_stored, _}
 
@@ -594,7 +595,7 @@ defmodule Crawler.Store.SettlementTest do
       publish_source(rig, :succeeded)
       assert source_outcome(rig).status == :succeeded
       assert candidate(rig).status == :waiting
-      assert :skip = Store.start_settlement(rig.ref)
+      assert :skip = StoreInspection.start_settlement(rig.ref)
       assert candidate(rig).status == :waiting
       OPQ.resume(context.queue)
       refute_receive {:fallback_stored, _}
@@ -615,7 +616,7 @@ defmodule Crawler.Store.SettlementTest do
     finish_landing(rig)
     assert candidate(rig).status == :queued
     next = claim_worker(Map.put(rig.target_opts, :javascript_goal, :module))
-    assert :skip = Store.start_settlement(rig.ref)
+    assert :skip = StoreInspection.start_settlement(rig.ref)
     assert candidate(rig).status == :waiting
     assert Store.pending_count(context.scope) == 2
     finish_worker(next)
@@ -651,7 +652,7 @@ defmodule Crawler.Store.SettlementTest do
       )
 
     other = Queue.feeder(other_owner)
-    assert :ok = Store.note_enqueued(context.scope, context.generation, other)
+    assert :ok = StoreInspection.note_enqueued(context.scope, context.generation, other)
     assert {:ok, _} = Store.add({rig.landing, context.scope}, context.generation, other)
 
     Store.add_page_data({rig.landing, context.scope}, "OTHER", %{
@@ -660,10 +661,10 @@ defmodule Crawler.Store.SettlementTest do
       queue: other
     })
 
-    assert :skip = Store.start_settlement(rig.ref)
+    assert :skip = StoreInspection.start_settlement(rig.ref)
     assert Store.find({rig.landing, context.scope}).body == "OTHER"
     assert candidate(rig).status == :waiting
-    assert :ok = Store.finish_work(context.scope, context.generation, false, other)
+    assert :ok = StoreInspection.finish_work(context.scope, context.generation, false, other)
     assert candidate(rig).status == :queued
     OPQ.resume(context.queue)
     await_idle(rig.source_opts)
@@ -905,7 +906,7 @@ defmodule Crawler.Store.SettlementTest do
 
     actor =
       spawn(fn ->
-        assert {:ok, token, _options, _bytes} = Store.start_settlement(rig.ref)
+        assert {:ok, token, _options, _bytes} = StoreInspection.start_settlement(rig.ref)
         send(observer, {:settlement_issued, self(), token})
 
         receive do

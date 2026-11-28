@@ -2,8 +2,10 @@ defmodule Crawler.Phase2.ExportStartupTest do
   use ExUnit.Case, async: false
 
   alias Crawler.Store
+
   alias Crawler.Store.Authority
   alias Crawler.Store.Execution
+  alias Crawler.StoreInspection
 
   defmodule Reject do
     @behaviour Crawler.Fetcher.UrlFilter.Spec
@@ -119,7 +121,7 @@ defmodule Crawler.Phase2.ExportStartupTest do
     OPQ.stop(queue)
     assert eventually(fn -> :sys.get_state(Store).exports[run] == nil end)
     send(owner, :export_pending)
-    assert {:error, :stale} = Store.close_export(owned)
+    assert {:error, :stale} = StoreInspection.close_export(owned)
     assert Process.whereis(Store) === owner
     refute Map.has_key?(:sys.get_state(Store).scopes, owned.scope)
     refute File.exists?(Path.join(c.root, "archive"))

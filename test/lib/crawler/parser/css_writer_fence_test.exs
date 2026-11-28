@@ -9,6 +9,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
   alias Crawler.Store
   alias Crawler.Store.Authority
   alias Crawler.Store.Execution
+  alias Crawler.StoreInspection
 
   @body "a{background:var(--missing,url(frozen.png))}"
   @group {:writer_fence, :frozen}
@@ -70,7 +71,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     opts = failed_target(c.opts)
     before = frozen(opts)
     receipts = retained(before)
-    assert {:ok, closed} = Store.close_export(opts)
+    assert {:ok, closed} = StoreInspection.close_export(opts)
     assert Authority.current?(opts.scope, opts.generation, opts.queue)
     refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
 
@@ -116,7 +117,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
   test "closed writer cannot register groups or settle failures through a current finalizer", c do
     opts = failed_target(c.opts)
     before = frozen(opts)
-    assert {:ok, closed} = Store.close_export(opts)
+    assert {:ok, closed} = StoreInspection.close_export(opts)
 
     assert {:error, :fixture_finalizer_end} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
@@ -133,7 +134,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     opts = failed_target(c.opts)
     before = frozen(opts)
     assert before.group.emitted == MapSet.new(["https://css.test/dir/frozen.png"])
-    assert {:ok, closed} = Store.close_export(opts)
+    assert {:ok, closed} = StoreInspection.close_export(opts)
 
     assert {:error, :fixture_finalizer_end} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
@@ -155,7 +156,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
   test "late commit grants are rejected without changing the committed group", c do
     opts = failed_target(c.opts)
     before = frozen(opts)
-    assert {:ok, closed} = Store.close_export(opts)
+    assert {:ok, closed} = StoreInspection.close_export(opts)
 
     assert {:error, :fixture_finalizer_end} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
@@ -213,8 +214,8 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
     retiring_queue = Crawler.Queue.feeder(retiring_owner)
     generation = Store.generation(c.scope)
-    assert :ok = Store.note_enqueued(c.scope, generation, retiring_queue)
-    assert :ok = Store.finish_work(c.scope, generation, false, retiring_queue)
+    assert :ok = StoreInspection.note_enqueued(c.scope, generation, retiring_queue)
+    assert :ok = StoreInspection.finish_work(c.scope, generation, false, retiring_queue)
 
     assert {:ok, opts} =
              Crawler.TestHelpers.start_crawl(
@@ -276,8 +277,8 @@ defmodule Crawler.Parser.CssWriterFenceTest do
       assert_cache_holders(receipts)
       assert :ok = Crawler.Queue.stop(retiring_owner)
       refute Process.alive?(retiring_queue)
-      assert Store.queue_scopes(retiring_queue) == []
-      assert Store.queue_scopes(opts.queue) == [c.scope]
+      assert StoreInspection.queue_scopes(retiring_queue) == []
+      assert StoreInspection.queue_scopes(opts.queue) == [c.scope]
       assert Process.alive?(opts.queue)
       assert Process.alive?(opts.queue_owner)
       assert Crawler.Store.State.generation(:sys.get_state(Store), c.scope) === generation
@@ -307,7 +308,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
       end
     end)
 
-    assert Store.queue_scopes(opts.queue) == [c.scope]
+    assert StoreInspection.queue_scopes(opts.queue) == [c.scope]
     assert Store.queue_record(opts.queue) == %{owner: opts.queue_owner, scope: c.scope}
     assert Process.alive?(opts.queue)
     refute Authority.current?(c.scope, generation, opts.queue)

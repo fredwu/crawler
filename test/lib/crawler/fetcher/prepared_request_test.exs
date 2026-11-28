@@ -6,6 +6,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.HTTP.PreparedRequest.ReuseDisposition
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   defmodule CountingModifier do
     def opts(opts) do
@@ -801,7 +802,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert_receive {:modifier_headers, ^url}
 
     generation = Store.generation(scope)
-    assert :ok = Store.note_enqueued(scope, generation, executing_queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, executing_queue)
     Store.save_cookies(scope, url, ["late=root; Path=/; Secure"], generation)
 
     Store.save_cookies(
@@ -891,7 +892,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
                })
 
       generation = Store.generation(scope)
-      :ok = Store.note_enqueued(scope, generation, queue)
+      :ok = StoreInspection.note_enqueued(scope, generation, queue)
       context = %{scope: scope, generation: generation, queue: queue}
 
       context =
@@ -939,7 +940,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
              })
 
     generation = Store.generation(scope)
-    :ok = Store.note_enqueued(scope, generation, queue)
+    :ok = StoreInspection.note_enqueued(scope, generation, queue)
     context = %{scope: scope, generation: generation, queue: queue}
     deadline = Crawler.Deadline.after_ms(5000)
     {:ok, lease} = Store.begin_execution(context, deadline)
@@ -980,8 +981,8 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert {:ok, prebind} = Requester.prepare(opts)
     generation = Store.generation(scope)
     other_generation = Store.generation(other_scope)
-    :ok = Store.note_enqueued(scope, generation, left_queue)
-    :ok = Store.note_enqueued(scope, generation, right_queue)
+    :ok = StoreInspection.note_enqueued(scope, generation, left_queue)
+    :ok = StoreInspection.note_enqueued(scope, generation, right_queue)
 
     Store.save_cookies(
       scope,
@@ -1097,7 +1098,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       scope = unique()
       queue = alive_queue()
       generation = Store.generation(scope)
-      :ok = Store.note_enqueued(scope, generation, queue)
+      :ok = StoreInspection.note_enqueued(scope, generation, queue)
       Store.save_cookies(scope, url, ["tenant=#{tenant}; Path=/future; Secure"], generation)
 
       assert {:ok, %Req.Response{body: "OK"}} =
@@ -1147,7 +1148,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     generation = Store.generation(scope)
     old_queue = alive_queue()
     new_queue = alive_queue()
-    :ok = Store.note_enqueued(scope, generation, old_queue)
+    :ok = StoreInspection.note_enqueued(scope, generation, old_queue)
     url = "https://seed.test/start"
     Store.save_cookies(scope, url, ["session=shared; Path=/; Secure"], generation)
 

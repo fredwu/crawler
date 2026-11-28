@@ -58,12 +58,12 @@ defmodule Crawler.Store.ResourceManager do
 
   def remove_page(state, {_, scope} = key) do
     refs =
-      case Registry.lookup(DB, key) do
+      case DB.lookup(key) do
         [{_, %Page{opts: opts}}] -> page_receipts(opts)
         _ -> MapSet.new()
       end
 
-    Registry.unregister(DB, key)
+    DB.delete(key)
     state = if Map.has_key?(state.scopes, scope), do: State.forget_page(state, key), else: state
     Enum.reduce(refs, state, &release_persistent(&2, &1))
   end

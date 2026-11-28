@@ -93,7 +93,11 @@ defmodule Crawler.Store.State do
             persistent_counts: %{},
             source_resources: MapSet.new(),
             robots: %{},
-            robots_receipts: %{}
+            robots_monitors: %{},
+            robots_receipts: %{},
+            authority_dirty: MapSet.new(),
+            owner_dirty: MapSet.new(),
+            queue_scopes: %{}
 
   def new,
     do: %__MODULE__{
@@ -101,6 +105,55 @@ defmodule Crawler.Store.State do
       scheduler: Crawler.Store.Scheduler.new(),
       resources: Crawler.Store.Resources.new()
     }
+
+  @doc """
+  Replaces one scope record and marks the scope for the Authority mirror that
+  `Crawler.Store.Authority.sync/1` writes. Every write that can change a
+  scope's authority or queues goes through here.
+  """
+  def put_scope(state, scope, record) do
+    state
+    |> index_queues(scope, Map.get(state.scopes, scope), record)
+    |> Map.put(:scopes, Map.put(state.scopes, scope, record))
+    |> mark(scope)
+  end
+
+  defp delete_scope(state, scope) do
+    state
+    |> index_queues(scope, Map.get(state.scopes, scope), nil)
+    |> Map.put(:scopes, Map.delete(state.scopes, scope))
+    |> mark(scope)
+  end
+
+  defp index_queues(state, scope, previous, record) do
+    before = queues(previous)
+    current = queues(record)
+
+    if before == current do
+      state
+    else
+      index =
+        Enum.reduce(before -- current, state.queue_scopes, &unindex_queue(&2, &1, scope))
+
+      index =
+        Enum.reduce(current -- before, index, fn queue, index ->
+          Map.update(index, queue, MapSet.new([scope]), &MapSet.put(&1, scope))
+        end)
+
+      %{state | queue_scopes: index}
+    end
+  end
+
+  defp queues(nil), do: []
+  defp queues(record), do: record |> Map.get(:work, %{}) |> Map.keys()
+
+  defp unindex_queue(index, queue, scope) do
+    scopes = index |> Map.get(queue, MapSet.new()) |> MapSet.delete(scope)
+    if MapSet.size(scopes) == 0, do: Map.delete(index, queue), else: Map.put(index, queue, scopes)
+  end
+
+  defp mark(state, scope),
+    do: %{state | authority_dirty: MapSet.put(state.authority_dirty, scope)}
 
   def register_queue(state, scope, queue), do: update_work(state, scope, queue, & &1)
 
@@ -198,7 +251,7 @@ defmodule Crawler.Store.State do
     {work, pages} =
       Enum.reduce(scope.work, {%{}, MapSet.new()}, &take_idle_queue(state, run, &1, &2))
 
-    {pages, %{state | scopes: Map.put(state.scopes, name, %{scope | work: work})}}
+    {pages, put_scope(state, name, %{scope | work: work})}
   end
 
   defp take_idle_queue(
@@ -220,20 +273,18 @@ defmodule Crawler.Store.State do
 
   def drop_scope(state, scope) do
     {waiters, state} = clear_scope_caches(state, scope)
-    {waiters, %{state | scopes: Map.delete(state.scopes, scope)}}
+    {waiters, delete_scope(state, scope)}
   end
 
   def clear_scope_caches(state, scope) do
-    waiters =
-      state.robots
-      |> Map.get(scope, %{})
-      |> Map.values()
-      |> Enum.flat_map(&loading_waiters/1)
+    entries = state.robots |> Map.get(scope, %{}) |> Map.values()
+    waiters = Enum.flat_map(entries, &loading_waiters/1)
 
     {waiters,
      %{
        state
-       | cookies: Map.delete(state.cookies, scope),
+       | robots_monitors: Map.drop(state.robots_monitors, Enum.flat_map(entries, &monitor/1)),
+         cookies: Map.delete(state.cookies, scope),
          robots: Map.delete(state.robots, scope),
          cookie_outcomes: Map.delete(state.cookie_outcomes, scope),
          cookie_bytes:
@@ -317,24 +368,35 @@ defmodule Crawler.Store.State do
     end)
   end
 
-  def retire_robots_queue(state, queue) do
-    Enum.reduce(state.robots, {[], state}, fn {scope, origins}, acc ->
-      Enum.reduce(origins, acc, &retire_robot_queue(&1, &2, scope, queue))
+  @doc "Retires `queue` from the robots entries of `scopes`, the scopes it worked in."
+  def retire_robots_queue(state, queue, scopes) do
+    Enum.reduce(scopes, {[], state}, fn scope, acc ->
+      state.robots
+      |> Map.get(scope, %{})
+      |> Enum.reduce(acc, &retire_robot_queue(&1, &2, scope, queue))
     end)
   end
 
   def robots_down(state, ref) do
-    Enum.find_value(state.robots, {[], state}, fn {scope, origins} ->
-      Enum.find_value(origins, fn
-        {origin, {:loading, ^ref, _pid, _queue, waiters}} ->
-          state = delete_robot(state, scope, origin)
-          {waiters, state}
-
-        _ ->
-          nil
-      end)
-    end)
+    with {scope, origin} <- state.robots_monitors[ref],
+         {:loading, ^ref, _pid, _queue, waiters} <- robot(state, scope, origin) do
+      {waiters, delete_robot(state, scope, origin)}
+    else
+      _ -> {[], state}
+    end
   end
+
+  @doc "Removes one cached origin, and the scope's map when it becomes empty."
+  def forget_robot(state, scope, origin) do
+    state = delete_robot(state, scope, origin)
+
+    if map_size(state.robots[scope]) == 0,
+      do: %{state | robots: Map.delete(state.robots, scope)},
+      else: state
+  end
+
+  defp monitor({:loading, ref, _pid, _queue, _waiters}), do: [ref]
+  defp monitor(_entry), do: []
 
   defp retire_robot_queue(
          {origin, {:loading, ref, _pid, queue, waiters}},
@@ -371,42 +433,56 @@ defmodule Crawler.Store.State do
 
   defp put_robot(state, scope, origin, entry) do
     origins = Map.get(state.robots, scope, %{})
-    %{state | robots: Map.put(state.robots, scope, Map.put(origins, origin, entry))}
+    monitors = Map.drop(state.robots_monitors, monitor(origins[origin]))
+    monitors = Enum.reduce(monitor(entry), monitors, &Map.put(&2, &1, {scope, origin}))
+
+    %{
+      state
+      | robots: Map.put(state.robots, scope, Map.put(origins, origin, entry)),
+        robots_monitors: monitors
+    }
   end
 
   defp delete_robot(state, scope, origin) do
-    origins = state.robots |> Map.get(scope, %{}) |> Map.delete(origin)
-    %{state | robots: Map.put(state.robots, scope, origins)}
+    origins = Map.get(state.robots, scope, %{})
+
+    %{
+      state
+      | robots: Map.put(state.robots, scope, Map.delete(origins, origin)),
+        robots_monitors: Map.drop(state.robots_monitors, monitor(origins[origin]))
+    }
   end
 
   def attach_owner(state, feeder, owner, scope) do
-    %{state | owners: Map.put(state.owners, feeder, %{owner: owner, scope: scope})}
+    %{
+      state
+      | owners: Map.put(state.owners, feeder, %{owner: owner, scope: scope}),
+        owner_dirty: MapSet.put(state.owner_dirty, feeder)
+    }
   end
 
-  def queue_record(state, queue), do: Map.get(state.owners, queue)
-
-  def queue_scopes(state, queue) do
-    for {name, scope} <- state.scopes, Map.has_key?(scope.work, queue), do: name
-  end
+  def queue_scopes(state, queue),
+    do: state.queue_scopes |> Map.get(queue, MapSet.new()) |> MapSet.to_list()
 
   def release_queue(state, queue) do
-    {scopes, pages} =
-      Enum.reduce(state.scopes, {%{}, MapSet.new()}, fn {name, scope}, {scopes, pages} ->
-        attached? = Map.has_key?(scope.work, queue)
-        {scope, removed} = release_scope_queue(scope, queue)
+    {pages, state} =
+      state
+      |> queue_scopes(queue)
+      |> Enum.reduce({MapSet.new(), state}, fn name, {pages, state} ->
+        {scope, removed} = release_scope_queue(state.scopes[name], queue)
 
-        scopes =
-          if attached? and scope.work == %{} and scope.ops == 0,
-            do: scopes,
-            else: Map.put(scopes, name, scope)
+        state =
+          if scope.work == %{} and scope.ops == 0,
+            do: delete_scope(state, name),
+            else: put_scope(state, name, scope)
 
-        {scopes, MapSet.union(pages, removed)}
+        {MapSet.union(pages, removed), state}
       end)
 
     state = %{
       state
-      | scopes: scopes,
-        owners: Map.delete(state.owners, queue),
+      | owners: Map.delete(state.owners, queue),
+        owner_dirty: MapSet.put(state.owner_dirty, queue),
         closing: MapSet.put(state.closing, queue)
     }
 
@@ -427,13 +503,8 @@ defmodule Crawler.Store.State do
 
   defp get_scope(state, scope), do: Map.get(state.scopes, scope, %Scope{})
 
-  defp update_scope(state, scope, fun) do
-    %{
-      state
-      | scopes:
-          Map.put(state.scopes, scope, fun.(Map.get_lazy(state.scopes, scope, &Scope.new/0)))
-    }
-  end
+  defp update_scope(state, scope, fun),
+    do: put_scope(state, scope, fun.(Map.get_lazy(state.scopes, scope, &Scope.new/0)))
 
   defp update_work(state, scope, queue, fun) do
     update_scope(state, scope, fn scope ->

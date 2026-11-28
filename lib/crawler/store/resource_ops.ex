@@ -1,0 +1,214 @@
+defmodule Crawler.Store.ResourceOps do
+  @moduledoc """
+  Applies one execution's adjacent resource transitions in a single Store turn.
+
+  A batch is a list of operations. Each operation sees the ledger that the
+  operations before it produced, and `{:op, index}` names the receipt that an
+  earlier `:reserve` or `:reserve_up_to` produced. The batch is atomic: when an
+  operation fails, the receipts that the batch reserved are released before the
+  error is returned, so a failed batch leaves no charge.
+
+  The release list is applied after the operations whether they succeed or not.
+  It holds only assertions that the caller has dropped its references, so a
+  caller that sends a batch never releases those receipts again. Releases may
+  only follow, never precede, the allocations the batch funds: a batch
+  reserves credit before the payload it pays for, and holds every charge until
+  each payload holder releases it.
+  """
+
+  alias Crawler.Store.Authority
+  alias Crawler.Store.ResourceManager
+  alias Crawler.Store.Resources
+
+  @doc """
+  Runs `ops` for `worker` under execution `lease` and then applies `release`.
+
+  `execution?` and `work?` are the Store's authority checks for this lease and
+  for its scope, generation, and queue. Reservations need `execution?`;
+  `:reserve_up_to` and `:funding` also need `work?`.
+  """
+  def run(state, lease, worker, ops, release, execution?, work?) do
+    {reply, state} =
+      if ops == [] do
+        {{:ok, []}, state}
+      else
+        apply_ops(state, lease, worker, ops, execution?, work?)
+      end
+
+    {reply, release(state, lease, worker, release)}
+  end
+
+  @doc """
+  Releases `entries` in order. An entry is a receipt that the caller holds,
+  `{receipt, holder}` for a holder that the caller's current grant may release,
+  or `{:pregrant, receipt}` for the Store grant of a copy that the Store has not
+  adopted.
+  """
+  def release(state, lease, worker, entries) do
+    Enum.reduce(entries, state, &release_entry(&2, lease, worker, &1))
+  end
+
+  defp release_entry(state, lease, worker, {:pregrant, receipt}) do
+    case Resources.receipt(state.resources, receipt) do
+      %{kind: kind, holders: %{} = holders} when kind in [:source, :response] ->
+        case holders[self()] do
+          %{status: :pending, origin: ^worker, lease: ^lease} ->
+            release_holder(state, receipt, self())
+
+          _ ->
+            state
+        end
+
+      _ ->
+        state
+    end
+  end
+
+  defp release_entry(state, lease, worker, {receipt, holder}) do
+    if worker == holder or Authority.resource_current?(receipt, lease, worker),
+      do: release_holder(state, receipt, holder),
+      else: state
+  end
+
+  defp release_entry(state, _lease, worker, receipt), do: release_holder(state, receipt, worker)
+
+  defp release_holder(state, receipt, holder),
+    do:
+      elem(
+        ResourceManager.transition(state, Resources.release(state.resources, receipt, holder)),
+        1
+      )
+
+  defp apply_ops(state, _lease, _worker, _ops, false, _work?), do: {{:error, :stale}, state}
+
+  defp apply_ops(state, lease, worker, ops, true, work?) do
+    case state.executions[lease] do
+      %{arena: arena} ->
+        step(state, %{lease: lease, worker: worker, arena: arena, work?: work?}, ops, [], [])
+
+      _ ->
+        {{:error, :stale}, state}
+    end
+  end
+
+  defp step(state, _context, [], results, _reserved), do: {{:ok, Enum.reverse(results)}, state}
+
+  defp step(state, context, [op | ops], results, reserved) do
+    case operate(state, context, op, Enum.reverse(results)) do
+      {{:ok, result}, state, receipt} ->
+        reserved = if receipt, do: [receipt | reserved], else: reserved
+        step(state, context, ops, [result | results], reserved)
+
+      {{:error, _} = error, state} ->
+        {error, compensate(state, reserved)}
+    end
+  end
+
+  defp operate(state, context, {:reserve, kind, bytes, holder}, _results) do
+    if live?(holder) do
+      reserve(
+        state,
+        Resources.reserve(state.resources, context.arena, context.lease, kind, bytes, holder)
+      )
+    else
+      {{:error, :stale}, state}
+    end
+  end
+
+  defp operate(state, %{work?: true} = context, {:reserve_up_to, kind, maximum, holder}, _results) do
+    if live?(holder) do
+      operation =
+        Resources.reserve_up_to(
+          state.resources,
+          context.arena,
+          context.lease,
+          kind,
+          maximum,
+          holder
+        )
+
+      case ResourceManager.transition(state, operation) do
+        {{:ok, receipt, capacity}, state} -> {{:ok, {receipt, capacity}}, state, receipt}
+        {error, state} -> {error, state}
+      end
+    else
+      {{:error, :stale}, state}
+    end
+  end
+
+  defp operate(state, context, {:commit, ref, bytes}, results) do
+    plain(state, Resources.commit(state.resources, resolve(ref, results), context.lease, bytes))
+  end
+
+  defp operate(state, context, {:commit_response, ref, bytes, copy}, results) do
+    plain(
+      state,
+      Resources.commit_response(
+        state.resources,
+        resolve(ref, results),
+        context.lease,
+        bytes,
+        copy
+      )
+    )
+  end
+
+  defp operate(state, %{work?: true} = context, {:funding, credit}, results) do
+    credit = %{
+      credit
+      | overlap: resolve(credit.overlap, results),
+        unavailable: unavailable(credit.unavailable, results)
+    }
+
+    case Crawler.Export.StagedIO.funding(state.resources, credit, context.lease, context.worker) do
+      {:ok, funding} -> {{:ok, funding}, state, nil}
+      error -> {error, state}
+    end
+  end
+
+  defp operate(state, _context, _op, _results), do: {{:error, :stale}, state}
+
+  defp reserve(state, operation) do
+    case ResourceManager.transition(state, operation) do
+      {{:ok, receipt}, state} -> {{:ok, receipt}, state, receipt}
+      {error, state} -> {error, state}
+    end
+  end
+
+  defp plain(state, operation) do
+    case ResourceManager.transition(state, operation) do
+      {:ok, state} -> {{:ok, :ok}, state, nil}
+      {error, state} -> {error, state}
+    end
+  end
+
+  defp resolve({:op, index}, results) do
+    case Enum.at(results, index) do
+      {receipt, _capacity} -> receipt
+      receipt -> receipt
+    end
+  end
+
+  defp resolve(ref, _results), do: ref
+
+  defp unavailable({:shortfall, base, maximum, index}, results) do
+    {_receipt, capacity} = Enum.at(results, index)
+    base + maximum - capacity
+  end
+
+  defp unavailable(value, _results), do: value
+
+  defp compensate(state, reserved) do
+    Enum.reduce(reserved, state, fn receipt, state ->
+      case Resources.receipt(state.resources, receipt) do
+        %{holders: holders} ->
+          Enum.reduce(Map.keys(holders), state, &release_holder(&2, receipt, &1))
+
+        nil ->
+          state
+      end
+    end)
+  end
+
+  defp live?(holder), do: is_pid(holder) and Process.alive?(holder)
+end

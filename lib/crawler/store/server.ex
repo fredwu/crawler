@@ -12,58 +12,92 @@ defmodule Crawler.Store.Server do
   alias Crawler.Store.Page
   alias Crawler.Store.PageCandidates
   alias Crawler.Store.ResourceManager
+  alias Crawler.Store.ResourceOps
   alias Crawler.Store.Resources
   alias Crawler.Store.Settlements
   alias Crawler.Store.State
 
   @impl true
   def init(_opts) do
-    await_registry_shutdown()
     Authority.init()
-    {:ok, _} = Registry.start_link(keys: :unique, name: DB)
+    DB.init()
 
     {:ok, State.new()}
   end
 
   @impl true
-  def handle_call({:execution, lease, request}, {worker, _} = from, state) do
-    if Authority.execution_current?(lease, worker) do
-      Process.put(:crawler_current_execution, lease)
+  def handle_call(request, from, state), do: request |> route_call(from, state) |> publish()
 
-      try do
-        handle_call(request, from, state)
-      after
-        Process.delete(:crawler_current_execution)
-      end
+  @impl true
+  def handle_cast(request, state), do: request |> route_cast(state) |> publish()
+
+  @impl true
+  def handle_info(message, state), do: message |> route_info(state) |> publish()
+
+  # Writes the Authority mirror before the turn ends, so a reply never precedes
+  # the mirror of the transition it reports.
+  defp publish({:reply, reply, state}), do: {:reply, reply, Authority.sync(state)}
+  defp publish({:noreply, state}), do: {:noreply, Authority.sync(state)}
+
+  defp route_call({:execution, lease, request}, {worker, _} = from, state) do
+    if Authority.execution_current?(lease, worker) do
+      dispatch(request, from, state, lease)
     else
-      reply = if match?({:current?, _, _, _}, request), do: false, else: {:error, :stale}
       state = reject_export_pregrant(state, request, worker)
-      {:reply, reply, reject_source_pregrant(state, request, worker)}
+      {:reply, {:error, :stale}, reject_source_pregrant(state, request, worker)}
     end
   end
 
-  def handle_call({:admit_job, opts, prepared, kind, ingress}, _from, state) do
+  defp route_call({:execution, lease, request, release}, {worker, _} = from, state) do
+    {reply, state} =
+      case route_call({:execution, lease, request}, from, state) do
+        {:reply, reply, state} -> {{:reply, reply}, state}
+        {:noreply, state} -> {:noreply, state}
+      end
+
+    state = ResourceOps.release(state, lease, worker, release)
+
+    case reply do
+      {:reply, reply} -> {:reply, reply, state}
+      :noreply -> {:noreply, state}
+    end
+  end
+
+  defp route_call({:resources, authority, ops, release}, {worker, _}, state) do
+    lease = authority[:execution_lease]
+    execution? = resource_execution_current?(state, lease, worker)
+
+    work? =
+      execution? and
+        current_work?(state, lease, authority[:scope], authority[:generation], authority[:queue])
+
+    {reply, state} = ResourceOps.run(state, lease, worker, ops, release, execution?, work?)
+    {:reply, reply, state}
+  end
+
+  defp route_call(request, from, state), do: dispatch(request, from, state, nil)
+
+  defp dispatch({:admit_job, opts, prepared, kind, ingress}, _from, state, lease) do
     opts = Map.delete(opts, :crawler_ingress)
     scope = opts[:scope]
 
     ingress =
-      if ingress === :root and is_nil(Process.get(:crawler_current_execution)) and
+      if ingress === :root and is_nil(lease) and
            State.count(state, :pending, scope) == 0 and
            State.count(state, :inflight, scope) == 0,
          do: :root,
          else: :reference
 
     reset? = opts[:force] == true and opts[:depth] == 0
-    authorized? = admission_authorized?(state, opts, reset?)
+    authorized? = admission_authorized?(state, lease, opts, reset?)
     fresh? = is_nil(opts[:generation]) or reset?
 
     tentative =
       cond do
         reset? ->
           %{
-            state
-            | scopes: Map.put(state.scopes, scope, Crawler.Store.Scope.new()),
-              cookies: Map.delete(state.cookies, scope),
+            State.put_scope(state, scope, Crawler.Store.Scope.new())
+            | cookies: Map.delete(state.cookies, scope),
               cookie_outcomes: Map.delete(state.cookie_outcomes, scope),
               cookie_bytes:
                 state.cookie_bytes - Crawler.Cookies.Jar.retained_cost(state.cookies[scope])
@@ -110,7 +144,7 @@ defmodule Crawler.Store.Server do
 
       succeeded? =
         not reset? and
-          case Registry.lookup(DB, {logical, scope}) do
+          case DB.lookup({logical, scope}) do
             [{_, %Page{processed: true, opts: stored, target_handle: target}}] ->
               stored[:count_page] != false and
                 counted_target?(tentative, target, {scope, generation})
@@ -170,8 +204,8 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:admit_direct, opts, prepared, deadline, kind}, from, state)
-      when kind in [:fetch, :css_settlement] do
+  defp dispatch({:admit_direct, opts, prepared, deadline, kind}, from, state, lease)
+       when kind in [:fetch, :css_settlement] do
     bytes = 16_384
     options = ResourceManager.options(state, opts)
 
@@ -192,7 +226,7 @@ defmodule Crawler.Store.Server do
       true ->
         candidate = %{state | waiting_bytes: state.waiting_bytes + bytes}
 
-        case handle_call({:admit_job, opts, prepared, kind, :reference}, from, candidate) do
+        case dispatch({:admit_job, opts, prepared, kind, :reference}, from, candidate, lease) do
           {:reply, {:ok, admitted}, candidate} ->
             reply_direct_admission(state, candidate, admitted, from, deadline, bytes)
 
@@ -202,7 +236,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:await_direct, target, deadline}, from, state) do
+  defp dispatch({:await_direct, target, deadline}, from, state, lease) do
     case state.scheduler.frontier.jobs[target] do
       nil ->
         {:reply, {:error, :stale}, state}
@@ -215,6 +249,7 @@ defmodule Crawler.Store.Server do
              true <-
                current_work?(
                  state,
+                 lease,
                  elem(job.authority, 0),
                  elem(job.authority, 1),
                  elem(job.authority, 2)
@@ -235,7 +270,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:retry_direct, claim, deadline}, {worker, _} = from, state) do
+  defp dispatch({:retry_direct, claim, deadline}, {worker, _} = from, state, execution) do
     with %{worker: ^worker, job: job, monitor: monitor} <- state.scheduler_workers[claim],
          lease when is_reference(lease) <- state.execution_workers[worker],
          %{
@@ -249,7 +284,7 @@ defmodule Crawler.Store.Server do
          true <- target === job.id,
          {:ok, bytes} <- direct_waiter_capacity(state, job.opts, deadline),
          {scope, generation, nil} <- job.authority,
-         true <- current_work?(state, scope, generation, nil),
+         true <- current_work?(state, execution, scope, generation, nil),
          scheduler = Crawler.Store.Scheduler.park(state.scheduler, claim, :direct_retry),
          %{status: {:waiting, :direct_retry}} <- scheduler.frontier.jobs[job.id] do
       {_, state} = ResourceManager.transition(state, Resources.close(state.resources, arena))
@@ -273,7 +308,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:checkout_job, queue}, {worker, _}, state) do
+  defp dispatch({:checkout_job, queue}, {worker, _}, state, _lease) do
     case Crawler.Store.Scheduler.checkout(state.scheduler, queue) do
       {:ok, claim, :terminal, job, scheduler} ->
         {reply, state} = replay_terminal(%{state | scheduler: scheduler}, claim, job)
@@ -306,8 +341,8 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:complete_job, claim, outcome, origin}, {worker, _}, state)
-      when origin in [:completion, :local] do
+  defp dispatch({:complete_job, claim, outcome, origin}, {worker, _}, state, _lease)
+       when origin in [:completion, :local] do
     case state.scheduler_workers[claim] do
       %{worker: ^worker} ->
         {:reply, :ok, complete_scheduler_claim(state, claim, outcome, origin)}
@@ -317,19 +352,17 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:export_status, opts, paused?}, _from, state) when is_boolean(paused?) do
-    if current_work?(state, opts[:scope], opts[:generation], opts[:queue]),
+  defp dispatch({:export_status, opts, paused?}, _from, state, lease) when is_boolean(paused?) do
+    if current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]),
       do: {:reply, Crawler.Store.ExportRun.status(state, opts, paused?), state},
       else: {:reply, Crawler.Store.ExportRun.retired_status(state, opts, paused?), state}
   end
 
-  def handle_call({:run_status, opts, paused?}, _from, state) when is_boolean(paused?) do
+  defp dispatch({:run_status, opts, paused?}, _from, state, _lease) when is_boolean(paused?) do
     {:reply, Crawler.Store.RunStatus.read(state, opts, paused?), state}
   end
 
-  def handle_call({:report_run_limit, reason}, {worker, _}, state) do
-    lease = Process.get(:crawler_current_execution)
-
+  defp dispatch({:report_run_limit, reason}, {worker, _}, state, lease) do
     with %{worker: ^worker, opts: opts, observer: observer} <- state.executions[lease],
          true <- current_claim_execution?(state, Map.put(opts, :execution_lease, lease), worker),
          %{worker: claimant, job: job} <- state.scheduler_workers[opts[:scheduler_claim]],
@@ -342,8 +375,8 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:close_export, opts}, _from, state) do
-    if current_work?(state, opts[:scope], opts[:generation], opts[:queue]) do
+  defp dispatch({:close_export, opts}, _from, state, lease) do
+    if current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) do
       {reply, state} = Crawler.Store.ExportRun.close(state, opts)
       {:reply, reply, state}
     else
@@ -351,7 +384,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:await_finalizer, target, deadline}, from, state) do
+  defp dispatch({:await_finalizer, target, deadline}, from, state, _lease) do
     with %{job: %{kind: :finalize} = job, status: {:waiting, :finalizer_driver}} <-
            state.scheduler.frontier.jobs[target],
          key = Crawler.Frontier.run_key(job),
@@ -371,7 +404,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:export, opts, command}, {worker, _} = from, state) do
+  defp dispatch({:export, opts, command}, {worker, _} = from, state, _lease) do
     with true <- current_claim_execution?(state, opts, worker),
          %{worker: claimant, job: %{id: target}} <-
            state.scheduler_workers[opts[:scheduler_claim]],
@@ -387,7 +420,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:source_cache, opts, command} = request, {worker, _}, state) do
+  defp dispatch({:source_cache, opts, command} = request, {worker, _}, state, _lease) do
     if current_source_execution?(state, opts, worker) do
       {reply, state} = Crawler.Store.SourceManager.request(state, opts, command, worker)
       {:reply, reply, state}
@@ -396,7 +429,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:source_witness, opts, witness, receipt}, {worker, _}, state) do
+  defp dispatch({:source_witness, opts, witness, receipt}, {worker, _}, state, _lease) do
     if current_source_execution?(state, opts, worker) do
       {reply, state} = Crawler.Store.SourceWitness.record(state, opts, witness, receipt, worker)
       {:reply, reply, state}
@@ -406,20 +439,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:discard_export_pregrant, receipt}, {worker, _}, state) do
-    state =
-      case Resources.receipt(state.resources, receipt) do
-        %{kind: kind, lease: lease} when kind in [:source, :response] ->
-          release_rejected_pregrant(state, %{execution_lease: lease}, worker, receipt, kind)
-
-        _ ->
-          state
-      end
-
-    {:reply, :ok, state}
-  end
-
-  def handle_call({:run_deadline, scope, generation}, _from, state) do
+  defp dispatch({:run_deadline, scope, generation}, _from, state, _lease) do
     if is_nil(generation) or State.current?(state, scope, generation) do
       run = state.scopes[scope]
       {:reply, {:ok, if(run, do: run.run_deadline)}, state}
@@ -428,10 +448,10 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:target_outcome, handle}, _from, state),
+  defp dispatch({:target_outcome, handle}, _from, state, _lease),
     do: {:reply, Crawler.Frontier.outcome(state.scheduler.frontier, handle), state}
 
-  def handle_call({:cookie_outcome, scope, generation, queue}, _from, state) do
+  defp dispatch({:cookie_outcome, scope, generation, queue}, _from, state, _lease) do
     if State.current?(state, scope, generation) and queue_available?(state, queue) and
          State.queue_active?(state, scope, queue) do
       {:reply, {:ok, Crawler.Store.CookieProof.outcome(state, scope)}, state}
@@ -440,7 +460,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:publish_source, opts, receipt, source}, {worker, _}, state) do
+  defp dispatch({:publish_source, opts, receipt, source}, {worker, _}, state, _lease) do
     lease = opts[:execution_lease]
 
     if Authority.execution_current?(lease, worker) and
@@ -490,7 +510,24 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:response_source, opts}, {worker, _}, state) do
+  defp dispatch({:publish_source, opts, receipt, source, {bytes, copy}}, from, state, lease) do
+    {reply, state} =
+      if resource_execution_current?(state, opts[:execution_lease], elem(from, 0)) do
+        ResourceManager.transition(
+          state,
+          Resources.commit_response(state.resources, receipt, opts[:execution_lease], bytes, copy)
+        )
+      else
+        {{:error, :stale}, state}
+      end
+
+    case reply do
+      :ok -> dispatch({:publish_source, opts, receipt, source}, from, state, lease)
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp dispatch({:response_source, opts}, {worker, _}, state, _lease) do
     with true <- Authority.execution_current?(opts[:execution_lease], worker),
          %{arena: arena} <- state.executions[opts.execution_lease],
          {:ok, source} <-
@@ -547,7 +584,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:prepare_control, opts, prepared, receipt}, {worker, _}, state) do
+  defp dispatch({:prepare_control, opts, prepared, receipt}, {worker, _}, state, _lease) do
     lease = opts[:execution_lease]
     claim = opts[:scheduler_claim]
 
@@ -639,11 +676,12 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call(
-        {:note_request_result, opts, %Crawler.Job.Outcome{} = outcome},
-        {worker, _},
-        state
-      ) do
+  defp dispatch(
+         {:note_request_result, opts, %Crawler.Job.Outcome{} = outcome},
+         {worker, _},
+         state,
+         _lease
+       ) do
     claim = opts[:scheduler_claim]
 
     if current_claim_execution?(state, opts, worker) do
@@ -654,7 +692,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:note_response, opts, reuse}, {worker, _}, state) do
+  defp dispatch({:note_response, opts, reuse}, {worker, _}, state, _lease) do
     if current_claim_execution?(state, opts, worker) do
       {valid?, state} = reusable_source(state, reuse, opts)
       reuse = if valid?, do: reuse, else: nil
@@ -673,7 +711,12 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:begin_preparation, limits, deadline, observer}, {worker, _} = from, state) do
+  defp dispatch(
+         {:begin_preparation, limits, deadline, observer},
+         {worker, _} = from,
+         state,
+         _lease
+       ) do
     with :ok <- Crawler.Deadline.check(deadline),
          true <- is_pid(observer) and Process.alive?(observer),
          true <- is_nil(state.execution_workers[worker]) do
@@ -696,7 +739,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:end_preparation, lease}, {worker, _}, state) do
+  defp dispatch({:end_preparation, lease}, {worker, _}, state, _execution) do
     case state.executions[lease] do
       %{worker: ^worker, preparation?: true, arena: arena} ->
         {_, state} = ResourceManager.transition(state, Resources.close(state.resources, arena))
@@ -707,8 +750,8 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:begin_execution, opts, deadline}, {worker, _} = from, state) do
-    if current_work?(state, opts[:scope], opts[:generation], opts[:queue]) and
+  defp dispatch({:begin_execution, opts, deadline}, {worker, _} = from, state, lease) do
+    if current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) and
          Crawler.Deadline.check(deadline) == :ok do
       lease = make_ref()
       run = {opts[:scope], opts[:generation]}
@@ -720,7 +763,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:schedule_css, opts, group, revision}, {worker, _}, state) do
+  defp dispatch({:schedule_css, opts, group, revision}, {worker, _}, state, _lease) do
     lease = opts[:execution_lease]
     key = {{opts[:scope], opts[:generation]}, group}
 
@@ -766,7 +809,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:complete_css, lease, group, revision, outcome}, {worker, _}, state) do
+  defp dispatch({:complete_css, lease, group, revision, outcome}, {worker, _}, state, _execution) do
     case state.executions[lease] do
       %{opts: %{scope: scope, generation: generation}} ->
         key = {{scope, generation}, group}
@@ -784,18 +827,18 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:resource_funding, opts, credit, holder}, {worker, _}, state) do
+  defp dispatch({:resource_funding, opts, credit, holder}, {worker, _}, state, execution) do
     lease = opts[:execution_lease]
 
     if Authority.execution_current?(lease, worker) and
-         current_work?(state, opts[:scope], opts[:generation], opts[:queue]) do
+         current_work?(state, execution, opts[:scope], opts[:generation], opts[:queue]) do
       {:reply, Crawler.Export.StagedIO.funding(state.resources, credit, lease, holder), state}
     else
       {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call({:reserve_resource, lease, kind, bytes, holder}, {worker, _}, state) do
+  defp dispatch({:reserve_resource, lease, kind, bytes, holder}, {worker, _}, state, _execution) do
     with true <- resource_execution_current?(state, lease, worker),
          %{arena: arena} <- state.executions[lease],
          true <- is_pid(holder) and Process.alive?(holder) do
@@ -811,12 +854,17 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:reserve_resource_up_to, opts, kind, maximum, holder}, {worker, _}, state) do
+  defp dispatch(
+         {:reserve_resource_up_to, opts, kind, maximum, holder},
+         {worker, _},
+         state,
+         execution
+       ) do
     lease = opts[:execution_lease]
 
     with true <- resource_execution_current?(state, lease, worker),
          %{arena: arena} <- state.executions[lease],
-         true <- current_work?(state, opts[:scope], opts[:generation], opts[:queue]) do
+         true <- current_work?(state, execution, opts[:scope], opts[:generation], opts[:queue]) do
       {reply, state} =
         ResourceManager.transition(
           state,
@@ -829,7 +877,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:commit_resource, lease, receipt, bytes}, {worker, _}, state) do
+  defp dispatch({:commit_resource, lease, receipt, bytes}, {worker, _}, state, _execution) do
     if resource_execution_current?(state, lease, worker) do
       {reply, state} =
         ResourceManager.transition(
@@ -843,11 +891,12 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call(
-        {:commit_response_resource, lease, receipt, bytes, copy_bytes},
-        {worker, _},
-        state
-      ) do
+  defp dispatch(
+         {:commit_response_resource, lease, receipt, bytes, copy_bytes},
+         {worker, _},
+         state,
+         _execution
+       ) do
     if resource_execution_current?(state, lease, worker) do
       {reply, state} =
         ResourceManager.transition(
@@ -861,7 +910,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:retain_resource, lease, receipt, holder}, {worker, _}, state) do
+  defp dispatch({:retain_resource, lease, receipt, holder}, {worker, _}, state, _execution) do
     with true <- resource_execution_current?(state, lease, worker),
          %{arena: arena} <- state.executions[lease],
          %{run: run} <- Resources.receipt(state.resources, receipt),
@@ -879,7 +928,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:release_resource, receipt, lease, holder}, {worker, _}, state) do
+  defp dispatch({:release_resource, receipt, lease, holder}, {worker, _}, state, _execution) do
     if worker == holder or Authority.resource_current?(receipt, lease, worker) do
       {reply, state} =
         ResourceManager.transition(state, Resources.release(state.resources, receipt, holder))
@@ -890,7 +939,12 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:deliver_resource, receipt, lease, holder, payload}, {worker, _}, state) do
+  defp dispatch(
+         {:deliver_resource, receipt, lease, holder, payload},
+         {worker, _},
+         state,
+         _execution
+       ) do
     ref = make_ref()
     reply = relay_resource(receipt, lease, worker, holder, payload, worker, ref)
 
@@ -902,7 +956,7 @@ defmodule Crawler.Store.Server do
     {:reply, if(reply == :ok, do: {:ok, ref}, else: reply), state}
   end
 
-  def handle_call({:prepare_execution_return, opts, caller, credit}, {worker, _}, state) do
+  defp dispatch({:prepare_execution_return, opts, caller, credit}, {worker, _}, state, _lease) do
     if resource_execution_current?(state, opts[:execution_lease], worker) do
       {reply, state} = Crawler.Store.Returns.prepare(state, opts, caller, credit, worker)
       {:reply, reply, state}
@@ -911,41 +965,64 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:accept_execution_return, token}, {caller, _}, state) do
+  defp dispatch({:accept_execution_return, token}, {caller, _}, state, _lease) do
     {reply, state} = Crawler.Store.Returns.accept(state, token, caller)
     {:reply, reply, state}
   end
 
-  def handle_call({:release_execution_return, token}, {caller, _}, state) do
+  defp dispatch({:accept_execution_return, token, completion}, from, state, lease) do
+    case dispatch({:accept_execution_return, token}, from, state, lease) do
+      {:reply, :ok, state} ->
+        {claim, outcome, origin} = completion
+
+        {:reply, _completed, state} =
+          dispatch({:complete_job, claim, outcome, origin}, from, state, lease)
+
+        {:reply, :ok, state}
+
+      reply ->
+        reply
+    end
+  end
+
+  defp dispatch({:release_execution_return, token}, {caller, _}, state, _lease) do
     refs = Crawler.Store.Returns.references_for(state, token, caller)
     {reply, state} = Crawler.Store.Returns.release(state, token, caller)
     {:reply, {reply, refs}, state}
   end
 
-  def handle_call({:discard_execution_return, producer}, {caller, _}, state) do
+  defp dispatch({:discard_execution_return, producer}, {caller, _}, state, _lease) do
     refs = Crawler.Store.Returns.pending_references(state, producer, caller)
     {:reply, {:ok, refs}, Crawler.Store.Returns.discard(state, producer, caller)}
   end
 
-  def handle_call({:end_execution, lease}, {worker, _}, state) do
-    case state.executions[lease] do
-      %{worker: ^worker} ->
-        state = debit_and_revoke_execution(state, lease)
-        record = state.executions[lease]
-        Process.cancel_timer(record.timer)
-
-        {:reply, :ok,
-         %{
-           state
-           | executions: Map.put(state.executions, lease, Map.put(record, :status, :returned))
-         }}
-
-      _ ->
-        {:reply, :stale, state}
-    end
+  defp dispatch({:end_execution, lease}, {worker, _}, state, _execution) do
+    {reply, state} = end_execution(state, lease, worker)
+    {:reply, reply, state}
   end
 
-  def handle_call({:expire_execution, executor}, _from, state) do
+  defp dispatch(
+         {:finish_execution, opts, caller, credit, copy_bytes, first, last, end?},
+         {worker, _},
+         state,
+         _execution
+       ) do
+    lease = opts[:execution_lease]
+    state = ResourceOps.release(state, lease, worker, first)
+
+    {reply, state} =
+      if resource_execution_current?(state, lease, worker) do
+        prepare_return_copy(state, opts, caller, credit, copy_bytes, worker)
+      else
+        {{:error, :stale}, state}
+      end
+
+    state = ResourceOps.release(state, lease, worker, last)
+    {_, state} = if end?, do: end_execution(state, lease, worker), else: {:ok, state}
+    {:reply, reply, state}
+  end
+
+  defp dispatch({:expire_execution, executor}, _from, state, _lease) do
     state =
       case state.direct_workers[executor] do
         nil -> state
@@ -972,15 +1049,20 @@ defmodule Crawler.Store.Server do
     {:reply, :ok, state}
   end
 
-  def handle_call({:add, {url, scope} = key, generation, queue, fetch_tag, target}, _from, state) do
-    if current_work?(state, scope, generation, queue) do
+  defp dispatch(
+         {:add, {url, scope} = key, generation, queue, fetch_tag, target},
+         _from,
+         state,
+         lease
+       ) do
+    if current_work?(state, lease, scope, generation, queue) do
       result =
-        case Registry.lookup(DB, key) do
+        case DB.lookup(key) do
           [{pid, _page}] ->
             {:error, {:already_registered, pid}}
 
           [] ->
-            Registry.register(DB, key, %Page{
+            DB.register(key, %Page{
               url: url,
               fetch_tag: fetch_tag,
               target_handle: target,
@@ -995,14 +1077,15 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call(
-        {:note_picture_type, {_url, scope} = key, content_type, generation, queue},
-        _from,
-        state
-      ) do
+  defp dispatch(
+         {:note_picture_type, {_url, scope} = key, content_type, generation, queue},
+         _from,
+         state,
+         lease
+       ) do
     result =
-      if current_work?(state, scope, generation, queue) do
-        Registry.update_value(DB, key, &%{&1 | picture_type: content_type})
+      if current_work?(state, lease, scope, generation, queue) do
+        DB.update(key, &%{&1 | picture_type: content_type})
         :ok
       else
         {:error, :stale}
@@ -1011,8 +1094,13 @@ defmodule Crawler.Store.Server do
     {:reply, result, state}
   end
 
-  def handle_call({:register_alias, {_url, scope} = key, generation, queue}, {worker, _}, state) do
-    if current_work?(state, scope, generation, queue) do
+  defp dispatch(
+         {:register_alias, {_url, scope} = key, generation, queue},
+         {worker, _},
+         state,
+         lease
+       ) do
+    if current_work?(state, lease, scope, generation, queue) do
       {result, state} = Aliases.register(state, key, queue, worker)
       {:reply, result, state}
     else
@@ -1020,13 +1108,13 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:claim_custom_storage, opts, receipt}, from, state),
+  defp dispatch({:claim_custom_storage, opts, receipt}, from, state, _lease),
     do: Crawler.Store.CustomStorage.claim(state, opts, receipt, from)
 
-  def handle_call({:finish_custom_storage, opts, success?}, {worker, _}, state),
+  defp dispatch({:finish_custom_storage, opts, success?}, {worker, _}, state, _lease),
     do: {:reply, :ok, Crawler.Store.CustomStorage.finish(state, opts, success?, worker)}
 
-  def handle_call({:retain_alias, key, source_key, body, opts, receipt}, {worker, _}, state) do
+  defp dispatch({:retain_alias, key, source_key, body, opts, receipt}, {worker, _}, state, _lease) do
     lease = opts[:execution_lease]
 
     valid? =
@@ -1057,16 +1145,16 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:discard_retained_alias, ref}, {worker, _}, state) do
+  defp dispatch({:discard_retained_alias, ref}, {worker, _}, state, _lease) do
     {:reply, :ok, Settlements.discard(state, ref, worker)}
   end
 
-  def handle_call({:start_settlement, ref}, {worker, _}, state) do
+  defp dispatch({:start_settlement, ref}, {worker, _}, state, _lease) do
     {reply, state} = start_settlement(state, ref, worker)
     {:reply, reply, state}
   end
 
-  def handle_call({:settlement_payload, ref, token, opts, receipt}, {worker, _}, state) do
+  defp dispatch({:settlement_payload, ref, token, opts, receipt}, {worker, _}, state, _lease) do
     lease = opts[:execution_lease]
     candidate = state.settlements.candidates[ref]
 
@@ -1109,7 +1197,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:complete_settlement, ref, token}, {worker, _}, state) do
+  defp dispatch({:complete_settlement, ref, token}, {worker, _}, state, _lease) do
     state =
       if Claims.owned?(state.claims, token, worker),
         do: Settlements.complete(state, ref, token),
@@ -1118,30 +1206,31 @@ defmodule Crawler.Store.Server do
     {:reply, :ok, schedule_frontier(state)}
   end
 
-  def handle_call(
-        {:rollback_alias, {_url, scope} = key, generation, queue, created?},
-        {worker, _},
-        state
-      ) do
-    if current_work?(state, scope, generation, queue) do
+  defp dispatch(
+         {:rollback_alias, {_url, scope} = key, generation, queue, created?},
+         {worker, _},
+         state,
+         lease
+       ) do
+    if current_work?(state, lease, scope, generation, queue) do
       {:reply, :ok, Aliases.rollback(state, key, queue, worker, created?)}
     else
-      {:reply, :stale, state}
+      {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call(
-        {:add_page_data, {_url, scope} = key, body, opts, generation, queue, role},
-        {worker, _},
-        state
-      ) do
-    lease = Process.get(:crawler_current_execution)
+  defp dispatch(
+         {:add_page_data, {_url, scope} = key, body, opts, generation, queue, role},
+         {worker, _},
+         state,
+         lease
+       ) do
     receipt = opts[:page_resource]
     backing = opts[:body_resource]
     refs = ResourceManager.page_receipts(opts)
 
     old_refs =
-      case Registry.lookup(DB, key) do
+      case DB.lookup(key) do
         [{_, %{opts: stored}}] when is_map(stored) -> ResourceManager.page_receipts(stored)
         _ -> MapSet.new()
       end
@@ -1164,7 +1253,7 @@ defmodule Crawler.Store.Server do
         do: MapSet.subset?(refs, old_refs),
         else: Authority.resource_current?(receipt, lease, self()) and backing?
 
-    allowed? = current_work?(state, scope, generation, queue) and resources_current?
+    allowed? = current_work?(state, lease, scope, generation, queue) and resources_current?
 
     if allowed? do
       staged =
@@ -1178,7 +1267,7 @@ defmodule Crawler.Store.Server do
 
         :immediate ->
           result =
-            Registry.update_value(DB, key, fn page ->
+            DB.update(key, fn page ->
               %{
                 page
                 | body: body,
@@ -1195,24 +1284,25 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:processed, {_url, scope} = key, generation, queue}, _from, state) do
-    if current_work?(state, scope, generation, queue) do
-      result = Registry.update_value(DB, key, &%{&1 | processed: true})
+  defp dispatch({:processed, {_url, scope} = key, generation, queue}, _from, state, lease) do
+    if current_work?(state, lease, scope, generation, queue) do
+      result = DB.update(key, &%{&1 | processed: true})
       {:reply, result, reconcile_page_cleanup(state, key, queue)}
     else
-      {:reply, :stale, state}
+      {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call(
-        {:complete_page, {_url, scope} = key, alias_key, generation, queue, count?, receipt},
-        {worker, _},
-        state
-      ) do
-    with true <- current_work?(state, scope, generation, queue),
+  defp dispatch(
+         {:complete_page, {_url, scope} = key, alias_key, generation, queue, count?, receipt},
+         {worker, _},
+         state,
+         lease
+       ) do
+    with true <- current_work?(state, lease, scope, generation, queue),
          {:ok, state} <- retain_completed_alias(state, key, alias_key, receipt, worker) do
       state =
-        case Registry.update_value(DB, key, &%{&1 | processed: true}) do
+        case DB.update(key, &%{&1 | processed: true}) do
           {_page, %Page{processed: true}} ->
             state
             |> reconcile_page_cleanup(key, queue)
@@ -1221,7 +1311,7 @@ defmodule Crawler.Store.Server do
           {_page, _previous} ->
             state
             |> count_completed_page(count?, scope, queue)
-            |> complete_alias(alias_key, queue)
+            |> complete_alias(lease, alias_key, queue)
             |> reconcile_page_cleanup(key, queue)
             |> Settlements.complete_source(key, worker)
 
@@ -1235,37 +1325,36 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:delete, {_url, scope} = key, generation, queue}, _from, state) do
-    if current_work?(state, scope, generation, queue) do
+  defp dispatch({:delete, {_url, scope} = key, generation, queue}, _from, state, lease) do
+    if current_work?(state, lease, scope, generation, queue) do
       {:reply, :ok, ResourceManager.remove_page(state, key)}
     else
-      {:reply, :stale, state}
+      {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call({:drop_scope, scope}, _from, state) do
-    state = State.ensure_scope(retire_scope(state, scope), scope)
-    Authority.put(state, scope)
+  defp dispatch({:drop_scope, scope}, _from, state, _lease) do
+    state = Authority.sync(State.ensure_scope(retire_scope(state, scope), scope))
     {:reply, State.generation(state, scope), state}
   end
 
-  def handle_call({:dispose_scope, scope}, _from, state) do
+  defp dispatch({:dispose_scope, scope}, _from, state, _lease) do
     {:reply, :ok, retire_scope(state, scope)}
   end
 
-  def handle_call({:dispose_scope, scope, generation}, _from, state) do
+  defp dispatch({:dispose_scope, scope, generation}, _from, state, _lease) do
     if not is_nil(generation) and Map.has_key?(state.scopes, scope) and
          State.generation(state, scope) === generation do
       {:reply, :ok, retire_scope(state, scope)}
     else
-      {:reply, :stale, state}
+      {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call({:claim_robots, scope, origin, generation, queue, user_agent}, from, state) do
+  defp dispatch({:claim_robots, scope, origin, generation, queue, user_agent}, from, state, lease) do
     {pid, _tag} = from
 
-    if current_work?(state, scope, generation, queue) and not is_nil(generation) do
+    if current_work?(state, lease, scope, generation, queue) and not is_nil(generation) do
       case State.claim_robots(state, scope, origin, from, pid, queue, user_agent) do
         {{:reply, {:ready, rules}}, state} ->
           reply_robots_reader(state, scope, origin, pid, Robots.agent_rules(rules, user_agent))
@@ -1281,20 +1370,21 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call(
-        {:finish_robots, scope, origin, rules, generation, queue, context},
-        {pid, _tag},
-        state
-      ) do
+  defp dispatch(
+         {:finish_robots, scope, origin, rules, generation, queue, context},
+         {pid, _tag},
+         state,
+         lease
+       ) do
     receipt = context[:robots_receipt]
-    lease = Process.get(:crawler_current_execution)
 
     funded? =
       if lease,
         do: is_reference(receipt) and Authority.resource_current?(receipt, lease, self()),
         else: true
 
-    if current_work?(state, scope, generation, queue) and not is_nil(generation) and funded? do
+    if current_work?(state, lease, scope, generation, queue) and not is_nil(generation) and
+         funded? do
       owner? = match?({:loading, _, ^pid, ^queue, _}, get_in(state.robots, [scope, origin]))
 
       if owner? do
@@ -1307,12 +1397,13 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call(
-        {:cache_robots_failure, scope, origin, rules, generation, queue, ttl},
-        {pid, _tag},
-        state
-      ) do
-    if current_work?(state, scope, generation, queue) and not is_nil(generation) do
+  defp dispatch(
+         {:cache_robots_failure, scope, origin, rules, generation, queue, ttl},
+         {pid, _tag},
+         state,
+         lease
+       ) do
+    if current_work?(state, lease, scope, generation, queue) and not is_nil(generation) do
       {waiters, state} =
         State.cache_robots_failure(state, scope, origin, rules, pid, queue, ttl)
 
@@ -1323,8 +1414,13 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:forget_robots, scope, origin, rules, generation, queue}, {pid, _tag}, state) do
-    if current_work?(state, scope, generation, queue) and not is_nil(generation) do
+  defp dispatch(
+         {:forget_robots, scope, origin, rules, generation, queue},
+         {pid, _tag},
+         state,
+         lease
+       ) do
+    if current_work?(state, lease, scope, generation, queue) and not is_nil(generation) do
       {waiters, state} = State.forget_robots(state, scope, origin, pid, queue)
 
       reply_robots(waiters, robots_reply(rules))
@@ -1334,12 +1430,13 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call(
-        {:cookie_snapshot, scope, url, generation, context, expected},
-        {worker, _},
-        state
-      ) do
-    if cookie_read_authorized?(state, scope, generation, context, worker) do
+  defp dispatch(
+         {:cookie_snapshot, scope, url, generation, context, expected},
+         {worker, _},
+         state,
+         lease
+       ) do
+    if cookie_read_authorized?(state, lease, scope, generation, context, worker) do
       apply_cookie_transition(state, fn state ->
         Crawler.Store.CookieProof.snapshot(state, scope, url, generation, context, expected)
       end)
@@ -1348,39 +1445,41 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call(
-        {:save_cookies_with_proof, scope, url, headers, generation, context, expected},
-        {worker, _},
-        state
-      ) do
+  defp dispatch(
+         {:save_cookies_with_proof, scope, url, headers, generation, context, expected},
+         {worker, _},
+         state,
+         lease
+       ) do
     state = bind_cookie_write(state, scope, generation, context)
 
-    cookie_write(state, scope, url, headers, generation, context, expected, worker)
+    cookie_write(state, lease, scope, url, headers, generation, context, expected, worker)
   end
 
-  def handle_call(
-        {:validate_cookie_proof, scope, generation, context, expected},
-        {worker, _},
-        state
-      ) do
-    cookie_transition(state, scope, generation, context, worker, fn state ->
+  defp dispatch(
+         {:validate_cookie_proof, scope, generation, context, expected},
+         {worker, _},
+         state,
+         lease
+       ) do
+    cookie_transition(state, lease, scope, generation, context, worker, fn state ->
       Crawler.Store.CookieProof.validate(state, scope, generation, context, expected)
     end)
   end
 
-  def handle_call({:control_transport_started, context}, {worker, _}, state) do
+  defp dispatch({:control_transport_started, context}, {worker, _}, state, _lease) do
     control_transition(state, context, worker, fn record, scope ->
       {:ok, %{record | control_active: record.control_active + 1}, scope}
     end)
   end
 
-  def handle_call({:control_transport_finished, context}, {worker, _}, state) do
+  defp dispatch({:control_transport_finished, context}, {worker, _}, state, _lease) do
     control_transition(state, context, worker, fn record, scope ->
       {:ok, %{record | control_active: max(record.control_active - 1, 0)}, scope}
     end)
   end
 
-  def handle_call({:control_document, opts}, {worker, _}, state) do
+  defp dispatch({:control_document, opts}, {worker, _}, state, _lease) do
     control_transition(state, opts, worker, fn record, scope ->
       role = if opts[:robots_fetch], do: :robots, else: :sitemap
       id = {role, Crawler.URL.canonical(opts.url)}
@@ -1413,8 +1512,8 @@ defmodule Crawler.Store.Server do
     end)
   end
 
-  def handle_call({:control_bytes, opts, bytes}, {worker, _}, state)
-      when is_integer(bytes) and bytes >= 0 do
+  defp dispatch({:control_bytes, opts, bytes}, {worker, _}, state, _lease)
+       when is_integer(bytes) and bytes >= 0 do
     control_transition(state, opts, worker, fn record, scope ->
       previous = Map.get(record, :control_entity_bytes, 0)
       sequence = opts[:control_sequence]
@@ -1432,8 +1531,8 @@ defmodule Crawler.Store.Server do
     end)
   end
 
-  def handle_call({:control_entity, opts, sequence, bytes}, {worker, _}, state)
-      when is_integer(sequence) and sequence > 0 do
+  defp dispatch({:control_entity, opts, sequence, bytes}, {worker, _}, state, _lease)
+       when is_integer(sequence) and sequence > 0 do
     control_transition(state, opts, worker, fn record, scope ->
       if sequence <= Map.get(record, :control_sequence, 0) do
         {:ok, record, scope}
@@ -1443,31 +1542,35 @@ defmodule Crawler.Store.Server do
     end)
   end
 
-  def handle_call({:save_cookies, scope, url, headers, generation, context}, {worker, _}, state) do
+  defp dispatch(
+         {:save_cookies, scope, url, headers, generation, context},
+         {worker, _},
+         state,
+         lease
+       ) do
     state = bind_cookie_write(state, scope, generation, context)
 
-    case cookie_write(state, scope, url, headers, generation, context, :unbound, worker) do
+    case cookie_write(state, lease, scope, url, headers, generation, context, :unbound, worker) do
       {:reply, {:ok, _}, state} -> {:reply, :ok, state}
-      {:reply, {:error, :stale}, state} -> {:reply, :ok, state}
       other -> other
     end
   end
 
-  def handle_call({:cookie_header, scope, url, generation, context}, _from, state) do
+  defp dispatch({:cookie_header, scope, url, generation, context}, _from, state, lease) do
     {header, state} =
-      if current_work?(state, scope, generation, context[:queue]),
+      if current_work?(state, lease, scope, generation, context[:queue]),
         do: State.cookie_header(state, scope, url, generation, context),
         else: {nil, state}
 
     {:reply, header, state}
   end
 
-  def handle_call({:bind_execution_run, opts}, _from, state) do
+  defp dispatch({:bind_execution_run, opts}, _from, state, lease) do
     scope = opts[:scope]
     state = if is_nil(opts[:generation]), do: State.ensure_scope(state, scope), else: state
     generation = opts[:generation] || State.generation(state, scope)
 
-    if current_work?(state, scope, generation, opts[:queue]) do
+    if current_work?(state, lease, scope, generation, opts[:queue]) do
       record = Map.fetch!(state.scopes, scope)
 
       deadline =
@@ -1484,27 +1587,21 @@ defmodule Crawler.Store.Server do
           &Crawler.Frontier.Ring.put(&1, {scope, generation})
         )
 
-      state = %{state | scopes: Map.put(state.scopes, scope, record), scope_runs: runs}
-      Authority.put(state, scope)
+      state = Authority.sync(%{State.put_scope(state, scope, record) | scope_runs: runs})
       {:reply, Map.merge(opts, %{generation: generation, run_deadline: deadline}), state}
     else
       {:reply, opts, state}
     end
   end
 
-  def handle_call({:generation, scope}, _from, state) do
-    state = State.ensure_scope(state, scope)
-    Authority.put(state, scope)
+  defp dispatch({:generation, scope}, _from, state, _lease) do
+    state = Authority.sync(State.ensure_scope(state, scope))
     {:reply, State.generation(state, scope), state}
   end
 
-  def handle_call({:current?, scope, generation, queue}, _from, state) do
-    {:reply, current_work?(state, scope, generation, queue), state}
-  end
-
-  def handle_call({:ops_inc, scope, generation, queue}, _from, state) do
+  defp dispatch({:ops_inc, scope, generation, queue}, _from, state, lease) do
     state =
-      if current_work?(state, scope, generation, queue) do
+      if current_work?(state, lease, scope, generation, queue) do
         State.increment(state, :ops, scope, queue)
       else
         state
@@ -1513,37 +1610,37 @@ defmodule Crawler.Store.Server do
     {:reply, :ok, state}
   end
 
-  def handle_call({:ops_count, scope}, _from, state) do
+  defp dispatch({:ops_count, scope}, _from, state, _lease) do
     {:reply, State.count(state, :ops, scope), state}
   end
 
-  def handle_call(:ops_count, _from, state) do
+  defp dispatch(:ops_count, _from, state, _lease) do
     {:reply, State.ops_count(state), state}
   end
 
-  def handle_call(:ops_reset, _from, state) do
+  defp dispatch(:ops_reset, _from, state, _lease) do
     state = State.reset_ops(state)
     state = %{state | scheduler: Crawler.Store.Scheduler.reset_completed(state.scheduler)}
     {:reply, :ok, schedule_frontier(state)}
   end
 
-  def handle_call({:try_claim, scope, max_pages, generation, queue}, _from, state) do
-    if current_work?(state, scope, generation, queue) do
+  defp dispatch({:try_claim, scope, max_pages, generation, queue}, _from, state, lease) do
+    if current_work?(state, lease, scope, generation, queue) do
       {reply, state} = State.try_claim(state, scope, max_pages, queue)
       {:reply, reply, state}
     else
-      {:reply, :stale, state}
+      {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call({:finish_claim, token, reason}, {worker, _tag}, state) do
-    state = note_claim_limit(state, token, worker, reason)
+  defp dispatch({:finish_claim, token, reason}, {worker, _tag}, state, lease) do
+    state = note_claim_limit(state, lease, token, worker, reason)
     {:reply, :ok, release_claim(state, token, worker)}
   end
 
-  def handle_call({:inflight_dec, scope, generation, queue}, _from, state) do
+  defp dispatch({:inflight_dec, scope, generation, queue}, _from, state, lease) do
     state =
-      if current_work?(state, scope, generation, queue) do
+      if current_work?(state, lease, scope, generation, queue) do
         State.decrement(state, :inflight, scope, queue)
       else
         state
@@ -1552,12 +1649,12 @@ defmodule Crawler.Store.Server do
     {:reply, :ok, state}
   end
 
-  def handle_call({:inflight_count, scope}, _from, state) do
+  defp dispatch({:inflight_count, scope}, _from, state, _lease) do
     {:reply, State.count(state, :inflight, scope) + frontier_count(state, scope, :inflight),
      state}
   end
 
-  def handle_call({:pending_count, scope}, _from, state) do
+  defp dispatch({:pending_count, scope}, _from, state, _lease) do
     pending = State.count(state, :pending, scope) + frontier_count(state, scope, :pending)
 
     pending =
@@ -1568,9 +1665,9 @@ defmodule Crawler.Store.Server do
     {:reply, pending, state}
   end
 
-  def handle_call({:work_pending?, scope, generation, queue}, _from, state) do
+  defp dispatch({:work_pending?, scope, generation, queue}, _from, state, lease) do
     pending? =
-      current_work?(state, scope, generation, queue) and
+      current_work?(state, lease, scope, generation, queue) and
         (State.work_pending?(state, scope, queue) or
            Crawler.Store.ExportRun.automatic_pending?(state, scope) or
            Crawler.Frontier.queue_pending(state.scheduler.frontier, {scope, generation}, queue) >
@@ -1579,49 +1676,45 @@ defmodule Crawler.Store.Server do
     {:reply, pending?, state}
   end
 
-  def handle_call({:note_enqueued, scope, generation, queue}, _from, state) do
+  defp dispatch({:note_enqueued, scope, generation, queue}, _from, state, _lease) do
     if not is_nil(generation) and State.current?(state, scope, generation) and
          queue_available?(state, queue) do
-      state = state |> monitor_queue(queue) |> State.note_enqueued(scope, queue)
-      Authority.put(state, scope)
+      state =
+        state |> monitor_queue(queue) |> State.note_enqueued(scope, queue) |> Authority.sync()
+
       {:reply, :ok, state}
     else
-      {:reply, :stale, state}
+      {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call({:finish_work, scope, generation, claimed?, queue}, _from, state) do
-    if current_work?(state, scope, generation, queue) do
+  defp dispatch({:finish_work, scope, generation, claimed?, queue}, _from, state, lease) do
+    if current_work?(state, lease, scope, generation, queue) do
       state = state |> State.finish_work(scope, claimed?, queue) |> settle_scope_work(scope)
 
       {:reply, :ok, state}
     else
-      {:reply, :stale, state}
+      {:reply, {:error, :stale}, state}
     end
   end
 
-  def handle_call({:attach_owner, feeder, owner, scope}, _from, state) do
+  defp dispatch({:attach_owner, feeder, owner, scope}, _from, state, _lease) do
     state = state |> monitor_queue(feeder) |> State.attach_owner(feeder, owner, scope)
     {:reply, :ok, state}
   end
 
-  def handle_call({:queue_record, queue}, _from, state) do
-    {:reply, State.queue_record(state, queue), state}
-  end
-
-  def handle_call({:queue_scopes, queue}, _from, state) do
+  defp dispatch({:queue_scopes, queue}, _from, state, _lease) do
     {:reply, State.queue_scopes(state, queue), state}
   end
 
-  def handle_call({:release_queue, queue}, _from, state) do
+  defp dispatch({:release_queue, queue}, _from, state, _lease) do
     {:reply, :ok, retire_queue(state, queue)}
   end
 
-  @impl true
-  def handle_cast({:export_waiter_done, reference, worker}, state),
+  defp route_cast({:export_waiter_done, reference, worker}, state),
     do: {:noreply, Crawler.Store.ExportRun.cancel_waiter(state, reference, worker)}
 
-  def handle_cast({:css_revision, holder, opts, group, revision, receipt}, state) do
+  defp route_cast({:css_revision, holder, opts, group, revision, receipt}, state) do
     run = {opts[:scope], opts[:generation]}
 
     valid =
@@ -1696,10 +1789,10 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_cast(
-        {:deliver_resource, receipt, lease, producer, holder, payload, reply_to, ref},
-        state
-      ) do
+  defp route_cast(
+         {:deliver_resource, receipt, lease, producer, holder, payload, reply_to, ref},
+         state
+       ) do
     state =
       case relay_resource(receipt, lease, producer, holder, payload, reply_to, ref) do
         :ok ->
@@ -1713,13 +1806,11 @@ defmodule Crawler.Store.Server do
     {:noreply, state}
   end
 
-  @impl true
-  def handle_info({:expire_run, scope, generation}, state) do
+  defp route_info({:expire_run, scope, generation}, state) do
     if State.current?(state, scope, generation) do
-      Authority.delete(scope)
-      state = note_limit(state, scope, generation, {:deadline, :run})
       run = %{state.scopes[scope] | outcome: {:limited, {:deadline, :run}}, run_timer: nil}
-      state = %{state | scopes: Map.put(state.scopes, scope, run)}
+      state = Authority.sync(State.put_scope(state, scope, run))
+      state = note_limit(state, scope, generation, {:deadline, :run})
 
       {:noreply,
        retire_frontier(
@@ -1733,10 +1824,10 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_info(:scope_disposal, state),
+  defp route_info(:scope_disposal, state),
     do: {:noreply, drain_scope_disposals(%{state | disposal_scheduled?: false}, 16)}
 
-  def handle_info(:retire_queue_frontier, state) do
+  defp route_info(:retire_queue_frontier, state) do
     case Crawler.Frontier.Ring.take(state.retiring_queues) do
       :empty ->
         {:noreply, state}
@@ -1765,12 +1856,12 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_info(:retire_frontier, state) do
+  defp route_info(:retire_frontier, state) do
     state = drain_retired(%{state | retiring_scheduled?: false}, 16)
     {:noreply, schedule_frontier(state)}
   end
 
-  def handle_info(:frontier_transition, state) do
+  defp route_info(:frontier_transition, state) do
     {_status, _visited, scheduler} = Crawler.Store.Scheduler.maintenance(state.scheduler, 32)
     {queues, more?, frontier} = Crawler.Frontier.take_wakeups(scheduler.frontier, 32)
     state = %{state | scheduler: %{scheduler | frontier: frontier}, scheduler_scheduled?: false}
@@ -1795,15 +1886,15 @@ defmodule Crawler.Store.Server do
     {:noreply, if(pending?, do: schedule_frontier(state), else: state)}
   end
 
-  def handle_info({:crawler_queue_credit, queue}, state) do
+  defp route_info({:crawler_queue_credit, queue}, state) do
     ensure_queue_ticket(state, queue)
 
     {:noreply, state}
   end
 
-  def handle_info(:css_pending, state), do: {:noreply, dispatch_css(state, 16)}
+  defp route_info(:css_pending, state), do: {:noreply, dispatch_css(state, 16)}
 
-  def handle_info({:css_runner_finished, pid, key, revision, outcome}, state) do
+  defp route_info({:css_runner_finished, pid, key, revision, outcome}, state) do
     case state.css_jobs[key] do
       %{runner: ^pid} = record ->
         current? = record.revision === revision
@@ -1834,10 +1925,10 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_info({:release_css_owner, lease}, state),
+  defp route_info({:release_css_owner, lease}, state),
     do: {:noreply, release_css_owner(state, lease, 32)}
 
-  def handle_info({:crawler_resource_abandon, receipt, _lease}, state) do
+  defp route_info({:crawler_resource_abandon, receipt, _lease}, state) do
     if Map.has_key?(state.resource_relays, receipt) do
       {:noreply, state}
     else
@@ -1851,7 +1942,7 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_info({:resource_delivery_consumed, receipt, holder}, state) do
+  defp route_info({:resource_delivery_consumed, receipt, holder}, state) do
     if state.resource_relays[receipt] == holder do
       state = %{state | resource_relays: Map.delete(state.resource_relays, receipt)}
 
@@ -1861,15 +1952,15 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_info({:crawler_resource_adopted, receipt, holder}, state) do
+  defp route_info({:crawler_resource_adopted, receipt, holder}, state) do
     {_, state} =
       ResourceManager.transition(state, Resources.adopt(state.resources, receipt, holder))
 
     {:noreply, state}
   end
 
-  def handle_info({:crawler_resource_settled, receipt, holder, result}, state)
-      when result in [:retained, :released] do
+  defp route_info({:crawler_resource_settled, receipt, holder, result}, state)
+       when result in [:retained, :released] do
     {_, state} =
       ResourceManager.transition(
         state,
@@ -1879,18 +1970,18 @@ defmodule Crawler.Store.Server do
     {:noreply, state}
   end
 
-  def handle_info({:release_execution_returns, caller}, state),
+  defp route_info({:release_execution_returns, caller}, state),
     do: {:noreply, Crawler.Store.Returns.caller_down(state, caller)}
 
-  def handle_info({:release_resource_holder, pid}, state),
+  defp route_info({:release_resource_holder, pid}, state),
     do: {:noreply, ResourceManager.holder_down(state, pid)}
 
-  def handle_info(:resource_credit, state) do
+  defp route_info(:resource_credit, state) do
     state = %{state | resource_credit_scheduled?: false}
     {:noreply, resume_execution_waiters(state, 16)}
   end
 
-  def handle_info({:expire_execution, lease}, state) do
+  defp route_info({:expire_execution, lease}, state) do
     state = revoke_execution(state, lease)
 
     terminate_owned_executor(state.executions[lease])
@@ -1898,43 +1989,43 @@ defmodule Crawler.Store.Server do
     {:noreply, state}
   end
 
-  def handle_info(:export_pending, state) do
+  defp route_info(:export_pending, state) do
     state = drive_exports(%{state | export_scheduled?: false}, 16)
     {:noreply, Crawler.Store.ExportRun.schedule_pending(state)}
   end
 
-  def handle_info({:crawler_export_finalized, monitor, nonce, pid, result}, state),
+  defp route_info({:crawler_export_finalized, monitor, nonce, pid, result}, state),
     do: {:noreply, Crawler.Store.ExportRun.driver_result(state, monitor, nonce, pid, result)}
 
-  def handle_info({:export_source_ready, run}, state),
+  defp route_info({:export_source_ready, run}, state),
     do: {:noreply, Crawler.Store.ExportSource.drain(state, run)}
 
-  def handle_info({:crawler_filesystem_staged, pid, operation, result}, state),
+  defp route_info({:crawler_filesystem_staged, pid, operation, result}, state),
     do: {:noreply, Crawler.Store.ExportRun.staged(state, pid, operation, result)}
 
-  def handle_info(:source_cache_pending, state),
+  defp route_info(:source_cache_pending, state),
     do: {:noreply, Crawler.Store.SourceManager.drain(state)}
 
-  def handle_info(:source_cache_refund, state),
+  defp route_info(:source_cache_refund, state),
     do: {:noreply, Crawler.Store.SourceManager.refund(state)}
 
-  def handle_info({:activate_export_filesystem, key, nonce, pid}, state),
+  defp route_info({:activate_export_filesystem, key, nonce, pid}, state),
     do: {:noreply, Crawler.Store.ExportRun.activate(state, key, nonce, pid)}
 
-  def handle_info({:crawler_filesystem_acquired, nonce, pid, result}, state),
+  defp route_info({:crawler_filesystem_acquired, nonce, pid, result}, state),
     do: {:noreply, Crawler.Store.ExportRun.acquired(state, nonce, pid, result)}
 
-  def handle_info({:crawler_filesystem_terminal, pid, nonce, operation, result}, state) do
+  defp route_info({:crawler_filesystem_terminal, pid, nonce, operation, result}, state) do
     {:noreply, Crawler.Store.ExportRun.terminal_result(state, pid, nonce, operation, result)}
   end
 
-  def handle_info({:release_export_command, opts, worker, receipt}, state),
+  defp route_info({:release_export_command, opts, worker, receipt}, state),
     do: {:noreply, release_rejected_pregrant(state, opts, worker, receipt, :response)}
 
-  def handle_info({:release_source_witness, receipt}, state),
+  defp route_info({:release_source_witness, receipt}, state),
     do: {:noreply, ResourceManager.release_owner(state, receipt)}
 
-  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+  defp route_info({:DOWN, ref, :process, pid, reason}, state) do
     state = release_export_driver(state, ref, pid, reason)
     state = Crawler.Store.ExportRun.down(state, ref, pid, reason)
 
@@ -2001,7 +2092,7 @@ defmodule Crawler.Store.Server do
                     Crawler.Job.Outcome.new(:failed, {:executor_down, reason})
 
                 {:reply, _result, state} =
-                  handle_call({:complete_job, claim, outcome, :local}, {worker, nil}, state)
+                  route_call({:complete_job, claim, outcome, :local}, {worker, nil}, state)
 
                 state
 
@@ -2184,7 +2275,7 @@ defmodule Crawler.Store.Server do
       }
 
       {:reply, :ok, state} =
-        handle_call({:complete_job, claim, outcome, :completion}, {self(), nil}, state)
+        route_call({:complete_job, claim, outcome, :completion}, {self(), nil}, state)
 
       scheduler = Crawler.Store.Scheduler.release(state.scheduler, claim)
 
@@ -2480,7 +2571,7 @@ defmodule Crawler.Store.Server do
         record = state.pending_executions[reference]
         state = remove_execution_waiter(state, reference)
 
-        case handle_call({:begin_execution, record.opts, record.deadline}, record.from, state) do
+        case route_call({:begin_execution, record.opts, record.deadline}, record.from, state) do
           {:reply, reply, state} ->
             GenServer.reply(record.from, reply)
             resume_execution_waiters(state, remaining - 1)
@@ -2738,14 +2829,7 @@ defmodule Crawler.Store.Server do
   defp retire_robots_cache(state, {scope, generation}, origin) do
     if Map.has_key?(state.scopes, scope) and State.generation(state, scope) === generation and
          state.scopes[scope].outcome != :open do
-      origins = Map.delete(Map.get(state.robots, scope, %{}), origin)
-
-      robots =
-        if map_size(origins) == 0,
-          do: Map.delete(state.robots, scope),
-          else: Map.put(state.robots, scope, origins)
-
-      %{state | robots: robots}
+      State.forget_robot(state, scope, origin)
     else
       state
     end
@@ -2939,9 +3023,7 @@ defmodule Crawler.Store.Server do
   defp bind_cookie_write(state, scope, nil, context) when not is_nil(scope) do
     if is_nil(context[:queue]) and is_nil(context[:execution_lease]) and
          not Map.has_key?(state.scopes, scope) do
-      state = State.ensure_scope(state, scope)
-      Authority.put(state, scope)
-      state
+      Authority.sync(State.ensure_scope(state, scope))
     else
       state
     end
@@ -2949,15 +3031,15 @@ defmodule Crawler.Store.Server do
 
   defp bind_cookie_write(state, _scope, _generation, _context), do: state
 
-  defp cookie_write(state, scope, _url, [], generation, context, expected, worker) do
-    cookie_transition(state, scope, generation, context, worker, fn state ->
+  defp cookie_write(state, lease, scope, _url, [], generation, context, expected, worker) do
+    cookie_transition(state, lease, scope, generation, context, worker, fn state ->
       Crawler.Store.CookieProof.validate(state, scope, generation, context, expected)
     end)
   end
 
-  defp cookie_write(state, scope, url, headers, generation, context, expected, worker) do
-    cookie_transition(state, scope, generation, context, worker, fn state ->
-      write_cookies(state, scope, url, headers, generation, context, expected)
+  defp cookie_write(state, lease, scope, url, headers, generation, context, expected, worker) do
+    cookie_transition(state, lease, scope, generation, context, worker, fn state ->
+      write_cookies(state, lease, scope, url, headers, generation, context, expected)
     end)
   end
 
@@ -2990,8 +3072,8 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  defp cookie_read_authorized?(state, scope, generation, context, worker) do
-    lease = context[:execution_lease] || Process.get(:crawler_current_execution)
+  defp cookie_read_authorized?(state, lease, scope, generation, context, worker) do
+    lease = context[:execution_lease] || lease
 
     case {lease, state.executions[lease]} do
       {nil, _} ->
@@ -3007,11 +3089,11 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  defp cookie_transition(state, scope, generation, context, worker, transition) do
-    lease = context[:execution_lease] || Process.get(:crawler_current_execution)
+  defp cookie_transition(state, lease, scope, generation, context, worker, transition) do
+    lease = context[:execution_lease] || lease
     inert? = is_nil(generation) and not Map.has_key?(state.scopes, scope)
 
-    if (inert? or current_work?(state, scope, generation, context[:queue])) and
+    if (inert? or current_work?(state, lease, scope, generation, context[:queue])) and
          (is_nil(lease) or
             (Authority.current?(scope, generation, context[:queue], lease) and
                Authority.execution_current?(lease, worker))) do
@@ -3076,7 +3158,13 @@ defmodule Crawler.Store.Server do
         Authority.execution_current?(opts[:execution_lease], worker) and
           {opts[:scope], opts[:generation], opts[:queue]} ===
             {owned[:scope], owned[:generation], owned[:queue]} and
-          current_work?(state, owned[:scope], owned[:generation], owned[:queue])
+          current_work?(
+            state,
+            opts[:execution_lease],
+            owned[:scope],
+            owned[:generation],
+            owned[:queue]
+          )
 
       _ ->
         false
@@ -3430,7 +3518,7 @@ defmodule Crawler.Store.Server do
     case state.scopes[scope] do
       %{reported_limit: nil} = run ->
         if State.generation(state, scope) === generation,
-          do: %{state | scopes: Map.put(state.scopes, scope, %{run | reported_limit: reason})},
+          do: State.put_scope(state, scope, %{run | reported_limit: reason}),
           else: state
 
       _ ->
@@ -3630,10 +3718,10 @@ defmodule Crawler.Store.Server do
         do: retire_frontier(state, {scope, State.generation(state, scope)}),
         else: state
 
-    Authority.delete(scope)
     unregister_scope(scope)
     state = Settlements.drop_scope(state, scope)
     {waiters, state} = State.drop_scope(state, scope)
+    state = Authority.sync(state)
     reply_robots(waiters, {:error, :stale})
     state
   end
@@ -3658,19 +3746,12 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  defp note_claim_limit(state, token, worker, reason) do
+  defp note_claim_limit(state, lease, token, worker, reason) do
     with reason when not is_nil(reason) <- Crawler.Store.RunStatus.limit_reason(reason),
          %{worker: ^worker} = claim <- state.claims.active[token],
-         true <- current_work?(state, claim.scope, claim.generation, claim.queue),
+         true <- current_work?(state, lease, claim.scope, claim.generation, claim.queue),
          true <-
-           Enum.any?(state.settlements.candidates, fn
-             {_, %{status: {:running, ^token}} = candidate} ->
-               candidate.key === claim.primary_key and
-                 candidate.generation === claim.generation and candidate.queue === claim.queue
-
-             _ ->
-               false
-           end) do
+           Settlements.running?(state, token, claim.primary_key, claim.generation, claim.queue) do
       note_limit(state, claim.scope, claim.generation, reason)
     else
       _ -> state
@@ -3782,9 +3863,8 @@ defmodule Crawler.Store.Server do
 
   defp commit_completed_alias(state, logical, scope, job, generation, queue) do
     if match?(%{status: :succeeded}, Crawler.Frontier.outcome(state.scheduler.frontier, job.id)) and
-         current_work?(state, scope, generation, queue) do
-      Registry.update_value(
-        DB,
+         current_work?(state, nil, scope, generation, queue) do
+      DB.update(
         {logical, scope},
         &%{&1 | processed: true, alias_owner: {:completed, job.id}}
       )
@@ -3819,10 +3899,9 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  defp complete_alias(state, nil, _queue), do: state
+  defp complete_alias(state, _lease, nil, _queue), do: state
 
-  defp complete_alias(state, key, queue) do
-    lease = Process.get(:crawler_current_execution)
+  defp complete_alias(state, lease, key, queue) do
     claim = get_in(state.executions, [lease, :opts, :scheduler_claim])
 
     if match?({^key, _}, get_in(state.scheduler_workers, [claim, :completed_alias])) do
@@ -3834,7 +3913,7 @@ defmodule Crawler.Store.Server do
 
   defp mark_alias_page(state, key, queue) do
     if State.owns_page?(state, key, queue) do
-      Registry.update_value(DB, key, &%{&1 | processed: true})
+      DB.update(key, &%{&1 | processed: true})
       State.forget_page(state, key)
     else
       state
@@ -3861,8 +3940,8 @@ defmodule Crawler.Store.Server do
     state = Settlements.drop_queue(state, queue)
     {pages, state} = State.release_queue(state, queue)
 
-    Enum.each(scopes, &Authority.put(state, &1))
-    {waiters, state} = State.retire_robots_queue(state, queue)
+    state = Authority.sync(state)
+    {waiters, state} = State.retire_robots_queue(state, queue, scopes)
     reply_robots(waiters, :retry)
 
     state =
@@ -3913,7 +3992,7 @@ defmodule Crawler.Store.Server do
     case state.scopes[scope] do
       %{outcome: :open, run_deadline: %Crawler.Deadline{} = deadline} = run ->
         run = arm_run_timer(run, scope, State.generation(state, scope), deadline)
-        %{state | scopes: Map.put(state.scopes, scope, run)}
+        State.put_scope(state, scope, run)
 
       _ ->
         state
@@ -4013,8 +4092,8 @@ defmodule Crawler.Store.Server do
 
   defp monitor_queue(state, _queue), do: state
 
-  defp admission_authorized?(state, opts, reset?) do
-    case Process.get(:crawler_current_execution) do
+  defp admission_authorized?(state, lease, opts, reset?) do
+    case lease do
       nil ->
         true
 
@@ -4031,9 +4110,9 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  defp current_work?(state, scope, generation, queue) do
+  defp current_work?(state, lease, scope, generation, queue) do
     execution? =
-      case Process.get(:crawler_current_execution) do
+      case lease do
         nil ->
           true
 
@@ -4061,28 +4140,7 @@ defmodule Crawler.Store.Server do
 
   defp queue_available?(_state, _queue), do: false
 
-  defp await_registry_shutdown do
-    case Process.whereis(DB) do
-      nil ->
-        :ok
-
-      registry ->
-        # A killed Store exits before its linked Registry completes shutdown.
-        ref = Process.monitor(registry)
-
-        receive do
-          {:DOWN, ^ref, :process, ^registry, _reason} -> :ok
-        end
-    end
-  end
-
-  defp unregister_scope(scope) do
-    DB
-    |> Registry.select([
-      {{:"$1", :_, :_}, [{:"=:=", {:element, 2, :"$1"}, {:const, scope}}], [:"$1"]}
-    ])
-    |> Enum.each(&Registry.unregister(DB, &1))
-  end
+  defp unregister_scope(scope), do: DB.drop_scope(scope)
 
   defp commit_job_admission(
          state,
@@ -4105,9 +4163,8 @@ defmodule Crawler.Store.Server do
 
           Crawler.Store.ExportRun.merge_admission(
             %{
-              retired
-              | scheduler: Crawler.Store.Scheduler.retire(scheduler, old_key),
-                scopes: Map.put(retired.scopes, scope, candidate.scopes[scope])
+              State.put_scope(retired, scope, candidate.scopes[scope])
+              | scheduler: Crawler.Store.Scheduler.retire(scheduler, old_key)
             },
             candidate,
             {scope, generation}
@@ -4133,13 +4190,7 @@ defmodule Crawler.Store.Server do
           &Crawler.Frontier.Ring.put(&1, {scope, generation})
         )
 
-      candidate = %{
-        candidate
-        | scopes: Map.put(candidate.scopes, scope, run),
-          scope_runs: runs
-      }
-
-      Authority.put(candidate, scope)
+      candidate = Authority.sync(%{State.put_scope(candidate, scope, run) | scope_runs: runs})
       candidate = Crawler.Store.ExportRun.commit_admission(candidate, opts)
       {:reply, {:ok, Map.put(opts, :target_handle, handle)}, schedule_frontier(candidate)}
     else
@@ -4200,7 +4251,7 @@ defmodule Crawler.Store.Server do
       state = reconcile_page_cleanup(state, key, queue)
 
       state =
-        case Registry.lookup(DB, key) do
+        case DB.lookup(key) do
           [{_, %Page{target_handle: target}}] ->
             release_failed_page(state, target, key, scope, generation)
 
@@ -4235,10 +4286,10 @@ defmodule Crawler.Store.Server do
   defp cleanup_direct_page(state, key, scope) do
     generation = State.generation(state, scope)
 
-    case Registry.lookup(DB, key) do
+    case DB.lookup(key) do
       [{_, %Page{target_handle: target}}] when is_reference(target) ->
         state = release_failed_page(state, target, key, scope, generation)
-        if Registry.lookup(DB, key) == [], do: state, else: State.track_page(state, key, nil)
+        if DB.lookup(key) == [], do: state, else: State.track_page(state, key, nil)
 
       [{_, %Page{}}] ->
         State.track_page(state, key, nil)
@@ -4281,13 +4332,13 @@ defmodule Crawler.Store.Server do
         else: state
 
     state =
-      if after_count > before_count and current_work?(state, scope, generation, queue),
+      if after_count > before_count and current_work?(state, nil, scope, generation, queue),
         do: State.increment(state, :ops, scope, queue),
         else: state
 
     if outcome.reason == :control_document and
-         current_work?(state, scope, generation, queue) do
-      Registry.update_value(DB, {job.logical_key, scope}, fn page ->
+         current_work?(state, nil, scope, generation, queue) do
+      DB.update({job.logical_key, scope}, fn page ->
         %{page | opts: Map.put(page.opts || %{}, :count_page, false)}
       end)
     end
@@ -4329,7 +4380,7 @@ defmodule Crawler.Store.Server do
   end
 
   defp reconcile_page_cleanup(state, {_, scope} = key, queue) do
-    case Registry.lookup(DB, key) do
+    case DB.lookup(key) do
       [{_, %Page{}}] ->
         if Aliases.completed?(state, key) do
           State.forget_page(state, key)
@@ -4467,7 +4518,7 @@ defmodule Crawler.Store.Server do
         }
 
         {_, state} = ResourceManager.transition(state, {{:ok, arena}, resources, effects})
-        {:reply, {:ok, lease}, state}
+        reply_acquired(state, opts, lease, worker)
 
       {{:blocked, _key}, _resources, _effects} ->
         cond do
@@ -4483,6 +4534,55 @@ defmodule Crawler.Store.Server do
         {:reply, reason, state}
     end
   end
+
+  defp end_execution(state, lease, worker) do
+    case state.executions[lease] do
+      %{worker: ^worker} ->
+        state = debit_and_revoke_execution(state, lease)
+        record = state.executions[lease]
+        Process.cancel_timer(record.timer)
+
+        {:ok,
+         %{
+           state
+           | executions: Map.put(state.executions, lease, Map.put(record, :status, :returned))
+         }}
+
+      _ ->
+        {{:error, :stale}, state}
+    end
+  end
+
+  # Funds the caller's copy of the return value and prepares its handoff. A
+  # failed preparation releases the copy it funded.
+  defp prepare_return_copy(state, opts, caller, credit, bytes, worker) do
+    lease = opts[:execution_lease]
+    ops = [{:reserve, :return_copy, bytes, self()}, {:commit, {:op, 0}, bytes}]
+
+    case ResourceOps.run(state, lease, worker, ops, [], true, false) do
+      {{:ok, [copy, :ok]}, state} ->
+        credit = Map.put(credit, :copy_receipt, copy)
+
+        case Crawler.Store.Returns.prepare(state, opts, caller, credit, worker) do
+          {{:ok, _token}, _state} = prepared ->
+            prepared
+
+          {error, state} ->
+            {error, ResourceOps.release(state, lease, worker, [{copy, self()}, copy])}
+        end
+
+      {error, state} ->
+        {error, state}
+    end
+  end
+
+  defp reply_acquired(state, %{execution_reserve: specs}, lease, worker) do
+    ops = Enum.map(specs, fn {kind, bytes} -> {:reserve, kind, bytes, worker} end)
+    {reserved, state} = ResourceOps.run(state, lease, worker, ops, [], true, false)
+    {:reply, {:ok, lease, reserved}, state}
+  end
+
+  defp reply_acquired(state, _opts, lease, _worker), do: {:reply, {:ok, lease}, state}
 
   defp execution_acquisition_error(reason) do
     case reason do
@@ -4667,7 +4767,7 @@ defmodule Crawler.Store.Server do
   defp resume_representation_fork(state, job, id, remaining) do
     opts = job.opts
 
-    if current_work?(state, opts[:scope], opts[:generation], opts[:queue]) do
+    if current_work?(state, nil, opts[:scope], opts[:generation], opts[:queue]) do
       state = reattempt_representation(state, job, id)
       resume_representation_forks(state, remaining - 1)
     else
@@ -4825,8 +4925,8 @@ defmodule Crawler.Store.Server do
     %{put_css_record(state, key, record) | css_pending: pending}
   end
 
-  defp write_cookies(state, scope, url, headers, generation, context, expected) do
-    lease = context[:execution_lease] || Process.get(:crawler_current_execution)
+  defp write_cookies(state, lease, scope, url, headers, generation, context, expected) do
+    lease = context[:execution_lease] || lease
     execution = state.executions[lease]
 
     limits =
@@ -4962,6 +5062,8 @@ defmodule Crawler.Store.Server do
         %{
           state
           | scopes: candidate.scopes,
+            queue_scopes: candidate.queue_scopes,
+            authority_dirty: candidate.authority_dirty,
             cookies: candidate.cookies,
             cookie_outcomes: candidate.cookie_outcomes,
             cookie_bytes: candidate.cookie_bytes
@@ -5012,9 +5114,8 @@ defmodule Crawler.Store.Server do
       end
 
     state = %{
-      state
-      | executions: Map.put(state.executions, lease, record),
-        scopes: Map.put(state.scopes, scope, run)
+      State.put_scope(state, scope, run)
+      | executions: Map.put(state.executions, lease, record)
     }
 
     state =
@@ -5068,9 +5169,8 @@ defmodule Crawler.Store.Server do
       bytes = min(record.max_control_bytes, run.control_bytes + active * record.max_body)
 
       %{
-        state
-        | scopes: Map.put(state.scopes, scope, %{run | control_bytes: bytes}),
-          executions:
+        State.put_scope(state, scope, %{run | control_bytes: bytes})
+        | executions:
             Map.put(state.executions, lease, %{record | control_terminal_debited?: true})
       }
     else

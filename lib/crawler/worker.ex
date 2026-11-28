@@ -29,17 +29,12 @@ defmodule Crawler.Worker do
     do: AliasSettlement.run(ref, token, options, bytes)
 
   defp run_checked_out({:ok, claim, kind, opts}) do
-    {result, origin} =
-      try do
-        {Crawler.Store.Execution.run(opts, fn owned -> run_admitted(kind, owned) end),
-         :completion}
-      catch
-        caught, reason ->
-          {worker_failed(opts, caught, reason, __STACKTRACE__), :local}
-      end
-
-    Store.complete_job(claim, Crawler.Store.Execution.outcome(result), origin)
-    result
+    Crawler.Store.Execution.run(opts, fn owned -> run_admitted(kind, owned) end, claim)
+  catch
+    caught, reason ->
+      result = worker_failed(opts, caught, reason, __STACKTRACE__)
+      Store.complete_job(claim, Crawler.Store.Execution.outcome(result), :local)
+      result
   end
 
   defp run_checked_out(other), do: other
@@ -119,7 +114,6 @@ defmodule Crawler.Worker do
                page.opts[:alias_url],
                false
              ) do
-          :stale -> {:warn, :stale}
           {:error, _} = error -> error
           _ -> parsed
         end

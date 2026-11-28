@@ -15,6 +15,7 @@ defmodule Crawler.Export.RunnerTest do
   alias Crawler.Store.Authority
   alias Crawler.Store.Execution
   alias Crawler.Store.Retained
+  alias Crawler.StoreInspection
 
   @moduletag :tmp_dir
   @html ~s|<meta charset="utf-8"><a href="https://user:secret@example.test/missing#frag">missing</a>|
@@ -664,7 +665,7 @@ defmodule Crawler.Export.RunnerTest do
   defp close(_opts, 0), do: flunk("export did not become quiescent")
 
   defp close(opts, attempts) do
-    case Store.close_export(opts) do
+    case StoreInspection.close_export(opts) do
       {:ok, closed} ->
         closed
 

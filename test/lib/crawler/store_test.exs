@@ -6,6 +6,8 @@ defmodule Crawler.StoreTest do
 
   alias Crawler.Store
 
+  alias Crawler.StoreInspection
+
   test "a dropped scope keeps its new generation token" do
     scope = scope("generation")
 
@@ -13,9 +15,9 @@ defmodule Crawler.StoreTest do
     generation = Store.drop_scope(scope)
     refute generation == stale
     assert Store.generation(scope) == generation
-    assert Store.try_claim(scope, 1, stale) == :stale
-    assert Store.try_claim(scope, 1, generation) == :ok
-    assert :ok = Store.finish_work(scope, generation, true)
+    assert StoreInspection.try_claim(scope, 1, stale) == {:error, :stale}
+    assert StoreInspection.try_claim(scope, 1, generation) == :ok
+    assert :ok = StoreInspection.finish_work(scope, generation, true)
     assert Store.inflight_count(scope) == 0
   end
 
@@ -65,16 +67,16 @@ defmodule Crawler.StoreTest do
     generation = Store.generation(scope)
     queue = self()
 
-    assert :ok = Store.note_enqueued(scope, generation, queue)
-    assert :ok = Store.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
     assert {:ok, _} = Store.add({"http://kept.example", scope}, generation, queue)
     Store.processed({"http://kept.example", scope}, generation, queue)
     assert {:ok, _} = Store.add({"http://dropped.example", scope}, generation, queue)
 
-    assert :ok = Store.finish_work(scope, generation, false, queue)
+    assert :ok = StoreInspection.finish_work(scope, generation, false, queue)
     assert Store.find({"http://dropped.example", scope})
 
-    assert :ok = Store.finish_work(scope, generation, false, queue)
+    assert :ok = StoreInspection.finish_work(scope, generation, false, queue)
     refute Store.find({"http://dropped.example", scope})
     assert Store.find({"http://kept.example", scope})
   end
@@ -89,9 +91,9 @@ defmodule Crawler.StoreTest do
     assert {_, _} = Store.add_page_data(key, "BODY", opts)
     page = Store.find(key)
     assert :ok = Store.ops_inc(scope, generation)
-    assert :ok = Store.try_claim(scope, 2, generation)
+    assert :ok = StoreInspection.try_claim(scope, 2, generation)
 
-    assert :ok = Store.inflight_dec(scope, generation)
+    assert :ok = StoreInspection.inflight_dec(scope, generation)
     assert Store.inflight_count(scope) == 0
     assert Store.find(key) == page
 
@@ -100,7 +102,7 @@ defmodule Crawler.StoreTest do
     assert Store.find(key) == page
     refute Store.find_processed(key)
 
-    assert :ok = Store.finish_work(scope, generation, false)
+    assert :ok = StoreInspection.finish_work(scope, generation, false)
     assert Store.find(key) == page
   end
 
@@ -112,18 +114,18 @@ defmodule Crawler.StoreTest do
 
     assert {:ok, _} = Store.add(key, generation)
     assert {_, _} = Store.add_page_data(key, "NEW", %{generation: generation})
-    assert :ok = Store.note_enqueued(scope, generation, self())
-    assert :ok = Store.try_claim(scope, 2, generation)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, self())
+    assert :ok = StoreInspection.try_claim(scope, 2, generation)
     assert :ok = Store.ops_inc(scope, generation)
 
     assert {:error, :stale} = Store.add(key, stale)
     assert {:error, :stale} = Store.add_page_data(key, "OLD", %{generation: stale})
-    assert :stale = Store.processed(key, stale)
-    assert :stale = Store.delete(key, stale)
-    assert :stale = Store.note_enqueued(scope, stale, self())
-    assert :stale = Store.finish_work(scope, stale, true)
+    assert {:error, :stale} = Store.processed(key, stale)
+    assert {:error, :stale} = Store.delete(key, stale)
+    assert {:error, :stale} = StoreInspection.note_enqueued(scope, stale, self())
+    assert {:error, :stale} = StoreInspection.finish_work(scope, stale, true)
     assert :ok = Store.ops_inc(scope, stale)
-    assert :ok = Store.inflight_dec(scope, stale)
+    assert :ok = StoreInspection.inflight_dec(scope, stale)
 
     assert Store.find(key).body == "NEW"
     refute Store.find_processed(key)
@@ -140,7 +142,7 @@ defmodule Crawler.StoreTest do
 
     replies =
       1..20
-      |> Task.async_stream(fn _ -> Store.try_claim(scope, 5, generation) end,
+      |> Task.async_stream(fn _ -> StoreInspection.try_claim(scope, 5, generation) end,
         max_concurrency: 20
       )
       |> Enum.map(fn {:ok, reply} -> reply end)
@@ -160,8 +162,8 @@ defmodule Crawler.StoreTest do
 
     assert :ok = Store.attach_owner(queue, self(), scope)
     assert Store.queue_record(queue) == %{owner: self(), scope: scope}
-    assert :ok = Store.note_enqueued(scope, generation, queue)
-    assert :ok = Store.try_claim(scope, 2, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.try_claim(scope, 2, generation, queue)
     assert :ok = Store.ops_inc(scope, generation, queue)
     assert {:ok, _} = Store.add(kept, generation, queue)
     Store.processed(kept, generation, queue)
@@ -170,7 +172,7 @@ defmodule Crawler.StoreTest do
     assert :ok = Store.release_queue(queue)
 
     assert Store.queue_record(queue) == nil
-    assert Store.queue_scopes(queue) == []
+    assert StoreInspection.queue_scopes(queue) == []
     refute Store.generation(scope) == generation
     assert Store.inflight_count(scope) == 0
     assert Store.pending_count(scope) == 0
@@ -199,17 +201,17 @@ defmodule Crawler.StoreTest do
     lost = {"http://open.example/shared-queues-lost", scope}
     kept = {"http://open.example/shared-queues-kept", scope}
 
-    assert :ok = Store.note_enqueued(scope, generation, queue)
-    assert :ok = Store.note_enqueued(scope, generation, other_queue)
-    assert :ok = Store.try_claim(scope, 2, generation, queue)
-    assert :ok = Store.try_claim(scope, 2, generation, other_queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, other_queue)
+    assert :ok = StoreInspection.try_claim(scope, 2, generation, queue)
+    assert :ok = StoreInspection.try_claim(scope, 2, generation, other_queue)
     assert {:ok, _} = Store.add(lost, generation, queue)
     assert {:ok, _} = Store.add(kept, generation, other_queue)
 
     assert :ok = Store.release_queue(queue)
 
-    assert Store.queue_scopes(queue) == []
-    assert Store.queue_scopes(other_queue) == [scope]
+    assert StoreInspection.queue_scopes(queue) == []
+    assert StoreInspection.queue_scopes(other_queue) == [scope]
     assert Store.generation(scope) == generation
     assert Store.inflight_count(scope) == 1
     assert Store.pending_count(scope) == 1
@@ -217,17 +219,17 @@ defmodule Crawler.StoreTest do
     assert Store.find(kept)
 
     assert {:ok, _} = Store.add(lost, generation, other_queue)
-    assert :stale = Store.delete(lost, generation, queue)
-    assert :stale = Store.processed(lost, generation, queue)
+    assert {:error, :stale} = Store.delete(lost, generation, queue)
+    assert {:error, :stale} = Store.processed(lost, generation, queue)
 
     assert {:error, :stale} =
              Store.add_page_data(lost, "late", %{generation: generation, queue: queue})
 
-    assert :stale = Store.try_claim(scope, 2, generation, queue)
-    assert :stale = Store.note_enqueued(scope, generation, queue)
-    assert :stale = Store.finish_work(scope, generation, true, queue)
+    assert {:error, :stale} = StoreInspection.try_claim(scope, 2, generation, queue)
+    assert {:error, :stale} = StoreInspection.note_enqueued(scope, generation, queue)
+    assert {:error, :stale} = StoreInspection.finish_work(scope, generation, true, queue)
     assert :ok = Store.ops_inc(scope, generation, queue)
-    assert :ok = Store.inflight_dec(scope, generation, queue)
+    assert :ok = StoreInspection.inflight_dec(scope, generation, queue)
     assert Store.ops_count(scope) == 0
     assert Store.pending_count(scope) == 1
     assert Store.inflight_count(scope) == 1
@@ -257,12 +259,12 @@ defmodule Crawler.StoreTest do
     root = Path.join([File.cwd!(), "test", "tmp", unique_dir()])
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf(root) end)
-    assert :ok = Store.note_enqueued(scope, generation, queue)
-    assert :ok = Store.note_enqueued(scope, generation, survivor)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, survivor)
     assert {:ok, opts} = stage_copy(copy_options(scope, "NEW", Path.join(root, "archive")))
 
-    assert :ok = Store.finish_work(scope, generation, false, queue)
-    assert :ok = Store.finish_work(scope, generation, false, survivor)
+    assert :ok = StoreInspection.finish_work(scope, generation, false, queue)
+    assert :ok = StoreInspection.finish_work(scope, generation, false, survivor)
 
     assert {:ok, :committed} =
              finalize_copy(opts, fn context ->
@@ -311,10 +313,10 @@ defmodule Crawler.StoreTest do
     alias_key = {alias_url, scope}
     lost = {"http://lost.example/completion", scope}
 
-    assert :ok = Store.note_enqueued(scope, generation, retired)
-    assert :ok = Store.note_enqueued(scope, generation, live)
-    assert :ok = Store.try_claim(scope, 2, generation, retired)
-    assert :ok = Store.try_claim(scope, 2, generation, live)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, retired)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, live)
+    assert :ok = StoreInspection.try_claim(scope, 2, generation, retired)
+    assert :ok = StoreInspection.try_claim(scope, 2, generation, live)
     assert {:ok, _} = Store.add(lost, generation, retired)
     assert {:ok, _} = Store.add(requested, generation, live)
     assert {:ok, _} = Store.add(alias_key, generation, live)
@@ -339,11 +341,11 @@ defmodule Crawler.StoreTest do
     assert Store.find_processed(alias_key)
     refute Store.find(lost)
 
-    assert :ok = Store.finish_work(scope, generation, true, live)
+    assert :ok = StoreInspection.finish_work(scope, generation, true, live)
     assert Store.pending_count(scope) == 0
     assert Store.inflight_count(scope) == 0
-    assert :ok = Store.try_claim(scope, 2, generation, live)
-    assert :full = Store.try_claim(scope, 2, generation, live)
+    assert :ok = StoreInspection.try_claim(scope, 2, generation, live)
+    assert :full = StoreInspection.try_claim(scope, 2, generation, live)
   end
 
   defp copy_options(scope, body, destination) do

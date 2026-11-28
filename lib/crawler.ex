@@ -15,7 +15,7 @@ defmodule Crawler do
   @doc """
   Crawler is an application that gets started automatically with:
 
-  - a `Crawler.Store` that owns a `Registry` for keeping internal data
+  - a `Crawler.Store` that owns the page table and other internal data
   - a supervisor for queues started by the crawler
   - a task supervisor for the Store's CSS settlement runners
 

@@ -10,6 +10,7 @@ defmodule Crawler.StoreIncarnationTest do
   alias Crawler.Robots
   alias Crawler.Store
   alias Crawler.Store.DB
+  alias Crawler.StoreInspection
 
   setup do
     generation = Store.drop_scope(nil)
@@ -180,7 +181,7 @@ defmodule Crawler.StoreIncarnationTest do
         parser_observer: observer
       })
 
-    assert :ok = Store.note_enqueued(nil, opts.generation, queue)
+    assert :ok = StoreInspection.note_enqueued(nil, opts.generation, queue)
     task = Task.async(fn -> Crawler.crawl_now(opts) end)
     assert_receive {:parser_held, worker, _page}, 2_000
     on_exit(fn -> send(worker, :release_parser) end)
@@ -298,25 +299,13 @@ defmodule Crawler.StoreIncarnationTest do
 
   defp restart_store do
     store = Process.whereis(Store)
-    registry = Process.whereis(DB)
+    pages = :ets.whereis(DB)
     queues = Process.whereis(Crawler.QueueSupervisor)
     monitor = Process.monitor(store)
-    gate = registry_shutdown_gate(registry)
 
     ExUnit.CaptureLog.capture_log(fn ->
       Process.exit(store, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^store, :killed}, 5_000
-      assert_receive {:registry_shutdown_held, ^gate}, 5_000
-
-      wait(5_000, fn ->
-        fresh_store = Process.whereis(Store)
-        assert is_pid(fresh_store)
-        refute fresh_store == store
-        assert Process.alive?(Process.whereis(Crawler))
-        assert Process.whereis(DB) == registry
-      end)
-
-      send(gate, :release)
 
       wait(5_000, fn ->
         children = Supervisor.which_children(Crawler)
@@ -331,41 +320,11 @@ defmodule Crawler.StoreIncarnationTest do
         refute fresh_queues == queues
         assert Process.whereis(Store) == fresh_store
         assert Process.whereis(Crawler.QueueSupervisor) == fresh_queues
-        assert is_pid(Process.whereis(DB))
-        refute Process.whereis(DB) == registry
+        assert is_reference(:ets.whereis(DB))
+        refute :ets.whereis(DB) == pages
         assert Store.ops_count() == 0
       end)
     end)
-  end
-
-  defp registry_shutdown_gate(registry) do
-    observer = self()
-
-    spec =
-      Supervisor.child_spec(
-        {Task,
-         fn ->
-           Process.flag(:trap_exit, true)
-           send(observer, {:registry_gate_ready, self()})
-
-           receive do
-             {:EXIT, ^registry, :shutdown} ->
-               send(observer, {:registry_shutdown_held, self()})
-
-               receive do
-                 :release -> :ok
-               end
-           end
-         end},
-        id: :shutdown_gate,
-        restart: :temporary,
-        shutdown: :infinity
-      )
-
-    assert {:ok, gate} = Supervisor.start_child(registry, spec)
-    on_exit(fn -> Process.exit(gate, :kill) end)
-    assert_receive {:registry_gate_ready, ^gate}, 5_000
-    gate
   end
 
   defp assert_stale_work(old, target) do
@@ -375,22 +334,22 @@ defmodule Crawler.StoreIncarnationTest do
     key = {old.url, scope}
     assert {:error, :stale} = start_crawl(old.url <> "/stale-child", old)
     refute Store.current?(scope, generation, queue)
-    refute Store.work_pending?(scope, generation, queue)
+    refute StoreInspection.work_pending?(scope, generation, queue)
 
     assert {:error, :stale} =
-             Store.await_direct(target, Crawler.Deadline.after_ms(1_000, :attempt))
+             StoreInspection.await_direct(target, Crawler.Deadline.after_ms(1_000, :attempt))
 
-    assert :stale = Store.note_enqueued(scope, generation, queue)
-    assert :stale = Store.try_claim(scope, 3, generation, queue)
-    assert :stale = Store.finish_work(scope, generation, true, queue)
+    assert {:error, :stale} = StoreInspection.note_enqueued(scope, generation, queue)
+    assert {:error, :stale} = StoreInspection.try_claim(scope, 3, generation, queue)
+    assert {:error, :stale} = StoreInspection.finish_work(scope, generation, true, queue)
     assert {:error, :stale} = Store.add(key, generation, queue)
     assert {:error, :stale} = Store.add_page_data(key, "STALE", old)
     assert {:error, :stale} = Store.register_alias(key, generation, queue)
     assert {:error, :stale} = Store.retain_alias(key, "STALE", old)
-    assert :stale = Store.processed(key, generation, queue)
+    assert {:error, :stale} = Store.processed(key, generation, queue)
     assert {:error, :stale} = Store.complete_page(key, generation, queue)
-    assert :stale = Store.delete(key, generation, queue)
-    assert :stale = Store.rollback_alias(key, generation, queue, true)
+    assert {:error, :stale} = Store.delete(key, generation, queue)
+    assert {:error, :stale} = Store.rollback_alias(key, generation, queue, true)
     css = ~s|:root { --retired: url("retired.png"); }|
     css_before = Map.get(:sys.get_state(CssSheets).scopes, {scope, old.generation})
     assert {:error, :stale} = resolve_stylesheet(old, css)
@@ -408,8 +367,8 @@ defmodule Crawler.StoreIncarnationTest do
     Store.save_cookies(scope, old.url, ["retired=1"], generation, %{queue: queue})
     assert Store.cookie_header(scope, old.url, generation, %{queue: queue}) == nil
     assert :ok = Store.ops_inc(scope, generation, queue)
-    assert :ok = Store.inflight_dec(scope, generation, queue)
-    assert {:error, :stale} = Store.close_export(old)
+    assert :ok = StoreInspection.inflight_dec(scope, generation, queue)
+    assert {:error, :stale} = StoreInspection.close_export(old)
     assert {:error, :stale} = Store.reserve_resource(old, :snapshot, 1)
   end
 

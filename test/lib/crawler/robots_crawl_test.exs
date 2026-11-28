@@ -5,6 +5,7 @@ defmodule Crawler.RobotsCrawlTest do
 
   alias Crawler.Robots
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   test "query rules and end anchors follow the real URL", context do
     page = "#{context.url}/home"
@@ -100,7 +101,7 @@ defmodule Crawler.RobotsCrawlTest do
 
     assert :ok = Crawler.Queue.stop(opts.queue_owner)
     refute Process.alive?(opts.queue)
-    assert Store.queue_scopes(opts.queue) == []
+    assert StoreInspection.queue_scopes(opts.queue) == []
 
     for release <- [:initial, :repeated] do
       if release == :repeated, do: assert(:ok = Store.release_queue(opts.queue))
@@ -228,7 +229,7 @@ defmodule Crawler.RobotsCrawlTest do
       refute Store.current?(opts.scope, opts.generation, opts.queue)
       assert Process.alive?(opts.queue)
       assert Process.alive?(opts.queue_owner)
-      assert Store.queue_scopes(opts.queue) == [opts.scope]
+      assert StoreInspection.queue_scopes(opts.queue) == [opts.scope]
       refute Map.has_key?(Map.get(state.robots, opts.scope, %{}), origin)
       refute Map.has_key?(state.robots_receipts, run)
       refute Map.has_key?(state.resources.receipts, robots_receipt)

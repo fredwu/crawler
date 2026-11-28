@@ -3,6 +3,8 @@ defmodule Crawler.SharedScopeQueueTest do
 
   alias Crawler.Store
 
+  alias Crawler.StoreInspection
+
   for event <- [:stop, :feeder_failure] do
     test "#{event} retires only one queue's work in a shared scope", context do
       exercise_retirement(unquote(event), context)
@@ -38,7 +40,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert DynamicSupervisor.which_children(Crawler.QueueSupervisor) == children
     assert Process.whereis(name) == nil
     refute Store.find({page, scope})
-    assert Store.queue_scopes(name) == []
+    assert StoreInspection.queue_scopes(name) == []
     assert Store.generation(scope) == generation
     assert Store.pending_count(scope) == 0
     assert Store.inflight_count(scope) == 0
@@ -81,7 +83,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Store.ops_count(scope) == 1
     assert Store.pending_count(scope) == 0
     assert Store.inflight_count(scope) == 0
-    assert Store.queue_scopes(queue) == [scope]
+    assert StoreInspection.queue_scopes(queue) == [scope]
 
     Crawler.pause(opts)
     assert {:paused, _, _} = OPQ.info(name)
@@ -103,7 +105,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Store.ops_count(scope) == 2
     assert Store.pending_count(scope) == 0
     assert Store.inflight_count(scope) == 0
-    assert Store.queue_scopes(queue) == [scope]
+    assert StoreInspection.queue_scopes(queue) == [scope]
     assert Store.queue_record(queue) == nil
 
     assert :ok = Crawler.stop(paused)
@@ -111,7 +113,7 @@ defmodule Crawler.SharedScopeQueueTest do
     refute Store.find({url <> "/named-queue", scope})
     refute Store.find({url <> "/named-queue/resumed", scope})
     assert Process.whereis(name) == queue
-    assert Store.queue_scopes(queue) == []
+    assert StoreInspection.queue_scopes(queue) == []
   end
 
   test "a rebound queue name cannot redirect controls or status for old crawl options", %{
@@ -189,8 +191,8 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Process.alive?(replacement_queue)
     assert Store.queue_record(old_queue) == nil
     assert Store.queue_record(replacement_queue) == nil
-    assert Store.queue_scopes(old_queue) == []
-    assert Store.queue_scopes(replacement_queue) == [replacement_scope]
+    assert StoreInspection.queue_scopes(old_queue) == []
+    assert StoreInspection.queue_scopes(replacement_queue) == [replacement_scope]
     assert Store.pending_count(replacement_scope) == 1
 
     Crawler.resume(replacement)
@@ -201,7 +203,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Process.alive?(old_queue)
     assert Process.alive?(replacement_queue)
     assert Process.whereis(name) == replacement_queue
-    assert Store.queue_scopes(replacement_queue) == []
+    assert StoreInspection.queue_scopes(replacement_queue) == []
   end
 
   defp external_queue(name) do
@@ -289,7 +291,9 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Crawler.running?(survivor)
     assert Map.get(Agent.get(requests, & &1), "/retire/lost-queued", 0) == 0
 
-    assert :stale = Store.finish_work(shared_scope, lost[:generation], true, owner[:queue])
+    assert {:error, :stale} =
+             StoreInspection.finish_work(shared_scope, lost[:generation], true, owner[:queue])
+
     assert Store.pending_count(shared_scope) == 2
     assert Store.inflight_count(shared_scope) == 1
 

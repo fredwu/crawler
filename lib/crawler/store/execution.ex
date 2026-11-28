@@ -67,36 +67,44 @@ defmodule Crawler.Store.Execution do
       else: page
   end
 
-  def run(opts, callback) when is_function(callback, 1) do
+  @doc """
+  Runs `callback` in a funded execution of the run that `opts` names.
+
+  Options that already carry an execution lease were bound when that execution
+  began, so the callback runs in it while the lease is current. Otherwise the
+  run is bound once and a new execution runs the callback. With a scheduler
+  `claim`, accepting the result also completes that claim.
+  """
+  def run(opts, callback, claim \\ nil) when is_function(callback, 1) do
     Process.delete(:crawler_completion_result)
     opts = opts |> Map.new() |> pin_direct_scope() |> Options.assign_defaults()
 
-    case Store.bind_run(opts) do
-      bound when is_map(bound) -> run_bound(bound, callback)
-      error -> error
-    end
-  end
-
-  defp run_bound(opts, callback) do
     case opts[:execution_lease] do
       lease when is_reference(lease) ->
         if Authority.current?(opts[:scope], opts[:generation], opts[:queue], lease),
-          do: callback.(opts),
-          else: {:error, :stale}
+          do: complete(claim, callback.(opts)),
+          else: complete(claim, {:error, :stale})
 
       nil ->
-        deadline = deadline(opts)
-        caller = self()
-
-        case Deadline.run(
-               deadline,
-               fn -> execute(opts, deadline, callback, caller) end,
-               &Store.expire_execution/1,
-               &Store.discard_execution_return/1
-             ) do
-          {:ok, result} -> accept_result(result)
-          error -> error
+        case Store.bind_run(opts) do
+          bound when is_map(bound) -> run_unbound(bound, callback, claim)
+          error -> complete(claim, error)
         end
+    end
+  end
+
+  defp run_unbound(opts, callback, claim) do
+    deadline = deadline(opts)
+    caller = self()
+
+    case Deadline.run(
+           deadline,
+           fn -> execute(opts, deadline, callback, caller) end,
+           &Store.expire_execution/1,
+           &Store.discard_execution_return/1
+         ) do
+      {:ok, result} -> accept_result(result, claim)
+      error -> complete(claim, error)
     end
   end
 
@@ -253,41 +261,39 @@ defmodule Crawler.Store.Execution do
         Process.put(:crawler_preparation_lease, lease)
 
         try do
-          with {:ok, reservation} <-
-                 Store.reserve_resource(funding, :scratch, @return_reservation_bytes),
-               {:ok, workspace} <-
-                 Store.reserve_resource(funding, :scratch, DecodedSource.context_workspace()) do
-            try do
-              fund_preparation_payload(
-                result,
-                Map.put(funding, :return_reservation, reservation),
-                caller
-              )
-            after
-              Store.release_resource(workspace)
-              Store.release_resource(reservation)
-            end
-          else
-            _ -> {:error, {:limit, :max_retained_bytes}}
+          case Store.reserve_resources(funding, [
+                 {:scratch, @return_reservation_bytes},
+                 {:scratch, DecodedSource.context_workspace()}
+               ]) do
+            {:ok, [reservation, workspace]} ->
+              try do
+                fund_preparation_payload(
+                  result,
+                  Map.put(funding, :return_reservation, reservation),
+                  caller
+                )
+              after
+                Store.release_resources(funding, [workspace, reservation])
+              end
+
+            error ->
+              return_error(error)
           end
         after
           Process.delete(:crawler_preparation_lease)
           Store.end_preparation(lease)
         end
 
-      {:error, {:deadline, _}} = error ->
-        error
-
-      _ ->
-        {:error, {:limit, :max_retained_bytes}}
+      error ->
+        return_error(error)
     end
   end
 
   defp fund_preparation_payload({:returned, value}, funding, caller),
-    do: fund_return_payload(value, funding, caller, :returned)
+    do: fund_return_payload(value, funding, caller, :returned, false)
 
   defp fund_preparation_payload({:raised, kind, reason, stacktrace}, funding, caller),
-    do: fund_return_payload({kind, reason, stacktrace}, funding, caller, :raised)
+    do: fund_return_payload({kind, reason, stacktrace}, funding, caller, :raised, false)
 
   def run_css(opts, callback) when is_function(callback, 1),
     do: run_job_kind(Map.put(opts, :count_page, false), callback, :parse, :css_settlement)
@@ -475,22 +481,32 @@ defmodule Crawler.Store.Execution do
   defp terminal(%{reason: reason}), do: {:error, reason}
 
   defp execute(opts, deadline, callback, caller) do
-    case Store.begin_execution(opts, deadline, caller) do
-      {:ok, lease} ->
+    case Store.begin_execution(opts, deadline, caller, return_reservations(opts)) do
+      {:ok, lease, reserved} ->
         Process.put(:crawler_execution_lease, lease)
         Process.delete(:crawler_funded_page)
         Process.delete(:crawler_request_result)
         opts = Map.merge(opts, %{execution_lease: lease, crawler_deadline: deadline})
 
         try do
-          with {:ok, opts} <- reserve_return(opts) do
-            callback_return(opts, callback, caller)
+          case reserved_return(opts, reserved) do
+            {:ok, opts} -> callback_return(opts, callback, caller)
+            error -> error
           end
-        after
-          Process.delete(:crawler_execution_lease)
-          Process.delete(:crawler_funded_page)
-          Process.delete(:crawler_request_result)
-          Store.end_execution(lease)
+        else
+          {:ended, result} ->
+            clear_execution()
+            result
+
+          result ->
+            clear_execution()
+            Store.end_execution(lease)
+            result
+        catch
+          kind, reason ->
+            clear_execution()
+            Store.end_execution(lease)
+            :erlang.raise(kind, reason, __STACKTRACE__)
         end
 
       error ->
@@ -498,6 +514,14 @@ defmodule Crawler.Store.Execution do
     end
   end
 
+  defp clear_execution do
+    Process.delete(:crawler_execution_lease)
+    Process.delete(:crawler_funded_page)
+    Process.delete(:crawler_request_result)
+  end
+
+  # Returns the result, or `{:ended, result}` when preparing it also ended the
+  # execution.
   defp callback_return(opts, callback, caller) do
     result =
       try do
@@ -515,24 +539,26 @@ defmodule Crawler.Store.Execution do
     end
   end
 
-  defp reserve_return(%{scheduler_kind: kind} = opts) when kind != :fetch, do: {:ok, opts}
+  defp return_reservations(%{scheduler_kind: kind}) when kind != :fetch, do: []
 
-  defp reserve_return(%{prepared_request: prepared} = opts) when not is_nil(prepared) do
-    with {:ok, receipt} <- Store.reserve_resource(opts, :scratch, @return_reservation_bytes),
-         {:ok, workspace} <- Store.reserve_resource(opts, :scratch, 98_304),
-         do: {:ok, Map.merge(opts, %{return_reservation: receipt, return_workspace: workspace})}
-  end
+  defp return_reservations(%{prepared_request: prepared}) when not is_nil(prepared),
+    do: [{:scratch, @return_reservation_bytes}, {:scratch, 98_304}]
 
-  defp reserve_return(opts), do: {:ok, opts}
+  defp return_reservations(_opts), do: []
+
+  defp reserved_return(opts, {:ok, []}), do: {:ok, opts}
+
+  defp reserved_return(opts, {:ok, [reservation, workspace]}),
+    do: {:ok, Map.merge(opts, %{return_reservation: reservation, return_workspace: workspace})}
+
+  defp reserved_return(_opts, error), do: error
 
   defp prepare_return(
          {:error, :representation_deferred} = result,
-         %{return_workspace: workspace, return_reservation: reservation},
+         %{return_workspace: workspace, return_reservation: reservation} = opts,
          _caller
        ) do
-    with :ok <- Store.release_resource(workspace),
-         :ok <- Store.release_resource(reservation),
-         do: result
+    with :ok <- Store.release_resources(opts, [workspace, reservation]), do: result
   end
 
   defp prepare_return(%Crawler.Store.Page{credit: %{} = credit} = page, opts, caller) do
@@ -541,21 +567,18 @@ defmodule Crawler.Store.Execution do
     certificate = if original, do: page_options(original, fn _ -> nil end)
     page = page_options(%{page | credit: credit}, &Store.page_metadata/1)
 
-    with {:ok, bytes} <-
-           Crawler.Store.Retained.return_bytes(page, certificate, opts.max_retained_bytes),
-         :ok <- Store.release_resource(opts.return_workspace),
-         {:ok, copy} <-
-           Store.reserve_resource(opts, :return_copy, bytes + 1_024, Process.whereis(Store)),
-         :ok <- Store.commit_resource(copy, bytes + 1_024),
-         {:ok, token} <-
-           Store.prepare_execution_return(opts, caller, Map.put(credit, :copy_receipt, copy)) do
-      %{page | credit: Map.put(credit, :return_token, token)}
-    else
-      {:error, {:limit, key}} when key in [:arena_capacity, :receipt_capacity] ->
-        {:error, {:limit, :max_retained_bytes}}
+    case Crawler.Store.Retained.return_bytes(page, certificate, opts.max_retained_bytes) do
+      {:ok, bytes} ->
+        reply =
+          Store.finish_execution(opts, caller, credit, bytes + 1_024, [opts.return_workspace], [])
+
+        case reply do
+          {:ok, token} -> {:ended, %{page | credit: Map.put(credit, :return_token, token)}}
+          error -> {:ended, return_error(error)}
+        end
 
       error ->
-        error
+        return_error(error)
     end
   end
 
@@ -571,6 +594,7 @@ defmodule Crawler.Store.Execution do
 
   defp prepare_return({:ok, %Crawler.Store.Page{} = page}, opts, caller) do
     case prepare_return(page, opts, caller) do
+      {:ended, %Crawler.Store.Page{} = page} -> {:ended, {:ok, page}}
       %Crawler.Store.Page{} = page -> {:ok, page}
       error -> error
     end
@@ -605,10 +629,19 @@ defmodule Crawler.Store.Execution do
     with {:ok, opts} <- raw_reservation(opts),
          {:ok, workspace} <-
            Store.reserve_resource(opts, :scratch, raw_workspace(opts)) do
-      try do
-        fund_return_payload(result, opts, caller, kind)
-      after
-        Store.release_resource(workspace)
+      case fund_return_payload(
+             result,
+             Map.put(opts, :return_release, [workspace]),
+             caller,
+             kind,
+             true
+           ) do
+        {:ended, _} = ended ->
+          ended
+
+        error ->
+          Store.release_resources(opts, [workspace])
+          error
       end
     else
       _ -> {:error, {:limit, :max_retained_bytes}}
@@ -629,13 +662,13 @@ defmodule Crawler.Store.Execution do
 
   defp raw_workspace(_opts), do: DecodedSource.context_workspace()
 
-  defp fund_return_payload(result, opts, caller, :returned),
-    do: fund_raw_return(result, opts, caller, :returned)
+  defp fund_return_payload(result, opts, caller, :returned, end?),
+    do: fund_raw_return(result, opts, caller, :returned, end?)
 
-  defp fund_return_payload({kind, reason, stacktrace}, opts, caller, :raised) do
+  defp fund_return_payload({kind, reason, stacktrace}, opts, caller, :raised, end?) do
     with {:ok, _frames} <- stack_frames(stacktrace, 0) do
       normalized = normalize_stack(stacktrace, [])
-      fund_raw_return({kind, reason, normalized}, opts, caller, :raised)
+      fund_raw_return({kind, reason, normalized}, opts, caller, :raised, end?)
     else
       _ -> {:error, {:limit, :max_retained_bytes}}
     end
@@ -670,7 +703,7 @@ defmodule Crawler.Store.Execution do
     normalize_stack(rest, [{module, function, arity, location} | frames])
   end
 
-  defp fund_raw_return(result, opts, caller, kind) do
+  defp fund_raw_return(result, opts, caller, kind, end?) do
     limit = opts.max_retained_bytes
 
     with {:ok, bytes} <-
@@ -680,37 +713,46 @@ defmodule Crawler.Store.Execution do
              %{retained_bytes: 0, workspace_bytes: DecodedSource.context_workspace()}
            ),
          {:ok, copied} <- Retained.copy_bytes(result, limit),
-         {:ok, backing} <- Store.reserve_resource(opts, :response, max(bytes, copied)),
-         :ok <- Store.commit_response_resource(backing, max(bytes, copied), copied) do
-      prepare_raw_copy(result, opts, caller, kind, backing, copied)
+         {:ok, [backing, :ok]} <-
+           Store.resources(opts, [
+             {:reserve, :response, max(bytes, copied), self()},
+             {:commit_response, {:op, 0}, max(bytes, copied), copied}
+           ]) do
+      prepare_raw_copy(result, opts, caller, kind, backing, copied, end?)
     else
       _ -> {:error, {:limit, :max_retained_bytes}}
     end
   end
 
-  defp prepare_raw_copy(result, opts, caller, kind, backing, copied) do
-    with {:ok, copy} <-
-           Store.reserve_resource(opts, :return_copy, copied + 1_024, Process.whereis(Store)),
-         :ok <- Store.commit_resource(copy, copied + 1_024),
-         {:ok, token} <-
-           Store.prepare_execution_return(opts, caller, %{
-             retained: [],
-             backing: [backing],
-             reservation: opts.return_reservation,
-             copy_receipt: copy
-           }) do
-      %Return{
-        token: token,
-        producer: self(),
-        result: result,
-        kind: kind,
-        handoff: is_pid(opts[:queue]) and is_reference(opts[:scheduler_claim]),
-        outcome: raw_outcome(result, kind)
-      }
-    else
-      _ -> {:error, {:limit, :max_retained_bytes}}
-    end
+  defp prepare_raw_copy(result, opts, caller, kind, backing, copied, end?) do
+    credit = %{retained: [], backing: [backing], reservation: opts.return_reservation}
+    release = Map.get(opts, :return_release, [])
+
+    reply = Store.finish_execution(opts, caller, credit, copied + 1_024, [], release, end?)
+
+    returned =
+      case reply do
+        {:ok, token} ->
+          %Return{
+            token: token,
+            producer: self(),
+            result: result,
+            kind: kind,
+            handoff: is_pid(opts[:queue]) and is_reference(opts[:scheduler_claim]),
+            outcome: raw_outcome(result, kind)
+          }
+
+        _ ->
+          {:error, {:limit, :max_retained_bytes}}
+      end
+
+    if end?, do: {:ended, returned}, else: returned
   end
+
+  defp return_error({:error, {:limit, key}}) when key in [:arena_capacity, :receipt_capacity],
+    do: {:error, {:limit, :max_retained_bytes}}
+
+  defp return_error(error), do: error
 
   defp raw_outcome({kind, _reason, _stacktrace}, :raised),
     do: Crawler.Job.Outcome.new(:failed, {:callback, kind})
@@ -731,32 +773,60 @@ defmodule Crawler.Store.Execution do
     %{page | opts: transform.(page.opts || %{}), interpretation: interpretation}
   end
 
-  defp accept_result(%Crawler.Store.Page{credit: %{return_token: token}} = page) do
-    with :ok <- Store.accept_execution_return(token), do: page
+  defp accept_result(result), do: accept_result(result, nil)
+
+  # With a claim, the result's outcome completes that claim: in the same Store
+  # turn as accepting the result when the result needs accepting.
+  defp accept_result(%Crawler.Store.Page{credit: %{return_token: token}} = page, claim) do
+    with :ok <- accept(token, claim, Crawler.Job.Outcome.from_result(page)), do: page
   end
 
-  defp accept_result({:ok, %Crawler.Store.Page{} = page}) do
-    case accept_result(page) do
+  defp accept_result({:ok, %Crawler.Store.Page{} = page}, claim) do
+    case accept_result(page, claim) do
       %Crawler.Store.Page{} = page -> {:ok, page}
       error -> error
     end
   end
 
-  defp accept_result(%Return{token: token, kind: :returned, result: result} = returned) do
-    with :ok <- Store.accept_execution_return(token) do
+  defp accept_result(%Return{token: token, kind: :returned, result: result} = returned, claim) do
+    outcome =
       if returned.handoff,
+        do: Crawler.Job.Outcome.bounded(returned.outcome),
+        else: Crawler.Job.Outcome.from_result(result)
+
+    with :ok <- accept(token, claim, outcome) do
+      if returned.handoff and is_nil(claim),
         do: Process.put(:crawler_completion_result, {result, returned.outcome})
 
       result
     end
   end
 
-  defp accept_result(%Return{token: token, kind: :raised, result: {kind, reason, stacktrace}}) do
+  defp accept_result(
+         %Return{token: token, kind: :raised, result: {kind, reason, stacktrace}},
+         _claim
+       ) do
     with :ok <- Store.accept_execution_return(token),
          do: :erlang.raise(kind, reason, stacktrace)
   end
 
-  defp accept_result(result), do: result
+  defp accept_result(result, claim), do: complete(claim, result)
+
+  defp accept(token, nil, _outcome), do: Store.accept_execution_return(token)
+
+  defp accept(token, claim, outcome) do
+    case Store.accept_execution_return(token, {claim, outcome, :completion}) do
+      :ok -> :ok
+      error -> complete(claim, error)
+    end
+  end
+
+  defp complete(nil, result), do: result
+
+  defp complete(claim, result) do
+    Store.complete_job(claim, outcome(result), :completion)
+    result
+  end
 
   defp discard_result({:returned, {:ok, %Return{producer: producer}}}),
     do: discard_producer(producer)

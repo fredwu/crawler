@@ -5,6 +5,7 @@ defmodule Crawler.WorkerAuthorityTest do
   alias Crawler.QueueHandler
   alias Crawler.Store
   alias Crawler.Store.Authority
+  alias Crawler.StoreInspection
 
   for retirement <- [:reset, :stop], identity <- [:named, :absent] do
     test "a raw worker binds its #{identity} scope before a claim survives #{retirement}",
@@ -88,13 +89,13 @@ defmodule Crawler.WorkerAuthorityTest do
     opts = options(context, scope, "/unbound-worker")
     before = :sys.get_state(Store)
     deadline = Crawler.Deadline.after_ms(1_000, :attempt)
-    assert {:error, :stale} = Store.await_direct(make_ref(), deadline)
+    assert {:error, :stale} = StoreInspection.await_direct(make_ref(), deadline)
     assert {:error, :stale} = Store.reserve_resource(opts, :snapshot, 1)
 
     assert {:error, :stale} =
              Store.reserve_resource(Map.put(opts, :generation, nil), :snapshot, 1)
 
-    assert :stale = Store.note_enqueued(scope, nil, self())
+    assert {:error, :stale} = StoreInspection.note_enqueued(scope, nil, self())
     assert :sys.get_state(Store) == before
   end
 

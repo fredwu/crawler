@@ -5,7 +5,9 @@ defmodule Crawler.CrawlDrawingMathTest do
   import Crawler.ManagedSnapshotHelpers
 
   alias Crawler.Store
+
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   defmodule CustomStore do
     def add_page_data({url, _scope}, body, opts) do
@@ -467,7 +469,7 @@ defmodule Crawler.CrawlDrawingMathTest do
 
     assert {:terminal, %Crawler.Job.Outcome{status: :succeeded},
             %{target_handle: ^document_target}} =
-             Store.await_direct(document_target, Crawler.Deadline.after_ms(2_000))
+             StoreInspection.await_direct(document_target, Crawler.Deadline.after_ms(2_000))
 
     assert Process.alive?(fetch)
     assert Store.target_outcome(picture_target) == nil
@@ -835,7 +837,7 @@ defmodule Crawler.CrawlDrawingMathTest do
   end
 
   defp ready_root(opts) do
-    result = Store.await_direct(opts.target_handle, Crawler.Deadline.after_ms(5_000))
+    result = StoreInspection.await_direct(opts.target_handle, Crawler.Deadline.after_ms(5_000))
 
     assert {:terminal, %Crawler.Job.Outcome{status: :succeeded}, _} = result,
            "root canonical outcome: #{inspect(result)}"

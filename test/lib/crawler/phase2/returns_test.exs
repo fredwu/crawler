@@ -2,8 +2,10 @@ defmodule Crawler.Store.ReturnsTest do
   use ExUnit.Case, async: false
 
   alias Crawler.Store
+
   alias Crawler.Store.Execution
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   defmodule CopiedErrorParser do
     def parse(%Page{} = page), do: {:error, {:copied_body, :binary.copy(page.body)}}
@@ -290,7 +292,7 @@ defmodule Crawler.Store.ReturnsTest do
     assert byte_size(page.opts.callback_binary) == 65_536
     state = :sys.get_state(Store)
     assert state.resources.receipts[state.execution_returns[token].copy].actual >= 131_072
-    assert :ok = Store.release_page(page)
+    assert :ok = StoreInspection.release_page(page)
   end
 
   defmodule ChangedCredit do
@@ -325,7 +327,7 @@ defmodule Crawler.Store.ReturnsTest do
 
     assert %Page{credit: %{backing: [backing]}} = page = Crawler.crawl_now(opts)
     assert :sys.get_state(Store).resources.receipts[backing]
-    assert :ok = Store.release_page(page)
+    assert :ok = StoreInspection.release_page(page)
   end
 
   test "backing proof uses physical identity and bounds native iterator continuations" do
@@ -488,7 +490,7 @@ defmodule Crawler.Store.ReturnsTest do
     Store.dispose_scope(scope)
     await(fn -> assert :sys.get_state(Store).executions == %{} end)
     assert :sys.get_state(Store).resources.receipts[receipt].holders[self()].status == :retained
-    assert :ok = Store.release_page(page)
+    assert :ok = StoreInspection.release_page(page)
     await(fn -> refute :sys.get_state(Store).resources.receipts[receipt] end)
     refute :sys.get_state(Store).resources.receipts[record.copy]
     refute :sys.get_state(Store).execution_returns[token]
@@ -616,10 +618,10 @@ defmodule Crawler.Store.ReturnsTest do
     assert first.credit.return_token != second.credit.return_token
     assert :sys.get_state(Store).return_uses[{self(), receipt}] == 2
     Store.dispose_scope(scope)
-    assert :ok = Store.release_page(second)
+    assert :ok = StoreInspection.release_page(second)
     assert :sys.get_state(Store).return_uses[{self(), receipt}] == 1
     assert :sys.get_state(Store).resources.receipts[receipt].holders[self()]
-    assert :ok = Store.release_page(first)
+    assert :ok = StoreInspection.release_page(first)
     await(fn -> refute :sys.get_state(Store).resources.receipts[receipt] end)
   end
 
@@ -656,7 +658,7 @@ defmodule Crawler.Store.ReturnsTest do
     assert length(page.credit.backing) == 4
     state = :sys.get_state(Store)
     assert length(state.execution_returns[page.credit.return_token].refs) == 8
-    assert :ok = Store.release_page(page)
+    assert :ok = StoreInspection.release_page(page)
   end
 
   test "return role ceilings and cross-role duplicate checks remain independent" do

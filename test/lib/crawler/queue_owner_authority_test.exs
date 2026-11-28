@@ -44,8 +44,8 @@ defmodule Crawler.QueueOwnerAuthorityTest do
     refute fresh.generation == old.generation
     page = Store.find({fresh_url, scope})
     assert page.body == "FRESH"
-    assert :stale = Store.dispose_scope(scope, old.generation)
-    assert :stale = Store.dispose_scope(scope, nil)
+    assert {:error, :stale} = Store.dispose_scope(scope, old.generation)
+    assert {:error, :stale} = Store.dispose_scope(scope, nil)
     assert :ok = Crawler.stop(old)
     assert Store.current?(scope, fresh.generation, fresh.queue)
     assert Store.find({fresh_url, scope}) == page

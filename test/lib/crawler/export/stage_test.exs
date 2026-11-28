@@ -10,6 +10,7 @@ defmodule Crawler.Export.StageTest do
   alias Crawler.Parser
   alias Crawler.Store
   alias Crawler.Store.Execution
+  alias Crawler.StoreInspection
 
   @moduletag :tmp_dir
 
@@ -896,7 +897,7 @@ defmodule Crawler.Export.StageTest do
       |> Map.merge(%{generation: generation, max_manifest_bytes: 4_000_000})
       |> Crawler.Options.assign_defaults()
 
-    assert {:ok, closed} = Store.close_export(opts)
+    assert {:ok, closed} = StoreInspection.close_export(opts)
 
     assert :ok =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->

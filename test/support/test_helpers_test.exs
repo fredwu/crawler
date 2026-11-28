@@ -5,6 +5,8 @@ defmodule Crawler.TestHelpersTest do
 
   alias Crawler.Store
 
+  alias Crawler.StoreInspection
+
   test "raw adapter crawls remove their pages and counters on exit" do
     scope = unique_scope("raw-owned-cleanup")
     url = "http://example.test/raw-owned"
@@ -26,7 +28,7 @@ defmodule Crawler.TestHelpersTest do
       assert_scope_removed(url, scope)
       assert Enum.all?(processes, &Process.alive?/1)
       assert Store.queue_record(queue) == nil
-      assert Store.queue_scopes(queue) == []
+      assert StoreInspection.queue_scopes(queue) == []
     end)
 
     assert {:ok, crawl} = start_crawl(url, Keyword.put(raw_options(scope), :queue, queue))

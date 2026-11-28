@@ -7,6 +7,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
   alias Crawler.QueueHandler
   alias Crawler.Store
   alias Crawler.Store.Authority
+  alias Crawler.StoreInspection
 
   setup do
     Store.dispose_scope(nil)
@@ -259,8 +260,8 @@ defmodule Crawler.RunDispatchAuthorityTest do
   test "a direct absent-scope sitemap shares the nil run and its page budget", context do
     queue = paused_queue()
     generation = Store.generation(nil)
-    assert :ok = Store.note_enqueued(nil, generation, queue)
-    assert :ok = Store.finish_work(nil, generation, false, queue)
+    assert :ok = StoreInspection.note_enqueued(nil, generation, queue)
+    assert :ok = StoreInspection.finish_work(nil, generation, false, queue)
     install_route(context, "/sitemap-child", "CHILD", self())
 
     opts =
@@ -492,12 +493,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       cookies: Map.fetch(state.cookies, scope),
       robots: Map.fetch(state.robots, scope),
       authority: :ets.lookup(Authority, scope),
-      pages:
-        Map.new(
-          Registry.select(Store.DB, [
-            {{{:"$1", scope}, :_, :"$2"}, [], [{{:"$1", :"$2"}}]}
-          ])
-        )
+      pages: Map.new(Store.DB.pages(scope))
     }
   end
 

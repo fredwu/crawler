@@ -8,6 +8,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
   alias Crawler.Options
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   defmodule ObservedParser do
     @moduledoc false
@@ -245,7 +246,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       case result do
         %Page{} = page ->
           receive do
-            :release_page -> Store.release_page(page)
+            :release_page -> StoreInspection.release_page(page)
           end
 
         other ->

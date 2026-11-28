@@ -28,7 +28,9 @@ defmodule Crawler.Store.Settlements do
 
   @bookkeeping_bytes 4_096
 
-  defstruct candidates: %{}, ready: %{}, pending: %{}
+  # `index` maps a claim token, logical key, source, scope, or queue to the
+  # candidate refs that carry it, so no transition scans every candidate.
+  defstruct candidates: %{}, ready: %{}, pending: %{}, index: %{}
 
   def bookkeeping_bytes, do: @bookkeeping_bytes
 
@@ -82,7 +84,9 @@ defmodule Crawler.Store.Settlements do
          target_queue
        ) do
     existing =
-      Enum.find(state.settlements.candidates, fn {_, candidate} ->
+      state
+      |> indexed({:key, key})
+      |> Enum.find(fn {_, candidate} ->
         competes?(state, candidate, key, opts.generation) and
           (candidate.source_ref == source_ref or
              (candidate.source_done? and source_succeeded?(state, candidate)))
@@ -121,12 +125,10 @@ defmodule Crawler.Store.Settlements do
   end
 
   def complete_source(state, key, worker) do
-    Enum.reduce(state.settlements.candidates, state, fn
-      {ref, %Candidate{source_key: ^key, worker: ^worker} = candidate}, state ->
-        put(state, ref, %{candidate | source_done?: true})
-
-      _, state ->
-        state
+    state
+    |> indexed({:source, key, worker})
+    |> Enum.reduce(state, fn {ref, candidate}, state ->
+      put(state, ref, %{candidate | source_done?: true})
     end)
   end
 
@@ -140,8 +142,20 @@ defmodule Crawler.Store.Settlements do
     end
   end
 
+  @doc false
+  def running?(state, token, key, generation, queue) do
+    state
+    |> indexed({:token, token})
+    |> Enum.any?(fn {_ref, candidate} ->
+      candidate.status == {:running, token} and candidate.key === key and
+        candidate.generation === generation and candidate.queue === queue
+    end)
+  end
+
   def claim_finished(state, token) do
-    Enum.reduce(state.settlements.candidates, state, fn {ref, _candidate}, state ->
+    state
+    |> indexed({:token, token})
+    |> Enum.reduce(state, fn {ref, _candidate}, state ->
       case state.settlements.candidates[ref] do
         %Candidate{status: {:running, ^token}} ->
           remove(state, ref)
@@ -174,8 +188,10 @@ defmodule Crawler.Store.Settlements do
   end
 
   defp select_current_source(state, ref, candidate) do
+    rivals = indexed(state, {:key, candidate.key})
+
     issued? =
-      Enum.any?(state.settlements.candidates, fn
+      Enum.any?(rivals, fn
         {other, %Candidate{status: {:running, _}} = contender} ->
           other != ref and competes?(state, contender, candidate.key, candidate.generation)
 
@@ -186,7 +202,7 @@ defmodule Crawler.Store.Settlements do
     if issued? do
       drop(state, ref)
     else
-      Enum.reduce(state.settlements.candidates, state, fn
+      Enum.reduce(rivals, state, fn
         {other, %Candidate{status: status} = contender}, state
         when other != ref and status in [:waiting, :queued] ->
           drop_competing(state, other, contender, candidate)
@@ -204,7 +220,9 @@ defmodule Crawler.Store.Settlements do
   end
 
   def prune(state, scope) do
-    Enum.reduce(state.settlements.candidates, state, fn
+    state
+    |> indexed({:scope, scope})
+    |> Enum.reduce(state, fn
       {ref, %Candidate{key: {_, ^scope}, status: status} = candidate}, state
       when status in [:waiting, :queued] ->
         if current?(state, candidate) and
@@ -219,7 +237,9 @@ defmodule Crawler.Store.Settlements do
   end
 
   def schedule(state, scope) do
-    Enum.reduce(state.settlements.candidates, {MapSet.new(), state}, fn
+    state
+    |> indexed({:scope, scope})
+    |> Enum.reduce({MapSet.new(), state}, fn
       {ref, %Candidate{key: {_, ^scope}, status: :waiting, source_done?: true} = candidate},
       {jobs, state} ->
         if eligible?(state, candidate) do
@@ -282,8 +302,7 @@ defmodule Crawler.Store.Settlements do
     if source_succeeded?(state, candidate) do
       key = candidate.key
 
-      Registry.update_value(
-        DB,
+      DB.update(
         key,
         &%{&1 | processed: true, alias_owner: {:completed, candidate.opts[:target_handle]}}
       )
@@ -322,14 +341,57 @@ defmodule Crawler.Store.Settlements do
     end
   end
 
-  def drop_scope(state, scope),
-    do: reject(state, fn candidate -> elem(candidate.key, 1) === scope end)
+  def drop_scope(state, scope), do: reject(state, {:scope, scope})
 
-  def drop_queue(state, queue), do: reject(state, &(&1.queue == queue))
+  def drop_queue(state, queue), do: reject(state, {:queue, queue})
 
-  defp reject(state, match?) do
-    Enum.reduce(state.settlements.candidates, state, fn {ref, candidate}, state ->
-      if unstarted?(candidate) and match?.(candidate), do: remove(state, ref), else: state
+  defp reject(state, term) do
+    state
+    |> indexed(term)
+    |> Enum.reduce(state, fn {ref, candidate}, state ->
+      if unstarted?(candidate), do: remove(state, ref), else: state
+    end)
+  end
+
+  # The candidates that carry `term`, read from the index before any of them
+  # changes.
+  defp indexed(state, term) do
+    state.settlements.index
+    |> Map.get(term, %{})
+    |> Enum.map(fn {ref, true} -> {ref, state.settlements.candidates[ref]} end)
+  end
+
+  defp index_terms(nil), do: []
+
+  defp index_terms(candidate) do
+    running =
+      case candidate.status do
+        {:running, token} -> [{:token, token}]
+        _ -> []
+      end
+
+    Enum.uniq([
+      {:token, candidate.source_ref},
+      {:key, candidate.key},
+      {:source, candidate.source_key, candidate.worker},
+      {:scope, elem(candidate.key, 1)},
+      {:queue, candidate.queue}
+      | running
+    ])
+  end
+
+  defp reindex(index, ref, previous, candidate) do
+    before = index_terms(previous)
+    current = index_terms(candidate)
+
+    index =
+      Enum.reduce(before -- current, index, fn term, index ->
+        refs = Map.delete(Map.get(index, term, %{}), ref)
+        if map_size(refs) == 0, do: Map.delete(index, term), else: Map.put(index, term, refs)
+      end)
+
+    Enum.reduce(current -- before, index, fn term, index ->
+      Map.update(index, term, %{ref => true}, &Map.put(&1, ref, true))
     end)
   end
 
@@ -358,7 +420,8 @@ defmodule Crawler.Store.Settlements do
           state.settlements
           | candidates: Map.put(state.settlements.candidates, ref, candidate),
             ready: ready,
-            pending: pending
+            pending: pending,
+            index: reindex(state.settlements.index, ref, previous, candidate)
         }
     }
   end
@@ -373,7 +436,8 @@ defmodule Crawler.Store.Settlements do
           state.settlements
           | candidates: Map.delete(state.settlements.candidates, ref),
             ready: remove_ready(state.settlements.ready, candidate, ref),
-            pending: remove_pending(state.settlements.pending, candidate, ref)
+            pending: remove_pending(state.settlements.pending, candidate, ref),
+            index: reindex(state.settlements.index, ref, candidate, nil)
         }
     }
   end
@@ -468,7 +532,7 @@ defmodule Crawler.Store.Settlements do
   end
 
   defp landing_target(key) do
-    case Registry.lookup(DB, key) do
+    case DB.lookup(key) do
       [{_, %Page{target_handle: target}}] -> target
       _ -> nil
     end
@@ -476,7 +540,7 @@ defmodule Crawler.Store.Settlements do
 
   defp reset_page(state, {url, _scope} = key, target) do
     state = ResourceManager.remove_page(state, key)
-    Registry.register(DB, key, %Page{url: url, target_handle: target})
+    DB.register(key, %Page{url: url, target_handle: target})
     state
   end
 end

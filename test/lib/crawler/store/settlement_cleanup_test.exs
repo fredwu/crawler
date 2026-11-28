@@ -4,6 +4,7 @@ defmodule Crawler.Store.SettlementCleanupTest do
   alias Crawler.Queue
   alias Crawler.SettlementClaimHelpers
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   for resolution <- [:processed, :direct_registration] do
     test "discarding a fallback after #{resolution} clears failed source URLs before retry",
@@ -41,10 +42,10 @@ defmodule Crawler.Store.SettlementCleanupTest do
     finish_worker(failed_claim)
     assert Store.find({failed, scope})
     SettlementClaimHelpers.finish_source(source_claim)
-    assert Store.work_pending?(scope, generation, source_queue)
+    assert StoreInspection.work_pending?(scope, generation, source_queue)
 
     finish_worker(target)
-    refute Store.work_pending?(scope, generation, source_queue)
+    refute StoreInspection.work_pending?(scope, generation, source_queue)
     refute Store.find({failed, scope})
     assert Store.find_processed({source, scope})
 

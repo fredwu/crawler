@@ -2,7 +2,9 @@ defmodule Crawler.Phase2.FeedPipelineTest do
   use ExUnit.Case, async: false
 
   alias Crawler.Store
+
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   setup do
     Req.Test.set_req_test_to_shared()
@@ -55,7 +57,7 @@ defmodule Crawler.Phase2.FeedPipelineTest do
       assert funded >= page.interpretation.collection.budget.retained - page.credit.unavailable
       assert state.scopes[scope].control_bytes == if(control?, do: byte_size(wire), else: 0)
       assert Store.ops_count(scope) == if(control?, do: 0, else: 1)
-      assert :ok = Store.release_page(page)
+      assert :ok = StoreInspection.release_page(page)
     end
   end
 

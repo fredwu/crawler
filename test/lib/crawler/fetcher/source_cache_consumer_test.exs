@@ -7,6 +7,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   alias Crawler.Store
   alias Crawler.Store.Execution
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   setup do
     scope = make_ref()
@@ -332,7 +333,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
 
       assert_receive {:scraped, ^source, :module, scope}
       assert scope === c.scope
-      assert :ok = Store.release_page(page)
+      assert :ok = StoreInspection.release_page(page)
     end
   end
 
@@ -352,7 +353,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
           :armed
         end
 
-      {:held, worker}, {:in, {:"$gen_call", {^parent, _}, {:current?, _, _, _}}}, _ ->
+      {:held, worker}, {:in, {:"$gen_call", {^parent, _}, {:target_outcome, :resume_gate}}}, _ ->
         if Process.alive?(worker), do: :erlang.resume_process(worker)
         :done
 
@@ -372,16 +373,21 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   end
 
   defp source_context({:execution, _, request}), do: source_context(request)
+  defp source_context({:execution, _, request, _release}), do: source_context(request)
   defp source_context(request), do: elem(request, 1)
 
   defp source_request?({:execution, _, request}, cell), do: source_request?(request, cell)
+  defp source_request?({:execution, _, request, _}, cell), do: source_request?(request, cell)
   defp source_request?({:source_cache, _, {:acquire_decoded, _, _}}, :decoded), do: true
   defp source_request?({:source_cache, _, {:acquire, _, _, _}}, :lexical), do: true
-  defp source_request?({:resource_funding, _, %{retained: [_]}, _}, :publication), do: true
+
+  defp source_request?({:resources, _, ops, _}, :publication),
+    do: Enum.any?(ops, &match?({:funding, %{retained: [_]}}, &1))
+
   defp source_request?(_, _), do: false
 
-  defp resume_gate(context),
-    do: Store.current?(context.scope, context.generation, context[:queue])
+  # This read from the test process releases the held source owner.
+  defp resume_gate(_context), do: Store.target_outcome(:resume_gate)
 
   defp eventually(check, remaining \\ 500)
   defp eventually(check, 0), do: check.()

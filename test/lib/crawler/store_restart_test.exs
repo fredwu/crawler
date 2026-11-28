@@ -2,14 +2,16 @@ defmodule Crawler.StoreRestartTest do
   use Crawler.TestCase, async: false
 
   alias Crawler.Store
+
   alias Crawler.Store.DB
+  alias Crawler.StoreInspection
 
   test "a Store crash retires managed queues and permits fresh crawls", context do
     observer = self()
     scope = unique_scope("store-restart")
     {external, external_processes} = external_queue()
     store = Process.whereis(Store)
-    registry = Process.whereis(DB)
+    pages = :ets.whereis(DB)
     queue_supervisor = Process.whereis(Crawler.QueueSupervisor)
 
     ReqTestSite.expect_once(context.site, "GET", "/store-restart/held", fn conn ->
@@ -56,7 +58,7 @@ defmodule Crawler.StoreRestartTest do
     assert Store.inflight_count(scope) == 1
 
     owned = owned_processes(old, queue_supervisor)
-    monitors = monitor_processes([store, registry, queue_supervisor, handler | owned])
+    monitors = monitor_processes([store, queue_supervisor, handler | owned])
 
     ExUnit.CaptureLog.capture_log(fn ->
       Process.exit(store, :kill)
@@ -75,14 +77,14 @@ defmodule Crawler.StoreRestartTest do
         refute fresh_supervisor == queue_supervisor
         assert Process.whereis(Store) == fresh_store
         assert Process.whereis(Crawler.QueueSupervisor) == fresh_supervisor
-        assert is_pid(Process.whereis(DB))
-        refute Process.whereis(DB) == registry
+        assert is_reference(:ets.whereis(DB))
+        refute :ets.whereis(DB) == pages
         assert DynamicSupervisor.which_children(fresh_supervisor) == []
       end)
     end)
 
     assert Store.queue_record(old.queue) == nil
-    assert Store.queue_scopes(old.queue) == []
+    assert StoreInspection.queue_scopes(old.queue) == []
     assert Store.pending_count(scope) == 0
     assert Store.inflight_count(scope) == 0
     refute Store.find({context.url <> "/store-restart/held", scope})
@@ -105,7 +107,7 @@ defmodule Crawler.StoreRestartTest do
              Store.find_processed({context.url <> "/store-restart/fresh", scope})
 
     assert Store.queue_record(fresh.queue) == %{owner: fresh.queue_owner, scope: scope}
-    assert Store.queue_scopes(fresh.queue) == [scope]
+    assert StoreInspection.queue_scopes(fresh.queue) == [scope]
     assert Store.ops_count(scope) == 1
 
     assert {:ok, caller_owned} =

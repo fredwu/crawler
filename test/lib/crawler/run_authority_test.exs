@@ -7,6 +7,7 @@ defmodule Crawler.RunAuthorityTest do
   alias Crawler.Robots
   alias Crawler.Store
   alias Crawler.Store.Authority
+  alias Crawler.StoreInspection
 
   defmodule HeldFilter do
     def filter(_url, %{hold_before_robots: observer}) do
@@ -26,7 +27,7 @@ defmodule Crawler.RunAuthorityTest do
       queue = spawn(fn -> receive do: (:stop -> :ok) end)
       on_exit(fn -> Process.exit(queue, :kill) end)
       generation = Store.generation(scope)
-      assert :ok = Store.note_enqueued(scope, generation, queue)
+      assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
       opts = sheet_opts(scope, generation, queue)
       origin = "http://authority.test"
       observer = self()
@@ -55,7 +56,7 @@ defmodule Crawler.RunAuthorityTest do
               assert {:error, :stale} =
                        Store.forget_robots(scope, origin, Robots.allow_all(), generation, queue)
 
-              assert :ok =
+              assert {:error, :stale} =
                        Store.save_cookies(scope, origin, ["old=1"], generation, %{queue: queue})
           end
         end)
@@ -73,7 +74,7 @@ defmodule Crawler.RunAuthorityTest do
           monitor = Process.monitor(queue)
           Process.exit(queue, :kill)
           assert_receive {:DOWN, ^monitor, :process, ^queue, :killed}
-          wait(2_000, fn -> assert Store.queue_scopes(queue) == [] end)
+          wait(2_000, fn -> assert StoreInspection.queue_scopes(queue) == [] end)
       end
 
       fresh_generation = Store.generation(scope)
@@ -137,8 +138,8 @@ defmodule Crawler.RunAuthorityTest do
     generation = Store.generation(scope)
     survivor = spawn(fn -> receive do: (:stop -> :ok) end)
     on_exit(fn -> Process.exit(survivor, :kill) end)
-    assert :ok = Store.note_enqueued(scope, generation, self())
-    assert :ok = Store.note_enqueued(scope, generation, survivor)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, self())
+    assert :ok = StoreInspection.note_enqueued(scope, generation, survivor)
     assert :ok = Store.release_queue(self())
     assert Store.generation(scope) == generation
     refute Authority.current?(scope, generation, self())
@@ -164,8 +165,8 @@ defmodule Crawler.RunAuthorityTest do
     origin = "http://authority.test"
     survivor = spawn(fn -> receive do: (:stop -> :ok) end)
     on_exit(fn -> Process.exit(survivor, :kill) end)
-    Store.note_enqueued(scope, generation, self())
-    Store.note_enqueued(scope, generation, survivor)
+    StoreInspection.note_enqueued(scope, generation, self())
+    StoreInspection.note_enqueued(scope, generation, survivor)
     assert :owner = Store.claim_robots(scope, origin, generation, self())
 
     waiter =

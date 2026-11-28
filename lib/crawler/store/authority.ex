@@ -7,15 +7,86 @@ defmodule Crawler.Store.Authority do
   @executions Crawler.Store.Execution
   @resources Crawler.Store.Resources
   @export_writers Crawler.Store.Export.Writers
+  @owners Crawler.Store.Authority.Owners
 
   def init do
+    :ets.new(@owners, [:named_table, :protected, read_concurrency: true])
     :ets.new(@export_writers, [:named_table, :protected, read_concurrency: true])
     :ets.new(@resources, [:named_table, :protected, read_concurrency: true])
     :ets.new(@executions, [:named_table, :protected, read_concurrency: true])
     :ets.new(@table, [:named_table, :protected, read_concurrency: true])
   end
 
-  def put(state, scope) do
+  @doc """
+  Writes the mirror for every scope that changed since the last sync. This is
+  the only writer of scope authority: the Store calls it after each scope
+  transition that a later check in the same turn reads, and at the end of each
+  turn, before it replies.
+  """
+  def sync(%{authority_dirty: dirty, owner_dirty: owners} = state) do
+    if MapSet.size(dirty) == 0 and MapSet.size(owners) == 0 do
+      state
+    else
+      Enum.each(dirty, &put(state, &1))
+      Enum.each(owners, &put_owner(state, &1))
+      %{state | authority_dirty: MapSet.new(), owner_dirty: MapSet.new()}
+    end
+  end
+
+  defp put_owner(state, queue) do
+    case Map.fetch(state.owners, queue) do
+      {:ok, record} -> :ets.insert(@owners, {queue, record})
+      :error -> :ets.delete(@owners, queue)
+    end
+  end
+
+  @doc "The owner record of a queue that Crawler started, from the mirror."
+  def queue_record(queue) do
+    case :ets.lookup(@owners, queue) do
+      [{^queue, record}] -> record
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  @doc """
+  The client-side form of the Store's work check. A `nil` generation or queue
+  matches any, and with `lease` the work must also be that execution's own.
+  """
+  def work_current?(scope, generation, queue, lease \\ nil)
+
+  def work_current?(scope, generation, queue, nil), do: work_open?(scope, generation, queue)
+
+  def work_current?(scope, generation, queue, lease) do
+    case :ets.lookup(@executions, lease) do
+      [{^lease, _owner, _deadline, ^scope, bound, bound_queue}] ->
+        (is_nil(generation) or generation == bound) and
+          (is_nil(queue) or queue == bound_queue) and
+          execution_current?(lease, self()) and work_open?(scope, generation, queue)
+
+      _ ->
+        false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  defp work_open?(_scope, nil, nil), do: true
+
+  defp work_open?(scope, nil, queue) when is_pid(queue) do
+    case :ets.lookup(@table, scope) do
+      [{^scope, _generation, queues}] -> queue in queues and Process.alive?(queue)
+      _ -> false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  defp work_open?(_scope, nil, _queue), do: false
+  defp work_open?(scope, generation, queue), do: current?(scope, generation, queue)
+
+  defp put(state, scope) do
     case Map.fetch(state.scopes, scope) do
       {:ok, %{outcome: :open} = run} ->
         generation = State.generation(state, scope)
@@ -37,7 +108,7 @@ defmodule Crawler.Store.Authority do
     end
   end
 
-  def delete(scope) do
+  defp delete(scope) do
     :ets.delete(@export_writers, scope)
     :ets.delete(@table, scope)
   end

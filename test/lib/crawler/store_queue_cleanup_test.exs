@@ -5,6 +5,7 @@ defmodule Crawler.StoreQueueCleanupTest do
   alias Crawler.Options
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   for event <- [:finish, :retire] do
     test "queue #{event} preserves a direct fetch registration and body", context do
@@ -79,14 +80,14 @@ defmodule Crawler.StoreQueueCleanupTest do
     failed = {url <> "/failed-#{suffix}", scope}
     kept = {url <> "/kept-#{suffix}", scope}
 
-    assert :ok = Store.note_enqueued(scope, generation, queue)
-    assert :ok = Store.try_claim(scope, :infinity, generation, queue)
+    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = StoreInspection.try_claim(scope, :infinity, generation, queue)
     assert {:ok, _} = Store.add(failed, generation, queue)
     assert {:ok, _} = Store.add(kept, generation, queue)
     Store.processed(kept, generation, queue)
 
     case event do
-      :finish -> assert :ok = Store.finish_work(scope, generation, true, queue)
+      :finish -> assert :ok = StoreInspection.finish_work(scope, generation, true, queue)
       :retire -> assert :ok = Store.release_queue(queue)
     end
 

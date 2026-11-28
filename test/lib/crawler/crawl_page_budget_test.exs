@@ -3,6 +3,8 @@ defmodule Crawler.CrawlPageBudgetTest do
 
   alias Crawler.Store
 
+  alias Crawler.StoreInspection
+
   for status <- [404, 500] do
     test "a blocked #{status} child releases its page slot for a successful sibling", context do
       exercise_failed_child(unquote(status), context)
@@ -193,7 +195,7 @@ defmodule Crawler.CrawlPageBudgetTest do
              returned =
              Crawler.crawl_now(Map.merge(other, %{url: elem(direct_key, 0), count_page: false}))
 
-    assert :ok = Store.release_page(returned)
+    assert :ok = StoreInspection.release_page(returned)
     direct = Store.find(direct_key)
     failed_key = {url <> "/budget/exhausted-failure", scope}
     owner = crawl(elem(failed_key, 0), scope, req_options, max_pages: 2, workers: 2)

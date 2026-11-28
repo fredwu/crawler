@@ -45,7 +45,7 @@ defmodule Crawler.Store.Aliases do
           )
     }
 
-    case Registry.lookup(DB, key) do
+    case DB.lookup(key) do
       [{_, %Page{} = page}] ->
         if completed?(state, key),
           do: state,
@@ -59,7 +59,7 @@ defmodule Crawler.Store.Aliases do
   defp rollback_page(state, key, queue, worker, _created?, %Page{alias_owner: owner})
        when is_reference(owner) do
     if owner === target(state, worker) and State.owns_page?(state, key, queue) do
-      Registry.update_value(DB, key, &%{&1 | alias_owner: nil})
+      DB.update(key, &%{&1 | alias_owner: nil})
     end
 
     state
@@ -74,7 +74,7 @@ defmodule Crawler.Store.Aliases do
 
   def completed?(state, {_, scope} = key) do
     with true <- Map.has_key?(state.scopes, scope),
-         [{_, %Page{processed: true} = page}] <- Registry.lookup(DB, key) do
+         [{_, %Page{processed: true} = page}] <- DB.lookup(key) do
       run = {scope, State.generation(state, scope)}
 
       is_nil(page.target_handle) or target_succeeded?(state, page.target_handle, run) or
@@ -105,7 +105,7 @@ defmodule Crawler.Store.Aliases do
 
   defp canonical_owner(state, key, scope) do
     with true <- Map.has_key?(state.scopes, scope),
-         [{_, %Page{target_handle: target}}] <- Registry.lookup(DB, key),
+         [{_, %Page{target_handle: target}}] <- DB.lookup(key),
          %{job: %{authority: {^scope, generation, queue}}} = record <-
            state.scheduler.frontier.jobs[target],
          true <- State.current?(state, scope, generation),
@@ -141,7 +141,7 @@ defmodule Crawler.Store.Aliases do
   end
 
   defp alias_in_use?(state, key, worker) do
-    case Registry.lookup(DB, key) do
+    case DB.lookup(key) do
       [{_, %Page{target_handle: target, alias_owner: owner}}] ->
         target_in_use?(state, target, worker) or target_in_use?(state, owner, worker)
 
@@ -182,9 +182,9 @@ defmodule Crawler.Store.Aliases do
   end
 
   defp acquire(state, {url, _scope} = key, queue, worker) do
-    case Registry.lookup(DB, key) do
+    case DB.lookup(key) do
       [] ->
-        case Registry.register(DB, key, %Page{
+        case DB.register(key, %Page{
                url: url,
                target_handle: target(state, worker),
                storage_revision: make_ref()
@@ -212,7 +212,7 @@ defmodule Crawler.Store.Aliases do
     owner = target(state, worker)
 
     if status == :reused and is_reference(owner),
-      do: Registry.update_value(DB, key, &%{&1 | alias_owner: owner})
+      do: DB.update(key, &%{&1 | alias_owner: owner})
 
     {{:ok, status}, state}
   end
