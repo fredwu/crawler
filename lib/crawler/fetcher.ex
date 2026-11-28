@@ -18,7 +18,7 @@ defmodule Crawler.Fetcher do
   alias Crawler.Fetcher.Recorder
   alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Retryable
-  alias Crawler.HTTP
+  alias Crawler.HTTP.PreparedRequest
   alias Crawler.Parser
   alias Crawler.Parser.CssSheets
   alias Crawler.Robots
@@ -107,15 +107,6 @@ defmodule Crawler.Fetcher do
       {:ok, %Req.Response{status: status, body: body} = response} when status in [200, 203] ->
         fetch_url_200(body || <<>>, response, opts)
 
-      {:error, %HTTP.BodyTooLarge{}} when is_map_key(opts, :scheduler_claim) ->
-        {:error, {:limit, :max_body}}
-
-      {:error, %HTTP.BodyTooLarge{} = exception} ->
-        fetch_url_warn(exception, opts)
-
-      {:error, %HTTP.UnsupportedEncoding{} = exception} ->
-        fetch_url_warn(exception, opts)
-
       {:ok, %Req.Response{status: status_code} = response}
       when status_code in [408, 429] or status_code >= 500 ->
         fetch_url_retryable(response, opts)
@@ -123,23 +114,23 @@ defmodule Crawler.Fetcher do
       {:ok, %Req.Response{status: status_code}} ->
         fetch_url_non_200(status_code, opts)
 
-      {:error, %HTTP.RedirectRejected{} = rejected} ->
-        fetch_url_rejected(rejected, opts)
+      {:error, {:encoding, encoding}} ->
+        fetch_url_warn("unsupported content-encoding: #{encoding}", opts)
 
-      {:error, %Req.TransportError{reason: reason} = error} ->
+      {:error, {:redirect_rejected, next}} ->
+        fetch_url_rejected(next, opts)
+
+      {:error, {:transport, %Req.TransportError{reason: reason} = error}} ->
         failed = fetch_url_failed(transport_reason(reason), opts)
 
         if Retryable.transient?(error),
           do: {:error, Retryable.new(elem(failed, 1), error)},
           else: failed
 
-      {:error, %Req.TooManyRedirectsError{} = exception} ->
+      {:error, {:transport, %Req.TooManyRedirectsError{} = exception}} ->
         fetch_url_failed(Exception.message(exception), opts)
 
-      {:error, %{reason: {kind, _} = reason}} when kind in [:deadline, :limit] ->
-        {:error, reason}
-
-      {:error, %{__exception__: true} = exception} ->
+      {:error, {:transport, %{__exception__: true} = exception}} ->
         fetch_url_failed(exception.__struct__, opts)
 
       {:error, _} = error ->
@@ -203,13 +194,13 @@ defmodule Crawler.Fetcher do
           end
 
         {:status, status, reuse, headers} ->
-          release_response(receipt)
+          release_reservation(receipt)
 
           with :ok <- Store.note_response(opts, reuse),
                do: {:ok, Req.Response.new(status: status, headers: headers)}
 
         error ->
-          release_response(receipt)
+          release_reservation(receipt)
           Store.note_response(opts, nil)
           error
       end
@@ -222,7 +213,7 @@ defmodule Crawler.Fetcher do
       when status not in [200, 203] and
              not (status in 200..299 and is_map_key(context, :control_accounting) and
                       :erlang.map_get(:control_accounting, context)) ->
-        {:status, status, Requester.reuse_disposition(response),
+        {:status, status, PreparedRequest.reuse_disposition(response),
          Retryable.evidence_headers(response)}
 
       result ->
@@ -230,7 +221,7 @@ defmodule Crawler.Fetcher do
     end
   end
 
-  defp release_response(receipt) do
+  defp release_reservation(receipt) do
     Store.release_resource(receipt, Process.whereis(Store))
     Store.release_resource(receipt)
   end
@@ -493,7 +484,7 @@ defmodule Crawler.Fetcher do
               )
         end)
 
-      if ownership == :borrowed, do: release_decode_reservation(receipt)
+      if ownership == :borrowed, do: release_reservation(receipt)
 
       with :ok <- result,
            do: {:ok, decoded, Map.put(opts, :body_resource, backing), decoded_pipeline}
@@ -533,7 +524,7 @@ defmodule Crawler.Fetcher do
     with {:ok, receipt, seed, pipeline} <- reserve_analysis(opts, pipeline.budget, pipeline) do
       case Analysis.analyze(body, opts, seed) do
         {:error, :invalid_json} when opts.fetch_kind == :source_map ->
-          release_decode_reservation(receipt)
+          release_reservation(receipt)
           :copy
 
         {:ok, analysis} ->
@@ -612,11 +603,6 @@ defmodule Crawler.Fetcher do
          do: {:ok, funding}
   end
 
-  defp release_decode_reservation(receipt) do
-    Store.release_resource(receipt, Process.whereis(Store))
-    Store.release_resource(receipt)
-  end
-
   defp await_source(opts, kind) do
     source = opts.source_revision
     target = opts.target_handle
@@ -671,8 +657,8 @@ defmodule Crawler.Fetcher do
     {:warn, msg}
   end
 
-  defp fetch_url_warn(exception, opts) do
-    msg = "Failed to fetch #{Diagnostics.url(opts[:url])}, #{Exception.message(exception)}"
+  defp fetch_url_warn(reason, opts) do
+    msg = "Failed to fetch #{Diagnostics.url(opts[:url])}, #{reason}"
 
     Logger.debug(msg)
 
@@ -687,7 +673,7 @@ defmodule Crawler.Fetcher do
     {:error, msg}
   end
 
-  defp fetch_url_rejected(%HTTP.RedirectRejected{url: next}, opts) do
+  defp fetch_url_rejected(next, opts) do
     msg = "Redirect rejected for #{Diagnostics.url(opts[:url])} to #{Diagnostics.url(next)}"
 
     Logger.debug(msg)

@@ -1,0 +1,124 @@
+defmodule Crawler.HTTP.Redirect do
+  @moduledoc false
+
+  # Redirect review and the caller-credential policy for each hop.
+
+  alias Crawler.Diagnostics
+  alias Crawler.HTTP.CookieTrace
+  alias Crawler.HTTP.Execution
+  alias Crawler.HTTP.Failure
+  alias Crawler.Site
+  alias Crawler.URL
+
+  require Logger
+
+  @safe_headers ["user-agent", "accept", "accept-language", "accept-encoding"]
+  @statuses [301, 302, 303, 307, 308]
+
+  @doc "Keeps caller credentials only while the request stays on the credential origin."
+  def credentials(request, credential_site, url) do
+    if Site.same_origin?(credential_site, url), do: request, else: drop_credentials(request)
+  end
+
+  @doc "Response step before Req's redirect step: reviews the next hop."
+  def guard({request, %Req.Response{status: status} = response} = result)
+      when status in @statuses do
+    if request.options[:redirect] != false and hops_remaining?(request) do
+      case first_location(response) do
+        nil -> {request, Req.Response.delete_header(response, "location")}
+        location -> review(request, response, location)
+      end
+    else
+      result
+    end
+  end
+
+  def guard(result), do: result
+
+  @doc "Replaces Req's redirect step so its log line redacts the location."
+  def follow({request, response}) do
+    level = Req.Request.get_option(request, :redirect_log_level, false)
+
+    if level != false and request.options[:redirect] != false and
+         response.status in @statuses and hops_remaining?(request) do
+      if location = first_location(response),
+        do: Logger.log(level, ["redirecting to ", Diagnostics.url(location)])
+    end
+
+    request =
+      request
+      |> Req.Request.put_private(:crawler_redirect_log_level, level)
+      |> Req.Request.put_option(:redirect_log_level, false)
+
+    {request, outcome} = Req.Steps.redirect({request, response})
+    {restore_logging(request), outcome}
+  end
+
+  def restore_logging(request) do
+    case Map.fetch(request.private, :crawler_redirect_log_level) do
+      {:ok, level} -> Req.Request.put_option(request, :redirect_log_level, level)
+      :error -> request
+    end
+  end
+
+  defp hops_remaining?(request) do
+    Req.Request.get_private(request, :req_redirect_count, 0) <
+      Req.Request.get_option(request, :max_redirects, 10)
+  end
+
+  defp first_location(response) do
+    case Req.Response.get_header(response, "location") do
+      [location | _] when is_binary(location) -> if URL.sanitize(location) != "", do: location
+      _ -> nil
+    end
+  end
+
+  defp review(request, response, location) do
+    allow = Req.Request.get_private(request, :crawler_allow_redirect)
+    context = Execution.context(request)
+
+    with :ok <- Execution.check(request),
+         {:ok, next} <- URL.resolve(location, URI.to_string(request.url)),
+         true <- allow.(next, context),
+         :ok <- Execution.check(request) do
+      request =
+        if Site.same_origin?(request.url, next) do
+          request
+        else
+          request |> drop_credentials() |> Req.Request.merge_options(crawler_user_cookie: nil)
+        end
+
+      case CookieTrace.put(request, next, CookieTrace.proof(request), context.port) do
+        {:ok, request, observation} ->
+          request = request |> CookieTrace.mark_dependency() |> CookieTrace.observe(observation)
+          {request, Req.Response.put_header(response, "location", next)}
+
+        {:error, :stale} ->
+          Req.Request.halt(request, Failure.new(:stale))
+      end
+    else
+      {:error, {kind, _detail} = reason} when kind in [:limit, :deadline] ->
+        Req.Request.halt(request, Failure.new(reason))
+
+      {:error, :stale} ->
+        Req.Request.halt(request, Failure.new(:stale))
+
+      _ ->
+        Req.Request.halt(request, Failure.new({:redirect_rejected, location}))
+    end
+  end
+
+  defp drop_credentials(request) do
+    request = Req.Request.delete_option(request, :auth)
+
+    request.headers
+    |> Req.Fields.get_list()
+    |> Enum.map(&elem(&1, 0))
+    |> Enum.uniq()
+    |> Enum.reduce(request, fn name, request ->
+      if String.downcase(to_string(name)) in @safe_headers,
+        do: request,
+        else: Req.Request.delete_header(request, name)
+    end)
+  end
+end

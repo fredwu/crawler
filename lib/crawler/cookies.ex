@@ -130,15 +130,6 @@ defmodule Crawler.Cookies do
     end
   end
 
-  # Scheme, host, and port. Default ports match an omitted port. The host
-  # comparison is case-insensitive. Same-site still ignores scheme and port.
-  def same_origin?(left, right) do
-    case {origin(left), origin(right)} do
-      {origin, origin} when origin != :error -> true
-      _other -> false
-    end
-  end
-
   # The caller cookie follows the credential mode. The host rule stays outside.
   def caller_cookie?(url, context) do
     context = normalize_context(context)
@@ -337,7 +328,7 @@ defmodule Crawler.Cookies do
   end
 
   defp credential_ok?(%URI{} = request, %URI{} = document, :same_origin) do
-    same_origin?(request, document)
+    Crawler.Site.same_origin?(request, document)
   end
 
   defp credential_ok?(_request, _document, :include), do: true
@@ -360,29 +351,6 @@ defmodule Crawler.Cookies do
   end
 
   defp request_ok?(_cookie, _uri, _document, _navigation), do: false
-
-  defp origin(%URI{scheme: scheme, host: host} = uri)
-       when is_binary(scheme) and is_binary(host) and host != "" do
-    {String.downcase(scheme), String.downcase(host), origin_port(uri)}
-  end
-
-  defp origin(%URI{}), do: :error
-  defp origin(url) when is_binary(url), do: url |> URI.parse() |> origin()
-  defp origin(_value), do: :error
-
-  defp origin_port(%URI{scheme: scheme, port: port}) do
-    scheme = scheme_name(scheme)
-
-    cond do
-      is_integer(port) -> port
-      scheme == "https" -> 443
-      scheme == "http" -> 80
-      true -> nil
-    end
-  end
-
-  defp scheme_name(scheme) when is_binary(scheme), do: String.downcase(scheme)
-  defp scheme_name(_scheme), do: nil
 
   defp site_ok?(cookie, request_host, document_host, navigation) do
     same = same_registrable_site?(request_host, document_host)

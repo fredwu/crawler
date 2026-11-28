@@ -1,10 +1,10 @@
-defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
+defmodule Crawler.Analysis.DocumentHeadersBudgetTest do
   use ExUnit.Case, async: false
 
   import Crawler.ParseHelpers
 
   alias Crawler.Analysis.Budget
-  alias Crawler.HTTP.DocumentHeaders
+  alias Crawler.Analysis.DocumentHeaders
 
   test "retains refresh-first order and every native link attribute" do
     headers = [
@@ -233,13 +233,13 @@ defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
   end
 end
 
-defmodule Crawler.HTTP.DocumentHeadersBudgetStopTest do
+defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
   use ExUnit.Case, async: false
 
   import Crawler.ParseHelpers
 
   alias Crawler.Analysis.Budget
-  alias Crawler.HTTP.DocumentHeaders
+  alias Crawler.Analysis.DocumentHeaders
 
   test "irrelevant speculation header names never call the normalizer" do
     Code.ensure_loaded!(String)

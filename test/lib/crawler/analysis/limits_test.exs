@@ -189,7 +189,7 @@ defmodule Crawler.Analysis.LexicalReuseTest do
       {Crawler.ImportMap.JSON, :decode_located_result, 2}
     ]
 
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: trace_call_count(call)
 
     try do
       assert {:ok, analysis} = Analysis.analyze(source, opts)
@@ -210,7 +210,7 @@ defmodule Crawler.Analysis.LexicalReuseTest do
     source = ~S|//# sourceMappingURL=data:application/json,{"version":3,"sources":["bad\q"]}|
     opts = %{content_type: "text/javascript", url: "https://example.test/app.js"}
     call = {Crawler.ImportMap.JSON, :decode_located_result, 2}
-    :erlang.trace_pattern(call, true, [:call_count])
+    trace_call_count(call)
 
     try do
       assert {:ok, analysis} = Analysis.analyze(source, opts)
@@ -219,6 +219,13 @@ defmodule Crawler.Analysis.LexicalReuseTest do
     after
       :erlang.trace_pattern(call, false, [:call_count])
     end
+  end
+
+  # A module that is not loaded yet cannot be traced, and its count reads as
+  # `:undefined` when this file runs alone.
+  defp trace_call_count({module, _function, _arity} = call) do
+    Code.ensure_loaded!(module)
+    :erlang.trace_pattern(call, true, [:call_count])
   end
 end
 
@@ -244,8 +251,7 @@ defmodule Crawler.Analysis.CSSGroupProjectionTraceTest do
       {Crawler.Parser.CssSheets, :resolve_groups, 2}
     ]
 
-    for {module, _fun, _arity} <- calls, do: Code.ensure_loaded!(module)
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: trace_call_count(call)
 
     try do
       for _ <- 1..5 do
@@ -261,6 +267,13 @@ defmodule Crawler.Analysis.CSSGroupProjectionTraceTest do
     after
       for call <- calls, do: :erlang.trace_pattern(call, false, [:call_count])
     end
+  end
+
+  # A module that is not loaded yet cannot be traced, and its count reads as
+  # `:undefined` when this file runs alone.
+  defp trace_call_count({module, _function, _arity} = call) do
+    Code.ensure_loaded!(module)
+    :erlang.trace_pattern(call, true, [:call_count])
   end
 end
 
@@ -429,7 +442,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
 
     opts = Map.put(@opts, :assets, ["js"])
     calls = [{Crawler.ImportMap.JSON, :decode_located_result, 2}, {Budget, :new, 1}]
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: trace_call_count(call)
 
     try do
       assert {:ok, analysis} = Analysis.analyze(source, opts)
@@ -721,7 +734,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     {:ok, rules} = json_decode_located(~s|{"prefetch":[{"urls":["x"]}]}|)
     {:ok, map} = json_decode_located(~s|{"version":3,"sources":["x"]}|)
     resolver = {Crawler.URL, :resolve_result, 3}
-    :erlang.trace_pattern(resolver, true, [:call_count])
+    trace_call_count(resolver)
 
     try do
       emit = fn _entry, acc, budget -> {:ok, acc, budget} end
@@ -749,6 +762,13 @@ defmodule Crawler.Analysis.SharedBudgetTest do
              {:ok, [ref | acc], budget}
            end),
          do: {:ok, Enum.reverse(refs), budget}
+  end
+
+  # A module that is not loaded yet cannot be traced, and its count reads as
+  # `:undefined` when this file runs alone.
+  defp trace_call_count({module, _function, _arity} = call) do
+    Code.ensure_loaded!(module)
+    :erlang.trace_pattern(call, true, [:call_count])
   end
 end
 
@@ -931,7 +951,7 @@ defmodule Crawler.Analysis.CachedAllocationTest do
       {Crawler.ImportMap.JSON, :decode_located_result, 2}
     ]
 
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: trace_call_count(call)
 
     try do
       for {key, value} <- cached.limits do
@@ -974,7 +994,7 @@ defmodule Crawler.Analysis.CachedAllocationTest do
       {Crawler.URL, :resolve_result, 3}
     ]
 
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: trace_call_count(call)
 
     try do
       assert {:ok, rebound} = Analysis.cached_result(cached, opts, seed)
@@ -1107,7 +1127,7 @@ defmodule Crawler.Analysis.CachedAllocationTest do
       opts = options(%{content_type: "application/json", fetch_kind: hd(roles)})
       seed = Budget.new(opts)
       assert {:ok, cached} = Analysis.analyze(source, opts, seed)
-      for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+      for call <- calls, do: trace_call_count(call)
 
       try do
         for role <- roles do
@@ -1135,7 +1155,7 @@ defmodule Crawler.Analysis.CachedAllocationTest do
     opts = options(%{content_type: "application/javascript", javascript_goal: :script})
     assert {:ok, cached} = Analysis.analyze(~s|import("./next.js");|, opts)
     seed = Budget.new(opts)
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: trace_call_count(call)
 
     try do
       assert {:ok, rebound} = Analysis.cached_result(cached, opts, seed)
@@ -1148,5 +1168,12 @@ defmodule Crawler.Analysis.CachedAllocationTest do
     after
       for call <- calls, do: :erlang.trace_pattern(call, false, [:call_count])
     end
+  end
+
+  # A module that is not loaded yet cannot be traced, and its count reads as
+  # `:undefined` when this file runs alone.
+  defp trace_call_count({module, _function, _arity} = call) do
+    Code.ensure_loaded!(module)
+    :erlang.trace_pattern(call, true, [:call_count])
   end
 end

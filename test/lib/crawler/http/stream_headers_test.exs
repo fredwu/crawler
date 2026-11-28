@@ -193,7 +193,7 @@ defmodule Crawler.HTTP.StreamHeadersTest do
 
   defp assert_kind(:error, {:error, _error}), do: :ok
 
-  defp assert_kind(:exhausted, {:error, %Req.TooManyRedirectsError{}}), do: :ok
+  defp assert_kind(:exhausted, {:error, {:transport, %Req.TooManyRedirectsError{}}}), do: :ok
 
   defp redirect_hop(request, socket, page) do
     case request_path(request) do

@@ -238,10 +238,10 @@ defmodule Crawler.Store.Scheduler do
   def reattempt(scheduler, id, proof) do
     case scheduler.frontier.jobs[id] do
       %{
-        job: %{prepared_request: %Crawler.Fetcher.Requester.PreparedRequest{}} = job,
+        job: %{prepared_request: %Crawler.HTTP.PreparedRequest{}} = job,
         status: {:waiting, _}
       } ->
-        prepared = Crawler.Fetcher.Requester.bind_cookie_proof(job.prepared_request, proof)
+        prepared = Crawler.HTTP.PreparedRequest.bind_cookie_proof(job.prepared_request, proof)
         opts = Map.put(job.opts, :cookie_proof, proof)
         representation = {prepared.equivalence, proof}
 

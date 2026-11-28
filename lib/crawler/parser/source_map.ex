@@ -7,7 +7,7 @@ defmodule Crawler.Parser.SourceMap do
   """
 
   alias Crawler.Analysis.Budget
-  alias Crawler.HTTP.DocumentHeaders
+  alias Crawler.Analysis.DocumentHeaders
   alias Crawler.ImportMap.JSON
   alias Crawler.MediaType
   alias Crawler.URL

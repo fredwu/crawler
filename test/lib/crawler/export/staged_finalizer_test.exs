@@ -300,13 +300,13 @@ defmodule Crawler.Export.StagedFinalizerTest do
                      |> Req.Response.put_private(:crawler_source_revision, source_revision)
                      |> Req.Response.put_private(
                        :crawler_reuse,
-                       %Crawler.Fetcher.Requester.PreparedRequest.ReuseDisposition{
+                       %Crawler.HTTP.PreparedRequest.ReuseDisposition{
                          dependency: :initial,
                          disposition: :candidate
                        }
                      )
 
-                   assert Crawler.Fetcher.Requester.reuse_disposition(source).disposition ==
+                   assert Crawler.HTTP.PreparedRequest.reuse_disposition(source).disposition ==
                             :candidate
 
                    {:ok, retained_bytes} = Crawler.Store.Retained.bytes(source, 4096)

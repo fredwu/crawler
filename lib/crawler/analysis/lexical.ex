@@ -2,12 +2,12 @@ defmodule Crawler.Analysis.Lexical do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.DocumentHeaders
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.SourceRegion
   alias Crawler.HTMLReferences
   alias Crawler.HTMLRefresh
   alias Crawler.HTMLSpans
-  alias Crawler.HTTP.DocumentHeaders
   alias Crawler.ImportMap.JSON
   alias Crawler.MediaType
   alias Crawler.Parser.CssParser

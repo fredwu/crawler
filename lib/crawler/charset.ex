@@ -51,12 +51,77 @@ defmodule Crawler.Charset do
 
   defp decode_owned(body, _opts, budget, _cap), do: {:ok, body, budget, :borrowed}
 
-  def utf16_xml(body) do
+  @doc """
+  Decodes a control document (sitemap, feed, or URL list) from its bytes alone.
+
+  A control document can arrive without an XML media type, so the byte-order
+  mark, the UTF-16 `<?xml` prefix, and the XML declaration choose the encoding.
+  A body that is already valid UTF-8 stays as it is, whatever it declares.
+  Returns `:error` when no encoding fits.
+  """
+  def control_document(body) when is_binary(body) do
+    case Encoding.bom(body) do
+      {:utf8, rest} -> Encoding.to_utf8(rest)
+      {:utf16, endian, rest} -> Encoding.to_utf16(rest, endian)
+      :none -> utf16_xml(body) || declared_control_document(body)
+    end
+  end
+
+  defp utf16_xml(body) do
     case utf16_endian(body) do
       nil -> nil
       endian -> Encoding.to_utf16(body, endian)
     end
   end
+
+  defp declared_control_document(body) do
+    case control_declaration(ascii_prefix(body)) do
+      {:known, label} -> if String.valid?(body), do: body, else: decode_declared(body, label)
+      _unknown_or_missing -> if String.valid?(body), do: body, else: :error
+    end
+  end
+
+  # Raw UTF-16 has its own prefix sniff above, so a UTF-16 label here is wrong.
+  defp decode_declared(body, label) do
+    case Encoding.encoding(label) do
+      {:utf16, _endian} -> :error
+      _encoding -> Encoding.decode_label(body, label)
+    end
+  end
+
+  defp ascii_prefix(body) do
+    size = ascii_size(body, 0, min(byte_size(body), 512))
+    binary_part(body, 0, size)
+  end
+
+  defp ascii_size(_body, size, limit) when size >= limit, do: size
+
+  defp ascii_size(body, size, limit) do
+    if :binary.at(body, size) < 128, do: ascii_size(body, size + 1, limit), else: size
+  end
+
+  defp control_declaration(prefix) do
+    prefix = String.trim_leading(prefix)
+
+    if String.starts_with?(String.downcase(prefix, :ascii), "<?xml") do
+      prefix |> String.split("?>", parts: 2) |> hd() |> declared_label()
+    else
+      :none
+    end
+  end
+
+  defp declared_label(prolog) do
+    case Regex.run(~r/encoding\s*=\s*["']([^"']+)["']/i, prolog) do
+      [_, label] -> known_label(Labels.normalize(label))
+      _none -> :none
+    end
+  end
+
+  defp known_label(label) when is_binary(label) do
+    if Encoding.encoding(label) == :unknown, do: :unknown, else: {:known, label}
+  end
+
+  defp known_label(_label), do: :unknown
 
   # The existing XML prefix is the only BOM-less UTF-16 byte-order sniff.
   defp utf16_endian(<<0x3C, 0x00, 0x3F, 0x00, 0x78, 0x00, 0x6D, 0x00, 0x6C, 0x00, _::binary>>),

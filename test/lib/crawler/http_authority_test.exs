@@ -48,7 +48,7 @@ defmodule Crawler.HTTPAuthorityTest do
         true
       end
 
-      assert {:error, %HTTP.RedirectRejected{url: ^location}} =
+      assert {:error, {:redirect_rejected, ^location}} =
                DirectRequest.get(root, [], [adapter: adapter, retry: false], allow)
 
       assert_received {:requested, ^root}

@@ -1,4 +1,4 @@
-defmodule Crawler.HTTP.DocumentHeadersTest do
+defmodule Crawler.Analysis.DocumentHeadersTest do
   use ExUnit.Case, async: true
 
   import Crawler.ParseHelpers

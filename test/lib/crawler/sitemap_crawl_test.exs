@@ -633,6 +633,26 @@ defmodule Crawler.SitemapCrawlTest do
     assert Store.find_processed({"#{context.url}/wide", opts.scope}).body == "wide"
   end
 
+  test "a latin-1 sitemap without an xml media type lists its page", context do
+    body =
+      ~s(<?xml version="1.0" encoding="ISO-8859-1"?>) <>
+        "<urlset><url><image:caption>caf" <>
+        <<0xE9>> <> "</image:caption><loc>#{context.url}/latin</loc></url></urlset>"
+
+    robots(context.site, "#{context.url}/latin.xml")
+    ReqTestSite.expect_once(context.site, "GET", "/start", &html(&1, "start"))
+
+    ReqTestSite.expect_once(context.site, "GET", "/latin.xml", fn conn ->
+      conn |> put_resp_header("content-type", "text/plain") |> resp(200, body)
+    end)
+
+    ReqTestSite.expect_once(context.site, "GET", "/latin", &html(&1, "latin"))
+
+    opts = crawl("#{context.url}/start", context)
+
+    assert Store.find_processed({"#{context.url}/latin", opts.scope}).body == "latin"
+  end
+
   test "a disallowed sitemap file is not downloaded", context do
     index = """
     <sitemapindex>

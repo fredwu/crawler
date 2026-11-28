@@ -1,7 +1,6 @@
 defmodule Crawler.Fetcher.RequesterTest do
   use Crawler.TestCase, async: true
 
-  alias Crawler.Cookies
   alias Crawler.Fetcher.Modifier
   alias Crawler.Fetcher.Requester
 
@@ -215,7 +214,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     assert_received {:requested, "http://example.com/start"}
     refute_received {:policy, _}
 
-    assert {:error, %Crawler.HTTP.RedirectRejected{url: "http://blocked.test/private"}} =
+    assert {:error, {:redirect_rejected, "http://blocked.test/private"}} =
              Requester.make(Map.put(opts, :req_options, adapter: adapter, redirect: true))
 
     assert_received {:requested, "http://example.com/start"}
@@ -282,11 +281,11 @@ defmodule Crawler.Fetcher.RequesterTest do
   end
 
   test "caller credentials stay only on the seed origin" do
-    assert Cookies.same_origin?("https://Example.com/a", "https://example.com:443/b")
-    refute Cookies.same_origin?("https://example.com:8443/a", "https://example.com/b")
-    refute Cookies.same_origin?("https://example.com/a", "http://example.com/a")
-    refute Cookies.same_origin?("http://example.com/a", "http://www.example.com/a")
-    refute Cookies.same_origin?("http://example.com/a", "http://example.com./a")
+    assert Crawler.Site.same_origin?("https://Example.com/a", "https://example.com:443/b")
+    refute Crawler.Site.same_origin?("https://example.com:8443/a", "https://example.com/b")
+    refute Crawler.Site.same_origin?("https://example.com/a", "http://example.com/a")
+    refute Crawler.Site.same_origin?("http://example.com/a", "http://www.example.com/a")
+    refute Crawler.Site.same_origin?("http://example.com/a", "http://example.com./a")
 
     kept = credential_request("https://example.com:8443/port", "https://example.com:8443/start")
     assert Req.Request.get_header(kept, "cookie") == ["user=from-user"]

@@ -6,11 +6,14 @@ defmodule Crawler.Fetcher.Requester do
   """
 
   alias Crawler.Cookies
-  alias Crawler.Fetcher.Requester.PreparedRequest
+  alias Crawler.Fetcher.HTTPPort
   alias Crawler.Fetcher.UrlFilter
   alias Crawler.HTTP
+  alias Crawler.HTTP.PreparedRequest
   alias Crawler.Limits
   alias Crawler.Robots
+  alias Crawler.Site
+  alias Crawler.Store.Execution
 
   @fetch_opts [
     redirect: true,
@@ -78,7 +81,6 @@ defmodule Crawler.Fetcher.Requester do
         |> Req.merge(Keyword.delete(modifier_opts, :plugins))
         |> Req.merge(Keyword.delete(opts[:req_options] || [], :plugins))
         |> Req.merge(url: url)
-        |> Req.Request.put_new_header("accept-encoding", "gzip, deflate")
         |> Req.Request.merge_options(
           crawler_scope: opts[:scope],
           crawler_max_body: opts[:max_body],
@@ -91,57 +93,45 @@ defmodule Crawler.Fetcher.Requester do
           crawler_deadline: opts[:deadline] || opts[:crawler_deadline]
         )
 
-      context = %PreparedRequest.Context{
-        allow_redirect: fn url, execution_context ->
-          allow_redirect?(url, Map.merge(opts, Map.take(execution_context, @execution_fields)))
-        end,
-        policy: policy(opts),
-        cookie_partition: opts[:scope],
-        cookie_limits: cookie_limits,
-        opaque?: (opts[:url_filter] || UrlFilter) != UrlFilter
-      }
-
-      HTTP.prepare(request, opts[:site] || opts[:url], context)
+      HTTP.prepare(request, opts[:site] || opts[:url], context(opts, cookie_limits))
     end
   rescue
     _exception -> {:error, {:request_preparation, :invalid_options}}
   end
 
-  @doc false
-  def send(%PreparedRequest{} = prepared, execution_context \\ %{}) do
-    HTTP.send(prepared, execution_context)
-  end
-
-  @doc false
-  def bind_cookie_proof(%PreparedRequest{} = prepared, proof) do
-    %{prepared | context: %{prepared.context | cookie_proof: proof}}
-  end
-
-  @doc false
-  def reuse_disposition(%Req.Response{} = response) do
-    case Req.Response.get_private(response, :crawler_reuse) do
-      %PreparedRequest.ReuseDisposition{dependency: :initial, disposition: disposition} = receipt
-      when disposition in [:candidate, :private] ->
-        receipt
-
-      %PreparedRequest.ReuseDisposition{
-        dependency: {:redirect_jar, _proof},
-        disposition: disposition
-      } = receipt
-      when disposition in [:candidate, :private] ->
-        receipt
-
-      _ ->
-        private_disposition()
-    end
-  end
-
-  defp private_disposition do
-    %PreparedRequest.ReuseDisposition{
-      dependency: :initial,
-      disposition: :private,
-      reason: :cookie_proof_unproven
+  defp context(opts, cookie_limits) do
+    %PreparedRequest.Context{
+      allow_redirect: fn url, execution_context ->
+        allow_redirect?(url, Map.merge(opts, Map.take(execution_context, @execution_fields)))
+      end,
+      policy: policy(opts),
+      cookie_partition: opts[:scope],
+      cookie_limits: cookie_limits,
+      opaque?: (opts[:url_filter] || UrlFilter) != UrlFilter,
+      port: HTTPPort
     }
+  end
+
+  @doc """
+  Sends a prepared request.
+
+  The send carries the execution lease from `execution_context`, else the
+  caller's current lease, else the lease frozen at preparation. Store calls
+  made during the send, including redirect robots checks, use that lease.
+  """
+  def send(%PreparedRequest{} = prepared, execution_context \\ %{}) do
+    context = Map.new(execution_context)
+
+    lease =
+      Map.get(
+        context,
+        :execution_lease,
+        Execution.current_lease() || prepared.request.options[:crawler_execution_lease]
+      )
+
+    Execution.with_lease(lease, fn ->
+      HTTP.send(prepared, Map.put(context, :execution_lease, lease))
+    end)
   end
 
   @spec unsupported_redirect!() :: no_return()
@@ -157,7 +147,7 @@ defmodule Crawler.Fetcher.Requester do
 
     {
       filter,
-      Crawler.Site.origin(opts[:site]),
+      Site.origin(opts[:site]),
       opts[:reference_tag] in [nil, "a", "area", "meta"],
       opts[:respect_robots] == true,
       opts[:robots_fetch] == true,
@@ -189,10 +179,10 @@ defmodule Crawler.Fetcher.Requester do
 
     cond do
       opts[:robots_fetch] == true ->
-        http_url?(url)
+        Site.http_url?(url)
 
       opts[:sitemap_fetch] == true ->
-        http_url?(url) and robots_redirect(opts)
+        Site.http_url?(url) and robots_redirect(opts)
 
       true ->
         filter = opts[:url_filter] || UrlFilter
@@ -210,15 +200,4 @@ defmodule Crawler.Fetcher.Requester do
   end
 
   defp robots_redirect(_opts), do: true
-
-  defp http_url?(url) do
-    case URI.parse(url) do
-      %URI{scheme: scheme, host: host}
-      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
-        true
-
-      _ ->
-        false
-    end
-  end
 end

@@ -2,9 +2,9 @@ defmodule Crawler.ParseHelpers do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.DocumentHeaders
   alias Crawler.Charset.Labels
   alias Crawler.HTMLSpans.Markup
-  alias Crawler.HTTP.DocumentHeaders
   alias Crawler.ImportMap
   alias Crawler.ImportMap.JSON
   alias Crawler.Parser.CssParser

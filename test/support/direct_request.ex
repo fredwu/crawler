@@ -5,8 +5,8 @@ defmodule Crawler.DirectRequest do
 
   alias Crawler.Cookies
   alias Crawler.Fetcher.Requester
-  alias Crawler.Fetcher.Requester.PreparedRequest
   alias Crawler.HTTP
+  alias Crawler.HTTP.PreparedRequest
   alias Crawler.Limits
 
   def get(url, headers, options, allow_redirect \\ fn _url -> true end) do
@@ -51,7 +51,8 @@ defmodule Crawler.DirectRequest do
         policy: {:direct, allow_redirect},
         cookie_partition: crawler_options[:crawler_scope],
         cookie_limits: cookie_limits,
-        opaque?: true
+        opaque?: true,
+        port: Crawler.Fetcher.HTTPPort
       }
 
       HTTP.prepare(request, crawler_options[:crawler_cookie_site] || url, context)

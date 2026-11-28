@@ -5,7 +5,6 @@ defmodule Crawler.Fetcher.Policer do
 
   alias Crawler.Diagnostics
 
-  @uri_schemes ["http", "https"]
   @asset_extra_depth 2
 
   @doc false
@@ -32,14 +31,8 @@ defmodule Crawler.Fetcher.Policer do
 
   defp within_fetch_depth?(_opts), do: {:within_fetch_depth?, true}
 
-  defp acceptable_uri_scheme?(%{url: url} = _opts) do
-    scheme =
-      url
-      |> String.split("://", parts: 2)
-      |> Kernel.hd()
-
-    {:acceptable_uri_scheme?, Enum.member?(@uri_schemes, scheme)}
-  end
+  defp acceptable_uri_scheme?(%{url: url} = _opts),
+    do: {:acceptable_uri_scheme?, Crawler.Site.http_scheme?(url)}
 
   defp acceptable_uri_scheme?(_opts), do: {:acceptable_uri_scheme?, true}
 

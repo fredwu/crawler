@@ -1,4 +1,4 @@
-defmodule Crawler.Fetcher.Requester.PreparedRequest do
+defmodule Crawler.HTTP.PreparedRequest do
   @moduledoc """
   Internal frozen request snapshot.
 
@@ -18,7 +18,8 @@ defmodule Crawler.Fetcher.Requester.PreparedRequest do
   redirect response storage. Deferred callbacks cannot select a different policy.
 
   Control accounting uses trusted execution context. It does not alter frozen
-  options or initial equivalence.
+  options or initial equivalence. `port` is the HTTP port module that answers
+  authority, cookie, and control-accounting calls.
   """
 
   defmodule Equivalence do
@@ -37,6 +38,7 @@ defmodule Crawler.Fetcher.Requester.PreparedRequest do
       :policy,
       :cookie_partition,
       :cookie_proof,
+      :port,
       cookie_limits: %{},
       opaque?: false
     ]
@@ -52,4 +54,29 @@ defmodule Crawler.Fetcher.Requester.PreparedRequest do
   @derive {Inspect, only: []}
   @enforce_keys [:request, :equivalence, :context]
   defstruct [:request, :equivalence, :context]
+
+  @doc false
+  def bind_cookie_proof(%__MODULE__{} = prepared, proof) do
+    %{prepared | context: %{prepared.context | cookie_proof: proof}}
+  end
+
+  @doc false
+  def reuse_disposition(%Req.Response{} = response) do
+    case Req.Response.get_private(response, :crawler_reuse) do
+      %ReuseDisposition{dependency: :initial, disposition: disposition} = receipt
+      when disposition in [:candidate, :private] ->
+        receipt
+
+      %ReuseDisposition{dependency: {:redirect_jar, _proof}, disposition: disposition} = receipt
+      when disposition in [:candidate, :private] ->
+        receipt
+
+      _ ->
+        %ReuseDisposition{
+          dependency: :initial,
+          disposition: :private,
+          reason: :cookie_proof_unproven
+        }
+    end
+  end
 end

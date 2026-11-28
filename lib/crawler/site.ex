@@ -43,6 +43,37 @@ defmodule Crawler.Site do
 
   def origin(_url), do: nil
 
+  @doc """
+  Whether two URLs share the scheme, host, and effective port.
+
+  Accepts URL strings or `URI` structs. Hosts and schemes compare without
+  case, and a default port matches an omitted port.
+  """
+  def same_origin?(left, right) do
+    case {origin_key(left), origin_key(right)} do
+      {origin, origin} when origin != :error -> true
+      _other -> false
+    end
+  end
+
+  @doc "Whether `url` is an absolute `http` or `https` URL with a host."
+  def http_url?(url) when is_binary(url), do: uri(url) != :error
+  def http_url?(_url), do: false
+
+  @doc "Whether the text before `://` in `url` is exactly `http` or `https`."
+  def http_scheme?(url) when is_binary(url),
+    do: hd(String.split(url, "://", parts: 2)) in ["http", "https"]
+
+  defp origin_key(%URI{scheme: scheme, host: host, port: port})
+       when is_binary(scheme) and is_binary(host) and host != "" do
+    scheme = String.downcase(scheme)
+    {scheme, String.downcase(host), port || default_port(scheme)}
+  end
+
+  defp origin_key(%URI{}), do: :error
+  defp origin_key(url) when is_binary(url), do: url |> URI.parse() |> origin_key()
+  defp origin_key(_value), do: :error
+
   defp identity(url) do
     case uri(url) do
       %URI{scheme: scheme, host: host} = parsed ->

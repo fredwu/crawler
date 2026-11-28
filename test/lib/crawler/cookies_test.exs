@@ -666,10 +666,14 @@ defmodule Crawler.CookiesTest do
     assert Cookies.caller_cookie?("https://cdn.example.com/app.js", site)
     refute Cookies.caller_cookie?("https://other.test/app.js", site)
     assert Cookies.caller_cookie?("https://other.test/next", %{site: page, navigation: true})
-    assert Cookies.same_origin?("https://WWW.example.com/a", "https://www.example.com:443/b")
-    assert Cookies.same_origin?("http://www.example.com/a", "http://www.example.com:80/b")
-    refute Cookies.same_origin?("https://www.example.com/a", "http://www.example.com/a")
-    refute Cookies.same_origin?("https://www.example.com/a", "https://www.example.com:8443/a")
+    assert Crawler.Site.same_origin?("https://WWW.example.com/a", "https://www.example.com:443/b")
+    assert Crawler.Site.same_origin?("http://www.example.com/a", "http://www.example.com:80/b")
+    refute Crawler.Site.same_origin?("https://www.example.com/a", "http://www.example.com/a")
+
+    refute Crawler.Site.same_origin?(
+             "https://www.example.com/a",
+             "https://www.example.com:8443/a"
+           )
 
     assert Cookies.request_navigation?(%{html_tag: "a", reference_tag: "a"})
     refute Cookies.request_navigation?(%{html_tag: "a", reference_tag: "a", page_open: false})

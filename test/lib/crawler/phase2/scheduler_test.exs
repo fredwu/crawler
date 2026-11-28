@@ -1,9 +1,9 @@
 defmodule Crawler.Phase2.SchedulerTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Fetcher.Requester.PreparedRequest
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
+  alias Crawler.HTTP.PreparedRequest
   alias Crawler.Job.Outcome
   alias Crawler.Store.Scheduler
 

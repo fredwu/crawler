@@ -2,7 +2,7 @@ defmodule Crawler.Parser.SpeculationRules do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
-  alias Crawler.HTTP.DocumentHeaders
+  alias Crawler.Analysis.DocumentHeaders
   alias Crawler.URL
 
   def header_urls_result(headers, budget) when is_list(headers) do

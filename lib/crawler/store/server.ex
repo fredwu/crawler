@@ -103,7 +103,8 @@ defmodule Crawler.Store.Server do
       opts = Map.put(opts, :cookie_proof, observation.proof)
 
       prepared =
-        if prepared, do: Crawler.Fetcher.Requester.bind_cookie_proof(prepared, observation.proof)
+        if prepared,
+          do: Crawler.HTTP.PreparedRequest.bind_cookie_proof(prepared, observation.proof)
 
       logical = Crawler.URL.canonical(opts.url)
 
@@ -449,7 +450,7 @@ defmodule Crawler.Store.Server do
 
     if Authority.execution_current?(lease, worker) and
          Authority.resource_current?(receipt, lease, self()) do
-      reuse = Crawler.Fetcher.Requester.reuse_disposition(source)
+      reuse = Crawler.HTTP.PreparedRequest.reuse_disposition(source)
       {valid?, state} = reusable_source(state, reuse, opts)
 
       reuse =
@@ -569,7 +570,7 @@ defmodule Crawler.Store.Server do
              opts,
              :unbound
            ),
-         prepared = Crawler.Fetcher.Requester.bind_cookie_proof(prepared, observation.proof),
+         prepared = Crawler.HTTP.PreparedRequest.bind_cookie_proof(prepared, observation.proof),
          stored =
            Map.merge(job.opts, %{
              cookie_proof: observation.proof,

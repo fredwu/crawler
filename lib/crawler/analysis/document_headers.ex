@@ -1,4 +1,4 @@
-defmodule Crawler.HTTP.DocumentHeaders do
+defmodule Crawler.Analysis.DocumentHeaders do
   @moduledoc false
 
   alias Crawler.Analysis.Budget

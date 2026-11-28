@@ -241,16 +241,10 @@ defmodule Crawler.Robots do
             end
           end
 
-        {:error, %Crawler.HTTP.BodyTooLarge{}} ->
-          {:error, {:limit, :max_body}}
-
-        {:error, {:deadline, _}} = error ->
+        {:error, {kind, _detail}} = error when kind in [:deadline, :limit] ->
           error
 
-        {:error, {:limit, _}} = error ->
-          error
-
-        {:error, reason} = error when reason in [:stale, :cancelled] ->
+        {:error, :stale} = error ->
           error
 
         _ ->

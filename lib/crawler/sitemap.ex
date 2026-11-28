@@ -9,7 +9,7 @@ defmodule Crawler.Sitemap do
   alias Crawler.Fetcher.Retrier
   alias Crawler.Fetcher.Retryable
   alias Crawler.HTMLReferences
-  alias Crawler.HTTP
+  alias Crawler.HTTP.Body
   alias Crawler.Limits
   alias Crawler.MediaType
   alias Crawler.Parser.Prepared
@@ -188,34 +188,17 @@ defmodule Crawler.Sitemap do
         {:ok, %{status: status}} ->
           {:warn, {:http_status, status}}
 
-        {:error, %HTTP.BodyTooLarge{}} ->
-          {:warn, {:limit, :max_body}}
+        {:error, {kind, _detail} = reason}
+        when kind in [:limit, :deadline, :encoding, :redirect_rejected] ->
+          {:warn, warn_reason(reason)}
 
-        {:error, %HTTP.BodyLimitExceeded{reason: reason}} ->
-          {:warn, reason}
-
-        {:error, %HTTP.DeadlineExceeded{reason: reason}} ->
-          {:warn, reason}
-
-        {:error, %HTTP.StaleExecution{}} ->
+        {:error, :stale} ->
           {:warn, :stale}
 
-        {:error, %HTTP.UnsupportedEncoding{}} ->
-          {:warn, :unsupported_encoding}
-
-        {:error, %HTTP.RedirectRejected{}} ->
-          {:warn, :redirect_rejected}
-
-        {:error, {kind, _detail} = reason} when kind in [:limit, :deadline] ->
-          {:warn, reason}
-
-        {:error, reason} when reason in [:stale, :cancelled] ->
-          {:warn, reason}
-
-        {:error, %Req.TransportError{} = error} = result ->
+        {:error, {:transport, error}} ->
           if Retryable.transient?(error),
             do: {:error, Retryable.new(error, error)},
-            else: result
+            else: {:error, error}
 
         error ->
           error
@@ -224,6 +207,10 @@ defmodule Crawler.Sitemap do
       {:error, reason} -> {:warn, reason}
     end
   end
+
+  defp warn_reason({:encoding, _name}), do: :unsupported_encoding
+  defp warn_reason({:redirect_rejected, _url}), do: :redirect_rejected
+  defp warn_reason(reason), do: reason
 
   defp admit_entries(opts, entries) do
     {references, controls} = Enum.split_with(entries, &(&1.role != :control))
@@ -369,39 +356,10 @@ defmodule Crawler.Sitemap do
     do: {:error, {:limit, :max_body}}
 
   defp inflate(<<31, 139, _rest::binary>> = body, opts) do
-    zlib = :zlib.open()
-
-    try do
-      :zlib.inflateInit(zlib, 16 + 15)
-
-      with {:ok, chunks} <- inflate_limited(zlib, body, opts, 0, []),
-           :ok <- check_deadline(opts) do
-        :zlib.inflateEnd(zlib)
-        {:ok, IO.iodata_to_binary(Enum.reverse(chunks))}
-      end
-    rescue
-      ErlangError -> {:error, :invalid_gzip}
-    after
-      :zlib.close(zlib)
-    end
+    with :ok <- check_deadline(opts), do: Body.gunzip(body, opts.max_body, opts[:deadline])
   end
 
   defp inflate(body, opts) do
     with :ok <- check_deadline(opts), do: {:ok, body}
-  end
-
-  defp inflate_limited(zlib, data, opts, size, chunks) do
-    with :ok <- check_deadline(opts) do
-      {status, output} = :zlib.safeInflate(zlib, data)
-      output_bytes = IO.iodata_length(output)
-      size = size + output_bytes
-
-      cond do
-        size > opts.max_body -> {:error, {:limit, :max_body}}
-        status == :finished -> {:ok, [output | chunks]}
-        output_bytes == 0 and data == <<>> -> {:error, :invalid_gzip}
-        true -> inflate_limited(zlib, <<>>, opts, size, [output | chunks])
-      end
-    end
   end
 end

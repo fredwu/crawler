@@ -842,7 +842,7 @@ defmodule Crawler.Store.ExportIOTest do
       |> Req.Response.put_private(:crawler_source_revision, make_ref())
       |> Req.Response.put_private(
         :crawler_reuse,
-        %Crawler.Fetcher.Requester.PreparedRequest.ReuseDisposition{
+        %Crawler.HTTP.PreparedRequest.ReuseDisposition{
           dependency: :initial,
           disposition: :candidate
         }

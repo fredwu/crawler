@@ -1,0 +1,80 @@
+defmodule Crawler.HTTP.Execution do
+  @moduledoc false
+
+  # Live execution authority and deadline checks for every request hop.
+
+  alias Crawler.Deadline
+  alias Crawler.HTTP.Failure
+
+  @authority_options [
+    scope: :crawler_scope,
+    generation: :crawler_generation,
+    queue: :crawler_queue,
+    execution_lease: :crawler_execution_lease
+  ]
+
+  @doc "Binds send-time authority and the earlier deadline onto a frozen request."
+  def bind(request, context, port) do
+    deadline =
+      earlier(
+        context[:deadline] || context[:crawler_deadline],
+        request.options[:crawler_deadline]
+      )
+
+    authority =
+      Map.new(@authority_options, fn {key, option} ->
+        {key, Map.get(context, key, request.options[option])}
+      end)
+
+    options = Enum.map(@authority_options, fn {key, option} -> {option, authority[key]} end)
+
+    live =
+      authority
+      |> Map.merge(%{deadline: deadline, crawler_deadline: deadline, port: port})
+      |> Map.merge(Map.take(context, [:control_accounting, :max_body]))
+
+    {Req.Request.merge_options(request, [{:crawler_deadline, deadline} | options]), live}
+  end
+
+  def context(request), do: Req.Request.get_private(request, :crawler_execution_context, %{})
+
+  def check_deadline(request) do
+    case request.options[:crawler_deadline] do
+      nil -> :ok
+      %Deadline{} = deadline -> Deadline.check(deadline)
+    end
+  end
+
+  def check(request) do
+    with :ok <- check_deadline(request) do
+      generation = request.options[:crawler_generation]
+      lease = request.options[:crawler_execution_lease]
+
+      cond do
+        is_nil(generation) and is_nil(lease) ->
+          :ok
+
+        context(request).port.current?(%{
+          scope: request.options[:crawler_scope],
+          generation: generation,
+          queue: request.options[:crawler_queue],
+          execution_lease: lease
+        }) ->
+          :ok
+
+        true ->
+          {:error, :stale}
+      end
+    end
+  end
+
+  def failure?(%Failure{origin: nil, reason: reason}),
+    do: reason == :stale or match?({:deadline, _kind}, reason)
+
+  def failure?(%Crawler.HTTP.DeadlineExceeded{}), do: true
+  def failure?(_outcome), do: false
+
+  defp earlier(nil, deadline), do: deadline
+  defp earlier(deadline, nil), do: deadline
+  defp earlier(left, right), do: if(left.at <= right.at, do: left, else: right)
+end

@@ -4,9 +4,8 @@ defmodule Crawler.Sitemap.Document do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Charset
-  alias Crawler.Charset.Encoding
-  alias Crawler.Charset.Labels
   alias Crawler.Deadline
+  alias Crawler.Site
   alias Crawler.URL
 
   @text_elements ["loc", "link", "thumbnail_loc", "content_loc", "guid"]
@@ -54,7 +53,7 @@ defmodule Crawler.Sitemap.Document do
       check_deadline!(deadline)
       bound!(byte_size(body), limits.max_body, :max_body)
       state = initial_state(limits, document_url, new_budget(limits), deadline)
-      text = decode_document(body)
+      text = Charset.control_document(body)
       if text == :error, do: throw({:document_error, :invalid_encoding})
       check_deadline!(deadline)
       bound!(byte_size(text), limits.max_body, :max_body)
@@ -684,7 +683,7 @@ defmodule Crawler.Sitemap.Document do
     raw = binary_part(body, 0, size)
 
     state =
-      if absolute_http?(String.trim(raw)),
+      if Site.http_url?(String.trim(raw)),
         do:
           resolved_entry(
             state,
@@ -989,17 +988,6 @@ defmodule Crawler.Sitemap.Document do
   defp skip_space(<<c, rest::binary>>) when c in ~c" \t\r\n", do: skip_space(rest)
   defp skip_space(body), do: body
 
-  defp absolute_http?(url) do
-    case URI.parse(url) do
-      %URI{scheme: scheme, host: host}
-      when is_binary(scheme) and is_binary(host) and host != "" ->
-        String.downcase(scheme, :ascii) in ["http", "https"]
-
-      _ ->
-        false
-    end
-  end
-
   defp bounded_integer(text, radix) do
     digits = String.trim_leading(text, "0")
 
@@ -1022,79 +1010,6 @@ defmodule Crawler.Sitemap.Document do
   end
 
   defp name_size(_rest, size), do: size
-
-  defp decode_document(body) do
-    case Encoding.bom(body) do
-      {:utf8, rest} -> Encoding.to_utf8(rest)
-      {:utf16, endian, rest} -> Encoding.to_utf16(rest, endian)
-      :none -> decode_without_bom(body)
-    end
-  end
-
-  # encoding="UTF-16" does not say which byte order. The "<?xml" bytes do.
-  defp decode_without_bom(body) do
-    Charset.utf16_xml(body) || decode_declared_document(body)
-  end
-
-  defp decode_declared_document(body) do
-    case declared_encoding(ascii_prefix(body)) do
-      {:known, label} -> decode_declared(body, label)
-      _unknown_or_missing -> if(String.valid?(body), do: body, else: :error)
-    end
-  end
-
-  # Charset may already have decoded a text/xml body and left the declaration.
-  # Decoding those UTF-8 bytes again corrupts a non-ASCII address. Raw
-  # single-byte bytes are not valid UTF-8, so they still use the declaration.
-  # Raw UTF-16 is handled above.
-  defp decode_declared(body, label) do
-    if String.valid?(body) do
-      body
-    else
-      decode_raw(body, label)
-    end
-  end
-
-  defp decode_raw(body, label) do
-    case Encoding.encoding(label) do
-      {:utf16, _endian} -> :error
-      _encoding -> Encoding.decode_label(body, label)
-    end
-  end
-
-  defp ascii_prefix(body) do
-    size = ascii_size(body, 0, min(byte_size(body), 512))
-    binary_part(body, 0, size)
-  end
-
-  defp ascii_size(_body, size, limit) when size >= limit, do: size
-
-  defp ascii_size(body, size, limit) do
-    if :binary.at(body, size) < 128, do: ascii_size(body, size + 1, limit), else: size
-  end
-
-  defp declared_encoding(prefix) do
-    prefix = String.trim_leading(prefix)
-
-    if String.starts_with?(String.downcase(prefix, :ascii), "<?xml") do
-      encoding_label(prefix |> String.split("?>", parts: 2) |> hd())
-    else
-      :none
-    end
-  end
-
-  defp encoding_label(prolog) do
-    case Regex.run(~r/encoding\s*=\s*["']([^"']+)["']/i, prolog) do
-      [_, label] -> known_label(Labels.normalize(label))
-      _none -> :none
-    end
-  end
-
-  defp known_label(label) when is_binary(label) do
-    if Encoding.encoding(label) == :unknown, do: :unknown, else: {:known, label}
-  end
-
-  defp known_label(_label), do: :unknown
 
   defp classify(local, parent, attrs, text) do
     href = blank(Map.get(attrs, "href"))
@@ -1157,7 +1072,7 @@ defmodule Crawler.Sitemap.Document do
 
   defp http_text(text) do
     case blank(text) do
-      url when is_binary(url) -> if absolute_http?(url), do: url
+      url when is_binary(url) -> if Site.http_url?(url), do: url
       _none -> nil
     end
   end

@@ -65,6 +65,35 @@ defmodule Crawler.HTTP.Body do
 
   def finish(result), do: result
 
+  @doc """
+  Inflates one gzip payload that arrived without `Content-Encoding`.
+
+  Output is bounded by `max` bytes and by `deadline`, like a streamed body.
+  """
+  def gunzip(data, max, deadline) do
+    state = %{blank(max, deadline) | layers: [init_layer(:gzip, deadline)], encoding: :gzip}
+
+    result =
+      case consume(state, data) do
+        {:ok, state} -> flush(state)
+        stop -> stop
+      end
+
+    case result do
+      {:ok, state} ->
+        close(state)
+        {:ok, IO.iodata_to_binary(state.chunks)}
+
+      {:stop, state} ->
+        close(state)
+        {:error, gunzip_error(state)}
+    end
+  end
+
+  defp gunzip_error(%{overflow: true}), do: {:limit, :max_body}
+  defp gunzip_error(%{error: {:deadline, _kind} = reason}), do: reason
+  defp gunzip_error(_state), do: :invalid_gzip
+
   def check_deadline(request, response) do
     case check(deadline(request)) do
       :ok ->

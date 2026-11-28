@@ -3,7 +3,8 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
 
   alias Crawler.DirectRequest
   alias Crawler.Fetcher.Requester
-  alias Crawler.Fetcher.Requester.PreparedRequest.ReuseDisposition
+  alias Crawler.HTTP.PreparedRequest
+  alias Crawler.HTTP.PreparedRequest.ReuseDisposition
   alias Crawler.Store
 
   defmodule CountingModifier do
@@ -247,7 +248,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
         assert response.body == "OK"
 
         assert %ReuseDisposition{disposition: :private, reason: :opaque_behavior} =
-                 Requester.reuse_disposition(response)
+                 PreparedRequest.reuse_disposition(response)
 
         assert first.request === frozen
       end
@@ -281,7 +282,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert {:ok, prepared} = Requester.prepare(opts)
     refute prepared.context.opaque?
     assert {:ok, response} = Requester.send(prepared)
-    assert Requester.reuse_disposition(response).disposition == :candidate
+    assert PreparedRequest.reuse_disposition(response).disposition == :candidate
   end
 
   test "one canonical cookie policy survives application changes and separates redirect-visible equality" do
@@ -376,7 +377,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert_receive :frozen_auth_callback
     Agent.update(session, fn _ -> "B" end)
     assert {:ok, %Req.Response{body: "Bearer A"} = response} = Requester.send(first)
-    assert Requester.reuse_disposition(response).disposition == :candidate
+    assert PreparedRequest.reuse_disposition(response).disposition == :candidate
     refute_received :frozen_auth_callback
   end
 
@@ -1181,7 +1182,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
                :unbound
              )
 
-    bound = Requester.bind_cookie_proof(prepared, observation.proof)
+    bound = PreparedRequest.bind_cookie_proof(prepared, observation.proof)
     assert bound.context.cookie_proof == observation.proof
     assert bound.request === prepared.request
     assert bound.equivalence === prepared.equivalence
@@ -1193,7 +1194,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert response.body == "late=root; caller=one"
     assert_receive {:proof_hop, "/start", ["caller=one"]}
     assert_receive {:proof_hop, "/private", ["late=root; caller=one"]}
-    assert Requester.reuse_disposition(response).disposition == :candidate
+    assert PreparedRequest.reuse_disposition(response).disposition == :candidate
     refute_received {:modifier_options, _}
     refute_received {:modifier_headers, _}
   end
@@ -1214,7 +1215,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
                dependency: {:redirect_jar, proof},
                disposition: :candidate,
                reason: nil
-             } = Requester.reuse_disposition(response)
+             } = PreparedRequest.reuse_disposition(response)
 
       assert proof == first.context.cookie_proof
 
@@ -1234,7 +1235,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert {:ok, first} = Requester.prepare(opts)
     assert {:ok, response_a} = Requester.send(first)
     assert response_a.body == "id=A"
-    assert Requester.reuse_disposition(response_a).disposition == :candidate
+    assert PreparedRequest.reuse_disposition(response_a).disposition == :candidate
 
     assert {:ok, _} = proof_mutate(opts, "B")
     assert {:ok, second} = Requester.prepare(opts)
@@ -1254,7 +1255,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
 
     assert {:ok, response_b} = Requester.send(second)
     assert response_b.body == "id=B"
-    assert Requester.reuse_disposition(response_b).disposition == :candidate
+    assert PreparedRequest.reuse_disposition(response_b).disposition == :candidate
 
     assert {:ok, delayed} = Requester.send(first)
     assert delayed.body == "id=B"
@@ -1263,7 +1264,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
              dependency: {:redirect_jar, old_proof},
              disposition: :private,
              reason: :cookie_state_changed
-           } = Requester.reuse_disposition(delayed)
+           } = PreparedRequest.reuse_disposition(delayed)
 
     assert old_proof == first.context.cookie_proof
   end
@@ -1277,7 +1278,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       assert response.body == "id=A"
 
       assert %ReuseDisposition{disposition: :candidate, dependency: {:redirect_jar, proof}} =
-               Requester.reuse_disposition(response)
+               PreparedRequest.reuse_disposition(response)
 
       assert proof == prepared.context.cookie_proof
 
@@ -1303,7 +1304,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
                dependency: {:redirect_jar, proof},
                disposition: :private,
                reason: :cookie_state_changed
-             } = Requester.reuse_disposition(response)
+             } = PreparedRequest.reuse_disposition(response)
 
       assert proof == prepared.context.cookie_proof
 
@@ -1327,7 +1328,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert response.body == "direct"
 
     assert %ReuseDisposition{dependency: :initial, disposition: :candidate, reason: nil} =
-             Requester.reuse_disposition(response)
+             PreparedRequest.reuse_disposition(response)
 
     assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == "id=B"
   end
@@ -1345,7 +1346,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert response.body == "none"
 
     assert %ReuseDisposition{dependency: :initial, disposition: :candidate} =
-             Requester.reuse_disposition(response)
+             PreparedRequest.reuse_disposition(response)
 
     assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == "id=A"
   end
@@ -1368,7 +1369,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
              dependency: {:redirect_jar, proof},
              disposition: :private,
              reason: :cookie_state_changed
-           } = Requester.reuse_disposition(response)
+           } = PreparedRequest.reuse_disposition(response)
 
     assert proof == prepared.context.cookie_proof
     assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == nil
@@ -1378,14 +1379,14 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     opts = cookie_proof_fixture()
     assert {:ok, prepared} = Requester.prepare(opts)
     assert {:ok, response} = Requester.send(prepared)
-    receipt = Requester.reuse_disposition(response)
-    assert inspect(receipt) == "#Crawler.Fetcher.Requester.PreparedRequest.ReuseDisposition<...>"
+    receipt = PreparedRequest.reuse_disposition(response)
+    assert inspect(receipt) == "#Crawler.HTTP.PreparedRequest.ReuseDisposition<...>"
     refute inspect(response) =~ inspect(prepared.context.cookie_proof)
-    assert Requester.reuse_disposition(Req.Response.new()).disposition == :private
+    assert PreparedRequest.reuse_disposition(Req.Response.new()).disposition == :private
 
     invalid = %ReuseDisposition{dependency: :unknown, disposition: :candidate}
     response = Req.Response.put_private(response, :crawler_reuse, invalid)
-    assert Requester.reuse_disposition(response).disposition == :private
+    assert PreparedRequest.reuse_disposition(response).disposition == :private
   end
 
   defp cookie_proof_fixture do

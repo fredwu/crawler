@@ -1,0 +1,88 @@
+defmodule Crawler.HTTP.Exchange do
+  @moduledoc false
+
+  # The adapter, body callback, and body step installed on every prepared request.
+
+  alias Crawler.HTTP.Body
+  alias Crawler.HTTP.Cleanup
+  alias Crawler.HTTP.Control
+  alias Crawler.HTTP.Execution
+  alias Crawler.HTTP.Failure
+  alias Crawler.HTTP.Redirect
+  alias Crawler.HTTP.Transport
+
+  @execution_private [:crawler_execution_context, :crawler_cleanup, :crawler_cookie_limits]
+
+  def stream(event, {request, _response} = acc) do
+    case Body.stream(event, acc) do
+      {:cont, {_request, %Req.Response{}} = next} ->
+        Cleanup.track(request, next)
+        continue(request, event, next)
+
+      {action, next} ->
+        Cleanup.track(request, next)
+        {action, next}
+    end
+  end
+
+  defp continue(request, event, next) do
+    case Req.Request.get_private(request, :crawler_into) do
+      callback when is_function(callback, 2) ->
+        if callback == (&Body.stream/2), do: {:cont, next}, else: callback.(event, next)
+
+      _ ->
+        {:cont, next}
+    end
+  end
+
+  def finish_body({request, _response} = result) do
+    result = Body.finish(result)
+    Cleanup.forget(request)
+    Control.account(result)
+  end
+
+  def transport(request) do
+    request = Redirect.restore_logging(request)
+
+    with :ok <- Execution.check(request),
+         :ok <- Control.start(request) do
+      {returned, response} = run(request)
+
+      returned =
+        Enum.reduce(
+          @execution_private,
+          %{returned | adapter: &transport/1},
+          &Req.Request.put_private(&2, &1, Req.Request.get_private(request, &1))
+        )
+
+      Cleanup.failed_transport(request, returned, response)
+
+      case Execution.check(returned) do
+        :ok ->
+          if match?(%Req.Response{}, response),
+            do: {returned, response},
+            else: Control.account({returned, response})
+
+        {:error, reason} ->
+          Body.release({returned, response})
+          Cleanup.forget(returned)
+          Control.account({returned, Failure.new(reason)})
+      end
+    else
+      {:error, reason} -> Req.Request.halt(request, Control.error(reason))
+    end
+  end
+
+  defp run(request) do
+    Transport.run(%{request | adapter: &Transport.run/1})
+  catch
+    kind, reason ->
+      failure = if Execution.failure?(reason), do: reason, else: :unknown_failure
+
+      {_request, outcome} = result = Control.account({request, failure})
+
+      if Control.rejected?(outcome),
+        do: result,
+        else: :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+end

@@ -3,12 +3,10 @@ defmodule Crawler.HTTP.BodyAdapterTest do
 
   alias Crawler.DirectRequest
   alias Crawler.HTTP.Body
-  alias Crawler.HTTP.BodyTooLarge
-  alias Crawler.HTTP.UnsupportedEncoding
 
   test "a preset adapter cannot return an oversized identity body" do
     for body <- ["12345", ["12", [~c"345"]]] do
-      assert {:error, %BodyTooLarge{max_body: 4}} = get(body, [], 4)
+      assert {:error, {:limit, :max_body}} = get(body, [], 4)
     end
   end
 
@@ -23,7 +21,7 @@ defmodule Crawler.HTTP.BodyAdapterTest do
   test "a preset adapter cannot return an oversized decoded body" do
     gzip = :zlib.gzip(:binary.copy(<<0>>, 200_000))
 
-    assert {:error, %BodyTooLarge{max_body: 1000}} =
+    assert {:error, {:limit, :max_body}} =
              get([gzip], [{"content-encoding", "gzip"}], 1000)
   end
 
@@ -31,7 +29,7 @@ defmodule Crawler.HTTP.BodyAdapterTest do
     gzip = :zlib.gzip("a complete page")
     truncated = binary_part(gzip, 0, byte_size(gzip) - 5)
 
-    assert {:error, %UnsupportedEncoding{encoding: "gzip"}} =
+    assert {:error, {:encoding, "gzip"}} =
              get(truncated, [{"content-encoding", "gzip"}], 1000)
   end
 

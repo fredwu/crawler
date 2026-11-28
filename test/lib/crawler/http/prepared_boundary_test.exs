@@ -5,7 +5,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
   alias Crawler.DirectRequest
   alias Crawler.Fetcher.Requester
   alias Crawler.HTTP
-  alias Crawler.HTTP.BodyTooLarge
+  alias Crawler.HTTP.PreparedRequest
   alias Crawler.Limits
   alias Crawler.Store
 
@@ -115,7 +115,9 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       owner = self()
       failed = fn request -> {request, %Req.TransportError{reason: :closed}} end
       assert {:ok, prepared} = control_prepare(context, failed)
-      assert {:error, %Req.TransportError{reason: :closed}} = Requester.send(prepared, context)
+
+      assert {:error, {:transport, %Req.TransportError{reason: :closed}}} =
+               Requester.send(prepared, context)
 
       small = fn request -> {request, Req.Response.new(status: 200, body: "x")} end
       assert {:ok, prepared} = control_prepare(context, small)
@@ -146,7 +148,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       end
 
       assert {:ok, prepared} = control_prepare(context, large)
-      assert {:error, %BodyTooLarge{max_body: 4}} = Requester.send(prepared, context)
+      assert {:error, {:limit, :max_body}} = Requester.send(prepared, context)
 
       small = fn request -> {request, Req.Response.new(status: 200, body: "x")} end
       assert {:ok, prepared} = control_prepare(context, small)
@@ -447,7 +449,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
              })
 
     assert response.body == "OK"
-    assert Requester.reuse_disposition(response).disposition == :private
+    assert PreparedRequest.reuse_disposition(response).disposition == :private
   end
 
   test "direct HTTP preset bodies pass bounded Body before any Req decompression or decoding" do
@@ -466,7 +468,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
         {request, Req.Response.new(status: 200, body: body, headers: headers)}
       end
 
-      assert {:error, %BodyTooLarge{max_body: 4}} =
+      assert {:error, {:limit, :max_body}} =
                DirectRequest.get("https://seed.test/a", [],
                  adapter: adapter,
                  crawler_max_body: 4,
@@ -510,7 +512,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       {request, Req.Response.new(status: 503, body: "too long", headers: [{"location", "/last"}])}
     end
 
-    assert {:error, %BodyTooLarge{}} =
+    assert {:error, {:limit, :max_body}} =
              DirectRequest.get("https://seed.test/a", [],
                adapter: adapter,
                crawler_max_body: 1,
@@ -642,7 +644,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       result
     end
 
-    assert {:error, %HTTP.RedirectRejected{}} =
+    assert {:error, {:redirect_rejected, _}} =
              DirectRequest.get(
                "https://seed.test/a",
                [],
@@ -668,7 +670,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       {request, %Req.TransportError{reason: :closed}}
     end
 
-    assert {:error, %Req.TransportError{reason: :closed}} =
+    assert {:error, {:transport, %Req.TransportError{reason: :closed}}} =
              DirectRequest.get("https://seed.test/a", [], adapter: adapter, retry: false)
 
     assert_receive {:decoder, zlib}
@@ -751,7 +753,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       assert prepared.request.headers["authorization"] == ["Bearer frozen"]
 
       assert %{disposition: :private, reason: :opaque_behavior} =
-               Requester.reuse_disposition(response)
+               PreparedRequest.reuse_disposition(response)
     end
   end
 
@@ -932,7 +934,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       result = Requester.send(prepared, execution)
 
       case failure do
-        :body -> assert {:error, %BodyTooLarge{max_body: 4}} = result
+        :body -> assert {:error, {:limit, :max_body}} = result
         :control -> assert result == {:error, {:limit, :max_control_bytes}}
         :deadline -> assert result == {:error, {:deadline, :attempt}}
         :stale -> assert result == {:error, :stale}
@@ -963,9 +965,10 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
      )}
   end
 
-  test "the cookie storage exception has a fixed message and redacted private reason" do
-    exception = %HTTP.CookieStorageRejected{reason: {:private, "not-public"}}
-    assert Exception.message(exception) == "response cookie storage rejected"
+  test "a rejected response halt has a fixed message and redacted private reason" do
+    exception = HTTP.Failure.new({:private, "not-public"})
+    assert exception.reason == {:rejected, {:private, "not-public"}}
+    assert Exception.message(exception) == "response accounting rejected"
     refute inspect(exception) =~ "not-public"
   end
 
@@ -1309,7 +1312,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
        )}
     end
 
-    assert {:error, %BodyTooLarge{}} =
+    assert {:error, {:limit, :max_body}} =
              DirectRequest.get("https://seed.test/", [],
                adapter: adapter,
                plugins: [plugin],
