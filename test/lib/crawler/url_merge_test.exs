@@ -2,9 +2,9 @@ defmodule Crawler.URLMergeTest do
   use ExUnit.Case, async: true
 
   alias Crawler.Analysis
-  alias Crawler.HTTP
+  alias Crawler.DirectRequest
   alias Crawler.Linker
-  alias Crawler.Parser.LinkParser
+  alias Crawler.Parser
   alias Crawler.URL
 
   test "resolves mixed encoded and literal dot segments against the base directory" do
@@ -66,11 +66,11 @@ defmodule Crawler.URLMergeTest do
     opts = %{referrer_url: base, assets: []}
 
     for link <- [reference, "http://host/a/#{reference}"] do
-      assert LinkParser.parse(
-               {"a", [{"href", link}], []},
-               opts,
+      assert Parser.parse_links(
+               ~s|<a href="#{link}">next</a>|,
+               Map.merge(opts, %{content_type: "text/html", html_tag: "a"}),
                fn element, _opts -> element end
-             ) == {"link", link, "href", target}
+             ) == [{"link", link, "href", target}]
     end
   end
 
@@ -141,7 +141,7 @@ defmodule Crawler.URLMergeTest do
       end
 
       assert {:ok, %Req.Response{body: "TARGET", private: %{crawler_url: ^target}}} =
-               HTTP.get(root, [], [adapter: adapter, retry: false], allow)
+               DirectRequest.get(root, [], [adapter: adapter, retry: false], allow)
 
       assert_received {:requested, ^root}
       assert_received {:allowed, ^target}

@@ -2,7 +2,7 @@ defmodule Crawler.Charset.HTMLMetaEncodingTest do
   use ExUnit.Case, async: true
 
   alias Crawler.Charset
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/index.html"
   @text ~s|<p>café</p><a href="café">go</a>|
@@ -17,7 +17,7 @@ defmodule Crawler.Charset.HTMLMetaEncodingTest do
       assert decoded |> Floki.parse_document!() |> Floki.attribute("a", "href") == ["café"]
 
       assert {:ok, body} =
-               LinkReplacer.replace_links(decoded, %{
+               StandaloneRewriteHelpers.replace_links(decoded, %{
                  url: @page,
                  content_type: "text/html",
                  html_tag: "a",

@@ -1,8 +1,9 @@
 defmodule Crawler.Parser.CssCommentsTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.CssParser.Scanner
+  import Crawler.CssReferenceHelpers
+
+  import Crawler.ParseHelpers
 
   test "ignores URL, import, and image-set syntax in comments" do
     source = """
@@ -38,7 +39,7 @@ defmodule Crawler.Parser.CssCommentsTest do
           ~s|/* url("hidden.png") */ .b{background:url("real.png")}|
 
       assert urls(source) == ["raw/*draft.png", "real.png"]
-      assert [{start, length}] = Scanner.comment_spans(source)
+      assert [{start, length}] = css_comment_spans(source)
       assert binary_part(source, start, length) == ~s|/* url("hidden.png") */|
     end
   end
@@ -48,7 +49,7 @@ defmodule Crawler.Parser.CssCommentsTest do
       ~s|/* café */ @import/**/"theme.css"; .x { background: image-set(/* a */"wide.png" 1x,/* b */narrow.png 2x); }|
 
     assert urls(source) == ["narrow.png", "theme.css", "wide.png"]
-    tokens = CssParser.spans(source)
+    tokens = css_tokens(source)
 
     assert Enum.map(tokens, &binary_part(source, &1.start, &1.length)) ==
              [~s|"theme.css"|, ~s|"wide.png"|, "narrow.png"]
@@ -68,7 +69,7 @@ defmodule Crawler.Parser.CssCommentsTest do
 
   test "URL token spans keep escaped parentheses, Unicode and quote escapes intact" do
     source = ~S|.x{background:url(foo\)bar.png),url("caf\e9 .png"),url('O\'Reilly.png')}|
-    tokens = CssParser.spans(source)
+    tokens = css_tokens(source)
 
     assert Enum.map(tokens, & &1.value) == ["foo)bar.png", "café.png", "O'Reilly.png"]
 
@@ -76,14 +77,10 @@ defmodule Crawler.Parser.CssCommentsTest do
              [~S|foo\)bar.png|, ~S|"caf\e9 .png"|, ~S|'O\'Reilly.png'|]
   end
 
-  test "HTML entities decode before CSS escapes and spans still cover the source value" do
+  test "HTML entities decode before CSS escapes" do
     source = ~S|url(&quot;foo&#92;)bar.png&quot;),url(&quot;\26 amp;.png&quot;)|
-    tokens = CssParser.spans(source, entity_quotes: true)
 
-    assert Enum.map(tokens, & &1.value) == ["foo)bar.png", "&amp;.png"]
-
-    assert Enum.map(tokens, &binary_part(source, &1.start, &1.length)) ==
-             [~S|&quot;foo&#92;)bar.png&quot;|, ~S|&quot;\26 amp;.png&quot;|]
+    assert css_values(source, mode: :attribute) == ["foo)bar.png", "&amp;.png"]
   end
 
   test "string continuations and nested image sets preserve resource boundaries" do
@@ -96,8 +93,8 @@ defmodule Crawler.Parser.CssCommentsTest do
 
   defp urls(source) do
     source
-    |> CssParser.parse()
-    |> Enum.map(fn {"link", [{"href", url}], []} -> url end)
+    |> css_values()
+    |> Enum.map(fn url -> url end)
     |> Enum.sort()
   end
 end

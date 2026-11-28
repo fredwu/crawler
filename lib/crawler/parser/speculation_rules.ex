@@ -3,13 +3,7 @@ defmodule Crawler.Parser.SpeculationRules do
 
   alias Crawler.Analysis.Budget
   alias Crawler.HTTP.DocumentHeaders
-  alias Crawler.ImportMap.JSON
   alias Crawler.URL
-
-  def header_urls(headers) do
-    {:ok, urls, _budget} = header_urls_result(headers, Budget.unlimited())
-    urls
-  end
 
   def header_urls_result(headers, budget) when is_list(headers) do
     with {:ok, urls, budget} <-
@@ -29,24 +23,6 @@ defmodule Crawler.Parser.SpeculationRules do
   end
 
   def header_urls_result(_headers, budget), do: {:ok, [], budget}
-
-  def entries(body, opts) when is_binary(body) do
-    case JSON.decode_located(body) do
-      {:ok, decoded} -> entries_located(decoded, opts)
-      :error -> []
-    end
-  end
-
-  def entries(_body, _opts), do: []
-
-  def entries_located(decoded, opts) do
-    {:ok, entries, _budget} =
-      reduce_located(decoded, opts, Budget.unlimited(), [], fn entry, acc, budget ->
-        {:ok, [entry | acc], budget}
-      end)
-
-    Enum.reverse(entries)
-  end
 
   def reduce_located({:object, pairs}, opts, budget, acc, emit) do
     each(["prefetch", "prerender"], budget, acc, fn key, acc, budget ->

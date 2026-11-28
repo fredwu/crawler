@@ -1,6 +1,8 @@
 defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.HTTP.DocumentHeaders
 
@@ -27,7 +29,7 @@ defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
 
     assert {:ok, ^expected, result} = DocumentHeaders.elements_result(headers, budget())
     assert result.scratch == 0
-    assert DocumentHeaders.elements(headers) == expected
+    assert header_elements(headers) == expected
   end
 
   test "keeps the canonical quote angle escape and duplicate-parameter precedence" do
@@ -60,7 +62,7 @@ defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
       assert {:ok, ^expected, _budget} =
                DocumentHeaders.elements_result([{"link", value}], budget())
 
-      assert DocumentHeaders.elements([{"link", value}]) == expected
+      assert header_elements([{"link", value}]) == expected
     end
   end
 
@@ -125,7 +127,7 @@ defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
           [{"link", "invalid, <a>;as=image"}]
         ] do
       assert {:ok, [], _budget} = DocumentHeaders.elements_result(headers, budget())
-      assert DocumentHeaders.elements(headers) == []
+      assert header_elements(headers) == []
     end
   end
 
@@ -185,7 +187,7 @@ defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
       assert {:ok, "map.json", result} = SourceMap.header_reference_result(current, budget())
       assert result.scratch == 0
       assert result.retained == byte_size("map.json") + Budget.cost(:binary)
-      assert SourceMap.header_reference(current) == "map.json"
+      assert source_map_header(current) == "map.json"
     end
   end
 
@@ -214,8 +216,8 @@ defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
     assert {:ok, "primary.map", latest} = SourceMap.header_reference_result(opts, seed)
     assert latest.scratch == seed.scratch
     assert latest.retained > seed.retained
-    assert SourceMap.header_reference(Map.put(opts, :inline_source, true)) == nil
-    assert SourceMap.header_reference(%{opts | content_type: "text/html"}) == nil
+    assert source_map_header(Map.put(opts, :inline_source, true)) == nil
+    assert source_map_header(%{opts | content_type: "text/html"}) == nil
   end
 
   defp budget(opts \\ []) do
@@ -233,6 +235,8 @@ end
 
 defmodule Crawler.HTTP.DocumentHeadersBudgetStopTest do
   use ExUnit.Case, async: false
+
+  import Crawler.ParseHelpers
 
   alias Crawler.Analysis.Budget
   alias Crawler.HTTP.DocumentHeaders
@@ -317,7 +321,7 @@ defmodule Crawler.HTTP.DocumentHeadersBudgetStopTest do
       assert {:error, :unsupported_header_name} =
                DocumentHeaders.elements_result(headers, budget(100))
 
-      assert DocumentHeaders.elements(headers) == []
+      assert header_elements(headers) == []
       assert {:call_count, 0} = :erlang.trace_info(call, :call_count)
     end)
   end

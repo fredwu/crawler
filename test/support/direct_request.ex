@@ -1,0 +1,62 @@
+defmodule Crawler.DirectRequest do
+  @moduledoc false
+
+  # Drives the HTTP boundary with raw Req options, outside crawl options.
+
+  alias Crawler.Cookies
+  alias Crawler.Fetcher.Requester
+  alias Crawler.Fetcher.Requester.PreparedRequest
+  alias Crawler.HTTP
+  alias Crawler.Limits
+
+  def get(url, headers, options, allow_redirect \\ fn _url -> true end) do
+    case prepare(url, headers, options, allow_redirect) do
+      {:ok, prepared} ->
+        Requester.send(prepared)
+
+      {:error, {:request_preparation, :unsupported_follow_redirects}} ->
+        raise ArgumentError, ":follow_redirects is not supported; use :redirect instead"
+
+      error ->
+        error
+    end
+  end
+
+  defp prepare(url, headers, options, allow_redirect) do
+    {effective_url, options} = Keyword.pop(options, :url, url)
+    {cookie_options, options} = Keyword.split(options, Map.keys(Cookies.limits()))
+
+    cookie_limits =
+      cookie_options
+      |> Map.new()
+      |> Limits.cookies()
+      |> Limits.validate!(Cookies.limits())
+      |> Limits.cookies()
+
+    with {:ok, target} <- HTTP.resolve_url(effective_url) do
+      {headers_options, options} = Keyword.pop(options, :headers, [])
+      {crawler_options, options} = Keyword.split(options, HTTP.options())
+      {plugins, options} = Keyword.split(options, [:plugins])
+
+      request =
+        Req.new(plugins)
+        |> Req.Request.register_options(HTTP.options())
+        |> Req.merge(url: target, headers: headers)
+        |> Req.merge(options)
+        |> Req.merge(headers: headers_options)
+        |> Req.Request.merge_options(crawler_options)
+
+      context = %PreparedRequest.Context{
+        allow_redirect: fn url, _execution_context -> allow_redirect.(url) end,
+        policy: {:direct, allow_redirect},
+        cookie_partition: crawler_options[:crawler_scope],
+        cookie_limits: cookie_limits,
+        opaque?: true
+      }
+
+      HTTP.prepare(request, crawler_options[:crawler_cookie_site] || url, context)
+    end
+  rescue
+    _exception -> {:error, {:request_preparation, :invalid_options}}
+  end
+end

@@ -19,7 +19,7 @@ defmodule Crawler.HTMLForeignEndTest do
         assert HTMLSpans.slice(source, script.content_span) == literal
       end
 
-      assert HTMLSpans.base_tags(source) == []
+      refute Enum.any?(HTMLSpans.tags(source), &(&1.name == "base"))
     end
 
     test "real tags after the HTML script close remain visible for #{foreign} </#{closing}>" do
@@ -34,7 +34,7 @@ defmodule Crawler.HTMLForeignEndTest do
       assert [script] = scripts
       assert HTMLSpans.slice(source, script.content_span) == literal
       assert [anchor] = anchors(source)
-      assert HTMLSpans.value(anchor, "href") == "next"
+      assert HTMLSpans.attribute(anchor, "href").decoded == "next"
       assert anchor.namespace == :html
     end
 
@@ -99,7 +99,7 @@ defmodule Crawler.HTMLForeignEndTest do
     assert script.namespace == :svg
     assert script.content_span == nil
     assert [anchor] = anchors(source)
-    assert HTMLSpans.value(anchor, "href") == "next"
+    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
   end
 
   defp anchors(source) do

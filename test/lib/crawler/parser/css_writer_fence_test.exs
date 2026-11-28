@@ -1,10 +1,10 @@
 defmodule Crawler.Parser.CssWriterFenceTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   import Crawler.TestHelpers, only: [wait: 1]
 
-  alias Crawler.Parser.CssParser.Scanner
-  alias Crawler.Parser.CssParser.Variables
   alias Crawler.Parser.CssSheets
   alias Crawler.Store
   alias Crawler.Store.Authority
@@ -93,7 +93,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
                assert owned.target_handle == closed.target_handle
                late = Map.merge(owned, %{style_group: @group, mode: :stylesheet})
                body = "a{background:var(--late,url(late.png))}"
-               assert CssSheets.remember(late, body, Scanner.analyze(body)) == {:ok, []}
+               assert resolve_stylesheet(late, body) == {:error, :stale}
                assert frozen(opts) == before
                assert_cache_holders(receipts)
                {:error, :fixture_finalizer_end}
@@ -129,17 +129,15 @@ defmodule Crawler.Parser.CssWriterFenceTest do
              end)
   end
 
-  test "closed writer cannot emit cached URLs and settlement snapshot grants are released", c do
+  test "closed writer cannot settle and settlement snapshot grants are released", c do
     opts = failed_target(c.opts)
     before = frozen(opts)
-    assert before.group.urls == ["https://css.test/dir/frozen.png"]
-    assert before.group.emitted == MapSet.new()
+    assert before.group.emitted == MapSet.new(["https://css.test/dir/frozen.png"])
     assert {:ok, closed} = Store.close_export(opts)
 
     assert {:error, :fixture_finalizer_end} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
                late = Map.put(owned, :style_group, @group)
-               assert CssSheets.take_urls(late, @body, []) == []
 
                assert CssSheets.run_settlement(late, @group, before.group.revision) ==
                         {:error, :stale}
@@ -168,9 +166,8 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
                result = %{
                  outcome: before.group.outcome,
-                 urls: before.group.urls,
-                 bytes: before.group.output_bytes,
-                 emit?: true
+                 urls: [],
+                 bytes: before.group.output_bytes
                }
 
                assert {:ok, ref} =
@@ -188,13 +185,12 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     wait(fn -> assert css_receipts(opts) == MapSet.new(retained(before)) end)
   end
 
-  test "before close real registration emission and settlement remain writable", c do
+  test "before close real registration and settlement remain writable", c do
     opts = failed_target(c.opts)
     assert Authority.export_writable?(opts.scope, opts.generation, opts.queue)
-    assert CssSheets.take_urls(opts, @body, []) == ["https://css.test/dir/frozen.png"]
     assert CssSheets.settle(opts) == []
     group = frozen(opts).group
-    assert group.emitted == MapSet.new(group.urls)
+    assert group.emitted == MapSet.new(["https://css.test/dir/frozen.png"])
     assert MapSet.member?(group.failed, opts.url)
     assert group.outcome.status == :ok
   end
@@ -239,7 +235,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
     assert {:ok, [%{value: "frozen.png"}]} =
              Execution.run(opts, fn owned ->
-               CssSheets.remember(owned, @body, Scanner.analyze(@body))
+               resolve_stylesheet(owned, @body)
              end)
 
     before = frozen(opts)
@@ -323,7 +319,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     assert :ok =
              Execution.run(Map.put(opts, :save_to, nil), fn owned ->
                assert {:ok, [%{value: "frozen.png"}]} =
-                        CssSheets.remember(owned, @body, Scanner.analyze(@body))
+                        resolve_stylesheet(owned, @body)
 
                send(parent, {:css_generation, owned.generation})
                :ok
@@ -350,7 +346,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
   defp bundle(opts, picture) do
     source = "a{background:var(--missing,url(#{picture}))}"
-    sheet = Variables.sheet(Scanner.analyze(source), :root, opts.url, 0) |> Map.put(:imports, [])
+    sheet = css_sheet(css_scan(source), :root, opts.url, 0) |> Map.put(:imports, [])
 
     %{
       style_group: {:writer_fence, :late},
@@ -366,8 +362,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     run = {opts.scope, opts.generation}
     group = state.scopes[run].groups[@group]
 
-    receipts =
-      Map.keys(group.receipts) ++ Map.keys(group.emission_receipts) ++ [group.output_receipt]
+    receipts = Map.keys(group.receipts) ++ [group.output_receipt]
 
     %{
       group: group,
@@ -378,10 +373,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     }
   end
 
-  defp retained(frozen),
-    do:
-      Map.keys(frozen.group.receipts) ++
-        Map.keys(frozen.group.emission_receipts) ++ [frozen.group.output_receipt]
+  defp retained(frozen), do: Map.keys(frozen.group.receipts) ++ [frozen.group.output_receipt]
 
   defp receipt(receipt), do: :sys.get_state(Store).resources.receipts[receipt]
 

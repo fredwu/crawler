@@ -11,7 +11,6 @@ defmodule Crawler.Fetcher do
   alias Crawler.Cookies
   alias Crawler.Deadline
   alias Crawler.Diagnostics
-  alias Crawler.Dispatcher
   alias Crawler.Export.Producer
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher.HeaderPreparer
@@ -22,7 +21,6 @@ defmodule Crawler.Fetcher do
   alias Crawler.HTTP
   alias Crawler.Parser
   alias Crawler.Parser.CssSheets
-  alias Crawler.Parser.LinkParser
   alias Crawler.Robots
   alias Crawler.Store
   alias Crawler.Store.DecodedSource
@@ -32,9 +30,9 @@ defmodule Crawler.Fetcher do
   @doc """
   Fetches a URL by:
 
-  - verifying whether the URL needs fetching through `Crawler.Fetcher.Policer.police/1`
+  - checking the depth, URI scheme, and `:url_filter` through `Crawler.Fetcher.Policer`
   - honouring `robots.txt` when `:respect_robots` is enabled
-  - recording data for internal use through `Crawler.Fetcher.Recorder.record/1`
+  - recording the URL and its depth through `Crawler.Fetcher.Recorder`
   - fetching the URL
   - performing retries upon transient failures through the `:retrier`
     (`Crawler.Fetcher.Retrier` by default), which receives
@@ -67,17 +65,11 @@ defmodule Crawler.Fetcher do
   defp dispatch_deferred(_opts, {:error, {kind, _}}) when kind in [:limit, :deadline], do: :ok
   defp dispatch_deferred(_opts, {:error, :representation_deferred}), do: :ok
 
-  defp dispatch_deferred(_opts, {:warn, "Fetch failed check 'not_fetched_yet?'" <> _}), do: :ok
-
   defp dispatch_deferred(opts, _result) do
     case CssSheets.settle(opts) do
-      urls when is_list(urls) -> Enum.each(urls, &dispatch_css_url(&1, opts))
+      urls when is_list(urls) -> Enum.each(urls, &CssSheets.dispatch_picture(&1, opts))
       {:error, _} = error -> error
     end
-  end
-
-  defp dispatch_css_url(url, opts) do
-    LinkParser.parse({:css, url, :url}, opts, &Dispatcher.dispatch/2)
   end
 
   defp permit_robots(opts) do

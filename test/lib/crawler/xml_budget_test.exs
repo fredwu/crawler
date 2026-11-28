@@ -1,6 +1,8 @@
 defmodule Crawler.XMLBudgetTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.XMLSpans
 
@@ -20,13 +22,11 @@ defmodule Crawler.XMLBudgetTest do
     source =
       ~s|<?xml-stylesheet type="text/css" href="a&amp;b"?><s:svg xmlns:s="http://www.w3.org/2000/svg"><s:feImage href="café.png"/><s:script><![CDATA[a&b]]>c&amp;d</s:script></s:svg>|
 
-    assert {:ok, expected} = XMLSpans.analyze(source)
+    assert {:ok, expected} = xml_analyze(source)
     assert {:ok, ^expected, ledger} = XMLSpans.analyze_result(source, [], budget())
     assert ledger.scratch == 0
     assert ledger.retained > 0
     assert ledger.peak > ledger.retained
-    assert {:ok, tags, _ledger} = XMLSpans.tags_result(source, [], budget())
-    assert tags == expected.tags
   end
 
   test "facts aggregate tags attributes and decoded segments" do
@@ -129,7 +129,7 @@ defmodule Crawler.XMLBudgetTest do
 
   test "standalone decoding retains spans and cumulative work while releasing scratch" do
     value = "a\r\nb\tc&#10;d&amp;"
-    assert {:ok, expected, expected_segments} = XMLSpans.decode_with_spans(value, 11, :attribute)
+    assert {:ok, expected, expected_segments} = xml_decode_with_spans(value, 11, :attribute)
 
     assert {:ok, ^expected, ^expected_segments, ledger} =
              XMLSpans.decode_with_spans_result(value, 11, :attribute, budget())
@@ -137,10 +137,6 @@ defmodule Crawler.XMLBudgetTest do
     assert expected == "a b c\nd&"
     assert ledger.scratch == 0
     assert ledger.counts.facts == length(expected_segments)
-    assert {:ok, decoded, plain} = XMLSpans.decode_result(value, budget())
-    assert decoded == "a\nb\tc\nd&"
-    assert plain.retained == Budget.cost(:binary) + byte_size(decoded)
-    assert plain.counts.facts > 0
   end
 
   test "literal decoding reserves its binary and overlapping flattening before copying" do
@@ -197,7 +193,7 @@ defmodule Crawler.XMLBudgetTest do
           "relative/root.svg",
           nil
         ] do
-      expected = XMLSpans.resolve_bases(tags, base)
+      expected = xml_resolve_bases(tags, base)
       assert {:ok, ^expected, resolved} = XMLSpans.resolve_bases_result(tags, base, ledger)
       assert resolved.counts == ledger.counts
       assert resolved.scratch == 0
@@ -211,7 +207,7 @@ defmodule Crawler.XMLBudgetTest do
   end
 
   test "base composition uses residual bytes and stops before the next URI merge" do
-    assert {:ok, %{tags: tags}} = XMLSpans.analyze(~s|<svg xml:base="a/"/><svg xml:base="b/"/>|)
+    assert {:ok, %{tags: tags}} = xml_analyze(~s|<svg xml:base="a/"/><svg xml:base="b/"/>|)
 
     {result, calls} =
       traced({URI, :merge, 2}, fn ->
@@ -237,7 +233,8 @@ defmodule Crawler.XMLBudgetTest do
              {:error, :invalid_xml}
 
     for value <- ["&nbsp;", "&#0;", "&#xD800;", "&#x110000;"] do
-      assert XMLSpans.decode_result(value, budget()) == {:error, :invalid_xml}
+      assert XMLSpans.decode_with_spans_result(value, 0, :text, budget()) ==
+               {:error, :invalid_xml}
     end
   end
 
@@ -273,20 +270,12 @@ defmodule Crawler.XMLBudgetTest do
     assert resolved.scratch == 777
     assert resolved.retained > scanned.retained
     assert resolved.counts == scanned.counts
-    assert {:ok, "&", decoded} = XMLSpans.decode_result("&amp;", resolved)
+
+    assert {:ok, "&", _segments, decoded} =
+             XMLSpans.decode_with_spans_result("&amp;", 0, :text, resolved)
+
     assert decoded.scratch == 777
     assert decoded.counts.facts == 4
-  end
-
-  test "tags projection refunds instruction storage while keeping its cumulative facts" do
-    source = ~s|<?xml-stylesheet href="a&amp;b"?><svg/>|
-    assert {:ok, analysis, all} = XMLSpans.analyze_result(source, [], budget())
-    assert {:ok, tags, projected} = XMLSpans.tags_result(source, [], budget())
-    assert tags == analysis.tags
-    assert projected.counts == all.counts
-    assert projected.retained < all.retained
-    assert projected.scratch == 0
-    assert projected.peak == all.peak
   end
 
   test "name validation cannot start before its variable scratch is reserved" do
@@ -334,7 +323,7 @@ defmodule Crawler.XMLBudgetTest do
 
   test "stylesheet pseudo attributes cannot read beyond the PI boundary" do
     source = ~s|<?xml-stylesheet title="a?>b" href="theme.css"?><svg/>|
-    assert XMLSpans.analyze(source) == {:error, :invalid_xml}
+    assert xml_analyze(source) == {:error, :invalid_xml}
     assert XMLSpans.analyze_result(source, [], budget()) == {:error, :invalid_xml}
   end
 
@@ -353,7 +342,7 @@ defmodule Crawler.XMLBudgetTest do
     source =
       ~s|<r xmlns:p="urn:feed"><p:LoC>a</p:LoC><LiNk>b</LiNk><GUID>c</GUID><THUMBNAIL_LOC>d</THUMBNAIL_LOC><CONTENT_LOC/></r>|
 
-    assert {:ok, native} = XMLSpans.analyze(source)
+    assert {:ok, native} = xml_analyze(source)
     refute Map.has_key?(native, :document_summary)
     refute Enum.any?(native.tags, &Map.has_key?(&1, :content_scalar?))
 
@@ -492,9 +481,6 @@ defmodule Crawler.XMLBudgetTest do
 
     assert XMLSpans.analyze_result("", [document_text: true], budget(0)) ==
              {:error, {:limit, :analysis_bytes}}
-
-    assert {:ok, [], projected} = XMLSpans.tags_result("", [document_text: true], budget(0))
-    assert projected.retained == 0
   end
 
   test "captured text continues the caller ledger and reserves the observed overlap before copying" do

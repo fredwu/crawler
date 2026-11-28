@@ -6,11 +6,6 @@ defmodule Crawler.HTMLSpans.Markup do
 
   alias Crawler.Analysis.Budget
 
-  def next(body, offset, foreign?) do
-    {:ok, result, _budget} = next_result(body, offset, foreign?, :discard, Budget.unlimited())
-    if result, do: {elem(result, 0), elem(result, 1), elem(result, 2)}
-  end
-
   def next_result(body, offset, foreign?, project, budget) do
     tail = binary_part(body, offset, byte_size(body) - offset)
 
@@ -25,11 +20,6 @@ defmodule Crawler.HTMLSpans.Markup do
       read_result(body, start, :discard, Budget.unlimited())
 
     {finish, complete?}
-  end
-
-  def attributes(source) do
-    {:ok, attributes, _budget} = attributes_result(source, &raw_attribute/4, Budget.unlimited())
-    attributes
   end
 
   def attributes_result(source, project, budget) do
@@ -123,8 +113,6 @@ defmodule Crawler.HTMLSpans.Markup do
        value_span: value_span
      }, finish}
   end
-
-  defp raw_attribute(_body, attribute, _finish, budget), do: {:ok, attribute, budget}
 
   defp attribute_value(body, offset) do
     if offset < byte_size(body) and :binary.at(body, offset) == ?= do

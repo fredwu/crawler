@@ -1,15 +1,16 @@
 defmodule Crawler.ImportMap.SemanticBudgetTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.Limits
   alias Crawler.ImportMap
-  alias Crawler.ImportMap.JSON
 
   @base "https://example.test/page"
 
   test "invalid semantic attempts restore only their storage after unwinding" do
-    {:ok, decoded} = JSON.decode_located(~s|{"imports":{"x":"./x.js"},"scopes":null}|)
+    {:ok, decoded} = json_decode_located(~s|{"imports":{"x":"./x.js"},"scopes":null}|)
     {:ok, seed} = Budget.charge(budget(), 4096, facts: 2, regions: 1)
     {:ok, seed} = Budget.reserve(seed, 700)
 
@@ -28,12 +29,12 @@ defmodule Crawler.ImportMap.SemanticBudgetTest do
     assert second.scratch == seed.scratch
     assert second.counts == %{seed.counts | facts: 4}
     assert second.peak >= first.peak
-    assert ImportMap.from_located(decoded, @base) == :error
-    assert ImportMap.parse(~s|{"imports":{"x":"./x.js"},"scopes":null}|, @base) == :error
+    assert import_map_from_located(decoded, @base) == :error
+    assert import_map(~s|{"imports":{"x":"./x.js"},"scopes":null}|, @base) == :error
   end
 
   test "binding facts accumulate across independently affordable semantic failures" do
-    {:ok, decoded} = JSON.decode_located(~s|{"imports":{"x":null},"scopes":null}|)
+    {:ok, decoded} = json_decode_located(~s|{"imports":{"x":null},"scopes":null}|)
 
     assert {:error, :invalid_import_map, first} =
              ImportMap.from_located_result(decoded, @base, budget(max_facts: 1))
@@ -50,7 +51,7 @@ defmodule Crawler.ImportMap.SemanticBudgetTest do
   end
 
   test "first terminal Budget error precedes later semantic rejection" do
-    {:ok, decoded} = JSON.decode_located(~s|{"imports":{"x":null,"y":null},"scopes":null}|)
+    {:ok, decoded} = json_decode_located(~s|{"imports":{"x":null,"y":null},"scopes":null}|)
 
     assert {:error, {:limit, :lexical_facts}, stopped} =
              ImportMap.from_located_result(decoded, @base, budget(max_facts: 1))
@@ -66,7 +67,7 @@ defmodule Crawler.ImportMap.SemanticBudgetTest do
   end
 
   test "opaque URL failures remain terminal errors without a fabricated ledger" do
-    {:ok, decoded} = JSON.decode_located(~s|{"imports":{"x":"./x.js"},"scopes":null}|)
+    {:ok, decoded} = json_decode_located(~s|{"imports":{"x":"./x.js"},"scopes":null}|)
 
     assert {:error, {:limit, :analysis_bytes}} =
              ImportMap.from_located_result(decoded, @base, budget(max_total_bytes: 10_000))
@@ -82,16 +83,16 @@ defmodule Crawler.ImportMap.SemanticBudgetTest do
           ~s|{"scopes":false}|,
           ~s|[]|
         ] do
-      {:ok, decoded} = JSON.decode_located(source)
+      {:ok, decoded} = json_decode_located(source)
 
       case ImportMap.from_located_result(decoded, @base, budget()) do
         {:ok, parsed, result} ->
-          assert parsed == ImportMap.parse(source, @base)
-          assert parsed == ImportMap.from_located(decoded, @base)
+          assert parsed == import_map(source, @base)
+          assert parsed == import_map_from_located(decoded, @base)
           assert result.scratch == 0
 
         {:error, :invalid_import_map, result} ->
-          assert ImportMap.parse(source, @base) == :error
+          assert import_map(source, @base) == :error
           assert result.retained == 0
           assert result.scratch == 0
       end

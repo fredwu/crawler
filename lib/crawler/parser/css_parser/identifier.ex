@@ -1,7 +1,6 @@
 defmodule Crawler.Parser.CssParser.Identifier do
   @moduledoc false
 
-  alias Crawler.Analysis.Budget
   alias Crawler.Parser.CssParser.Buffer
 
   defguard name_byte(byte)
@@ -9,11 +8,6 @@ defmodule Crawler.Parser.CssParser.Identifier do
                   byte >= 128
 
   defguardp hex_byte(byte) when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F
-
-  def take(body) do
-    {word, rest, _budget} = take(body, Budget.unlimited())
-    {word, rest}
-  end
 
   def take(body, budget), do: read(body, Buffer.new(budget))
 

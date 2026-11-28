@@ -3,7 +3,7 @@ defmodule Crawler.Parser.DocumentScopeTest do
 
   alias Crawler.Linker
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/dir/page"
   @start "http://example.com/start"
@@ -596,7 +596,7 @@ defmodule Crawler.Parser.DocumentScopeTest do
     assert Parser.parse_links(source, opts, fn _, _ -> flunk("invalid XML reached discovery") end) ==
              {:error, :invalid_xml}
 
-    assert LinkReplacer.replace_links(source, opts) == {:error, :invalid_xml}
+    assert StandaloneRewriteHelpers.replace_links(source, opts) == {:error, :invalid_xml}
   end
 
   defp svg_document_opts do
@@ -631,7 +631,7 @@ defmodule Crawler.Parser.DocumentScopeTest do
     opts = page_opts(opts)
     opts = Map.put_new(opts, :referrer_url, opts.url)
 
-    assert {:ok, body} = LinkReplacer.replace_links(source, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts)
     body
   end
 

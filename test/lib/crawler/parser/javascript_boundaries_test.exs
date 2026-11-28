@@ -1,9 +1,9 @@
 defmodule Crawler.Parser.JavascriptBoundariesTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.JsParser
+  import Crawler.ParseHelpers
+
   alias Crawler.Parser.JsParser.Identifier
-  alias Crawler.Parser.JsParser.Scanner
   alias Crawler.Parser.JsParser.StringLiteral
 
   @real ~S|import("./real.js");const r=/x/;|
@@ -85,7 +85,7 @@ defmodule Crawler.Parser.JavascriptBoundariesTest do
       escape = "\\u{" <> String.duplicate("0", zeros) <> "2f}"
       source = "import(\".#{escape}real.js\");"
       assert_specs(source, ["./real.js"], :module)
-      assert [{at, length, "./real.js"}] = JsParser.spans(source)
+      assert [{at, length, "./real.js"}] = js_spans(source)
       assert binary_part(source, at, length) == ".#{escape}real.js"
 
       raw = "\\u{" <> String.duplicate("0", zeros) <> "61}wait"
@@ -109,10 +109,10 @@ defmodule Crawler.Parser.JavascriptBoundariesTest do
   end
 
   defp assert_specs(source, expected, goal \\ :script) do
-    assert JsParser.specs(source, goal) == expected, source
-    spans = JsParser.spans(source, goal)
+    assert js_specs(source, goal) == expected, source
+    spans = js_spans(source, goal)
     assert Enum.map(spans, &elem(&1, 2)) == expected
-    {masked, _strings, _comments} = Scanner.scan(source, goal)
+    {masked, _strings, _comments} = js_scan(source, goal)
     assert byte_size(masked) == byte_size(source)
   end
 end

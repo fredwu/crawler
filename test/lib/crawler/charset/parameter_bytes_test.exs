@@ -1,6 +1,8 @@
 defmodule Crawler.Charset.ParameterBytesTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Charset
   alias Crawler.Charset.HTML
   alias Crawler.Charset.Labels
@@ -9,7 +11,7 @@ defmodule Crawler.Charset.ParameterBytesTest do
     for label <- [<<255>>, "\"" <> <<255>> <> "\""] do
       field = "text/html; charset=" <> label <> "; charset=latin1"
       assert Labels.charset_param(field) == "latin1"
-      assert Labels.http_charset([{"Content-Type", field}]) == "latin1"
+      assert http_charset([{"Content-Type", field}]) == "latin1"
     end
   end
 

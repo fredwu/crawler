@@ -3,7 +3,7 @@ defmodule Crawler.Snapper.OfflineLink.CssTest do
 
   alias Crawler.Charset
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   test "keeps the next image-set file when another candidate is a data url" do
     css = ~s|div { background: image-set(url("data:image/png;base64,abc") 1x, "b.png" 2x); }|
@@ -76,7 +76,7 @@ defmodule Crawler.Snapper.OfflineLink.CssTest do
            end) ==
              {:error, :invalid_utf8}
 
-    assert LinkReplacer.replace_links(latin, opts) == {:error, :invalid_utf8}
+    assert StandaloneRewriteHelpers.replace_links(latin, opts) == {:error, :invalid_utf8}
   end
 
   test "does not rewrite a file name inside a data url" do

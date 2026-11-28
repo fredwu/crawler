@@ -48,10 +48,10 @@ jobs:
         env:
           MIX_ENV: test
         run: mix compile --force --warnings-as-errors
-      - name: Run coverage suite
+      - name: Run test suite
         env:
           MIX_ENV: test
-        run: mix test --cover
+        run: mix test
       - name: Build documentation with warnings as errors
         run: mix docs --warnings-as-errors
 

@@ -3,7 +3,7 @@ defmodule Crawler.Parser.JsParser do
   Finds literal JavaScript module specifiers in imports and re-exports.
 
   Decodes string escapes for URL resolution and keeps original byte spans for rewriting.
-  The optional source goal is `:module` (default) or `:script` for classic JavaScript.
+  The source goal is `:module`, or `:script` for classic JavaScript.
   """
 
   # Scanner masks literal contents. Only its completed string tokens can be specifiers.
@@ -14,55 +14,7 @@ defmodule Crawler.Parser.JsParser do
 
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser.Matches
-  alias Crawler.Parser.JsParser.Scanner
   alias Crawler.Parser.JsParser.StringLiteral
-
-  def elements(body, goal \\ :module)
-
-  def elements(body, goal) when is_binary(body) do
-    Enum.map(specs(body, goal), &{"link", [{"href", &1}], []})
-  end
-
-  def elements(_body, _goal), do: []
-
-  def specs(body, goal \\ :module)
-
-  def specs(body, goal) when is_binary(body) do
-    body
-    |> spans(goal)
-    |> Enum.map(fn {_at, _len, spec} -> spec end)
-    |> Enum.uniq()
-  end
-
-  def specs(_body, _goal), do: []
-
-  @doc false
-  def spans(body, goal \\ :module)
-
-  def spans(body, goal) when is_binary(body) do
-    body
-    |> specifier_spans(goal)
-    |> Enum.flat_map(fn {_kind, at, len, spec} ->
-      if local?(spec), do: [{at, len, spec}], else: []
-    end)
-  end
-
-  def spans(_body, _goal), do: []
-
-  @doc false
-  def specifier_spans(body, goal \\ :module)
-
-  def specifier_spans(body, goal) when is_binary(body) do
-    specifier_spans(body, goal, Scanner.scan(body, goal))
-  end
-
-  def specifier_spans(_body, _goal), do: []
-
-  @doc false
-  def specifier_spans(body, goal, scan) when is_binary(body) do
-    {:ok, spans, _budget} = specifier_spans_result(body, goal, scan, Budget.unlimited())
-    spans
-  end
 
   def specifier_spans_result(body, _goal, {masked, strings, _comments}, budget)
       when is_binary(body) do
@@ -123,14 +75,5 @@ defmodule Crawler.Parser.JsParser do
       :error ->
         {:cont, {acc, budget, retained}}
     end
-  end
-
-  defp local?(spec) do
-    scheme = String.downcase(spec)
-
-    String.starts_with?(spec, ".") or
-      String.starts_with?(spec, "/") or
-      String.starts_with?(scheme, "http://") or
-      String.starts_with?(scheme, "https://")
   end
 end

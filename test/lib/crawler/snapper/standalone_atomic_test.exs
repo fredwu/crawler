@@ -1,6 +1,8 @@
 defmodule Crawler.Snapper.StandaloneAtomicTest do
   use ExUnit.Case, async: true
 
+  import Crawler.FilesystemHelpers
+
   alias Crawler.Export.Filesystem
   alias Crawler.Parser
   alias Crawler.Snapper
@@ -207,12 +209,12 @@ defmodule Crawler.Snapper.StandaloneAtomicTest do
     root: root,
     opts: opts
   } do
-    assert {:ok, filesystem, _receipt} = Filesystem.acquire(root, "resources")
+    assert {:ok, filesystem, _receipt} = acquire(root, "resources")
     assert {:error, {:snapshot, :acquire, :destination_owned}} = Snapper.snap("NEW", opts)
     assert {:ok, :aborted} = Filesystem.abort(filesystem)
 
-    assert {:ok, filesystem, _receipt} = Filesystem.acquire(root, "archive")
-    assert :ok = Filesystem.write(filesystem, :archive, "existing.bin", "COMPLETE")
+    assert {:ok, filesystem, _receipt} = acquire(root, "archive")
+    assert :ok = write_new(filesystem, :archive, "existing.bin", "COMPLETE")
     assert {:ok, prepared} = Filesystem.prepare(filesystem)
     assert :ok = Filesystem.promote(prepared)
     assert {:ok, :promoted} = Filesystem.abort(filesystem)

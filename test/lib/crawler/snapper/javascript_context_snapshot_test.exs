@@ -1,6 +1,8 @@
 defmodule Crawler.Snapper.JavascriptContextSnapshotTest do
   use Crawler.TestCase, async: false
 
+  import Crawler.ParseHelpers
+
   import Crawler.ManagedSnapshotHelpers,
     only: [
       assert_opens: 4,
@@ -11,7 +13,6 @@ defmodule Crawler.Snapper.JavascriptContextSnapshotTest do
       resource_for_url: 2
     ]
 
-  alias Crawler.Parser.JsParser
   alias Crawler.Store
   alias Crawler.URL
 
@@ -81,7 +82,7 @@ defmodule Crawler.Snapper.JavascriptContextSnapshotTest do
       prefix = if type == "text/html", do: <<0xEF, 0xBB, 0xBF>>, else: ""
       actual = read_resource(export, resource)
       assert actual == prefix <> wrap(rewritten, type)
-      emitted = JsParser.specs(script_source(actual, type), :module)
+      emitted = js_specs(script_source(actual, type), :module)
       assert length(emitted) == length(targets)
       assert Store.find_processed({page, scope}).body == body
 
@@ -163,7 +164,7 @@ defmodule Crawler.Snapper.JavascriptContextSnapshotTest do
       prefix = if type == "text/html", do: <<0xEF, 0xBB, 0xBF>>, else: ""
       actual = read_resource(export, resource)
       assert actual == prefix <> classic_wrap(rewritten, type)
-      emitted = JsParser.specs(script_source(actual, type), :script)
+      emitted = js_specs(script_source(actual, type), :script)
       assert length(emitted) == length(targets)
       assert Store.find_processed({page, scope}).body == body
 

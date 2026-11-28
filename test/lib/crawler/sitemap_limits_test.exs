@@ -4,6 +4,7 @@ defmodule Crawler.SitemapLimitsTest do
   alias Crawler.Deadline
   alias Crawler.Limits
   alias Crawler.Sitemap
+  alias Crawler.Sitemap.Document
 
   test "expired control execution stops before using the prepared request" do
     for kind <- [:attempt, :run] do
@@ -46,12 +47,14 @@ defmodule Crawler.SitemapLimitsTest do
     end
   end
 
-  test "locations uses bounded parsing and preserves unresolved addresses" do
-    assert Sitemap.locations("<urlset><url><loc>relative</loc></url></urlset>") ==
-             {["relative"], []}
+  test "document parsing is bounded and preserves unresolved addresses" do
+    base = "https://example.test/control.xml"
+
+    assert {:ok, %{entries: [%{role: :page, raw: "relative"}]}} =
+             Document.parse("<urlset><url><loc>relative</loc></url></urlset>", base, opts())
 
     deep = String.duplicate("<n>", 257) <> "</n>"
-    assert Sitemap.locations(deep) == {[], []}
+    assert {:error, _reason} = Document.parse(deep, base, opts())
   end
 
   defp opts(overrides \\ %{}) do

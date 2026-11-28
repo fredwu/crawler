@@ -1,6 +1,8 @@
 defmodule Crawler.RobotsBudgetTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.Robots
 
@@ -32,8 +34,14 @@ defmodule Crawler.RobotsBudgetTest do
     for {content, expected} <- fixtures do
       opts = %{headers: [{"X-Robots-Tag", content}], user_agent: "Crawler/1"}
       assert {:ok, ^expected, _budget} = Robots.nofollow_result([], opts, budget())
-      assert Robots.header_nofollow?(opts.headers, opts.user_agent) == expected
-      assert Robots.meta_nofollow_tags?([meta("robots", content)], opts.user_agent) == expected
+      assert header_nofollow?(opts.headers, opts.user_agent) == expected
+
+      assert {:ok, ^expected, _budget} =
+               Robots.nofollow_result(
+                 [meta("robots", content)],
+                 %{opts | headers: []},
+                 budget()
+               )
     end
   end
 
@@ -115,18 +123,18 @@ defmodule Crawler.RobotsBudgetTest do
       source =
         ~s|<html xmlns="http://www.w3.org/1999/xhtml" xmlns:q="urn:foreign"><meta #{name}="robots" #{content}="nofollow"/></html>|
 
-      assert {:ok, %{tags: tags}} = Crawler.XMLSpans.analyze(source)
+      assert {:ok, %{tags: tags}} = xml_analyze(source)
       assert {:ok, false, result} = Robots.nofollow_result(tags, %{}, budget())
       assert result.scratch == 0
     end
 
     assert {:ok, %{tags: tags}} =
-             Crawler.XMLSpans.analyze(~s|<html><meta name="robots" content="nofollow"/></html>|,
+             xml_analyze(~s|<html><meta name="robots" content="nofollow"/></html>|,
                content_type: "application/xhtml+xml"
              )
 
     assert {:ok, true, _budget} = Robots.nofollow_result(tags, %{}, budget())
-    assert Robots.meta_nofollow?(~s|<META NAME="robots" CONTENT="nofollow">|, "crawler")
+    assert meta_nofollow?(~s|<META NAME="robots" CONTENT="nofollow">|, "crawler")
   end
 
   test "the root owns bypass and namespace decisions" do

@@ -1,14 +1,14 @@
 defmodule Crawler.Parser.DocumentStylesTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   import Crawler.TestHelpers, only: [unique_scope: 1]
 
   alias Crawler.Parser
   alias Crawler.Parser.CssParser.DocumentStyles
-  alias Crawler.Parser.CssParser.Scanner
-  alias Crawler.Parser.CssParser.Variables
   alias Crawler.Parser.CssSheets
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
   alias Crawler.Store
 
   @url "http://standalone.test/dir/page"
@@ -32,7 +32,11 @@ defmodule Crawler.Parser.DocumentStylesTest do
         before_store = :sys.get_state(store)
         before_css = :sys.get_state(css)
 
-        task = Task.async(fn -> {links(html, opts), LinkReplacer.replace_links(html, opts)} end)
+        task =
+          Task.async(fn ->
+            {links(html, opts), StandaloneRewriteHelpers.replace_links(html, opts)}
+          end)
+
         on_exit(fn -> Process.exit(task.pid, :kill) end)
         assert {found, {:ok, rewritten}} = Task.await(task, 2_000)
 
@@ -76,7 +80,7 @@ defmodule Crawler.Parser.DocumentStylesTest do
            ]
 
     assert_handler_options(found, opts)
-    assert {:ok, rewritten} = LinkReplacer.replace_links(html, opts)
+    assert {:ok, rewritten} = StandaloneRewriteHelpers.replace_links(html, opts)
     assert rewritten =~ "http://standalone.test/dir/outer.png"
     assert rewritten =~ "http://standalone.test/dir/inner.png"
     assert rewritten =~ ~s|url("leak.png")|
@@ -89,24 +93,19 @@ defmodule Crawler.Parser.DocumentStylesTest do
     assert values(links(first, opts)) == ["http://standalone.test/dir/first.png"]
     later = "<style>body { background: var(--bg); }</style>"
     assert links(later, opts) == []
-    assert {:ok, ^later} = LinkReplacer.replace_links(later, opts)
+    assert {:ok, ^later} = StandaloneRewriteHelpers.replace_links(later, opts)
     refute Map.has_key?(:sys.get_state(Store).scopes, opts.scope)
   end
 
   test "pre-scanned sheet construction preserves bounded graph outcomes" do
     analysis =
-      Scanner.analyze(~s|:root { --bg: url("first.png"); } body { background: var(--bg); }|)
+      css_scan(~s|:root { --bg: url("first.png"); } body { background: var(--bg); }|)
 
-    sheet = Variables.sheet(analysis, :original, @url, 0)
-    context = DocumentStyles.from_sheets([sheet])
+    sheet = css_sheet(analysis, :original, @url, 0)
+    context = document_styles([sheet])
     assert %{status: :ok, pictures: [_ | _]} = DocumentStyles.snapshot(context)
-    assert [%{value: "first.png"}] = DocumentStyles.tokens(context, :original, analysis)
-    limited = DocumentStyles.from_sheets([sheet], max_work: 1)
+    limited = document_styles([sheet], max_work: 1)
     assert %{status: {:limited, :work}} = DocumentStyles.snapshot(limited)
-
-    assert_raise Variables.LimitError, fn ->
-      DocumentStyles.tokens(limited, :original, analysis)
-    end
   end
 
   defp links(body, opts) do

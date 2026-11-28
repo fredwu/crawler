@@ -2,27 +2,8 @@ defmodule Crawler.Parser.Srcset do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
-  alias Crawler.HTMLSpans
 
   @candidate ~r/^[\t\n\f\r ,]*([^\t\n\f\r ]+)/
-
-  def urls(value), do: Enum.map(spans(value), fn {_start, _length, url} -> url end)
-
-  def replace(value, variant, offline) do
-    {decoded, segments} = HTMLSpans.decode_with_spans(value)
-
-    edits =
-      for {start, length, url} <- spans(decoded), url == variant do
-        {HTMLSpans.source_span(segments, {start, length}), offline}
-      end
-
-    HTMLSpans.rewrite(value, edits)
-  end
-
-  def spans(value) do
-    {:ok, spans, _budget} = spans_result(value, Budget.unlimited())
-    spans
-  end
 
   def spans_result(value, budget), do: collect(value, 0, [], budget)
 

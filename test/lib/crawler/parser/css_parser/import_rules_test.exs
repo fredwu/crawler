@@ -1,8 +1,9 @@
 defmodule Crawler.Parser.CssParser.ImportRulesTest do
   use ExUnit.Case, async: true
 
+  import Crawler.CssReferenceHelpers
+
   alias Crawler.Parser
-  alias Crawler.Parser.CssParser
   alias Crawler.Parser.CssSheets
 
   test "an import counts only in the stylesheet prelude" do
@@ -699,7 +700,7 @@ defmodule Crawler.Parser.CssParser.ImportRulesTest do
 
   defp values(css, opts \\ []) do
     css
-    |> CssParser.spans(opts)
+    |> css_tokens(opts)
     |> Enum.map(&{&1.value, &1.kind})
   end
 

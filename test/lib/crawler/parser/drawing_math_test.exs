@@ -2,7 +2,7 @@ defmodule Crawler.Parser.DrawingMathTest do
   use ExUnit.Case, async: true
 
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/dir/page"
   @diagram "http://example.com/diagram.svg"
@@ -450,7 +450,7 @@ defmodule Crawler.Parser.DrawingMathTest do
     opts = page_opts(opts)
     opts = Map.put_new(opts, :referrer_url, opts.url)
 
-    assert {:ok, body} = LinkReplacer.replace_links(source, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts)
     body
   end
 

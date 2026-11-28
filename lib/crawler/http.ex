@@ -51,7 +51,6 @@ defmodule Crawler.HTTP do
   alias Crawler.Cookies
   alias Crawler.Deadline
   alias Crawler.Diagnostics
-  alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Requester.PreparedRequest
   alias Crawler.Fetcher.Requester.PreparedRequest.ReuseDisposition
   alias Crawler.HTTP.Body
@@ -90,19 +89,6 @@ defmodule Crawler.HTTP do
 
   @doc false
   def options, do: @options
-
-  def get(url, headers, opts, allow_redirect \\ fn _url -> true end) do
-    case Requester.prepare_http(url, headers, opts, allow_redirect) do
-      {:ok, prepared} ->
-        Requester.send(prepared)
-
-      {:error, {:request_preparation, :unsupported_follow_redirects}} ->
-        Requester.unsupported_redirect!()
-
-      error ->
-        error
-    end
-  end
 
   @doc false
   def prepare(request, credential_site, context) do

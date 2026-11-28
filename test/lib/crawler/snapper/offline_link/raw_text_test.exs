@@ -3,7 +3,7 @@ defmodule Crawler.Snapper.OfflineLink.RawTextTest do
 
   alias Crawler.Charset
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   test "keeps raw style and script queries separate from decoded attributes" do
     html = """
@@ -38,7 +38,7 @@ defmodule Crawler.Snapper.OfflineLink.RawTextTest do
 
   test "resolves raw text against a redirect landing referrer" do
     assert {:ok, body} =
-             LinkReplacer.replace_links(
+             StandaloneRewriteHelpers.replace_links(
                ~s|<style>.a { background: url("asset.png") }</style><script>import("./app.js"); import "./stay.js";</script>|,
                %{
                  url: @page,
@@ -65,7 +65,7 @@ defmodule Crawler.Snapper.OfflineLink.RawTextTest do
     """
 
     assert {:ok, body} =
-             LinkReplacer.replace_links(html, %{
+             StandaloneRewriteHelpers.replace_links(html, %{
                url: @page,
                referrer_url: @page,
                content_type: "text/html",
@@ -220,6 +220,6 @@ defmodule Crawler.Snapper.OfflineLink.RawTextTest do
     assert Parser.parse_links(html, opts, fn _, _ -> flunk("invalid source reached discovery") end) ==
              {:error, :invalid_utf8}
 
-    assert LinkReplacer.replace_links(html, opts) == {:error, :invalid_utf8}
+    assert StandaloneRewriteHelpers.replace_links(html, opts) == {:error, :invalid_utf8}
   end
 end

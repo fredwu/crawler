@@ -1,12 +1,14 @@
 defmodule Crawler.Snapper.FragmentSafetyTest do
   use Crawler.OfflineLinkCase, async: false
 
+  import Crawler.CssReferenceHelpers
+
+  import Crawler.ParseHelpers
+
   import Crawler.TestHelpers, only: [tmp: 1]
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
 
   alias Crawler.ManagedSnapshotHelpers, as: Managed
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.JsParser
   alias Crawler.Snapper
 
   @fragment ~S|" onclick="alert(1)'`\)&${value}<é>%2f|
@@ -68,7 +70,7 @@ defmodule Crawler.Snapper.FragmentSafetyTest do
       source = ".x { background:url(#{quote}#{value}#{quote}) }"
       body = rewrite(source, @page, "text/css")
       assert body == ".x { background:url(#{quote}#{href}#{quote}) }"
-      assert CssParser.parse(body) == [{"link", [{"href", href}], []}]
+      assert css_values(body) == [href]
       assert href |> URI.parse() |> Map.fetch!(:fragment) |> URI.decode() == URI.decode(@fragment)
     end
 
@@ -77,7 +79,7 @@ defmodule Crawler.Snapper.FragmentSafetyTest do
       source = "import(#{quote}#{value}#{quote});"
       body = rewrite(source, @page, "application/javascript")
       assert body == "import(#{quote}#{href}#{quote});"
-      assert JsParser.specs(body) == [href]
+      assert js_specs(body) == [href]
       assert href |> URI.parse() |> Map.fetch!(:fragment) |> URI.decode() == URI.decode(@fragment)
     end
   end

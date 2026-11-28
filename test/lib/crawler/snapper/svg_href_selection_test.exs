@@ -1,7 +1,7 @@
 defmodule Crawler.Snapper.SVGHrefSelectionTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/index.html"
   @opts %{url: @page, content_type: "text/html", html_tag: "a", assets: ["images", "css"]}
@@ -40,7 +40,7 @@ defmodule Crawler.Snapper.SVGHrefSelectionTest do
   end
 
   defp rewrite(source, opts) do
-    assert {:ok, body} = LinkReplacer.replace_links(source, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts)
     body
   end
 

@@ -1,6 +1,8 @@
 defmodule Crawler.Parser.JsBudgetTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser
   alias Crawler.Parser.JsParser.Calls
@@ -61,9 +63,9 @@ defmodule Crawler.Parser.JsBudgetTest do
 
   test "specifier projection reuses the supplied scan and preserves order and escapes" do
     source = ~S|import "./a\x2ejs"; export {x} from "./b.js"; import("./c.js");|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     assert {:ok, spans, b} = JsParser.specifier_spans_result(source, :module, scan, budget())
-    assert spans == JsParser.specifier_spans(source, :module, scan)
+    assert spans == js_specifier_spans(source, :module, scan)
     assert Enum.map(spans, &elem(&1, 3)) == ["./b.js", "./a.js", "./c.js"]
     assert b.counts.facts == 3
     assert b.scratch == 0
@@ -74,9 +76,9 @@ defmodule Crawler.Parser.JsBudgetTest do
 
   test "Calls iterates matches and importScripts arguments with a shared quota" do
     source = ~S|importScripts("one.js", "two.js", "three.js");|
-    scan = Scanner.scan(source, :script)
+    scan = js_scan(source, :script)
     assert {:ok, calls, b} = Calls.spans_result(source, :script, scan, budget())
-    assert calls == Calls.spans(source, :script, scan)
+    assert calls == js_call_spans(source, :script, scan)
     assert Enum.map(calls, &elem(&1, 3)) == ["one.js", "two.js", "three.js"]
     assert b.scratch == 0
 
@@ -98,7 +100,7 @@ defmodule Crawler.Parser.JsBudgetTest do
 
   test "pattern iteration keeps initial and later statements in the same matching order" do
     source = ~S|import "./a.js"; import "./b.js"; import("./c.js"); import("./d.js");|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     assert {:ok, spans, _} = JsParser.specifier_spans_result(source, :module, scan, budget())
     assert Enum.map(spans, &elem(&1, 3)) == ["./a.js", "./b.js", "./c.js", "./d.js"]
   end
@@ -113,6 +115,8 @@ end
 
 defmodule Crawler.Parser.JsBudgetTraceTest do
   use ExUnit.Case, async: false
+
+  import Crawler.ParseHelpers
 
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser
@@ -170,7 +174,7 @@ defmodule Crawler.Parser.JsBudgetTraceTest do
 
   test "specifier quota stops before decoding the next literal" do
     source = ~S|import "./one.js"; import "./two.js"; import "./three.js";|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
 
     {result, count} =
       calls_to(StringLiteral, :decode, 1, fn ->
@@ -183,7 +187,7 @@ defmodule Crawler.Parser.JsBudgetTraceTest do
 
   test "importScripts quota stops inside a single argument list" do
     source = ~S|importScripts("one.js", "two.js", "three.js");|
-    scan = Scanner.scan(source, :script)
+    scan = js_scan(source, :script)
 
     {result, count} =
       calls_to(StringLiteral, :decode, 1, fn ->

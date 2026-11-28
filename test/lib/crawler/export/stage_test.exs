@@ -1,6 +1,8 @@
 defmodule Crawler.Export.StageTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Export.Runtime
   alias Crawler.Export.Runtime.Context
   alias Crawler.Export.Stage
@@ -757,11 +759,7 @@ defmodule Crawler.Export.StageTest do
         changed = ".x{--icon:url(changed.png);background:var(--icon)}"
 
         assert {:ok, _} =
-                 Crawler.Parser.CssSheets.remember(
-                   css,
-                   changed,
-                   Crawler.Parser.CssParser.Scanner.analyze(changed)
-                 )
+                 resolve_stylesheet(css, changed)
 
         assert :superseded = Stage.stage(runtime, prepared, page.credit, export.assignment, %{})
         assert row(runtime).dirty? == true
@@ -781,11 +779,7 @@ defmodule Crawler.Export.StageTest do
       body = "a{background:var(--fallback,url(image.png))}"
 
       assert {:ok, [_]} =
-               Crawler.Parser.CssSheets.remember(
-                 css,
-                 body,
-                 Crawler.Parser.CssParser.Scanner.analyze(body)
-               )
+               resolve_stylesheet(css, body)
 
       assert {:ok, {:batch, [], 1} = batch, receipt} =
                Store.export_refresh_batch(runtime.context.opts, export.epoch, 1)
@@ -990,11 +984,7 @@ defmodule Crawler.Export.StageTest do
                    css = Map.merge(owned, %{mode: :stylesheet, style_group: group.style_group})
 
                    assert {:ok, _} =
-                            Crawler.Parser.CssSheets.remember(
-                              css,
-                              changed,
-                              Crawler.Parser.CssParser.Scanner.analyze(changed)
-                            )
+                            resolve_stylesheet(css, changed)
                  end
 
                  context = %{

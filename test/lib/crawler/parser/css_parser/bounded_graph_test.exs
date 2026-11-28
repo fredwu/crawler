@@ -1,6 +1,8 @@
 defmodule Crawler.Parser.CssParser.BoundedGraphTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.Limits
   alias Crawler.Parser.CssParser.DocumentStyles
@@ -144,7 +146,7 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
     assert calls == []
 
     assert %{status: {:limited, :work}} =
-             DocumentStyles.snapshot(DocumentStyles.from_sheets(sheets, max_work: 1))
+             DocumentStyles.snapshot(document_styles(sheets, max_work: 1))
   end
 
   test "sheet projection and graph consume the same lexical ledger without resetting counters" do
@@ -337,7 +339,7 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
       })
 
   defp sheet(css, id \\ :local, base \\ @base, order \\ 0),
-    do: Variables.sheet(Scanner.analyze(css), id, base, order)
+    do: css_sheet(css_scan(css), id, base, order)
 
   defp repeated(depth) do
     ":root{--v0:url(a.png);" <>
@@ -354,10 +356,8 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
         pending: MapSet.new(),
         emitted: MapSet.new(),
         receipts: %{},
-        emission_receipts: %{},
         output_bytes: 0,
-        outcome: nil,
-        urls: []
+        outcome: nil
       },
       request: %{sheets: sheets},
       revision: :revision

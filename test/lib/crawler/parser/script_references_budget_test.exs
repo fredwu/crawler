@@ -1,8 +1,9 @@
 defmodule Crawler.Parser.ScriptReferencesBudgetTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
-  alias Crawler.ImportMap
   alias Crawler.Parser.JsBudgetTraceTest
   alias Crawler.Parser.JsParser.Scanner
   alias Crawler.Parser.ScriptReferences
@@ -43,10 +44,10 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "bounded references preserve source order and worker and module contexts" do
     source = ~S|new Worker("./worker.js",{type:"module"}); import "./one.js"; import("./two.js");|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     assert {:ok, refs, b} = ScriptReferences.reduce(source, @opts, scan, budget(), [], &collect/3)
     refs = Enum.reverse(refs)
-    assert refs == ScriptReferences.list(source, @opts, scan)
+    assert refs == script_references(source, @opts, scan)
 
     assert Enum.map(refs, & &1.url) == [
              "https://example.test/assets/worker.js",
@@ -62,7 +63,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "occurrence cap is checked before the next URL resolution" do
     source = ~S|import "./one.js"; import "./two.js"; import "./three.js";|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
 
     {result, calls} =
       JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
@@ -75,7 +76,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "an already exhausted occurrence allowance performs no URL resolution" do
     source = ~S|new Worker("./worker.js");|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     {:ok, b} = Budget.count(budget(max_occurrences: 1), :occurrences)
 
     {result, calls} =
@@ -89,7 +90,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "a source map annotation respects an already exhausted occurrence allowance" do
     source = "//# sourceMappingURL=app.js.map"
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     {:ok, b} = Budget.count(budget(max_occurrences: 1), :occurrences)
 
     {result, calls} =
@@ -103,7 +104,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "callback errors retain their reason and stop later resolution" do
     source = ~S|import "./one.js"; import "./two.js";|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
 
     {result, calls} =
       JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
@@ -118,9 +119,9 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "blocked and unmapped modules do not commit an occurrence slot" do
     source = ~S|import "blocked"; import "missing"; import "./one.js";|
-    map = ImportMap.parse(~S|{"imports":{"blocked":null}}|, @opts.document_base)
+    map = import_map(~S|{"imports":{"blocked":null}}|, @opts.document_base)
     opts = Map.put(@opts, :import_map, map)
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
 
     assert {:ok, [ref], b} =
              ScriptReferences.reduce(
@@ -139,7 +140,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
   test "classic scripts ignore static imports and retain dynamic imports" do
     source = ~S|import "./static.js"; import("./dynamic.js");|
     opts = Map.put(@opts, :javascript_goal, :script)
-    scan = Scanner.scan(source, :script)
+    scan = js_scan(source, :script)
     assert {:ok, [ref], _} = ScriptReferences.reduce(source, opts, scan, budget(), [], &collect/3)
     assert ref.spec == "./dynamic.js"
     assert ref.goal == :module
@@ -147,7 +148,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "supplied scans are reused by semantic reduction" do
     source = ~S|import "./one.js"; new Worker("./worker.js");|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
 
     {{:ok, refs, _}, calls} =
       JsBudgetTraceTest.calls_to(Scanner, :scan, 2, fn ->
@@ -161,7 +162,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
   test "embedded map sources stop before resolving the first overflow URL" do
     data = Base.encode64(~S|{"version":3,"sources":["one.ts","two.ts","three.ts"],"mappings":""}|)
     source = "//# sourceMappingURL=data:application/json;base64," <> data
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
 
     {result, calls} =
       JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
@@ -176,7 +177,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     data = Base.encode64(~S|{"version":3,"sources":["one.ts"],"mappings":""}|)
     url = "data:application/json;base64," <> data
     source = "//# sourceMappingURL=" <> url
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     opts = Map.put(@opts, :source_map_regions, %{url => :already_scanned})
 
     {{:ok, [note], b}, calls} =
@@ -196,7 +197,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "reference reduction preserves an outer reservation" do
     source = ~S|import "./one.js";|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     {:ok, b} = Budget.reserve(budget(), 700)
     assert {:ok, [_], b} = ScriptReferences.reduce(source, @opts, scan, b, [], &collect/3)
     assert b.scratch == 700
@@ -204,7 +205,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "an explicitly cached nil note does not call source map resolution" do
     source = "//# sourceMappingURL=app.js.map"
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     opts = Map.put(@opts, :source_map_note, nil)
 
     {{:ok, [], _}, calls} =
@@ -217,7 +218,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "an explicitly cached real note is reused without another mapping step" do
     source = "//# sourceMappingURL=app.js.map"
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     {:ok, note, b} = SourceMap.javascript_result(source, @opts, scan, budget())
     opts = Map.put(@opts, :source_map_note, note)
 
@@ -233,7 +234,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
 
   test "a missing cached note retains the canonical mapping step" do
     source = "//# sourceMappingURL=app.js.map"
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
 
     {{:ok, [_], _}, calls} =
       JsBudgetTraceTest.calls_to(SourceMap, :javascript_result, 4, fn ->
@@ -276,10 +277,10 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
   test "source map notes keep byte order and append embedded source refs" do
     data = Base.encode64(~S|{"version":3,"sources":["one.ts","two.ts"],"mappings":""}|)
     source = ~s|import "./one.js";\n//# sourceMappingURL=data:application/json;base64,#{data}|
-    scan = Scanner.scan(source)
+    scan = js_scan(source)
     assert {:ok, refs, b} = ScriptReferences.reduce(source, @opts, scan, budget(), [], &collect/3)
     refs = Enum.reverse(refs)
-    assert refs == ScriptReferences.list(source, @opts, scan)
+    assert refs == script_references(source, @opts, scan)
 
     assert Enum.map(refs, & &1.url) == [
              "https://example.test/scripts/one.js",

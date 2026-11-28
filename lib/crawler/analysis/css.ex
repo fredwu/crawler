@@ -4,11 +4,6 @@ defmodule Crawler.Analysis.CSS do
   alias Crawler.Parser.CssParser.DocumentStyles
   alias Crawler.Parser.CssParser.Variables
 
-  def sheets(analysis, ids, bases) do
-    {:ok, sheets, _budget} = sheets_result(analysis, ids, bases, Budget.unlimited())
-    sheets
-  end
-
   def sheets_result(analysis, ids, bases, budget, eligible \\ fn _ -> true end) do
     ids
     |> Enum.reduce_while({:ok, [], budget, 0}, fn id, {:ok, sheets, budget, order} ->
@@ -35,11 +30,6 @@ defmodule Crawler.Analysis.CSS do
       {:ok, sheets, budget, _order} -> {:ok, Enum.reverse(sheets), budget}
       error -> error
     end
-  end
-
-  def snapshot(analysis, sheets, opts) do
-    with {:ok, snapshot, _budget} <- snapshot_result(analysis, sheets, opts, Budget.unlimited()),
-         do: {:ok, snapshot}
   end
 
   def snapshot_result(_analysis, _sheets, %{managed_css_snapshot: true} = opts, budget),

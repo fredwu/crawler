@@ -1,6 +1,8 @@
 defmodule Crawler.Analysis.BoundedHTMLTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.HTMLSpans
   alias Crawler.HTMLSpans.Markup
@@ -35,7 +37,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
   test "quotas are aggregate across calls and standalone attribute reads" do
     assert {:ok, [tag], remaining} = HTMLSpans.tags_result("<i a='x'>", [], budget(3))
-    assert HTMLSpans.value(tag, "a") == "x"
+    assert html_value(tag, "a") == "x"
     assert remaining.counts.facts == 2
 
     assert {:ok, [_attribute], remaining} =
@@ -94,7 +96,6 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     assert remaining.counts.facts == 7
     assert remaining.scratch == 0
     assert remaining.peak > remaining.retained
-    assert HTMLSpans.decode_with_spans("a&amp;b&#x20;c&copy=tail") == expected
   end
 
   test "decoder reserves overlapping parser work before parsing" do
@@ -112,9 +113,9 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
     assert {:ok, tags, remaining} = HTMLSpans.tags_result(source, [], budget(100))
     assert tags == HTMLSpans.tags(source)
-    assert [first, later] = HTMLSpans.base_tags(source)
-    assert HTMLSpans.value(first, "href") == "/first/"
-    assert HTMLSpans.value(later, "href") == "/later/"
+    assert [first, later] = html_base_tags(source)
+    assert html_value(first, "href") == "/first/"
+    assert html_value(later, "href") == "/later/"
     assert remaining.scratch == 0
   end
 

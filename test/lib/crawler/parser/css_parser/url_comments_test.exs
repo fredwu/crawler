@@ -1,9 +1,11 @@
 defmodule Crawler.Parser.CssParser.UrlCommentsTest do
   use ExUnit.Case, async: true
 
+  import Crawler.CssReferenceHelpers
+
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.CssParser.Scanner
 
   test "unquoted URL tokens keep leading and trailing comment-looking payload bytes" do
     for {payload, value} <- [
@@ -14,9 +16,9 @@ defmodule Crawler.Parser.CssParser.UrlCommentsTest do
         ],
         whitespace <- ["", " ", "\t\n\r\f"] do
       source = "url(#{whitespace}#{payload}#{whitespace})"
-      assert [%{value: ^value, quote: "", start: start, length: length}] = CssParser.spans(source)
+      assert [%{value: ^value, quote: "", start: start, length: length}] = css_tokens(source)
       assert binary_part(source, start, length) == payload
-      assert Scanner.comment_spans(source) == []
+      assert css_comment_spans(source) == []
 
       assert render_css(source, value, "saved.png") ==
                "url(#{whitespace}saved.png#{whitespace})"
@@ -36,8 +38,8 @@ defmodule Crawler.Parser.CssParser.UrlCommentsTest do
           "url(/*draft*/image.png /**/)"
         ] do
       source = invalid <> ";url(real.png)"
-      assert Enum.map(CssParser.spans(source), & &1.value) == ["real.png"]
-      assert Scanner.comment_spans(source) == []
+      assert Enum.map(css_tokens(source), & &1.value) == ["real.png"]
+      assert css_comment_spans(source) == []
 
       for target <- ["image.png", "hidden.png", "/*draft*/image.png"] do
         assert render_css(source, target, "wrong.png") == source
@@ -53,11 +55,11 @@ defmodule Crawler.Parser.CssParser.UrlCommentsTest do
       source = "url( \t#{quote}image.png#{quote}/* first */ \n/* second */)"
 
       assert [%{value: "image.png", quote: ^quote, start: start, length: length}] =
-               CssParser.spans(source)
+               css_tokens(source)
 
       assert binary_part(source, start, length) == "#{quote}image.png#{quote}"
 
-      assert Enum.map(Scanner.comment_spans(source), fn {start, length} ->
+      assert Enum.map(css_comment_spans(source), fn {start, length} ->
                binary_part(source, start, length)
              end) == ["/* second */", "/* first */"]
 
@@ -70,10 +72,7 @@ defmodule Crawler.Parser.CssParser.UrlCommentsTest do
     invalid = ~s|url(/*draft*/&quot;image.png&quot;),url(image.png /**/)|
     source = invalid <> ~s|,url( &quot;real.png&quot;/* after */)|
 
-    assert [%{value: "real.png", start: start, length: length}] =
-             CssParser.spans(source, entity_quotes: true)
-
-    assert binary_part(source, start, length) == "&quot;real.png&quot;"
+    assert css_values(source, mode: :attribute) == ["real.png"]
 
     assert render_css(attribute(source), "image.png", "wrong.png", "text/html") ==
              attribute(source)

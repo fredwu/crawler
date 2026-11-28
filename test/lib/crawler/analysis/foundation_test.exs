@@ -1,6 +1,8 @@
 defmodule Crawler.Analysis.FoundationTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence
 
@@ -103,7 +105,7 @@ defmodule Crawler.Analysis.FoundationTest do
     assert output ==
              ~s|<script xmlns="http://www.w3.org/1999/xhtml" type="module">import "./local.js?a=1&amp;b=2<![CDATA[]]>";</script>|
 
-    assert {:ok, %{tags: [tag, _close]}} = Crawler.XMLSpans.analyze(output)
+    assert {:ok, %{tags: [tag, _close]}} = xml_analyze(output)
     assert tag.content == ~s|import "./local.js?a=1&b=2";|
   end
 
@@ -114,7 +116,7 @@ defmodule Crawler.Analysis.FoundationTest do
     opts = Map.put(@opts, :content_type, "application/xhtml+xml")
     {analysis, refs} = analyze(source, opts)
     assert {:ok, output} = local(analysis, refs, fn _ -> "/saved/a]]>b.js" end)
-    assert {:ok, %{tags: [tag, _close]}} = Crawler.XMLSpans.analyze(output)
+    assert {:ok, %{tags: [tag, _close]}} = xml_analyze(output)
     assert tag.content =~ ~S|/saved/a]]>b.js|
     assert output =~ "]]]]><![CDATA[>"
   end
@@ -138,11 +140,11 @@ defmodule Crawler.Analysis.FoundationTest do
     assert String.starts_with?(result, "<p>before &copy;</p>")
     assert String.ends_with?(result, "<p>after</p>")
     [outer] = Enum.filter(Crawler.HTMLSpans.tags(result), &(&1.name == "iframe"))
-    inner_result = Crawler.HTMLSpans.value(outer, "srcdoc")
+    inner_result = html_value(outer, "srcdoc")
     [iframe, anchor] = Enum.reject(Crawler.HTMLSpans.tags(inner_result), & &1.closing?)
-    child_result = Crawler.HTMLSpans.value(iframe, "srcdoc")
+    child_result = html_value(iframe, "srcdoc")
     assert child_result == ~s|<a data-x='unchanged' href='/saved/child.html'>child</a>|
-    assert Crawler.HTMLSpans.value(anchor, "href") == "/saved/sibling.html"
+    assert html_value(anchor, "href") == "/saved/sibling.html"
   end
 
   test "unrelated entity spelling, spacing, and quote bytes survive edits" do
@@ -194,7 +196,7 @@ defmodule Crawler.Analysis.FoundationTest do
     {:ok, analysis} = Analysis.analyze(~s|import "lib"; import("./dynamic.js");|, opts)
 
     map =
-      Crawler.ImportMap.parse(
+      import_map(
         ~s|{"imports":{"lib":"./default.js"},"scopes":{"https://example.test/scoped/":{"lib":"./scoped.js"}}}|,
         @url
       )
@@ -331,10 +333,16 @@ defmodule Crawler.Analysis.FoundationTest do
     {:ok, analysis} = Analysis.analyze(source, opts)
     %{0 => facts} = Analysis.css_facts(analysis)
     assert length(facts.bindings) == 1
-    sheet = Crawler.Parser.CssParser.Variables.sheet(facts, :local, @url, 0)
+    sheet = css_sheet(facts, :local, @url, 0)
     result = Crawler.Parser.CssParser.Variables.analyze([sheet], true, graph_revision: 42)
     assert result.status == :ok
-    tokens = Crawler.Parser.CssParser.Variables.picture_spans(result.pictures, :local)
+
+    {:ok, tokens, _budget} =
+      Crawler.Parser.CssParser.Variables.picture_spans_result(
+        result.pictures,
+        :local,
+        Crawler.Analysis.Budget.unlimited()
+      )
 
     assert {:ok, refs} =
              Analysis.occurrences(

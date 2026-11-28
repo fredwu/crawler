@@ -49,10 +49,6 @@ defmodule Crawler.Charset.HTML do
 
   # The saved document is UTF-8. A meta that still names another encoding
   # would make a browser open a different path from the file that was fetched.
-  def declare_utf8(body) do
-    {:ok, decoded, _budget, _owned} = declare_result(body, Budget.unlimited(), :infinity, 0)
-    decoded
-  end
 
   def declare_result(body, budget, cap, owned) do
     scratch = Budget.cost(:frame)
@@ -141,11 +137,6 @@ defmodule Crawler.Charset.HTML do
       nil ->
         nil
     end
-  end
-
-  def declare_xml_utf8(body) do
-    {:ok, decoded, _budget, _owned} = declare_xml_result(body, Budget.unlimited(), :infinity, 0)
-    decoded
   end
 
   def declare_xml_result(body, budget, cap, owned) do

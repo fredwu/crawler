@@ -1,6 +1,8 @@
 defmodule Crawler.Phase2.ExportCandidateTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Export.Runtime
   alias Crawler.Export.Runtime.Context
   alias Crawler.Export.StagedIO
@@ -606,11 +608,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                body = "a{background:var(--fallback,url(image.png))}"
 
                assert {:ok, [_]} =
-                        Crawler.Parser.CssSheets.remember(
-                          css,
-                          body,
-                          Crawler.Parser.CssParser.Scanner.analyze(body)
-                        )
+                        resolve_stylesheet(css, body)
 
                run = {owned.scope, owned.generation}
                assert :sys.get_state(Store).exports[run].helper.pending_fanouts == 1

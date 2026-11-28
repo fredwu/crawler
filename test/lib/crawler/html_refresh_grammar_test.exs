@@ -3,7 +3,7 @@ defmodule Crawler.HTMLRefreshGrammarTest do
 
   alias Crawler.HTMLRefresh
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/dir/page"
 
@@ -27,7 +27,7 @@ defmodule Crawler.HTMLRefreshGrammarTest do
       assert [{"link", ^target, "content", resolved}] =
                Parser.parse_links(source, opts, fn element, _opts -> element end)
 
-      assert {:ok, body} = LinkReplacer.replace_links(source, opts)
+      assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts)
       assert resolved == "http://example.com" <> target
 
       online =
@@ -52,7 +52,7 @@ defmodule Crawler.HTMLRefreshGrammarTest do
         ~s|<meta content="0; /landing?url=/other">|
 
     opts = %{url: @page, content_type: "text/html", html_tag: "a", assets: []}
-    assert {:ok, body} = LinkReplacer.replace_links(source, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts)
     assert body =~ ~s|<meta content="0; /landing?url=/other">|
     assert body =~ "?url=/other"
   end

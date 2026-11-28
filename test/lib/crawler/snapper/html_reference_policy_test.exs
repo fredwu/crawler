@@ -1,7 +1,7 @@
 defmodule Crawler.Snapper.HTMLReferencePolicyTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/dir/page"
 
@@ -153,7 +153,7 @@ defmodule Crawler.Snapper.HTMLReferencePolicyTest do
 
   defp rewrite(source, assets) do
     assert {:ok, body} =
-             LinkReplacer.replace_links(source, %{
+             StandaloneRewriteHelpers.replace_links(source, %{
                url: @page,
                referrer_url: @page,
                content_type: "text/html",

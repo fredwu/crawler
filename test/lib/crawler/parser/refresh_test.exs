@@ -1,7 +1,7 @@
 defmodule Crawler.Parser.RefreshTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.LinkParser
+  alias Crawler.Parser
 
   test "keeps the full unquoted target after the refresh prefix" do
     for target <- ["/next;v=2", "/next?q=1;v=2", "/next;v=2?q=1;v=3"] do
@@ -59,10 +59,15 @@ defmodule Crawler.Parser.RefreshTest do
   end
 
   defp parse(content) do
-    LinkParser.parse(
-      {"meta", [{"http-equiv", "refresh"}, {"content", content}], []},
-      %{referrer_url: "http://example.com/page"},
-      fn element, _opts -> element end
-    )
+    value = content |> String.replace("&", "&amp;") |> String.replace("\"", "&quot;")
+
+    case Parser.parse_links(
+           ~s|<meta http-equiv="refresh" content="#{value}">|,
+           %{content_type: "text/html", html_tag: "a", referrer_url: "http://example.com/page"},
+           fn element, _opts -> element end
+         ) do
+      [element] -> element
+      [] -> nil
+    end
   end
 end

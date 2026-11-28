@@ -10,37 +10,11 @@ defmodule Crawler.Parser.SourceMap do
   alias Crawler.HTTP.DocumentHeaders
   alias Crawler.ImportMap.JSON
   alias Crawler.MediaType
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.JsParser
   alias Crawler.URL
 
   @mapping ~r/\A[@#]\s*sourceMappingURL=(\S*?)\s*\z/
   @source_url ~r/\A[@#]\s*sourceURL=(\S*?)\s*\z/
   @scheme ~r/\A[A-Za-z][A-Za-z0-9+.-]*:/
-
-  def javascript(body, opts) when is_binary(body), do: choose(body, opts, :javascript)
-  def javascript(_body, _opts), do: nil
-
-  def javascript(body, opts, {_masked, _strings, comments}) when is_binary(body),
-    do:
-      from_notes(
-        body,
-        opts,
-        :javascript,
-        Map.get_lazy(opts, :source_map_notes, fn -> annotations(comments, body) end)
-      )
-
-  def css(body, opts) when is_binary(body), do: choose(body, opts, :css)
-  def css(_body, _opts), do: nil
-
-  def css(body, opts, %{comments: comments}) when is_binary(body),
-    do:
-      from_notes(
-        body,
-        opts,
-        :css,
-        Map.get_lazy(opts, :source_map_notes, fn -> annotations(comments, body) end)
-      )
 
   def annotation_ref(%{url: url} = note, source) when is_binary(source) do
     {at, len} = placed_span(note, source)
@@ -50,73 +24,9 @@ defmodule Crawler.Parser.SourceMap do
     |> Map.merge(%{at: at, len: len, map_note: note})
   end
 
-  def data_source_refs(note, opts) do
-    case data_source_refs_result(note, opts, Budget.unlimited()) do
-      {:ok, refs, _budget} -> refs
-      {:error, _reason} -> []
-    end
-  end
-
-  def link_refs(body, opts, kind) when is_binary(body) and kind in [:javascript, :css] do
-    case choose(body, opts, kind) do
-      nil ->
-        []
-
-      note ->
-        sources = data_source_refs(note, opts)
-        ref = annotation_ref(note, body)
-        if is_binary(ref.url), do: [ref | sources], else: sources
-    end
-  end
-
-  def link_refs(_body, _opts, _kind), do: []
-
-  def element_refs(body, opts, kind) do
-    Enum.map(link_refs(body, opts, kind), &{:ref, &1})
-  end
-
-  def entries(body, opts) when is_binary(body) do
-    case JSON.decode_located(body) do
-      {:ok, decoded} -> entries_located(decoded, opts)
-      :error -> []
-    end
-  end
-
-  def entries(_body, _opts), do: []
-
   # A consumer prepends sourceRoot to a relative path. Offline paths are already
   # relative to the map, so a saved root must be empty once a source is rewritten.
   # A section map URL is not a source path and must leave sourceRoot in place.
-  def root_clear_spans(body, opts) when is_binary(body) do
-    case JSON.decode_located(body) do
-      {:ok, decoded} ->
-        root_clear_spans_located(decoded, opts)
-
-      :error ->
-        []
-    end
-  end
-
-  def root_clear_spans(_body, _opts), do: []
-
-  def entries_located(decoded, opts), do: map_entries(decoded, file_base(opts))
-
-  def root_clear_spans_located(decoded, opts) do
-    if source_rewritten?(decoded, file_base(opts)), do: root_clears(decoded), else: []
-  end
-
-  defp choose(body, opts, kind) do
-    from_comments(body, opts, kind, comment_spans(body, kind, opts))
-  end
-
-  defp from_comments(body, opts, kind, comments) do
-    from_notes(body, opts, kind, annotations(comments, body))
-  end
-
-  defp from_notes(body, opts, kind, notes) do
-    {:ok, note, _budget} = from_notes_result(body, opts, kind, notes, Budget.unlimited())
-    note
-  end
 
   def javascript_result(body, opts, scan, budget),
     do: note_result(body, opts, :javascript, scan, budget)
@@ -192,20 +102,6 @@ defmodule Crawler.Parser.SourceMap do
 
   defp placed_span(%{at: at, len: len}, _source) when is_integer(at), do: {at, len}
   defp placed_span(_note, source), do: {byte_size(source), 0}
-
-  defp comment_spans(body, :javascript, opts) do
-    {_masked, _strings, comments} = JsParser.Scanner.scan(body, script_goal(opts))
-    comments
-  end
-
-  defp comment_spans(body, :css, _opts), do: CssParser.Scanner.comment_spans(body)
-
-  defp script_goal(%{javascript_goal: :script}), do: :script
-  defp script_goal(_opts), do: :module
-
-  defp annotations(spans, source) do
-    Enum.flat_map(spans, &annotation(source, &1))
-  end
 
   defp annotation(source, {at, len}) do
     body = comment_body(source, at, len)
@@ -356,15 +252,6 @@ defmodule Crawler.Parser.SourceMap do
 
   defp data_url?(_url), do: false
 
-  defp map_entries(decoded, base) do
-    {:ok, entries, _budget} =
-      reduce_located(decoded, %{url: base}, Budget.unlimited(), [], fn entry, acc, budget ->
-        {:ok, [entry | acc], budget}
-      end)
-
-    Enum.reverse(entries)
-  end
-
   def reduce_located(decoded, opts, budget, acc, emit) do
     reduce_map(decoded, file_base(opts), budget, acc, emit)
   end
@@ -497,9 +384,6 @@ defmodule Crawler.Parser.SourceMap do
 
   defp version3?(object), do: field(object, "version") === 3
 
-  defp source_rewritten?(decoded, base),
-    do: Enum.any?(map_entries(decoded, base), &(&1.fetch_kind == nil))
-
   def root_owners_result(decoded, budget) do
     reduce_maps(
       decoded,
@@ -543,19 +427,6 @@ defmodule Crawler.Parser.SourceMap do
       {:ok, acc, budget}
     end
   end
-
-  defp root_clears({:object, pairs}) do
-    Enum.flat_map(pairs, fn
-      {"sourceRoot", {:str, value, start, length}} when value != "" ->
-        [{start, length, ""}]
-
-      {_key, value} ->
-        root_clears(value)
-    end)
-  end
-
-  defp root_clears(list) when is_list(list), do: Enum.flat_map(list, &root_clears/1)
-  defp root_clears(_decoded), do: []
 
   defp append_slash(root) do
     if String.ends_with?(root, "/"), do: root, else: root <> "/"
@@ -608,14 +479,6 @@ defmodule Crawler.Parser.SourceMap do
   def annotation_ref_result(note, source, budget) do
     with {:ok, budget} <- Budget.charge(budget, Budget.cost(:token)),
          do: {:ok, annotation_ref(note, source), budget}
-  end
-
-  def data_source_refs_result(note, opts, budget) do
-    with {:ok, refs, budget} <-
-           reduce_data_source_refs(note, opts, budget, [], fn ref, acc, budget ->
-             {:ok, [ref | acc], budget}
-           end),
-         do: {:ok, Enum.reverse(refs), budget}
   end
 
   def reduce_data_source_refs(%{url: url, base: base}, opts, budget, acc, emit)
@@ -696,18 +559,6 @@ defmodule Crawler.Parser.SourceMap do
       end
     else
       {:skip, budget}
-    end
-  end
-
-  def lexical_notes(source, scan) do
-    {:ok, notes, _budget} = lexical_notes_result(source, scan, Budget.unlimited())
-    notes
-  end
-
-  def header_reference(opts) do
-    case header_reference_result(opts, Budget.unlimited()) do
-      {:ok, value, _budget} -> value
-      {:error, _reason} -> nil
     end
   end
 

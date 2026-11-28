@@ -1,7 +1,7 @@
 defmodule Crawler.HTTP.StreamHeadersTest do
   use ExUnit.Case, async: false
 
-  alias Crawler.HTTP
+  alias Crawler.DirectRequest
   alias Crawler.HTTP.Body
   alias Crawler.Store
 
@@ -121,7 +121,7 @@ defmodule Crawler.HTTP.StreamHeadersTest do
       end)
 
     assert {:ok, response} =
-             HTTP.get(
+             DirectRequest.get(
                "http://127.0.0.1:#{port}/stay",
                [],
                into: &Body.stream/2,
@@ -136,7 +136,7 @@ defmodule Crawler.HTTP.StreamHeadersTest do
   end
 
   defp get(url, scope, opts \\ []) do
-    HTTP.get(
+    DirectRequest.get(
       url,
       [],
       Keyword.merge(

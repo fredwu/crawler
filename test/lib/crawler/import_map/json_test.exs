@@ -1,11 +1,7 @@
 defmodule Crawler.ImportMap.JSONTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.ImportMap
-  alias Crawler.ImportMap.JSON
-  alias Crawler.Parser.SourceMap
-  alias Crawler.Parser.SpeculationRules
-  alias Crawler.Parser.WebManifest
+  import Crawler.ParseHelpers
 
   test "accepts every JSON escape and valid Unicode scalar" do
     fixtures = [
@@ -17,8 +13,8 @@ defmodule Crawler.ImportMap.JSONTest do
     ]
 
     for {source, expected} <- fixtures do
-      assert JSON.decode(source) == {:ok, expected}
-      assert JSON.decode_located(source) == {:ok, {:str, expected, 0, byte_size(source)}}
+      assert json_decode(source) == {:ok, expected}
+      assert json_decode_located(source) == {:ok, {:str, expected, 0, byte_size(source)}}
     end
   end
 
@@ -80,8 +76,8 @@ defmodule Crawler.ImportMap.JSONTest do
     ]
 
     for {source, expected} <- fixtures do
-      assert JSON.decode(source) === {:ok, expected}
-      assert JSON.decode_located(source) === {:ok, expected}
+      assert json_decode(source) === {:ok, expected}
+      assert json_decode_located(source) === {:ok, expected}
     end
 
     for source <- ["+1", "01", "-01", ".1", "1.", "1e", "1e+", "--1", "NaN", "Infinity"] do
@@ -95,17 +91,17 @@ defmodule Crawler.ImportMap.JSONTest do
 
     assert {:ok,
             {:object, [{"a", {:object, [{"x", {:str, "after", start, length}}]}}, {"b", false}]}} =
-             JSON.decode_located(source)
+             json_decode_located(source)
 
     assert binary_part(source, start, length) == ~S("after")
 
-    assert JSON.decode(source) ==
+    assert json_decode(source) ==
              {:ok, {:object, [{"a", {:object, [{"x", "after"}]}}, {"b", false}]}}
   end
 
   test "accepts one leading BOM and JSON whitespace with original byte offsets" do
     source = "\uFEFF \t\r\n {\"é\": [ \"😀\", \"\\u0061\" ]} \n"
-    assert {:ok, {:object, [{"é", [emoji, escaped]}]}} = JSON.decode_located(source)
+    assert {:ok, {:object, [{"é", [emoji, escaped]}]}} = json_decode_located(source)
     assert {:str, "😀", 17, 6} = emoji
     assert {:str, "a", 25, 8} = escaped
     assert_spans(source, {:object, [{"é", [emoji, escaped]}]})
@@ -164,9 +160,9 @@ defmodule Crawler.ImportMap.JSONTest do
 
       expected = {:object, [{"a", right_value}, {"b", [left_value, right_value]}]}
 
-      assert JSON.decode(source) === {:ok, expected}
-      assert {:ok, located} = JSON.decode_located(source)
-      assert JSON.decode_located_result(source) == {:ok, located}
+      assert json_decode(source) === {:ok, expected}
+      assert {:ok, located} = json_decode_located(source)
+      assert json_decode_located_result(source) == {:ok, located}
       assert project(located) === expected
       assert_spans(source, located)
     end
@@ -176,15 +172,15 @@ defmodule Crawler.ImportMap.JSONTest do
     for {open, close} <- [{"[", "]"}, {"{\"x\":", "}"}] do
       accepted = String.duplicate(open, 128) <> "null" <> String.duplicate(close, 128)
       rejected = open <> accepted <> close
-      assert {:ok, _value} = JSON.decode(accepted)
-      assert {:ok, _value} = JSON.decode_located(accepted)
+      assert {:ok, _value} = json_decode(accepted)
+      assert {:ok, _value} = json_decode_located(accepted)
       assert_error(rejected)
     end
   end
 
   test "bounds all tokens including duplicate object keys" do
     accepted = "[" <> Enum.join(List.duplicate("0", 99_999), ",") <> "]"
-    assert {:ok, values} = JSON.decode(accepted)
+    assert {:ok, values} = json_decode(accepted)
     assert length(values) == 99_999
     assert_error("[0," <> binary_part(accepted, 1, byte_size(accepted) - 1))
 
@@ -194,27 +190,27 @@ defmodule Crawler.ImportMap.JSONTest do
 
   test "bounds source bytes, string tokens, and numeric conversion" do
     string = String.duplicate("a", 1_048_576)
-    assert JSON.decode("\"" <> string <> "\"") == {:ok, string}
+    assert json_decode("\"" <> string <> "\"") == {:ok, string}
     assert_error("\"a" <> string <> "\"")
     assert_error("{\"a" <> string <> "\":null}")
     assert_error("\"" <> string <> "\\n\"")
 
     integer = String.duplicate("9", 1_024)
-    assert JSON.decode(integer) == {:ok, String.to_integer(integer)}
+    assert json_decode(integer) == {:ok, String.to_integer(integer)}
     assert_error(integer <> "9")
     assert_error("1e" <> integer)
 
     source = "0" <> String.duplicate(" ", 10_485_759)
-    assert JSON.decode(source) == {:ok, 0}
+    assert json_decode(source) == {:ok, 0}
     assert_error(source <> " ")
   end
 
   test "shared consumers reject malformed URL strings" do
     base = "http://example.com/"
-    assert ImportMap.parse(~S({"imports":{"x":"/bad\q.js"}}), base) == :error
-    assert WebManifest.entries(~S({"icons":[{"src":"/bad\q.png"}]}), base) == []
-    assert SpeculationRules.entries(~S({"prefetch":[{"urls":["/bad\q"]}]}), %{url: base}) == []
-    assert SourceMap.entries(~S({"version":3,"sources":["/bad\q.js"]}), %{url: base}) == []
+    assert import_map(~S({"imports":{"x":"/bad\q.js"}}), base) == :error
+    assert manifest_entries(~S({"icons":[{"src":"/bad\q.png"}]}), base) == []
+    assert speculation_entries(~S({"prefetch":[{"urls":["/bad\q"]}]}), %{url: base}) == []
+    assert source_map_entries(~S({"version":3,"sources":["/bad\q.js"]}), %{url: base}) == []
   end
 
   test "managed decoding identifies grammar errors without changing wrapper results" do
@@ -259,9 +255,9 @@ defmodule Crawler.ImportMap.JSONTest do
     ]
 
     for {key, accepted, exceeded, invalid} <- matrix do
-      assert {:ok, located} = JSON.decode_located_result(accepted)
-      assert JSON.decode_located(accepted) == {:ok, located}
-      assert JSON.decode(accepted) == {:ok, project(located)}
+      assert {:ok, located} = json_decode_located_result(accepted)
+      assert json_decode_located(accepted) == {:ok, located}
+      assert json_decode(accepted) == {:ok, project(located)}
       assert_managed_error(exceeded, {:limit, key})
       assert_managed_error(invalid, :invalid_json)
     end
@@ -289,16 +285,16 @@ defmodule Crawler.ImportMap.JSONTest do
   test "managed numeric limits count fractions and exponents before conversion" do
     for suffix <- [".0", "e1"] do
       accepted = String.duplicate("9", 1_022) <> suffix
-      assert JSON.decode_located_result(accepted) == {:ok, :non_finite}
-      assert JSON.decode(accepted) == {:ok, :non_finite}
+      assert json_decode_located_result(accepted) == {:ok, :non_finite}
+      assert json_decode(accepted) == {:ok, :non_finite}
       assert_managed_error("9" <> accepted, {:limit, :max_number_bytes})
       assert_managed_error("{\"a\":[9" <> accepted <> "]}", {:limit, :max_number_bytes})
     end
 
     for source <- ["1e309", "-1e309"] do
-      assert JSON.decode_located_result(source) == {:ok, :non_finite}
-      assert JSON.decode_located(source) == {:ok, :non_finite}
-      assert JSON.decode(source) == {:ok, :non_finite}
+      assert json_decode_located_result(source) == {:ok, :non_finite}
+      assert json_decode_located(source) == {:ok, :non_finite}
+      assert json_decode(source) == {:ok, :non_finite}
     end
 
     for {source, expected} <- [
@@ -306,9 +302,9 @@ defmodule Crawler.ImportMap.JSONTest do
           {"0." <> String.duplicate("0", 1_021) <> "1", 0.0},
           {"1e-99999999999999999999999", 0.0}
         ] do
-      assert JSON.decode_located_result(source) === {:ok, expected}
-      assert JSON.decode_located(source) === {:ok, expected}
-      assert JSON.decode(source) === {:ok, expected}
+      assert json_decode_located_result(source) === {:ok, expected}
+      assert json_decode_located(source) === {:ok, expected}
+      assert json_decode(source) === {:ok, expected}
     end
   end
 
@@ -316,10 +312,10 @@ defmodule Crawler.ImportMap.JSONTest do
     source = "\uFEFF " <> ~S({"a":"old","b":false,"\u0061":["é","\u0061"]})
 
     assert {:ok, {:object, [{"a", [first, second]}, {"b", false}]} = located} =
-             JSON.decode_located_result(source)
+             json_decode_located_result(source)
 
-    assert JSON.decode_located(source) == {:ok, located}
-    assert JSON.decode(source) == {:ok, {:object, [{"a", ["é", "a"]}, {"b", false}]}}
+    assert json_decode_located(source) == {:ok, located}
+    assert json_decode(source) == {:ok, {:object, [{"a", ["é", "a"]}, {"b", false}]}}
     assert_spans(source, first)
     assert_spans(source, second)
     assert {:str, "é", 35, 4} = first
@@ -335,14 +331,14 @@ defmodule Crawler.ImportMap.JSONTest do
   end
 
   defp assert_managed_error(input, reason) do
-    assert JSON.decode_located_result(input) == {:error, reason}
+    assert json_decode_located_result(input) == {:error, reason}
     assert_error(input)
   end
 
   defp assert_error(input) do
-    assert {:error, _reason} = JSON.decode_located_result(input)
-    assert JSON.decode(input) == :error
-    assert JSON.decode_located(input) == :error
+    assert {:error, _reason} = json_decode_located_result(input)
+    assert json_decode(input) == :error
+    assert json_decode_located(input) == :error
   end
 
   defp project({:str, value, _start, _length}), do: value
@@ -354,7 +350,7 @@ defmodule Crawler.ImportMap.JSONTest do
   defp project(value), do: value
 
   defp assert_spans(source, {:str, value, start, length}) do
-    assert JSON.decode(binary_part(source, start, length)) == {:ok, value}
+    assert json_decode(binary_part(source, start, length)) == {:ok, value}
   end
 
   defp assert_spans(source, {:object, pairs}) do

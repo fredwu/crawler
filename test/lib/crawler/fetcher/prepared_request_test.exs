@@ -1,6 +1,7 @@
 defmodule Crawler.Fetcher.PreparedRequestTest do
   use ExUnit.Case, async: false
 
+  alias Crawler.DirectRequest
   alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Requester.PreparedRequest.ReuseDisposition
   alias Crawler.Store
@@ -654,7 +655,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     refute_received :explicit_plugin
 
     assert {:ok, _} =
-             Crawler.HTTP.get("https://seed.test/", [],
+             DirectRequest.get("https://seed.test/", [],
                adapter: adapter,
                plugins: [explicit],
                retry: false
@@ -714,7 +715,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     )
 
     assert {:ok, _} =
-             Crawler.HTTP.get("https://foreign.test/", [],
+             DirectRequest.get("https://foreign.test/", [],
                adapter: adapter,
                crawler_cookie_site: "https://seed.test/",
                retry: false

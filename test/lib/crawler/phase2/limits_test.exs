@@ -6,7 +6,6 @@ defmodule Crawler.LimitsTest do
   test "managed adapters receive explicit finite values and preserve other options" do
     opts = Limits.validate!(%{url: "http://example.test", max_xml_depth: 17, max_css_work: 21})
     assert opts.url == "http://example.test"
-    assert Limits.xml(opts)[:max_depth] == 17
     assert Limits.analysis(opts).max_xml_depth == 17
     assert Limits.analysis(opts).max_xml_tokens == opts.max_xml_tokens
     assert Limits.analysis(opts).max_xml_attributes == opts.max_xml_attributes

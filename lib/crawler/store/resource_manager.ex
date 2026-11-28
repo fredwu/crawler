@@ -35,13 +35,6 @@ defmodule Crawler.Store.ResourceManager do
     })
   end
 
-  def owner_needed?(state, receipt),
-    do:
-      MapSet.member?(state.source_resources, receipt) or
-        MapSet.member?(state.persistent_resources, receipt) or
-        Map.get(state.source_cache_resources, receipt, 0) > 0 or
-        Map.get(state.export_io_resources, receipt, 0) > 0
-
   def release_owner(state, receipt) do
     cond do
       MapSet.member?(state.source_resources, receipt) or

@@ -1,9 +1,9 @@
 defmodule Crawler.Parser.CssParser.IdentifierTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.CssParser.Identifier
-  alias Crawler.Parser.CssParser.Scanner
+  import Crawler.CssReferenceHelpers
+
+  import Crawler.ParseHelpers
 
   test "hex escapes decode Unicode while preserving the original delimiter and tail" do
     for {raw, decoded} <- [
@@ -14,7 +14,7 @@ defmodule Crawler.Parser.CssParser.IdentifierTest do
           {~S|\0000750rl|, "u0rl"}
         ] do
       tail = "(remaining/* text */)"
-      assert {^decoded, ^tail} = Identifier.take(raw <> tail)
+      assert {^decoded, ^tail} = css_identifier(raw <> tail)
     end
   end
 
@@ -26,21 +26,21 @@ defmodule Crawler.Parser.CssParser.IdentifierTest do
       suffix = ~s|.b{background:url("real.png")}|
       source = raw <> payload <> comment <> suffix
 
-      assert {"url", ^payload} = Identifier.take(raw <> payload)
-      assert [{start, length}] = Scanner.comment_spans(source)
+      assert {"url", ^payload} = css_identifier(raw <> payload)
+      assert [{start, length}] = css_comment_spans(source)
       assert start == byte_size(raw <> payload)
       assert binary_part(source, start, length) == comment
 
-      assert CssParser.parse(source) == [
-               {"link", [{"href", "raw/*draft.png"}], []},
-               {"link", [{"href", "real.png"}], []}
+      assert css_values(source) == [
+               "raw/*draft.png",
+               "real.png"
              ]
     end
   end
 
   test "zero, surrogate, and out-of-range escapes use replacement characters" do
     for raw <- [~S|\0tag|, ~S|\D800 tag|, ~S|\dfff tag|, ~S|\110000tag|, ~S|\FFFFFFtag|] do
-      assert {"�tag", ":value"} = Identifier.take(raw <> ":value")
+      assert {"�tag", ":value"} = css_identifier(raw <> ":value")
     end
   end
 
@@ -51,9 +51,9 @@ defmodule Crawler.Parser.CssParser.IdentifierTest do
           {~S|a\+b|, "a+b"},
           {~S|a\\b|, "a\\b"}
         ] do
-      assert {^decoded, "(tail)"} = Identifier.take(raw <> "(tail)")
+      assert {^decoded, "(tail)"} = css_identifier(raw <> "(tail)")
       source = raw <> "(tail)/* external */"
-      assert [{start, length}] = Scanner.comment_spans(source)
+      assert [{start, length}] = css_comment_spans(source)
       assert start == byte_size(raw <> "(tail)")
       assert binary_part(source, start, length) == "/* external */"
     end
@@ -62,22 +62,22 @@ defmodule Crawler.Parser.CssParser.IdentifierTest do
   test "an invalid newline escape stops the identifier without creating a URL function" do
     for newline <- ["\n", "\r", "\r\n", "\f"] do
       tail = newline <> "rl(value)"
-      assert {"u\\", ^tail} = Identifier.take("u\\" <> tail)
+      assert {"u\\", ^tail} = css_identifier("u\\" <> tail)
 
       source = "u\\" <> tail <> ~s|;.b{background:url("real.png") }|
-      assert CssParser.parse(source) == [{"link", [{"href", "real.png"}], []}]
+      assert css_values(source) == ["real.png"]
     end
   end
 
   test "EOF and malformed bytes terminate without dropping the following raw tail" do
-    assert Identifier.take("") == {"", ""}
-    assert Identifier.take("\\") == {"\\", ""}
-    assert Identifier.take("name\\") == {"name\\", ""}
+    assert css_identifier("") == {"", ""}
+    assert css_identifier("\\") == {"\\", ""}
+    assert css_identifier("name\\") == {"name\\", ""}
 
     invalid = "name\\" <> <<0xFF>>
-    assert {"name" <> <<0xFF>>, "(tail)"} == Identifier.take(invalid <> "(tail)")
+    assert {"name" <> <<0xFF>>, "(tail)"} == css_identifier(invalid <> "(tail)")
 
     source = invalid <> ~s|;.b{background:url("real.png") }|
-    assert CssParser.parse(source) == [{"link", [{"href", "real.png"}], []}]
+    assert Enum.map(css_scan(source).resources, & &1.value) == ["real.png"]
   end
 end

@@ -4,12 +4,12 @@ defmodule Crawler.Parser.CssSheets do
   use GenServer
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Occurrence
   alias Crawler.Deadline
   alias Crawler.Dispatcher
   alias Crawler.HTMLReferences
   alias Crawler.Limits
   alias Crawler.Parser.CssParser.Variables
-  alias Crawler.Parser.LinkParser
   alias Crawler.Store
   alias Crawler.Store.Authority
   alias Crawler.Store.Execution
@@ -49,122 +49,6 @@ defmodule Crawler.Parser.CssSheets do
       end
     end)
   end
-
-  def remember(opts, body, analysis) when is_binary(body) do
-    opts = normalize(opts)
-
-    cond do
-      Map.get(opts, :mode, :stylesheet) != :stylesheet ->
-        :local
-
-      is_nil(opts[:generation]) ->
-        :local
-
-      not server?() ->
-        :local
-
-      String.contains?(body, <<0>>) and opts[:css_sheet] != :replace ->
-        :local
-
-      true ->
-        group = legacy_group(opts, body, analysis)
-        mode = if opts[:css_sheet] == :replace, do: :preview, else: :remember
-
-        result = Execution.run(opts, fn opts -> resolve_group(opts, group, mode) end)
-
-        case unwrap(result) do
-          {:ok, context} -> {:ok, Map.get(context.css_tokens, :legacy, [])}
-          {:error, :stale} -> {:ok, []}
-          error -> error
-        end
-    end
-  end
-
-  def remember(_opts, _body, _analysis), do: :local
-
-  def take_urls(opts, body, span_tokens) when is_binary(body) do
-    opts = normalize(opts)
-
-    if managed_stylesheet?(opts) and opts[:css_sheet] != :rewrite do
-      result = Execution.run(opts, &take_managed_urls(&1, span_tokens))
-
-      case unwrap(result) do
-        {:error, :stale} -> []
-        result -> result
-      end
-    else
-      []
-    end
-  end
-
-  def take_urls(_opts, _body, _span_tokens), do: []
-
-  defp take_managed_urls(opts, span_tokens) do
-    key = group_key(opts, group_id(opts))
-
-    with {:ok, descriptor} <- call({:describe, authority_options(opts), key}),
-         {:ok, receipt} <-
-           Store.reserve_resource(opts, :css_snapshot, descriptor.bytes, self()),
-         :ok <- Store.retain_resource(receipt, descriptor.cache),
-         {:ok, ref} <-
-           Store.deliver_resource(receipt, descriptor.cache, {:read, opts, key, receipt}) do
-      with {:ok, %{group: group}} <- await(ref, opts) do
-        take_group_urls(opts, span_tokens, key, descriptor, group)
-      end
-    end
-  end
-
-  defp take_group_urls(opts, span_tokens, key, descriptor, group) do
-    covered = covered_urls(span_tokens, sheet_base(opts))
-
-    fresh =
-      Enum.reject(
-        group.urls,
-        &(MapSet.member?(covered, &1) or MapSet.member?(group.emitted, &1))
-      )
-
-    emissions = covered |> MapSet.union(MapSet.new(fresh)) |> MapSet.difference(group.emitted)
-
-    if MapSet.size(emissions) == 0 do
-      fresh
-    else
-      with {:ok, bytes} <- Retained.bytes(emissions, opts.max_analysis_bytes),
-           {:ok, emitted} <-
-             Store.reserve_resource(
-               opts,
-               :css_facts,
-               bytes + @metadata_bytes,
-               descriptor.cache
-             ),
-           {:ok, emit_ref} <-
-             Store.deliver_resource(
-               emitted,
-               descriptor.cache,
-               {:emit, opts, key, group.revision, emissions, bytes + @metadata_bytes}
-             ),
-           :ok <- await(emit_ref, opts) do
-        fresh
-      end
-    end
-  end
-
-  def replay?(opts, body) when is_binary(body) do
-    opts = normalize(opts)
-
-    if managed_stylesheet?(opts) and not String.contains?(body, <<0>>) do
-      case call(
-             {:replay, authority_options(opts), group_key(opts, group_id(opts)),
-              source_revision(body)}
-           ) do
-        result when is_boolean(result) -> result
-        _ -> false
-      end
-    else
-      false
-    end
-  end
-
-  def replay?(_opts, _body), do: false
 
   def settle(opts) do
     opts = normalize(opts)
@@ -276,8 +160,29 @@ defmodule Crawler.Parser.CssSheets do
   defp discover_settled_picture(picture, opts) do
     case resolve_picture(picture) do
       nil -> :ok
-      url -> LinkParser.parse({:css, url, :url}, opts, &Dispatcher.dispatch/2)
+      url -> dispatch_picture(url, opts)
     end
+  end
+
+  @doc false
+  def dispatch_picture(url, opts) do
+    occurrence = %Occurrence{
+      id: {:css_picture, url},
+      region: nil,
+      value: url,
+      url: url,
+      element: "href",
+      context:
+        Map.merge(
+          %{html_tag: "link", reference_tag: "link", page_open: false},
+          Map.take(opts, [:css_revision])
+        )
+    }
+
+    Dispatcher.dispatch(
+      Occurrence.handler_element(occurrence),
+      Occurrence.handler_options(occurrence, opts)
+    )
   end
 
   @impl true
@@ -323,12 +228,6 @@ defmodule Crawler.Parser.CssSheets do
     else
       {:reply, {:error, :stale}, state}
     end
-  end
-
-  def handle_call({:replay, opts, key, revision}, _from, state) do
-    group = candidate(state, key)
-    reply = current?(opts) and not MapSet.member?(group.sources, revision)
-    {:reply, reply, state}
   end
 
   @impl true
@@ -390,49 +289,6 @@ defmodule Crawler.Parser.CssSheets do
           send(origin, {ref, {:error, :stale}})
           {:noreply, state}
         end
-
-      {:emit, opts, key, revision, covered, bytes} ->
-        group = committed(state, key)
-
-        if writable_grant?(receipt, lease, opts) and group.revision == revision do
-          group = %{
-            group
-            | emitted: MapSet.union(group.emitted, covered),
-              emission_receipts: Map.put(group.emission_receipts, receipt, bytes)
-          }
-
-          state = put_group(state, key, group)
-          state = %{state | retained: MapSet.put(state.retained, receipt)}
-          adopted(receipt)
-          send(origin, {ref, :ok})
-          {:noreply, state}
-        else
-          release(receipt)
-          send(origin, {ref, {:error, :stale}})
-          {:noreply, state}
-        end
-
-      {:read, opts, key, snapshot_receipt} ->
-        if granted?(receipt, lease, opts) do
-          group = committed(state, key)
-          adopted(snapshot_receipt)
-
-          Store.deliver_resource_async(
-            snapshot_receipt,
-            lease,
-            origin,
-            %{group: group},
-            origin,
-            ref
-          )
-
-          release(snapshot_receipt)
-        else
-          release(receipt)
-          send(origin, {ref, {:error, :stale}})
-        end
-
-        {:noreply, state}
     end
   end
 
@@ -491,7 +347,7 @@ defmodule Crawler.Parser.CssSheets do
              {:ok, size} <- Retained.bytes({prepared, opts}, facts_capacity - @metadata_bytes),
              actual = size + @metadata_bytes,
              :ok <- Store.commit_resource(facts, actual),
-             :ok <- retain_obligation(facts, mode),
+             :ok <- Store.retain_resource(facts, Process.whereis(Store)),
              opts = Map.put(opts, :css_obligation_receipt, facts),
              prepared =
                Map.merge(prepared, %{
@@ -520,32 +376,27 @@ defmodule Crawler.Parser.CssSheets do
       {:ok, {:snapshot, %{mode: :cached} = snapshot}} ->
         funded_committed_context(snapshot, opts)
 
-      {:ok, {:snapshot, %{mode: :preview} = snapshot}} ->
-        case compute(snapshot, opts) do
-          {:error, _} = error ->
-            error
-
-          result ->
-            {:ok, result.context}
-        end
-
       {:ok, {:snapshot, snapshot}} ->
-        case Store.schedule_css(opts, elem(key, 2), snapshot.revision) do
-          {:ok, :compute} ->
-            case compute_and_commit(snapshot, opts, key) do
-              {:superseded, _latest} -> committed_context(snapshot, opts)
-              result -> result
-            end
-
-          {:ok, status} when status in [:queued, :settled] ->
-            funded_committed_context(snapshot, opts)
-
-          error ->
-            error
-        end
+        schedule_snapshot(snapshot, opts, key)
 
       other ->
         other
+    end
+  end
+
+  defp schedule_snapshot(snapshot, opts, key) do
+    case Store.schedule_css(opts, elem(key, 2), snapshot.revision) do
+      {:ok, :compute} ->
+        case compute_and_commit(snapshot, opts, key) do
+          {:superseded, _latest} -> committed_context(snapshot, opts)
+          result -> result
+        end
+
+      {:ok, status} when status in [:queued, :settled] ->
+        funded_committed_context(snapshot, opts)
+
+      error ->
+        error
     end
   end
 
@@ -597,8 +448,7 @@ defmodule Crawler.Parser.CssSheets do
                Store.deliver_resource(
                  snapshot.output_receipt,
                  snapshot.cache,
-                 {:commit, opts, key, snapshot.revision,
-                  Map.merge(result, %{bytes: actual, emit?: snapshot.mode in [:resolve, :settle]})}
+                 {:commit, opts, key, snapshot.revision, Map.put(result, :bytes, actual)}
                ),
              :ok <- await(ref, opts) do
           context = result.context
@@ -707,7 +557,7 @@ defmodule Crawler.Parser.CssSheets do
                %{
                  outcome: outcome,
                  context: context,
-                 metadata: Map.drop(snapshot.group, [:sheets, :outcome, :urls]),
+                 metadata: Map.drop(snapshot.group, [:sheets, :outcome]),
                  urls: urls
                }, budget}
             end
@@ -725,9 +575,7 @@ defmodule Crawler.Parser.CssSheets do
 
   defp compute_input_bytes(group),
     do:
-      2 *
-        (compute_receipt_bytes(:maps.iterator(group.receipts), 0) +
-           compute_receipt_bytes(:maps.iterator(group.emission_receipts), 0) + group.output_bytes) +
+      2 * (compute_receipt_bytes(:maps.iterator(group.receipts), 0) + group.output_bytes) +
         @metadata_bytes
 
   defp compute_receipt_bytes(iterator, bytes) do
@@ -877,7 +725,7 @@ defmodule Crawler.Parser.CssSheets do
     previous = candidate(state, key)
 
     unchanged? =
-      mode != :preview and not Map.has_key?(state.jobs, key) and
+      not Map.has_key?(state.jobs, key) and
         previous.outcome != nil and
         Enum.all?(prepared.sheets, &Map.has_key?(previous.sheets, &1.id)) and
         Enum.all?(prepared.failed, &MapSet.member?(previous.failed, &1))
@@ -933,20 +781,12 @@ defmodule Crawler.Parser.CssSheets do
         state
         | next: state.next + 1,
           run_groups: Map.update(state.run_groups, run, MapSet.new([key]), &MapSet.put(&1, key)),
-          retained:
-            if(mode == :preview, do: state.retained, else: MapSet.put(state.retained, receipt))
+          retained: MapSet.put(state.retained, receipt)
       }
 
-      state =
-        if mode == :preview do
-          state
-        else
-          Store.notify_css_revision(opts, elem(key, 2), revision, receipt)
-          %{state | jobs: Map.put(state.jobs, key, job)}
-        end
-
+      Store.notify_css_revision(opts, elem(key, 2), revision, receipt)
+      state = %{state | jobs: Map.put(state.jobs, key, job)}
       snapshot(state, key, job, request, origin, ref, opts, snapshot, output)
-      if mode == :preview, do: release(receipt)
       state
     else
       release(receipt)
@@ -999,7 +839,6 @@ defmodule Crawler.Parser.CssSheets do
       | joined: joined,
         pending: pending,
         failed: failed,
-        sources: MapSet.put(group.sources, prepared.source_revision),
         receipts: Map.put(group.receipts, receipt, prepared.bytes)
     }
   end
@@ -1074,20 +913,15 @@ defmodule Crawler.Parser.CssSheets do
       %{revision: ^revision} = job ->
         before = committed(state, key)
 
-        emitted =
-          if result.emit?,
-            do: MapSet.union(job.group.emitted, MapSet.new(result.urls)),
-            else: job.group.emitted
+        emitted = MapSet.union(job.group.emitted, MapSet.new(result.urls))
 
         group = %{
           job.group
           | revision: revision,
             outcome: result.outcome,
-            urls: result.urls,
             output_receipt: receipt,
             output_bytes: result.bytes,
-            emitted: MapSet.union(emitted, before.emitted),
-            emission_receipts: Map.merge(job.group.emission_receipts, before.emission_receipts)
+            emitted: MapSet.union(emitted, before.emitted)
         }
 
         active = MapSet.new(Map.values(group.sheet_receipts))
@@ -1186,7 +1020,6 @@ defmodule Crawler.Parser.CssSheets do
         receipts =
           Enum.flat_map(cached.groups, fn {_id, group} ->
             Map.keys(group.receipts) ++
-              Map.keys(group.emission_receipts) ++
               List.wrap(group.output_receipt)
           end)
 
@@ -1201,7 +1034,6 @@ defmodule Crawler.Parser.CssSheets do
 
   defp release_group({_id, group}) do
     Enum.each(Map.keys(group.receipts), &release/1)
-    Enum.each(Map.keys(group.emission_receipts), &release/1)
     if group.output_receipt, do: release(group.output_receipt)
   end
 
@@ -1214,13 +1046,10 @@ defmodule Crawler.Parser.CssSheets do
       pending: MapSet.new(),
       joined: MapSet.new(),
       failed: MapSet.new(),
-      sources: MapSet.new(),
       receipts: %{},
       emitted: MapSet.new(),
-      emission_receipts: %{},
       revision: nil,
       outcome: nil,
-      urls: [],
       output_receipt: nil,
       output_bytes: 0
     }
@@ -1229,7 +1058,7 @@ defmodule Crawler.Parser.CssSheets do
   defp snapshot_bytes(group),
     do:
       2 *
-        (Enum.sum(Map.values(group.receipts)) + Enum.sum(Map.values(group.emission_receipts)) +
+        (Enum.sum(Map.values(group.receipts)) +
            group.output_bytes) + @metadata_bytes
 
   defp current?(opts),
@@ -1274,9 +1103,6 @@ defmodule Crawler.Parser.CssSheets do
     end
   end
 
-  defp retain_obligation(_facts, :preview), do: :ok
-  defp retain_obligation(facts, _mode), do: Store.retain_resource(facts, Process.whereis(Store))
-
   defp complete(opts, key, revision, result),
     do: Store.complete_css(opts[:execution_lease], elem(key, 2), revision, result)
 
@@ -1302,17 +1128,6 @@ defmodule Crawler.Parser.CssSheets do
     end)
   end
 
-  defp legacy_group(opts, body, analysis) do
-    sheet =
-      Variables.sheet(analysis, :legacy, sheet_base(opts), 0)
-      |> Map.put(
-        :imports,
-        Enum.filter(analysis.resources, &(Map.get(&1, :kind) == :import))
-      )
-
-    %{style_group: group_id(opts), source_revision: source_revision(body), sheets: [sheet]}
-  end
-
   defp empty_context, do: %{css_tokens: %{}, css_references: %{}, css_revision: []}
 
   defp merge_context(left, right) do
@@ -1330,15 +1145,7 @@ defmodule Crawler.Parser.CssSheets do
   defp unwrap(result), do: result
   defp group_key(opts, group), do: {opts[:scope], opts[:generation], group}
   defp run_key(opts), do: {opts[:scope], opts[:generation]}
-  defp source_revision(body), do: :crypto.hash(:sha256, body)
-  defp group_id(opts), do: opts[:style_group] || opts[:document_url] || opts[:url]
-  defp sheet_base(opts), do: opts[:referrer_url] || opts[:url]
   defp server?, do: is_pid(Process.whereis(__MODULE__))
-
-  defp managed_stylesheet?(opts),
-    do:
-      server?() and not is_nil(opts[:generation]) and
-        Map.get(opts, :mode, :stylesheet) == :stylesheet
 
   defp authority_options(opts),
     do: Map.take(opts, [:scope, :generation, :queue, :execution_lease])
@@ -1367,8 +1174,4 @@ defmodule Crawler.Parser.CssSheets do
       end
     end
   end
-
-  defp covered_urls(tokens, base),
-    do:
-      tokens |> Enum.map(&resolve_value(&1.value, base)) |> Enum.reject(&is_nil/1) |> MapSet.new()
 end

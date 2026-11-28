@@ -1,6 +1,8 @@
 defmodule Crawler.Phase2.ExportLifecycleTest do
   use ExUnit.Case, async: false
 
+  import Crawler.FilesystemHelpers
+
   alias Crawler.Export.Filesystem
   alias Crawler.Export.Runtime
   alias Crawler.Export.Runtime.Context
@@ -700,7 +702,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       refute File.exists?(record.receipt.stage)
       refute File.exists?(record.receipt.claim)
       refute File.exists?(Path.join(c.root, "archive"))
-      assert {:ok, replacement, replacement_receipt} = Filesystem.acquire(c.root, "archive")
+      assert {:ok, replacement, replacement_receipt} = acquire(c.root, "archive")
       assert {:ok, :aborted} = Filesystem.abort(replacement)
       refute File.exists?(replacement_receipt.claim)
     after
@@ -760,7 +762,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     refute Enum.any?(retained.export_monitors, fn {_ref, actor} -> actor == {key, filesystem} end)
     assert File.dir?(record.receipt.stage)
     assert File.dir?(record.receipt.claim)
-    assert {:error, _} = Filesystem.acquire(c.root, "archive")
+    assert {:error, _} = acquire(c.root, "archive")
     assert :stale = Store.dispose_scope(opts.scope, opts.generation)
     assert :sys.get_state(Store).exports[key] == recovery
     :ok
@@ -1224,7 +1226,12 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
           assert {:ok, _} = Store.export_filesystem(owned, export.epoch)
 
           assert {:ok, plan} =
-                   Crawler.Export.StagedIO.plan_source("sources/abandoned", "x", make_ref())
+                   Crawler.Export.StagedIO.plan_source(
+                     "sources/abandoned",
+                     "x",
+                     make_ref(),
+                     :borrowed
+                   )
 
           operation = make_ref()
           assert :ok = Store.export_reserve(owned, export.epoch, operation, plan)

@@ -2,7 +2,7 @@ defmodule Crawler.Snapper.JavascriptContextTest do
   use Crawler.OfflineLinkCase, async: true
 
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @white_space [0x09, 0x0B, 0x0C, 0x20, 0xA0, 0x1680] ++
                  Enum.to_list(0x2000..0x200A) ++ [0x202F, 0x205F, 0x3000, 0xFEFF]
@@ -128,7 +128,10 @@ defmodule Crawler.Snapper.JavascriptContextTest do
         end)
 
       assert {:ok, rewritten} =
-               LinkReplacer.replace_links(body, Map.merge(opts, %{depth: 1, max_depths: 3}))
+               StandaloneRewriteHelpers.replace_links(
+                 body,
+                 Map.merge(opts, %{depth: 1, max_depths: 3})
+               )
 
       assert rewritten == expected
 

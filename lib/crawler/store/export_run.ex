@@ -1895,7 +1895,7 @@ defmodule Crawler.Store.ExportRun do
 
     receive do
       {:activate_export_driver, ^nonce, monitor} when is_reference(monitor) ->
-        result = apply(Crawler.Export.Runner, :finalize, [options, closed])
+        result = Crawler.Export.Runner.finalize(options, closed)
 
         result =
           case result do

@@ -1,9 +1,10 @@
 defmodule Crawler.HTMLTokenScopeTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.HTMLSpans
   alias Crawler.HTMLSpans.Context
-  alias Crawler.HTMLSpans.Markup
 
   for source <- [
         "<a",
@@ -19,9 +20,9 @@ defmodule Crawler.HTMLTokenScopeTest do
       ] do
     test "#{source} has no complete tag token at EOF" do
       source = unquote(source)
-      assert Markup.next(source, 0, false) == nil
+      assert markup_next(source, 0, false) == nil
       assert HTMLSpans.tags(source) == []
-      assert HTMLSpans.base_tags(source) == []
+      assert html_base_tags(source) == []
       assert HTMLSpans.parser_source(source) == source
     end
   end
@@ -31,7 +32,7 @@ defmodule Crawler.HTMLTokenScopeTest do
     source = prefix <> ~s|<a href="next><img src='literal'>|
     assert [anchor, closing] = HTMLSpans.tags(source)
     assert anchor.span == {2, byte_size(~s|<a href="real">|)}
-    assert HTMLSpans.value(anchor, "href") == "real"
+    assert html_value(anchor, "href") == "real"
     assert closing.closing?
   end
 

@@ -1,12 +1,11 @@
 defmodule Crawler.Parser.CssParser.ValueTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.CssParser.Scanner
-  alias Crawler.Parser.CssParser.Value
+  import Crawler.ParseHelpers
 
   test "trivia keeps reverse source order and byte offsets across whitespace and EOF comments" do
     source = " \t/* café */\r\n/**/\f/* unfinished"
-    assert {"", finish, comments} = Value.trivia(source, 7)
+    assert {"", finish, comments} = css_trivia(source, 7)
     assert finish == 7 + byte_size(source)
 
     assert Enum.map(comments, fn {start, length} ->
@@ -20,11 +19,11 @@ defmodule Crawler.Parser.CssParser.ValueTest do
     tail = "url(real.png)"
     spans = Enum.map((count - 1)..0, &{4 * &1, 4})
 
-    assert {^tail, finish, ^spans} = Value.trivia(comments <> tail, 0)
+    assert {^tail, finish, ^spans} = css_trivia(comments <> tail, 0)
     assert finish == 4 * count
-    assert Scanner.comment_spans(comments <> tail) == spans
+    assert css_comment_spans(comments <> tail) == spans
 
-    assert Scanner.resources(comments <> tail) == [
+    assert css_scan(comments <> tail).resources == [
              %{start: finish + 4, length: 8, value: "real.png", quote: "", kind: :url}
            ]
   end

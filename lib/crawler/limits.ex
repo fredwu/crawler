@@ -132,15 +132,6 @@ defmodule Crawler.Limits do
     ]
   end
 
-  def xml(opts) do
-    [
-      max_bytes: Map.fetch!(opts, :max_analysis_bytes),
-      max_depth: Map.fetch!(opts, :max_xml_depth),
-      max_tokens: Map.fetch!(opts, :max_xml_tokens),
-      max_attributes: Map.fetch!(opts, :max_xml_attributes)
-    ]
-  end
-
   def cookies(opts), do: Map.take(opts, @cookie_keys)
 
   defp validate_existing_options!(opts) do

@@ -1,6 +1,8 @@
 defmodule Crawler.Export.AnalysisIntegrationTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence
   alias Crawler.Export.Manifest
@@ -80,7 +82,7 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
     refute output =~ "xml:base"
     refute output =~ "password"
     assert output =~ "https://example.test/assets/missing#%22anchor"
-    assert {:ok, _} = Crawler.XMLSpans.analyze(output)
+    assert {:ok, _} = xml_analyze(output)
   end
 
   test "one physical source supports distinct actual classic and module lexical revisions" do

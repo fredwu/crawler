@@ -1,8 +1,9 @@
 defmodule Crawler.HTMLBoundariesTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.HTMLSpans
-  alias Crawler.HTMLSpans.Markup
 
   for comment <- [
         "<!-->",
@@ -21,7 +22,7 @@ defmodule Crawler.HTMLBoundariesTest do
       anchor = ~s|<a href="next">real</a>|
       source = "é" <> comment <> anchor
 
-      assert Markup.next(source, 0, false) == {2, byte_size(comment), :comment}
+      assert markup_next(source, 0, false) == {2, byte_size(comment), :comment}
       assert [opening, closing] = HTMLSpans.tags(source)
       assert opening.name == "a"
       assert opening.span == {2 + byte_size(comment), byte_size(~s|<a href="next">|)}
@@ -33,7 +34,7 @@ defmodule Crawler.HTMLBoundariesTest do
   for comment <- ["<!--", "<!---", "<!-- hidden --", "<!-- hidden --!", "<!-- outer <!--"] do
     test "#{comment} consumes comment content through EOF" do
       source = unquote(comment) <> ~s|<a href="next">literal</a>|
-      assert Markup.next(source, 0, false) == {0, byte_size(source), :comment}
+      assert markup_next(source, 0, false) == {0, byte_size(source), :comment}
       assert HTMLSpans.tags(source) == []
     end
   end
@@ -57,7 +58,7 @@ defmodule Crawler.HTMLBoundariesTest do
       assert script.content_span == {10, byte_size(content)}
       assert HTMLSpans.slice(source, script.content_span) == content
       assert anchor.name == "a"
-      assert HTMLSpans.value(anchor, "href") == "next"
+      assert HTMLSpans.attribute(anchor, "href").decoded == "next"
       assert closing.closing?
     end
   end
@@ -77,7 +78,7 @@ defmodule Crawler.HTMLBoundariesTest do
       source = "<script>" <> content <> ~s|</script><a href="next">real</a>|
       assert [script, anchor, _closing] = HTMLSpans.tags(source)
       assert HTMLSpans.slice(source, script.content_span) == content
-      assert HTMLSpans.value(anchor, "href") == "next"
+      assert HTMLSpans.attribute(anchor, "href").decoded == "next"
     end
   end
 
@@ -86,14 +87,14 @@ defmodule Crawler.HTMLBoundariesTest do
     source = "<script>" <> content
     assert [script] = HTMLSpans.tags(source)
     assert HTMLSpans.slice(source, script.content_span) == content
-    assert HTMLSpans.base_tags(source) == []
+    refute Enum.any?(HTMLSpans.tags(source), &(&1.name == "base"))
   end
 
   test "a closing script tag respects attributes and EOF" do
     source = ~s|<script>js</SCRIPT title=">"><a href="next">real</a>|
     assert [script, anchor, _closing] = HTMLSpans.tags(source)
     assert HTMLSpans.slice(source, script.content_span) == "js"
-    assert HTMLSpans.value(anchor, "href") == "next"
+    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
 
     source = ~s|<script>js</script title="unterminated><a href='literal'>|
     assert [script] = HTMLSpans.tags(source)
@@ -108,7 +109,7 @@ defmodule Crawler.HTMLBoundariesTest do
 
     assert [script, anchor, closing] = HTMLSpans.tags(source)
     assert HTMLSpans.slice(source, script.content_span) == "js"
-    assert HTMLSpans.value(anchor, "href") == "next"
+    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
     assert closing.closing?
   end
 
@@ -116,7 +117,7 @@ defmodule Crawler.HTMLBoundariesTest do
     source = ~s|<style><!--<script></style><a href="next">real</a>|
     assert [style, anchor, _closing] = HTMLSpans.tags(source)
     assert HTMLSpans.slice(source, style.content_span) == "<!--<script>"
-    assert HTMLSpans.value(anchor, "href") == "next"
+    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
   end
 
   test "foreign script tags and HTML integration points keep their own boundaries" do
@@ -132,6 +133,6 @@ defmodule Crawler.HTMLBoundariesTest do
     assert script.namespace == :html
     assert HTMLSpans.slice(source, script.content_span) == content
     assert [anchor] = Enum.filter(tags, &(&1.name == "a" and not &1.closing?))
-    assert HTMLSpans.value(anchor, "href") == "next"
+    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
   end
 end

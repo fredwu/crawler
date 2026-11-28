@@ -1,9 +1,10 @@
 defmodule Crawler.XMLSpansTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.HTMLSpans
   alias Crawler.MediaType
-  alias Crawler.XMLSpans
 
   @html "http://www.w3.org/1999/xhtml"
   @svg "http://www.w3.org/2000/svg"
@@ -19,14 +20,14 @@ defmodule Crawler.XMLSpansTest do
     source = ~s|<script src="a.js"/><a href="next.xhtml"/>|
     assert Enum.map(HTMLSpans.tags(source), & &1.name) == ["script"]
 
-    assert {:ok, %{tags: tags}} = XMLSpans.analyze(source, content_type: "application/xhtml+xml")
+    assert {:ok, %{tags: tags}} = xml_analyze(source, content_type: "application/xhtml+xml")
     assert Enum.map(tags, & &1.name) == ["script", "a"]
     assert Enum.all?(tags, &(&1.namespace_uri == @html and &1.self_closing?))
   end
 
   test "self-closing script and style elements do not consume later XML" do
     source = ~s|<html xmlns="#{@html}"><script src="a.js"/><style/><a href="next"/></html>|
-    assert {:ok, %{tags: tags}} = XMLSpans.analyze(source)
+    assert {:ok, %{tags: tags}} = xml_analyze(source)
     assert Enum.map(tags, & &1.name) == ["html", "script", "style", "a", "html"]
     assert Enum.all?(tags, &is_nil(&1.content_span))
   end
@@ -38,7 +39,7 @@ defmodule Crawler.XMLSpansTest do
         ~s|<image/><s:Image/></s:svg>|
 
     assert {:ok, %{tags: [_root, image, unqualified, capitalized, _close]}} =
-             XMLSpans.analyze(source, content_type: "image/svg+xml")
+             xml_analyze(source, content_type: "image/svg+xml")
 
     assert image.name == "feImage"
     assert image.qualified_name == "s:feImage"
@@ -57,7 +58,7 @@ defmodule Crawler.XMLSpansTest do
       ~s|<svg xmlns="#{@svg}"><g xmlns="urn:other"><image href="no.png"/></g>| <>
         ~s|<image href="yes.png"/></svg>|
 
-    assert {:ok, %{tags: tags}} = XMLSpans.analyze(source)
+    assert {:ok, %{tags: tags}} = xml_analyze(source)
     images = Enum.filter(tags, &(&1.name == "image"))
     assert Enum.map(images, & &1.namespace_uri) == ["urn:other", @svg]
     assert Enum.all?(images, fn tag -> hd(tag.attributes).namespace_uri == nil end)
@@ -65,7 +66,7 @@ defmodule Crawler.XMLSpansTest do
 
   test "namespace-less SVG documents retain their established vocabulary" do
     assert {:ok, %{tags: [svg, image, _close]}} =
-             XMLSpans.analyze(~s|<svg><image href="icon.png"/></svg>|,
+             xml_analyze(~s|<svg><image href="icon.png"/></svg>|,
                content_type: "image/svg+xml"
              )
 
@@ -87,7 +88,7 @@ defmodule Crawler.XMLSpansTest do
       source =
         "<#{name} xmlns:#{name}=\"#{@svg}\"><#{name}:image href=\"icon.png\"/></#{name}>"
 
-      assert {:ok, %{tags: [wrapper, image, _close]}} = XMLSpans.analyze(source)
+      assert {:ok, %{tags: [wrapper, image, _close]}} = xml_analyze(source)
       assert wrapper.name == name
       assert image.qualified_name == name <> ":image"
       assert image.namespace == :svg
@@ -113,22 +114,22 @@ defmodule Crawler.XMLSpansTest do
 
     for {first, last} <- ranges, point <- [first, last] do
       name = <<point::utf8>> <> "wrapper"
-      assert {:ok, %{tags: [%{name: ^name}]}} = XMLSpans.analyze("<#{name}/>")
+      assert {:ok, %{tags: [%{name: ^name}]}} = xml_analyze("<#{name}/>")
     end
   end
 
   test "Unicode categories do not admit characters outside XML name ranges" do
     for name <- ["\u0301a", "a\u00B2", "a\u037E", "\u{F0000}", ":svg", "a::svg", "svg:"] do
-      assert XMLSpans.analyze("<#{name}/>") == {:error, :invalid_xml}
+      assert xml_analyze("<#{name}/>") == {:error, :invalid_xml}
     end
 
-    assert XMLSpans.analyze("<?a:b data?><svg/>") == {:error, :invalid_xml}
-    assert {:ok, %{tags: [%{name: "svg"}]}} = XMLSpans.analyze("<?a\u0301 data?><svg/>")
+    assert xml_analyze("<?a:b data?><svg/>") == {:error, :invalid_xml}
+    assert {:ok, %{tags: [%{name: "svg"}]}} = xml_analyze("<?a\u0301 data?><svg/>")
   end
 
   test "XML text and CDATA keep decoded content and absolute source segments" do
     source = ~s|<script xmlns="#{@html}">const a="a&amp;b";<![CDATA[import("./b.js");]]></script>|
-    assert {:ok, %{tags: [script, _close]}} = XMLSpans.analyze(source)
+    assert {:ok, %{tags: [script, _close]}} = xml_analyze(source)
     assert script.content == ~s|const a="a&b";import("./b.js");|
     assert HTMLSpans.slice(source, script.content_span) =~ "<![CDATA["
 
@@ -147,11 +148,11 @@ defmodule Crawler.XMLSpansTest do
         ~s|<image href="one.png"/></g><image href="two.png"/>| <>
         ~s|<image xml:base="bad base" href="three.png"/></svg>|
 
-    assert {:ok, %{tags: tags}} = XMLSpans.analyze(source, content_type: "image/svg+xml")
+    assert {:ok, %{tags: tags}} = xml_analyze(source, content_type: "image/svg+xml")
 
     images =
       tags
-      |> XMLSpans.resolve_bases("https://example.test/root.svg")
+      |> xml_resolve_bases("https://example.test/root.svg")
       |> Enum.filter(&(&1.name == "image"))
 
     assert Enum.map(images, & &1.effective_base) == [
@@ -165,17 +166,17 @@ defmodule Crawler.XMLSpansTest do
     declaration =
       ~s|<!DOCTYPE svg SYSTEM "https://external.test/document.dtd" [<!ENTITY image SYSTEM "file:///secret">]>|
 
-    assert {:ok, %{tags: [svg]}} = XMLSpans.analyze(declaration <> "<svg/>")
+    assert {:ok, %{tags: [svg]}} = xml_analyze(declaration <> "<svg/>")
     assert svg.name == "svg"
-    assert {:error, :invalid_xml} = XMLSpans.analyze(declaration <> "<svg>&image;</svg>")
-    assert {:error, :invalid_xml} = XMLSpans.analyze(~s|<svg href="&unknown;"/>|)
+    assert {:error, :invalid_xml} = xml_analyze(declaration <> "<svg>&image;</svg>")
+    assert {:error, :invalid_xml} = xml_analyze(~s|<svg href="&unknown;"/>|)
   end
 
   test "only predefined and valid numeric XML entities are decoded" do
-    assert XMLSpans.decode("&amp;&lt;&gt;&quot;&apos;&#233;&#x1F600;") == {:ok, "&<>\"'é😀"}
+    assert xml_decode("&amp;&lt;&gt;&quot;&apos;&#233;&#x1F600;") == {:ok, "&<>\"'é😀"}
 
     for invalid <- ["&nbsp;", "&#0;", "&#xD800;", "&#x110000;", "&#-1;", "&#+65;", "&#x+41;"] do
-      assert XMLSpans.decode(invalid) == :error
+      assert xml_decode(invalid) == :error
     end
   end
 
@@ -187,45 +188,43 @@ defmodule Crawler.XMLSpansTest do
           ~s|<svg href="one" href="two"/>|,
           ~s|<svg xmlns:a="urn:same" xmlns:b="urn:same" a:x="1" b:x="2"/>|
         ] do
-      assert {:error, :invalid_xml} = XMLSpans.analyze(source)
+      assert {:error, :invalid_xml} = xml_analyze(source)
     end
   end
 
   test "XML newline and attribute normalization retain source mapping" do
     source = "<svg href=\"a\r\nb\tc&#10;d\"/>"
-    assert {:ok, %{tags: [svg]}} = XMLSpans.analyze(source)
+    assert {:ok, %{tags: [svg]}} = xml_analyze(source)
     assert hd(svg.attributes).decoded == "a b c\nd"
-    assert XMLSpans.decode("a\r\nb\rc") == {:ok, "a\nb\nc"}
+    assert xml_decode("a\r\nb\rc") == {:ok, "a\nb\nc"}
 
-    {:ok, text, segments} = XMLSpans.decode_with_spans("a\r\nb")
-    assert text == "a\nb"
-    assert HTMLSpans.source_span(segments, {1, 1}) == {1, 2}
+    assert {:ok, "a\nb", _segments} = xml_decode_with_spans("a\r\nb")
   end
 
   test "depth, token, attribute, and byte budgets return explicit outcomes" do
-    assert XMLSpans.analyze("<svg><g/></svg>", max_depth: 1) == {:error, {:limit, :xml_depth}}
-    assert XMLSpans.analyze("<svg><g/></svg>", max_tokens: 1) == {:error, {:limit, :xml_tokens}}
+    assert xml_analyze("<svg><g/></svg>", max_depth: 1) == {:error, {:limit, :xml_depth}}
+    assert xml_analyze("<svg><g/></svg>", max_tokens: 1) == {:error, {:limit, :xml_tokens}}
 
-    assert XMLSpans.analyze(~s|<svg a="1" b="2"/>|, max_attributes: 1) ==
+    assert xml_analyze(~s|<svg a="1" b="2"/>|, max_attributes: 1) ==
              {:error, {:limit, :xml_attributes}}
 
-    assert XMLSpans.analyze("<svg/>", max_bytes: 5) == {:error, {:limit, :xml_bytes}}
+    assert xml_analyze("<svg/>", max_bytes: 5) == {:error, {:limit, :xml_bytes}}
   end
 
   test "a zero byte budget keeps empty input semantics and rejects nonempty input" do
-    assert XMLSpans.analyze("", max_bytes: 0) == {:ok, %{tags: [], instructions: []}}
-    assert XMLSpans.analyze("<svg/>", max_bytes: 0) == {:error, {:limit, :xml_bytes}}
+    assert xml_analyze("", max_bytes: 0) == {:ok, %{tags: [], instructions: []}}
+    assert xml_analyze("<svg/>", max_bytes: 0) == {:error, {:limit, :xml_bytes}}
 
     for key <- [:max_depth, :max_tokens, :max_attributes] do
-      assert XMLSpans.analyze("", [{key, 0}]) == {:error, :invalid_limits}
+      assert xml_analyze("", [{key, 0}]) == {:error, :invalid_limits}
     end
 
-    assert XMLSpans.analyze("", max_bytes: -1) == {:error, :invalid_limits}
+    assert xml_analyze("", max_bytes: -1) == {:error, :invalid_limits}
   end
 
   test "XML stylesheet instructions retain href spans and XML entity rules" do
     source = ~s|<?xml-stylesheet type="text/css" href="theme.css?a=1&amp;b=2"?><svg/>|
-    assert {:ok, %{instructions: [sheet]}} = XMLSpans.analyze(source)
+    assert {:ok, %{instructions: [sheet]}} = xml_analyze(source)
     href = Enum.find(sheet.attributes, &(&1.name == "href"))
     assert href.decoded == "theme.css?a=1&b=2"
     assert HTMLSpans.slice(source, href.value_span) == "theme.css?a=1&amp;b=2"

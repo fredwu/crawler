@@ -1,9 +1,9 @@
 defmodule Crawler.Parser.ContextualKeywordsTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.JsParser
+  import Crawler.ParseHelpers
+
   alias Crawler.Parser.JsParser.Identifier
-  alias Crawler.Parser.JsParser.Scanner
 
   @import ~S|import("./real.js");const r=/x/;|
   @regex ~S|/import(".\/hidden.js")/|
@@ -208,14 +208,9 @@ defmodule Crawler.Parser.ContextualKeywordsTest do
     source =
       ~S|const n=await /g;var await=4;import(".\/hidden.js");const m=g/g;import("./real.js");|
 
-    assert JsParser.specs(source, :script) == ["./hidden.js", "./real.js"]
-    assert JsParser.specs(source, :module) == ["./real.js"]
-    assert JsParser.specs(source) == ["./real.js"]
-
-    assert JsParser.elements(source, :script) == [
-             {"link", [{"href", "./hidden.js"}], []},
-             {"link", [{"href", "./real.js"}], []}
-           ]
+    assert js_specs(source, :script) == ["./hidden.js", "./real.js"]
+    assert js_specs(source, :module) == ["./real.js"]
+    assert js_specs(source) == ["./real.js"]
   end
 
   test "normal function scopes restore the enclosing Module await role" do
@@ -245,7 +240,7 @@ defmodule Crawler.Parser.ContextualKeywordsTest do
     end
 
     for escaped <- [~S|\u0069mport|, ~S|\u0065xport|] do
-      assert JsParser.specs(escaped <> ~S|("./hidden.js");| <> @import, :script) == ["./real.js"]
+      assert js_specs(escaped <> ~S|("./hidden.js");| <> @import, :script) == ["./real.js"]
     end
   end
 
@@ -342,10 +337,10 @@ defmodule Crawler.Parser.ContextualKeywordsTest do
   end
 
   defp assert_specs(source, goal \\ :script) do
-    assert JsParser.specs(source, goal) == ["./real.js"], source
-    assert [{at, length, "./real.js"}] = JsParser.spans(source, goal)
+    assert js_specs(source, goal) == ["./real.js"], source
+    assert [{at, length, "./real.js"}] = js_spans(source, goal)
     assert binary_part(source, at, length) == "./real.js"
-    {masked, _strings, _comments} = Scanner.scan(source, goal)
+    {masked, _strings, _comments} = js_scan(source, goal)
     assert byte_size(masked) == byte_size(source)
   end
 end

@@ -1,7 +1,7 @@
 defmodule Crawler.Snapper.JavascriptSourceGoalTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/dir/page"
   @source ~S|const n=await /g;var await=4;import(".\/hidden.js");const m=g/g;import("./real.js");|
@@ -13,7 +13,7 @@ defmodule Crawler.Snapper.JavascriptSourceGoalTest do
       ~s|<script>#{expected(:script)}</script><script type="module">#{expected(:module)}</script>|
 
     assert {:ok, ^expected} =
-             LinkReplacer.replace_links(source, %{
+             StandaloneRewriteHelpers.replace_links(source, %{
                url: @page,
                content_type: "text/html",
                html_tag: "a",
@@ -25,7 +25,7 @@ defmodule Crawler.Snapper.JavascriptSourceGoalTest do
   test "direct JavaScript discovery and saved source use the supplied exact goal" do
     for goal <- [:script, :module] do
       assert {:ok, body} =
-               LinkReplacer.replace_links(@source, %{
+               StandaloneRewriteHelpers.replace_links(@source, %{
                  url: @page,
                  content_type: "application/javascript",
                  html_tag: "script",
@@ -36,7 +36,7 @@ defmodule Crawler.Snapper.JavascriptSourceGoalTest do
     end
 
     assert {:ok, body} =
-             LinkReplacer.replace_links(@source, %{
+             StandaloneRewriteHelpers.replace_links(@source, %{
                url: @page,
                content_type: "application/javascript",
                html_tag: "script"

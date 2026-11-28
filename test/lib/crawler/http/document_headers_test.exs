@@ -1,7 +1,7 @@
 defmodule Crawler.HTTP.DocumentHeadersTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.HTTP.DocumentHeaders
+  import Crawler.ParseHelpers
 
   test "refresh and link headers become the same elements as the tags" do
     headers = [
@@ -11,7 +11,7 @@ defmodule Crawler.HTTP.DocumentHeadersTest do
       {"Link", "</icon.png>; rel=\"icon\""}
     ]
 
-    assert DocumentHeaders.elements(headers) == [
+    assert header_elements(headers) == [
              {"meta", [{"http-equiv", "refresh"}, {"content", "0; url=/next"}], []},
              {"meta", [{"http-equiv", "refresh"}, {"content", "0; url=/after"}], []},
              {"link", [{"rel", "stylesheet"}, {"href", "/app.css"}], []},
@@ -26,7 +26,7 @@ defmodule Crawler.HTTP.DocumentHeadersTest do
        "</app.css>; rel=\"stylesheet\"; title=\"a, b\", <https://example.com/a,b>; rel=stylesheet"}
     ]
 
-    assert DocumentHeaders.elements(headers) == [
+    assert header_elements(headers) == [
              {"link", [{"rel", "stylesheet"}, {"href", "/app.css"}], []},
              {"link", [{"rel", "stylesheet"}, {"href", "https://example.com/a,b"}], []}
            ]
@@ -38,7 +38,7 @@ defmodule Crawler.HTTP.DocumentHeadersTest do
       {"Link", ~s|</hero.png>; REL="preload"; AS="image"; imagesrcset="a.png 1x, b.png 2x"|}
     ]
 
-    assert DocumentHeaders.elements(headers) == [
+    assert header_elements(headers) == [
              {"link", [{"rel", "preload"}, {"href", "/app.css"}, {"as", "style"}], []},
              {"link",
               [
@@ -58,7 +58,7 @@ defmodule Crawler.HTTP.DocumentHeadersTest do
       {"link", ~s|</app.css>; rel=preload; type="text/css"; as=style|}
     ]
 
-    assert DocumentHeaders.elements(headers) == [
+    assert header_elements(headers) == [
              {"link",
               [
                 {"rel", "stylesheet"},
@@ -80,7 +80,7 @@ defmodule Crawler.HTTP.DocumentHeadersTest do
        ~s|<https://cdn.example.com/app.js>; rel="modulepreload"; crossorigin="use-credentials", <https://cdn.example.com/anon.js>; rel="modulepreload"; crossorigin, <https://cdn.example.com/empty.css>; rel="stylesheet"; crossorigin="", <https://cdn.example.com/cred.css>; rel=stylesheet; crossorigin=Use-Credentials, <https://cdn.example.com/hero.png>; rel=preload; as=image; imagesrcset="a.png 1x, b.png 2x"; type=image/png; crossorigin=anonymous|}
     ]
 
-    assert DocumentHeaders.elements(headers) == [
+    assert header_elements(headers) == [
              {"link",
               [
                 {"rel", "modulepreload"},
@@ -120,11 +120,11 @@ defmodule Crawler.HTTP.DocumentHeadersTest do
   test "link parameter names are matched without changing their values" do
     headers = [{"link", ~s|</app.css>; AS=Style|}]
 
-    assert DocumentHeaders.elements(headers) == []
+    assert header_elements(headers) == []
 
     headers = [{"link", ~s|</app.css>; REL=preload; AS=Style|}]
 
-    assert DocumentHeaders.elements(headers) == [
+    assert header_elements(headers) == [
              {"link", [{"rel", "preload"}, {"href", "/app.css"}, {"as", "Style"}], []}
            ]
   end

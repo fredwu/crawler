@@ -65,7 +65,7 @@ defmodule Crawler.Export.SessionTest do
 
   test "stale or duplicate IO acknowledgement cannot settle another reservation", c do
     operation = make_ref()
-    {:ok, plan} = StagedIO.plan_source("source.bin", "source", make_ref())
+    {:ok, plan} = StagedIO.plan_source("source.bin", "source", make_ref(), :borrowed)
     {:ok, session} = Session.reserve(c.session, c.epoch, operation, plan)
     ack = %Ack{plan: plan, ticket: make_ref()}
 
@@ -89,14 +89,14 @@ defmodule Crawler.Export.SessionTest do
   test "written stage bytes remain charged and descriptors use the same metadata bound", c do
     limits = %{@limits | max_staged_bytes: 8}
     {:ok, session} = Session.new(String.duplicate("e", 24), c.session.run, c.epoch, limits)
-    {:ok, plan} = StagedIO.plan_source("one.bin", "123456", make_ref())
+    {:ok, plan} = StagedIO.plan_source("one.bin", "123456", make_ref(), :borrowed)
     operation = make_ref()
     {:ok, session} = Session.reserve(session, c.epoch, operation, plan)
 
     {:ok, session} =
       Session.written(session, c.epoch, operation, %Ack{plan: plan, ticket: make_ref()})
 
-    {:ok, next} = StagedIO.plan_source("two.bin", "123", make_ref())
+    {:ok, next} = StagedIO.plan_source("two.bin", "123", make_ref(), :borrowed)
 
     assert {:error, {:limit, :max_staged_bytes}} =
              Session.reserve(session, c.epoch, make_ref(), next)
@@ -144,24 +144,5 @@ defmodule Crawler.Export.SessionTest do
     assert limited.finalizer.outcome.status == :limited
     assert Session.status(limited).state == :failed
     assert Session.status(limited).reason == :limited
-
-    owner_status = %{
-      outcome: :open,
-      reported_limit: {:limit, :max_control_documents},
-      running?: true,
-      paused?: false,
-      private: "credential"
-    }
-
-    assert {:ok, projected} = Session.status(session, owner_status)
-    assert projected.run.outcome == :open
-    assert projected.run.reported_limit == {:limit, :max_control_documents}
-    assert projected.export.state == :finalizing
-    refute inspect(projected) =~ "credential"
-
-    assert {:ok, paused} =
-             Session.status(session, %{owner_status | running?: false, paused?: true})
-
-    assert paused.export.state == :finalizing
   end
 end

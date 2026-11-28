@@ -1,26 +1,7 @@
 defmodule Crawler.Parser.WebManifest do
   @moduledoc false
   alias Crawler.Analysis.Budget
-  alias Crawler.ImportMap.JSON
   alias Crawler.URL
-
-  def entries(body, base) when is_binary(body) and is_binary(base) do
-    case JSON.decode_located(body) do
-      {:ok, decoded} -> entries_located(decoded, base)
-      _other -> []
-    end
-  end
-
-  def entries(_body, _base), do: []
-
-  def entries_located(decoded, base) do
-    {:ok, entries, _budget} =
-      reduce_located(decoded, base, Budget.unlimited(), [], fn entry, acc, budget ->
-        {:ok, [entry | acc], budget}
-      end)
-
-    Enum.reverse(entries)
-  end
 
   def reduce_located(decoded, base, budget, acc, emit, images? \\ true)
 

@@ -26,11 +26,6 @@ defmodule Crawler.Parser.CssParser.Value do
     end
   end
 
-  def quoted(body, offset) do
-    {token, tail, finish, valid?, _budget} = quoted(body, offset, Budget.unlimited())
-    {token, tail, finish, valid?}
-  end
-
   def quoted(body, offset, budget) do
     budget = token_budget(budget)
     {char, length, normalized} = quote_info(body)
@@ -40,21 +35,11 @@ defmodule Crawler.Parser.CssParser.Value do
     {token, tail, offset + consumed, closed? or tail == "", budget}
   end
 
-  def bare(body, offset) do
-    {token, tail, finish, _budget} = bare(body, offset, Budget.unlimited())
-    {token, tail, finish}
-  end
-
   def bare(body, offset, budget) do
     budget = token_budget(budget)
     {value, tail, _valid?, budget} = unquoted(body, :candidate, Buffer.new(budget))
     consumed = byte_size(body) - byte_size(tail)
     {token(offset, consumed, value, ""), tail, offset + consumed, budget}
-  end
-
-  def url(body, offset) do
-    {token, tail, finish, comments, _budget} = url(body, offset, Budget.unlimited())
-    {token, tail, finish, comments}
   end
 
   def url(body, offset, budget, comments \\ []) do
@@ -104,11 +89,6 @@ defmodule Crawler.Parser.CssParser.Value do
     rest = bad_url(tail)
     budget = take!(Budget.release(budget, bytes))
     {nil, rest, finish + byte_size(tail) - byte_size(rest), comments, budget}
-  end
-
-  def trivia(body, offset) do
-    {tail, finish, comments, _budget} = trivia(body, offset, Budget.unlimited())
-    {tail, finish, comments}
   end
 
   def trivia(body, offset, budget, comments \\ [])

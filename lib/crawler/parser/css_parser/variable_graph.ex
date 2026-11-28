@@ -5,11 +5,6 @@ defmodule Crawler.Parser.CssParser.VariableGraph do
 
   @defaults [max_work: 100_000, max_pictures: 10_000, max_depth: 256]
 
-  def run(sheets, fallbacks?, opts) do
-    {:ok, outcome, _budget} = run_result(sheets, fallbacks?, opts, Budget.unlimited())
-    outcome
-  end
-
   def run_result(sheets, fallbacks?, opts, budget) do
     state = initial(fallbacks?, opts, budget)
 

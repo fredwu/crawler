@@ -1,6 +1,8 @@
 defmodule Crawler.Parser.CssParser.BoundedScannerTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.CssParser.Scanner
   alias Crawler.Parser.CssParser.Value
@@ -20,7 +22,7 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
 
     for source <- sources do
       assert {:ok, actual, _budget} = Scanner.analyze_result(source, [], budget())
-      assert actual == Scanner.analyze(source)
+      assert actual == css_scan(source)
     end
 
     source = "--x:url(x.png);background:var(--x,url(fallback.png));@import url(ignored.css);"
@@ -28,7 +30,7 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
     assert {:ok, actual, _budget} =
              Scanner.analyze_result(source, [mode: :declarations], budget())
 
-    assert actual == Scanner.analyze(source, mode: :declarations)
+    assert actual == css_scan(source, mode: :declarations)
   end
 
   test "resources stop at the shared fact limit" do
@@ -125,7 +127,7 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
       ".x{--a:url(a) url(b);--b:var(--a,var(--c,url(c) url(d)));background:var(--b,url(e))}"
 
     assert {:ok, actual, next} = Scanner.analyze_result(source, [], held)
-    assert actual == Scanner.analyze(source)
+    assert actual == css_scan(source)
     assert next.scratch == 777
     assert next.peak > next.retained + next.scratch
     assert next.retained > 0
@@ -148,8 +150,8 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
     source =
       "@property --a{syntax: \"<url>\";initial-value:url(a)}.x{--b:var(--a);background:var(--b,url(b))}"
 
-    analysis = Scanner.analyze(source)
-    expected = Variables.sheet(analysis, :sheet, "https://example.test/", 3)
+    analysis = css_scan(source)
+    expected = css_sheet(analysis, :sheet, "https://example.test/", 3)
 
     assert {:ok, ^expected, next} =
              Variables.sheet_result(analysis, :sheet, "https://example.test/", 3, budget())

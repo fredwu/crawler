@@ -1,7 +1,8 @@
 defmodule Crawler.Snapper.HTMLTokenScopeTest do
   use Crawler.OfflineLinkCase, async: true
 
-  alias Crawler.HTMLSpans
+  import Crawler.ParseHelpers
+
   alias Crawler.Parser
   alias Crawler.Parser.HtmlParser
 
@@ -31,7 +32,7 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
     source = ~s|<a href="next">Real</a><base href="/wrong/"|
     target = "http://example.com/blog/next"
     assert discovered(source) == [target]
-    assert HTMLSpans.base_tags(source) == []
+    assert html_base_tags(source) == []
     assert rewrite(source, @page) == ~s|<a href="#{target}">Real</a><base href="/wrong/"|
   end
 
@@ -52,7 +53,7 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
       target = "http://example.com/blog/next"
 
       assert discovered(source) == [target]
-      assert HTMLSpans.base_tags(source) == []
+      assert html_base_tags(source) == []
       assert rewrite(source, @page) == inert <> ~s|</template><a href="#{target}">Out</a>|
     end
   end

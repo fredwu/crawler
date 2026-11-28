@@ -1,33 +1,32 @@
 defmodule Crawler.ImportMapTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.ImportMap
-  alias Crawler.ImportMap.JSON
+  import Crawler.ParseHelpers
 
   @base "http://example.com/assets/"
   @page "http://example.com/app.html"
 
   test "decodes import map JSON and rejects broken values" do
-    assert JSON.decode("\uFEFF{}") == {:ok, {:object, []}}
+    assert json_decode("\uFEFF{}") == {:ok, {:object, []}}
 
-    assert JSON.decode(~s|{"a":"/a.js","a":"/b.js"}|) ==
+    assert json_decode(~s|{"a":"/a.js","a":"/b.js"}|) ==
              {:ok, {:object, [{"a", "/b.js"}]}}
 
-    assert ImportMap.parse(~s|{"imports":{"vue":"/a.js","vue":"/b.js"}}|, @base).imports["vue"] ==
+    assert import_map(~s|{"imports":{"vue":"/a.js","vue":"/b.js"}}|, @base).imports["vue"] ==
              "http://example.com/b.js"
 
     assert {:ok, {:object, [{"a", <<0x10000::utf8>>}]}} =
-             JSON.decode(~s|{"a":"\\uD800\\uDC00"}|)
+             json_decode(~s|{"a":"\\uD800\\uDC00"}|)
 
-    assert JSON.decode(~s|{"a":"\\uD800"}|) == :error
-    assert JSON.decode(~s|{"a":"\\uDC00"}|) == :error
-    assert JSON.decode(~s|{"a":"\\uD800\\uD800"}|) == :error
-    assert JSON.decode("{,}") == :error
-    assert JSON.decode(~s|{"a":1,}|) == :error
-    assert JSON.decode("[1,]") == :error
-    assert JSON.decode("[]") == {:ok, []}
-    assert JSON.decode(~s|{"a":1e309}|) == {:ok, {:object, [{"a", :non_finite}]}}
-    assert JSON.decode(~s|{"a":-1e309}|) == {:ok, {:object, [{"a", :non_finite}]}}
+    assert json_decode(~s|{"a":"\\uD800"}|) == :error
+    assert json_decode(~s|{"a":"\\uDC00"}|) == :error
+    assert json_decode(~s|{"a":"\\uD800\\uD800"}|) == :error
+    assert json_decode("{,}") == :error
+    assert json_decode(~s|{"a":1,}|) == :error
+    assert json_decode("[1,]") == :error
+    assert json_decode("[]") == {:ok, []}
+    assert json_decode(~s|{"a":1e309}|) == {:ok, {:object, [{"a", :non_finite}]}}
+    assert json_decode(~s|{"a":-1e309}|) == {:ok, {:object, [{"a", :non_finite}]}}
   end
 
   test "resolves exact names, prefixes, blocks, and ignored entries" do
@@ -117,7 +116,7 @@ defmodule Crawler.ImportMapTest do
         ~s|{"imports":{"a":"/a2.js","blocked":"/blocked.js","b":"/b.js"},"scopes":{"/js/":{"a":"/scope-b.js","c":"/c.js"}}}|
       )
 
-    merged = ImportMap.merge(second, first)
+    merged = import_map_merge(second, first)
 
     assert resolve("a", merged, @page) == {:ok, "http://example.com/a1.js"}
     assert resolve("blocked", merged, @page) == :blocked
@@ -133,34 +132,34 @@ defmodule Crawler.ImportMapTest do
   test "ignores an invalid map and a bad scope without dropping earlier entries" do
     first = map(~s|{"imports":{"a":"/a1.js"}}|)
 
-    assert ImportMap.merge_source("{not json", first, @base) == first
-    assert ImportMap.merge_source("[]", first, @base) == first
-    assert ImportMap.merge_source(~s|{"imports":[]} |, first, @base) == first
-    assert ImportMap.merge_source(~s|{"scopes":[]} |, first, @base) == first
+    assert import_map_merge_source("{not json", first, @base) == first
+    assert import_map_merge_source("[]", first, @base) == first
+    assert import_map_merge_source(~s|{"imports":[]} |, first, @base) == first
+    assert import_map_merge_source(~s|{"scopes":[]} |, first, @base) == first
 
-    assert ImportMap.merge_source(
+    assert import_map_merge_source(
              ~s|{"imports":null,"scopes":{"/js/":{"vue":"/vue.js"}}}|,
              first,
              @base
            ) ==
              first
 
-    assert ImportMap.merge_source(~s|{"imports":false} |, first, @base) == first
+    assert import_map_merge_source(~s|{"imports":false} |, first, @base) == first
 
-    assert ImportMap.merge_source(~s|{"scopes":null,"imports":{"b":"/b.js"}}|, first, @base) ==
+    assert import_map_merge_source(~s|{"scopes":null,"imports":{"b":"/b.js"}}|, first, @base) ==
              first
 
-    assert ImportMap.merge_source(~s|{"scopes":false} |, first, @base) == first
-    assert ImportMap.merge_source(~s|{"imports":1e309} |, first, @base) == first
+    assert import_map_merge_source(~s|{"scopes":false} |, first, @base) == first
+    assert import_map_merge_source(~s|{"imports":1e309} |, first, @base) == first
 
     overflow =
-      ImportMap.merge_source(~s|{"imports":{"b":1e309,"c":"/c.js"}}|, first, @page)
+      import_map_merge_source(~s|{"imports":{"b":1e309,"c":"/c.js"}}|, first, @page)
 
     assert resolve("b", overflow, @page) == :unmapped
     assert resolve("c", overflow, @page) == {:ok, "http://example.com/c.js"}
 
     merged =
-      ImportMap.merge_source(
+      import_map_merge_source(
         ~s|{"imports":{"b":"/b.js"},"scopes":{"/js/":"nope","/ok/":{"b":"/ok.js"}}}|,
         first,
         @page
@@ -236,7 +235,7 @@ defmodule Crawler.ImportMapTest do
              {:ok, "http://example.com/root/a.js"}
 
     merged =
-      ImportMap.merge(
+      import_map_merge(
         map(~s|{"imports":{"lib/":"/lib/"}}|),
         map(~s|{"imports":{"lib/":"data:text/javascript,1"}}|)
       )
@@ -245,10 +244,10 @@ defmodule Crawler.ImportMapTest do
   end
 
   defp map(text, base \\ @base) do
-    parsed = ImportMap.parse(text, base)
+    parsed = import_map(text, base)
     assert %{imports: _imports, scopes: _scopes} = parsed
     parsed
   end
 
-  defp resolve(specifier, map, base), do: ImportMap.resolve(specifier, map, base)
+  defp resolve(specifier, map, base), do: import_map_resolve(specifier, map, base)
 end

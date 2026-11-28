@@ -1,6 +1,8 @@
 defmodule Crawler.RobotsRulesTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Robots
 
   @star """
@@ -332,36 +334,36 @@ defmodule Crawler.RobotsRulesTest do
   test "nofollow matches a product token that is not first" do
     ua = "Mozilla/5.0 (compatible; Crawler/1.0)"
 
-    assert Robots.header_nofollow?([{"x-robots-tag", "crawler: nofollow"}], ua)
-    refute Robots.header_nofollow?([{"x-robots-tag", "googlebot: nofollow"}], ua)
-    assert Robots.meta_nofollow?(~s|<meta name="crawler" content="nofollow">|, ua)
+    assert header_nofollow?([{"x-robots-tag", "crawler: nofollow"}], ua)
+    refute header_nofollow?([{"x-robots-tag", "googlebot: nofollow"}], ua)
+    assert meta_nofollow?(~s|<meta name="crawler" content="nofollow">|, ua)
   end
 
   test "nofollow and none apply from the page header and the matching meta name" do
-    assert Robots.header_nofollow?([{"X-Robots-Tag", "nofollow"}], "Crawler/1")
+    assert header_nofollow?([{"X-Robots-Tag", "nofollow"}], "Crawler/1")
 
-    assert Robots.header_nofollow?(
+    assert header_nofollow?(
              [{"x-robots-tag", "googlebot: nofollow, crawler: none"}],
              "Crawler/1"
            )
 
-    refute Robots.header_nofollow?([{"x-robots-tag", "googlebot: nofollow"}], "Crawler/1")
+    refute header_nofollow?([{"x-robots-tag", "googlebot: nofollow"}], "Crawler/1")
 
-    assert Robots.meta_nofollow?(~s|<meta name="robots" content="index, nofollow">|, "Crawler/1")
-    assert Robots.meta_nofollow?(~s|<meta name="Crawler" content="none">|, "Crawler/1")
-    refute Robots.meta_nofollow?(~s|<meta name="googlebot" content="nofollow">|, "Crawler/1")
+    assert meta_nofollow?(~s|<meta name="robots" content="index, nofollow">|, "Crawler/1")
+    assert meta_nofollow?(~s|<meta name="Crawler" content="none">|, "Crawler/1")
+    refute meta_nofollow?(~s|<meta name="googlebot" content="nofollow">|, "Crawler/1")
 
-    refute Robots.meta_nofollow?(
+    refute meta_nofollow?(
              ~s|<template><meta name="robots" content="nofollow"></template>|,
              "Crawler/1"
            )
 
-    refute Robots.meta_nofollow?(
+    refute meta_nofollow?(
              ~s|<template shadowrootmode="open"><meta name="robots" content="nofollow"></template>|,
              "Crawler/1"
            )
 
-    refute Robots.meta_nofollow?(
+    refute meta_nofollow?(
              ~s|<template shadowrootmode="closed"><meta name="crawler" content="nofollow"></template>|,
              "Crawler/1"
            )
@@ -406,12 +408,12 @@ defmodule Crawler.RobotsRulesTest do
     assert Robots.allowed?(named, "http://example.com/docs", ua)
     refute Robots.allowed?(named, "http://example.com/hidden", ua)
 
-    refute Robots.header_nofollow?([{"x-robots-tag", "github: nofollow"}], ua)
-    refute Robots.header_nofollow?([{"x-robots-tag", "https: nofollow"}], ua)
-    refute Robots.header_nofollow?([{"x-robots-tag", "fredwu: nofollow"}], ua)
-    assert Robots.header_nofollow?([{"x-robots-tag", "crawler: nofollow"}], ua)
+    refute header_nofollow?([{"x-robots-tag", "github: nofollow"}], ua)
+    refute header_nofollow?([{"x-robots-tag", "https: nofollow"}], ua)
+    refute header_nofollow?([{"x-robots-tag", "fredwu: nofollow"}], ua)
+    assert header_nofollow?([{"x-robots-tag", "crawler: nofollow"}], ua)
 
-    assert Robots.meta_nofollow?(~s|<meta name="crawler" content="nofollow">|, ua)
-    refute Robots.meta_nofollow?(~s|<meta name="github" content="nofollow">|, ua)
+    assert meta_nofollow?(~s|<meta name="crawler" content="nofollow">|, ua)
+    refute meta_nofollow?(~s|<meta name="github" content="nofollow">|, ua)
   end
 end

@@ -1,6 +1,8 @@
 defmodule Crawler.ImportMap.JSONBudgetTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.ImportMap.JSON
 
@@ -44,10 +46,10 @@ defmodule Crawler.ImportMap.JSONBudgetTest do
 
   test "bounded success retains the exact located AST and standalone shapes" do
     source = "\uFEFF " <> ~S({"a":"old","b":false,"\u0061":["é","\u0061"]})
-    assert {:ok, located} = JSON.decode_located_result(source)
+    assert {:ok, located} = json_decode_located_result(source)
     assert {:ok, ^located, _residual} = JSON.decode_located_result(source, budget())
-    assert JSON.decode_located(source) == {:ok, located}
-    assert JSON.decode(source) == {:ok, {:object, [{"a", ["é", "a"]}, {"b", false}]}}
+    assert json_decode_located(source) == {:ok, located}
+    assert json_decode(source) == {:ok, {:object, [{"a", ["é", "a"]}, {"b", false}]}}
     assert {:object, [{"a", [{:str, "é", 35, 4}, {:str, "a", 40, 8}]}, {"b", false}]} = located
   end
 
@@ -138,9 +140,9 @@ defmodule Crawler.ImportMap.JSONBudgetTest do
       assert residual.peak >= initial.peak
       assert residual.counts.facts >= initial.counts.facts
       if is_binary(source), do: assert(residual.counts.facts > initial.counts.facts)
-      assert JSON.decode_located_result(source) == {:error, :invalid_json}
-      assert JSON.decode_located(source) == :error
-      assert JSON.decode(source) == :error
+      assert json_decode_located_result(source) == {:error, :invalid_json}
+      assert json_decode_located(source) == :error
+      assert json_decode(source) == :error
     end
   end
 

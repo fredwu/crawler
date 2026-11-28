@@ -2,7 +2,7 @@ defmodule Crawler.Snapper.SrcsetSourceTest do
   use ExUnit.Case, async: true
 
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/index.html"
   @opts %{url: @page, content_type: "text/html", html_tag: "a", assets: ["images"]}
@@ -15,7 +15,7 @@ defmodule Crawler.Snapper.SrcsetSourceTest do
       assert discovered(source) == ["http://example.com/a.png", "http://example.com/b.png"]
       a = "http://example.com/a.png"
       b = "http://example.com/b.png"
-      assert {:ok, body} = LinkReplacer.replace_links(source, @opts)
+      assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, @opts)
       assert body == ~s|<#{tag} #{name}="#{a}&#32;1x&#44;&#x20;#{b}&#x09;2x">|
     end
   end
@@ -25,7 +25,7 @@ defmodule Crawler.Snapper.SrcsetSourceTest do
     assert discovered(source) == ["http://example.com/a,b.png", "http://example.com/next.png"]
     comma = "http://example.com/a,b.png"
     next = "http://example.com/next.png"
-    assert {:ok, body} = LinkReplacer.replace_links(source, @opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, @opts)
     assert body == ~s|<img srcset="#{comma}&#32;1x&#44; #{next}&#32;2x">|
   end
 
@@ -35,12 +35,12 @@ defmodule Crawler.Snapper.SrcsetSourceTest do
 
     assert discovered(source) == ["http://example.com/a.png"]
     a = "http://example.com/a.png"
-    assert {:ok, body} = LinkReplacer.replace_links(source, @opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, @opts)
 
     assert body ==
              ~s|<img srcset="data:image/png;base64,AAAA&#32;1x&#44; #{a}&#32;2x" srcset="a.png&#32;1x">|
 
-    assert {:ok, ^source} = LinkReplacer.replace_links(source, %{@opts | assets: []})
+    assert {:ok, ^source} = StandaloneRewriteHelpers.replace_links(source, %{@opts | assets: []})
   end
 
   defp discovered(source) do

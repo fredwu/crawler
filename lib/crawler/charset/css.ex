@@ -16,11 +16,6 @@ defmodule Crawler.Charset.CSS do
     end
   end
 
-  def declare_utf8(body) do
-    {:ok, decoded, _budget, _owned} = declare_result(body, Budget.unlimited(), :infinity, 0)
-    decoded
-  end
-
   def declare_result(body, budget, cap, owned) do
     scratch = 512 + min(byte_size(body), @prescan_bytes) * 32
 

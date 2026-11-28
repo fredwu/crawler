@@ -1,6 +1,8 @@
 defmodule Crawler.Analysis.PolicyTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence
 
@@ -102,7 +104,7 @@ defmodule Crawler.Analysis.PolicyTest do
                if ref.value == "a.js", do: {:local, "a.js"}, else: :keep
              end)
 
-    assert {:ok, decoded} = Crawler.ImportMap.JSON.decode(output)
+    assert {:ok, decoded} = json_decode(output)
 
     assert decoded ==
              {:object,
@@ -585,10 +587,10 @@ defmodule Crawler.Analysis.PolicyTest do
           "\uFEFF{}",
           ~s|{"scopes":{"/scope/":{"x":"./x.js"}}}|
         ] do
-      assert {:ok, ast} = Crawler.ImportMap.JSON.decode_located(text)
+      assert {:ok, ast} = json_decode_located(text)
 
-      assert Crawler.ImportMap.from_located(ast, @opts.url) ==
-               Crawler.ImportMap.parse(text, @opts.url)
+      assert import_map_from_located(ast, @opts.url) ==
+               import_map(text, @opts.url)
     end
   end
 end
@@ -1152,6 +1154,8 @@ end
 defmodule Crawler.Analysis.CSSAttributeQuoteTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
 
   @opts %{
@@ -1293,7 +1297,7 @@ defmodule Crawler.Analysis.CSSAttributeQuoteTest do
     assert {"style", style} = List.keyfind(attrs, "style", 0)
 
     assert [%{value: value}] =
-             Crawler.Parser.CssParser.Scanner.analyze(style, mode: :declarations).resources
+             css_scan(style, mode: :declarations).resources
 
     assert value == ~s|x"');color:red;/*|
     [ref] = bound.occurrences

@@ -1,7 +1,7 @@
 defmodule Crawler.HTTP.BodyAdapterTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.HTTP
+  alias Crawler.DirectRequest
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.BodyTooLarge
   alias Crawler.HTTP.UnsupportedEncoding
@@ -40,7 +40,7 @@ defmodule Crawler.HTTP.BodyAdapterTest do
       {request, Req.Response.new(status: 200, body: body, headers: headers)}
     end
 
-    HTTP.get("http://example.test/preset", [],
+    DirectRequest.get("http://example.test/preset", [],
       adapter: adapter,
       into: &Body.stream/2,
       crawler_max_body: max,

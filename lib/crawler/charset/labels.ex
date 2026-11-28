@@ -5,11 +5,6 @@ defmodule Crawler.Charset.Labels do
   alias Crawler.Charset.Encoding
   alias Crawler.Charset.Parameters
 
-  def http_charset(headers) do
-    {:ok, label, _budget} = http_charset_result(headers, Budget.unlimited())
-    label
-  end
-
   def http_charset_result([header | rest], budget) do
     scratch = 2_048 + :erlang.external_size(header) * 512
 

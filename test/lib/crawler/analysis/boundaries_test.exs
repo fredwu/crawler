@@ -1,6 +1,8 @@
 defmodule Crawler.Analysis.BoundariesTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence
 
@@ -162,7 +164,7 @@ defmodule Crawler.Analysis.BoundariesTest do
              end)
 
     [tag | _] = Crawler.HTMLSpans.tags(output)
-    assert Crawler.HTMLSpans.value(tag, "href") == "new a='b`c\""
+    assert html_value(tag, "href") == "new a='b`c\""
     assert output =~ "<a href=new&#32;a&#61;&#39;b&#96;c&quot;>"
   end
 

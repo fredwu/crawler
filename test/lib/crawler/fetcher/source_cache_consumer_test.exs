@@ -3,6 +3,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   alias Crawler.Analysis
   alias Crawler.Charset
   alias Crawler.Fetcher
+  alias Crawler.StandaloneRewriteHelpers
   alias Crawler.Store
   alias Crawler.Store.Execution
   alias Crawler.Store.Page
@@ -74,7 +75,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
       assert prepared.source == expected
 
       assert {:ok, ^expected} =
-               Crawler.Snapper.LinkReplacer.replace_prepared(
+               StandaloneRewriteHelpers.replace_prepared(
                  prepared,
                  &Analysis.online_fallback/1
                )

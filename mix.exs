@@ -16,8 +16,6 @@ defmodule Crawler.Mixfile do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       docs: docs(),
-      test_coverage: [tool: ExCoveralls],
-      preferred_cli_env: [coveralls: :test],
       aliases: [publish: ["hex.publish", &git_tag/1]],
       dialyzer: [
         plt_add_apps: [:crawler],
@@ -43,12 +41,11 @@ defmodule Crawler.Mixfile do
       {:floki, "~> 0.38"},
       {:unicode_idna, "~> 0.2.0"},
       {:opq, github: "fredwu/opq", ref: "86c8ad4376b962f288d72b9dacc21951838326a1"},
-      {:retry, "~> 0.19"},
+      {:jason, "~> 1.4"},
       {:recode, "~> 0.8", only: :dev},
       {:ex_doc, ">= 0.0.0", only: :dev},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:plug, "~> 1.19.5", only: :test},
-      {:excoveralls, "~> 0.18", only: :test}
+      {:plug, "~> 1.19.5", only: :test}
     ]
   end
 

@@ -5,7 +5,6 @@ defmodule Crawler.HTMLSpans do
   alias Crawler.HTMLSpans.Context
   alias Crawler.HTMLSpans.Markup
   alias Crawler.HTMLSpans.ScriptData
-  alias Crawler.MediaType
 
   @name ~r/^<(\/?)([A-Za-z][^\t\n\f\r \/>]*)/
   @text_elements ~w(script style textarea title xmp iframe noembed noframes plaintext)
@@ -35,29 +34,6 @@ defmodule Crawler.HTMLSpans do
       do: [{span, "<!-- -->"}],
       else: []
   end
-
-  def base_tags(body) do
-    body
-    |> tags()
-    |> Enum.filter(fn tag ->
-      tag.name == "base" and not tag.closing? and tag.namespace == :html and
-        not tag.in_template? and not tag.in_shadow_root? and attribute(tag, "href") != nil
-    end)
-  end
-
-  def css_xml_stylesheets(body) when is_binary(body) do
-    body
-    |> collect(0, [], [declarations: true], [])
-    |> Enum.flat_map(fn
-      %{declaration?: true, in_template?: false, span: {start, _length}} ->
-        css_xml_stylesheet(body, start)
-
-      _other ->
-        []
-    end)
-  end
-
-  def css_xml_stylesheets(_body), do: []
 
   defp collect(body, offset, acc, opts, context) do
     {:ok, tags, _budget} = collect_result(body, offset, acc, opts, context, Budget.unlimited())
@@ -335,11 +311,6 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  def decode(value) do
-    {:ok, decoded, _budget} = decode_result(value, Budget.unlimited())
-    decoded
-  end
-
   def decode_result(value, budget) do
     reservation = 2048 + byte_size(value) * 160
 
@@ -351,11 +322,6 @@ defmodule Crawler.HTMLSpans do
              Budget.settle(budget, reservation, Budget.cost(:binary) + byte_size(decoded)),
            do: {:ok, decoded, budget}
     end
-  end
-
-  def decode_with_spans(value) do
-    {:ok, result, _budget} = decode_with_spans_result(value, Budget.unlimited())
-    result
   end
 
   def decode_with_spans_result(value, budget),
@@ -427,33 +393,6 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  def source_span(_segments, {0, 0}), do: {0, 0}
-
-  def source_span(segments, {start, 0}) do
-    {source_offset(segments, start, :finish), 0}
-  end
-
-  def source_span(segments, {start, length}) do
-    first = source_offset(segments, start, :start)
-    last = source_offset(segments, start + length, :finish)
-    {first, last - first}
-  end
-
-  defp source_offset(segments, offset, boundary) do
-    {decoded_at, decoded_length, source_at, source_length} =
-      Enum.find(segments, fn {start, length, _, _} ->
-        if boundary == :start,
-          do: offset >= start and offset < start + length,
-          else: offset > start and offset <= start + length
-      end)
-
-    cond do
-      decoded_length == source_length -> source_at + offset - decoded_at
-      boundary == :start -> source_at
-      true -> source_at + source_length
-    end
-  end
-
   @doc false
   def active_attribute_name(attr, :html), do: attr.name
 
@@ -512,13 +451,6 @@ defmodule Crawler.HTMLSpans do
     Enum.find(tag.attributes, &(&1.name == name))
   end
 
-  def value(tag, name) do
-    case attribute(tag, name) do
-      nil -> nil
-      attr -> attr.decoded
-    end
-  end
-
   @doc """
   Applies non-overlapping byte-span edits to the original source.
 
@@ -555,35 +487,6 @@ defmodule Crawler.HTMLSpans do
 
   @pi_space ~c" \t\n\f\r"
   @pi_stop @pi_space ++ ~c"?>="
-
-  defp css_xml_stylesheet(body, start) do
-    case xml_stylesheet_boundary(body, start) do
-      {:pi, finish} ->
-        sheets_in(start, binary_part(body, start, finish - start))
-
-      _other ->
-        []
-    end
-  end
-
-  defp sheets_in(start, source) do
-    case xml_stylesheet(source) do
-      %{"type" => type, "href" => href} ->
-        css_sheet(start, type, href)
-
-      _other ->
-        []
-    end
-  end
-
-  defp css_sheet(start, type, href) do
-    if MediaType.css?(type.value) do
-      {href_start, href_length} = href.span
-      [%{href: href.value, type: type.value, href_span: {start + href_start, href_length}}]
-    else
-      []
-    end
-  end
 
   # Resume after an xml-stylesheet. Quoted values can contain ">" and "?>",
   # so the HTML declaration end is too early and those bytes are not markup.
@@ -639,79 +542,6 @@ defmodule Crawler.HTMLSpans do
 
   defp pi_boundary(_body, _offset, _size, _delimiter), do: nil
 
-  defp xml_stylesheet(<<"<?", _rest::binary>> = source) do
-    {name, offset} = take_pi_name(source, 2, byte_size(source), <<>>)
-
-    if byte_size(name) == 14 and String.downcase(name, :ascii) == "xml-stylesheet",
-      do: read_pseudo_attributes(source, offset, %{}),
-      else: nil
-  end
-
-  defp xml_stylesheet(_source), do: nil
-
-  defp read_pseudo_attributes(source, offset, acc) do
-    offset = skip_pi_space(source, offset)
-    size = byte_size(source)
-
-    cond do
-      offset >= size ->
-        acc
-
-      :binary.at(source, offset) in ~c"?>" ->
-        acc
-
-      true ->
-        case read_pseudo_attribute(source, offset) do
-          {name, value, span, next} ->
-            acc = Map.put_new(acc, String.downcase(name, :ascii), %{value: value, span: span})
-            read_pseudo_attributes(source, next, acc)
-
-          :error ->
-            acc
-        end
-    end
-  end
-
-  defp read_pseudo_attribute(source, offset) do
-    size = byte_size(source)
-
-    case take_pi_name(source, offset, size, <<>>) do
-      {"", _offset} ->
-        :error
-
-      {name, offset} ->
-        offset = skip_pi_space(source, offset)
-
-        if offset < size and :binary.at(source, offset) == ?= do
-          read_pseudo_value(source, skip_pi_space(source, offset + 1), name)
-        else
-          :error
-        end
-    end
-  end
-
-  defp read_pseudo_value(source, offset, name) when offset < byte_size(source) do
-    delimiter = :binary.at(source, offset)
-
-    if delimiter in ~c"\"'" do
-      value_start = offset + 1
-      scope = {value_start, byte_size(source) - value_start}
-
-      case :binary.match(source, <<delimiter>>, scope: scope) do
-        {finish, 1} ->
-          value = binary_part(source, value_start, finish - value_start)
-          {name, value, {value_start, finish - value_start}, finish + 1}
-
-        :nomatch ->
-          :error
-      end
-    else
-      :error
-    end
-  end
-
-  defp read_pseudo_value(_source, _offset, _name), do: :error
-
   defp take_pi_name(source, offset, size, <<>>) do
     finish = pi_name_end(source, offset, size)
     {binary_part(source, offset, finish - offset), finish}
@@ -723,14 +553,6 @@ defmodule Crawler.HTMLSpans do
     if :binary.at(source, offset) in @pi_stop,
       do: offset,
       else: pi_name_end(source, offset + 1, size)
-  end
-
-  defp skip_pi_space(source, offset) when offset >= byte_size(source), do: offset
-
-  defp skip_pi_space(source, offset) do
-    if :binary.at(source, offset) in @pi_space,
-      do: skip_pi_space(source, offset + 1),
-      else: offset
   end
 
   defp shift({start, length}, offset), do: {start + offset, length}

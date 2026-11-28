@@ -23,10 +23,6 @@ defmodule Crawler.Parser.JsParser.Scanner do
   # and non-specifier identifiers are masked too; completed literal ranges
   # identify specifiers. Unicode line terminators become an LF and two spaces
   # to keep original byte indexes. ECMAScript whitespace becomes equal-byte-length spaces.
-  def scan(source, goal \\ :module) do
-    {:ok, scan, _budget} = scan_result(source, goal, Budget.unlimited())
-    scan
-  end
 
   def scan_result(source, goal, budget) when is_binary(source) and goal in [:module, :script] do
     size = byte_size(source)

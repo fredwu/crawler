@@ -1,8 +1,7 @@
 defmodule Crawler.Parser.JavascriptScopeOwnersTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.JsParser
-  alias Crawler.Parser.JsParser.Scanner
+  import Crawler.ParseHelpers
 
   @real ~S|import("./real.js");const r=/x/;|
   @decoy ~S|/import(".\/hidden.js")/|
@@ -72,17 +71,17 @@ defmodule Crawler.Parser.JavascriptScopeOwnersTest do
       prefix = "#!" <> contents <> ending
       source = prefix <> @real
       assert_specs(source, goal)
-      assert [{at, _length, "./real.js"}] = JsParser.spans(source, goal)
+      assert [{at, _length, "./real.js"}] = js_spans(source, goal)
       assert at == byte_size(prefix) + byte_size(~S|import("|)
-      {masked, _strings, _comments} = Scanner.scan(source, goal)
+      {masked, _strings, _comments} = js_scan(source, goal)
 
       assert binary_part(masked, 0, byte_size(contents) + 2) ==
                String.duplicate(" ", byte_size(contents) + 2)
     end
 
     for source <- ["#!", ~S|#! import("./phantom.js") '|] do
-      assert JsParser.specs(source) == []
-      {masked, strings, _comments} = Scanner.scan(source)
+      assert js_specs(source) == []
+      {masked, strings, _comments} = js_scan(source)
       assert masked == String.duplicate(" ", byte_size(source))
       assert strings == []
     end
@@ -90,7 +89,7 @@ defmodule Crawler.Parser.JavascriptScopeOwnersTest do
 
   test "hashbang recognition requires the first source bytes" do
     for prefix <- [";", "\n", " ", <<0xFEFF::utf8>>] do
-      {masked, _strings, _comments} = Scanner.scan(prefix <> ~S|#! import("./real.js");|)
+      {masked, _strings, _comments} = js_scan(prefix <> ~S|#! import("./real.js");|)
       assert binary_part(masked, byte_size(prefix), 2) == "#!"
       assert String.contains?(masked, "import")
     end
@@ -102,10 +101,10 @@ defmodule Crawler.Parser.JavascriptScopeOwnersTest do
   end
 
   defp assert_specs(source, goal) do
-    assert JsParser.specs(source, goal) == ["./real.js"], source
-    assert [{at, length, "./real.js"}] = JsParser.spans(source, goal)
+    assert js_specs(source, goal) == ["./real.js"], source
+    assert [{at, length, "./real.js"}] = js_spans(source, goal)
     assert binary_part(source, at, length) == "./real.js"
-    {masked, _strings, _comments} = Scanner.scan(source, goal)
+    {masked, _strings, _comments} = js_scan(source, goal)
     assert byte_size(masked) == byte_size(source)
   end
 end

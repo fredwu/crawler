@@ -1,7 +1,7 @@
 defmodule Crawler.Snapper.DeclarativeJsonTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   test "a saved manifest rewrites only its url members" do
     manifest_url = "http://example.com/app.webmanifest"
@@ -10,7 +10,7 @@ defmodule Crawler.Snapper.DeclarativeJsonTest do
       ~s|{"name":"Demo","scope":"/","start_url":"/","icons":[{"src":"/","type":"image/png"}]}|
 
     assert {:ok, saved} =
-             LinkReplacer.replace_links(body, manifest_opts(manifest_url, ["images"]))
+             StandaloneRewriteHelpers.replace_links(body, manifest_opts(manifest_url, ["images"]))
 
     page = "http://example.com/"
     assert String.contains?(saved, ~s("name":"Demo"))
@@ -26,7 +26,8 @@ defmodule Crawler.Snapper.DeclarativeJsonTest do
     manifest_url = "http://example.com/app.webmanifest"
     body = ~s|{"scope":"/","start_url":"/","icons":[{"src":"/"}]}|
 
-    assert {:ok, saved} = LinkReplacer.replace_links(body, manifest_opts(manifest_url, []))
+    assert {:ok, saved} =
+             StandaloneRewriteHelpers.replace_links(body, manifest_opts(manifest_url, []))
 
     page = "http://example.com/"
     assert String.contains?(saved, ~s("scope":"/"))
@@ -48,7 +49,7 @@ defmodule Crawler.Snapper.DeclarativeJsonTest do
       document_base: document_base
     }
 
-    assert {:ok, saved} = LinkReplacer.replace_links(body, opts)
+    assert {:ok, saved} = StandaloneRewriteHelpers.replace_links(body, opts)
 
     file_next = "http://example.com/rules/next"
     document_online = "http://example.com/blog/next"
@@ -75,7 +76,7 @@ defmodule Crawler.Snapper.DeclarativeJsonTest do
     """
 
     assert {:ok, saved} =
-             LinkReplacer.replace_links(body, %{
+             StandaloneRewriteHelpers.replace_links(body, %{
                url: page,
                referrer_url: page,
                content_type: "text/html",
@@ -108,7 +109,7 @@ defmodule Crawler.Snapper.DeclarativeJsonTest do
     """
 
     assert {:ok, saved} =
-             LinkReplacer.replace_links(body, %{
+             StandaloneRewriteHelpers.replace_links(body, %{
                url: page,
                referrer_url: page,
                content_type: "text/html",

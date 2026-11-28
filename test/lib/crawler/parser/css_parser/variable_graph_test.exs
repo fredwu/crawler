@@ -1,8 +1,8 @@
 defmodule Crawler.Parser.CssParser.VariableGraphTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.CssParser.Scanner
+  import Crawler.ParseHelpers
+
   alias Crawler.Parser.CssParser.Variables
 
   test "a 416-byte repeated-alias graph produces one identity within a finite work budget" do
@@ -196,33 +196,10 @@ defmodule Crawler.Parser.CssParser.VariableGraphTest do
     end
   end
 
-  test "list adapters reject a limited graph instead of returning partial direct resources" do
-    analysis = Scanner.analyze(over_depth_css())
-    sheets = [Variables.sheet(analysis, :local, :local, 0)]
-    result = Variables.analyze(sheets)
-    assert %{status: {:limited, :depth}, pictures: []} = result
-
-    adapters = [
-      fn -> Variables.pictures!(result) end,
-      fn -> Variables.all_pictures(sheets) end,
-      fn -> Variables.variable_spans(sheets, :local) end,
-      fn -> Variables.span_tokens(analysis) end
-    ]
-
-    for adapter <- adapters do
-      error = assert_raise Variables.LimitError, adapter
-      assert error.limit == :depth
-    end
-  end
-
-  test "standalone CSS APIs fail the whole stylesheet after a graph limit" do
-    css = over_depth_css()
-    assert Enum.any?(Scanner.analyze(css).resources, &(&1.value == "direct.png"))
-
-    for parse <- [&CssParser.spans/1, &CssParser.parse/1] do
-      error = assert_raise Variables.LimitError, fn -> parse.(css) end
-      assert error.limit == :depth
-    end
+  test "a limited graph returns no partial pictures" do
+    analysis = css_scan(over_depth_css())
+    sheets = [css_sheet(analysis, :local, :local, 0)]
+    assert %{status: {:limited, :depth}, pictures: []} = Variables.analyze(sheets)
   end
 
   defp over_depth_css do
@@ -238,7 +215,7 @@ defmodule Crawler.Parser.CssParser.VariableGraphTest do
   end
 
   defp sheet(css, id \\ :local, base \\ :local, order \\ 0) do
-    Variables.sheet(Scanner.analyze(css), id, base, order)
+    css_sheet(css_scan(css), id, base, order)
   end
 
   defp values(result), do: Enum.map(result.pictures, & &1.token.value)

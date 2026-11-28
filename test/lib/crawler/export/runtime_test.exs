@@ -167,7 +167,6 @@ defmodule Crawler.Export.RuntimeTest do
                             assert is_tuple(prepared)
                             refute File.exists?(Path.join(c.root, "archive"))
                             assert {:error, :not_owner} = Filesystem.cancel(prepared)
-                            assert {:error, :not_terminal} = Filesystem.finish(c.fs)
                             send(c.observer, {c.key, :prepared_filesystem, c.fs})
 
                             assert Enum.count(events(c), &match?({:finish_render, _, _, _}, &1)) ==

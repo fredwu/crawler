@@ -1,6 +1,7 @@
 defmodule Crawler.HTTPPercentIdentityTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.DirectRequest
   alias Crawler.HTTP
   alias Crawler.URL
 
@@ -30,7 +31,7 @@ defmodule Crawler.HTTPPercentIdentityTest do
 
       assert URL.canonical(uri) == identity
 
-      assert {:ok, response} = HTTP.get(uri, [], adapter: adapter, retry: false)
+      assert {:ok, response} = DirectRequest.get(uri, [], adapter: adapter, retry: false)
       assert_received {:wire_url, ^identity}
       assert Req.Response.get_private(response, :crawler_url) == identity
     end
@@ -49,7 +50,8 @@ defmodule Crawler.HTTPPercentIdentityTest do
           "http://user:a#b@example.com/a",
           "http://user:a/b@example.com/a"
         ] do
-      assert {:error, %HTTP.InvalidURL{}} = HTTP.get(url, [], adapter: adapter, retry: false)
+      assert {:error, %HTTP.InvalidURL{}} =
+               DirectRequest.get(url, [], adapter: adapter, retry: false)
     end
 
     refute_received {:requested, _}

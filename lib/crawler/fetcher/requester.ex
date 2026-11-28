@@ -57,9 +57,6 @@ defmodule Crawler.Fetcher.Requester do
   end
 
   @doc false
-  def call(opts), do: make(opts)
-
-  @doc false
   def prepare(opts) do
     opts = Map.new(opts)
     cookie_limits = cookie_limits(opts)
@@ -111,39 +108,6 @@ defmodule Crawler.Fetcher.Requester do
   end
 
   @doc false
-  def prepare_http(url, headers, options, allow_redirect) do
-    {effective_url, options} = Keyword.pop(options, :url, url)
-    {cookie_options, options} = Keyword.split(options, Map.keys(Cookies.limits()))
-    cookie_limits = cookie_limits(Map.new(cookie_options))
-
-    with {:ok, target} <- HTTP.resolve_url(effective_url) do
-      {headers_options, options} = Keyword.pop(options, :headers, [])
-      {crawler_options, options} = Keyword.split(options, HTTP.options())
-      {plugins, options} = Keyword.split(options, [:plugins])
-
-      request =
-        Req.new(plugins)
-        |> Req.Request.register_options(HTTP.options())
-        |> Req.merge(url: target, headers: headers)
-        |> Req.merge(options)
-        |> Req.merge(headers: headers_options)
-        |> Req.Request.merge_options(crawler_options)
-
-      context = %PreparedRequest.Context{
-        allow_redirect: fn url, _execution_context -> allow_redirect.(url) end,
-        policy: {:direct, allow_redirect},
-        cookie_partition: crawler_options[:crawler_scope],
-        cookie_limits: cookie_limits,
-        opaque?: true
-      }
-
-      HTTP.prepare(request, crawler_options[:crawler_cookie_site] || url, context)
-    end
-  rescue
-    _exception -> {:error, {:request_preparation, :invalid_options}}
-  end
-
-  @doc false
   def send(%PreparedRequest{} = prepared, execution_context \\ %{}) do
     HTTP.send(prepared, execution_context)
   end
@@ -180,9 +144,8 @@ defmodule Crawler.Fetcher.Requester do
     }
   end
 
-  @doc false
   @spec unsupported_redirect!() :: no_return()
-  def unsupported_redirect! do
+  defp unsupported_redirect! do
     raise ArgumentError, ":follow_redirects is not supported; use :redirect instead"
   end
 

@@ -198,9 +198,6 @@ defmodule Crawler.Export.StagedIO do
       else: {:error, {:limit, :retained_capacity}}
   end
 
-  def plan_source(path, bytes, source_revision),
-    do: plan_source(path, bytes, source_revision, :borrowed)
-
   def plan_source(path, bytes, source_revision, root_ownership)
       when is_binary(bytes) and is_reference(source_revision) and
              root_ownership in [:borrowed, :retained] do

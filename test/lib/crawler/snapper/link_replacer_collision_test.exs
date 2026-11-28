@@ -1,7 +1,6 @@
 defmodule Crawler.Snapper.LinkReplacerCollisionTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Snapper.LinkReplacer
   alias Crawler.StandaloneRewriteHelpers
 
   @page "http://ex.com/index.html"
@@ -51,7 +50,7 @@ defmodule Crawler.Snapper.LinkReplacerCollisionTest do
     literal = <<0>> <> "L0" <> <<0>> <> " " <> <<0>> <> "LL0" <> <<0>>
     source = "<!-- " <> literal <> " -->" <> ~s|<a href="#{@absolute}">one</a>|
 
-    assert {:ok, body} = LinkReplacer.replace_links(source, opts("text/html"))
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts("text/html"))
 
     assert body ==
              "<!-- " <>
@@ -72,7 +71,7 @@ defmodule Crawler.Snapper.LinkReplacerCollisionTest do
         " */</style>" <>
         "<textarea>" <> literal <> "</textarea>"
 
-    assert {:ok, body} = LinkReplacer.replace_links(source, opts("text/html"))
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts("text/html"))
 
     assert body ==
              String.replace(
@@ -87,7 +86,7 @@ defmodule Crawler.Snapper.LinkReplacerCollisionTest do
     data = ~s|"data:image/svg+xml,<svg>#{literal}a.png</svg>"|
     source = ~s|.x{background:url(#{data}),url("a.png")}/* #{literal} */|
 
-    assert {:ok, body} = LinkReplacer.replace_links(source, opts("text/css"))
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts("text/css"))
 
     assert body ==
              String.replace(

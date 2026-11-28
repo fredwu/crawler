@@ -1,6 +1,8 @@
 defmodule Crawler.Snapper.HTMLBoundariesTest do
   use Crawler.OfflineLinkCase, async: true
 
+  import Crawler.ParseHelpers
+
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
   import Crawler.TestHelpers, only: [tmp: 1]
 
@@ -38,8 +40,8 @@ defmodule Crawler.Snapper.HTMLBoundariesTest do
 
     assert discovered(source) == [target]
     assert rewrite(source, @page) == script <> ~s|<base><a href="#{href}">real</a>|
-    assert [base] = HTMLSpans.base_tags(source)
-    assert HTMLSpans.value(base, "href") == "/docs/"
+    assert [base] = html_base_tags(source)
+    assert html_value(base, "href") == "/docs/"
   end
 
   test "a literal base in a script without a real closing tag remains inactive" do

@@ -1,10 +1,11 @@
 defmodule Crawler.StoreIncarnationTest do
   use Crawler.TestCase, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.HeldParser
   alias Crawler.ManagedSnapshotHelpers, as: Managed
   alias Crawler.Options
-  alias Crawler.Parser.CssParser.Scanner
   alias Crawler.Parser.CssSheets
   alias Crawler.Robots
   alias Crawler.Store
@@ -392,9 +393,7 @@ defmodule Crawler.StoreIncarnationTest do
     assert :stale = Store.rollback_alias(key, generation, queue, true)
     css = ~s|:root { --retired: url("retired.png"); }|
     css_before = Map.get(:sys.get_state(CssSheets).scopes, {scope, old.generation})
-    assert {:ok, []} = CssSheets.remember(old, css, Scanner.analyze(css))
-    assert [] = CssSheets.take_urls(old, css, [])
-    refute CssSheets.replay?(old, css)
+    assert {:error, :stale} = resolve_stylesheet(old, css)
     assert [] = CssSheets.settle(old)
     assert Map.get(:sys.get_state(CssSheets).scopes, {scope, old.generation}) == css_before
     origin = Crawler.Site.origin(old.url)

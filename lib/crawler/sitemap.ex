@@ -170,18 +170,6 @@ defmodule Crawler.Sitemap do
   defp control_type?(opts),
     do: MediaType.feed?(opts[:content_type]) or MediaType.xml?(opts[:content_type])
 
-  @doc false
-  def locations(body) when is_binary(body) do
-    case Document.parse(body, "https://example.test/control.xml", Limits.defaults()) do
-      {:ok, %{entries: entries}} ->
-        {for(entry <- entries, entry.role == :page, do: entry.raw),
-         for(entry <- entries, entry.role == :control, do: entry.raw)}
-
-      {:error, _reason} ->
-        {[], []}
-    end
-  end
-
   defp request(opts, prepared) do
     with :ok <- check_deadline(opts) do
       response =

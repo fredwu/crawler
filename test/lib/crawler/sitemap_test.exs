@@ -3,7 +3,8 @@ defmodule Crawler.SitemapTest do
 
   alias Crawler.Charset
   alias Crawler.Fetcher.HeaderPreparer
-  alias Crawler.Sitemap
+  alias Crawler.Limits
+  alias Crawler.Sitemap.Document
 
   test "reads page addresses and child sitemaps, and skips extension locs" do
     xml = """
@@ -17,7 +18,7 @@ defmodule Crawler.SitemapTest do
     </urlset>
     """
 
-    assert Sitemap.locations(xml) ==
+    assert locations(xml) ==
              {["https://example.com/from-sitemap?a=1&b=2"], []}
 
     index = """
@@ -26,13 +27,13 @@ defmodule Crawler.SitemapTest do
     </sitemapindex>
     """
 
-    assert Sitemap.locations(index) == {[], ["https://cdn.example/child.xml"]}
+    assert locations(index) == {[], ["https://cdn.example/child.xml"]}
   end
 
   test "numeric character references are decoded and a surrogate is left out" do
     xml = "<urlset><url><loc>https://ex.test/a&#x26;b&#xD800;c</loc></url></urlset>"
 
-    assert Sitemap.locations(xml) == {["https://ex.test/a&bc"], []}
+    assert locations(xml) == {["https://ex.test/a&bc"], []}
   end
 
   test "a prefixed document reads a cdata address and a child sitemap" do
@@ -44,13 +45,13 @@ defmodule Crawler.SitemapTest do
     </ns0:urlset>
     """
 
-    assert Sitemap.locations(xml) == {["https://example.com/a&b"], []}
+    assert locations(xml) == {["https://example.com/a&b"], []}
 
     literal = "<urlset><url><loc><![CDATA[https://example.com/a&amp;b]]></loc></url></urlset>"
     decoded = "<urlset><url><loc>https://example.com/a&amp;b</loc></url></urlset>"
 
-    assert Sitemap.locations(literal) == {["https://example.com/a&amp;b"], []}
-    assert Sitemap.locations(decoded) == {["https://example.com/a&b"], []}
+    assert locations(literal) == {["https://example.com/a&amp;b"], []}
+    assert locations(decoded) == {["https://example.com/a&b"], []}
 
     index = """
     <ns0:sitemapindex xmlns:ns0="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -58,7 +59,7 @@ defmodule Crawler.SitemapTest do
     </ns0:sitemapindex>
     """
 
-    assert Sitemap.locations(index) == {[], ["https://example.com/child.xml"]}
+    assert locations(index) == {[], ["https://example.com/child.xml"]}
   end
 
   test "an external dtd entity is not a page address" do
@@ -67,7 +68,7 @@ defmodule Crawler.SitemapTest do
     <urlset><url><loc>https://example.com/safe</loc></url></urlset>
     """
 
-    assert Sitemap.locations(xml) == {["https://example.com/safe"], []}
+    assert locations(xml) == {["https://example.com/safe"], []}
   end
 
   test "a plain list keeps absolute http addresses only" do
@@ -79,16 +80,16 @@ defmodule Crawler.SitemapTest do
     /relative
     """
 
-    assert Sitemap.locations(body) ==
+    assert locations(body) ==
              {["https://example.com/plain", "https://example.com/a&b=1"], []}
 
     lines = "https://example.com/a\r\nhttps://example.com/b\rhttps://example.com/c"
     bom = <<0xEF, 0xBB, 0xBF>> <> "https://example.com/plain\n"
 
-    assert Sitemap.locations(lines) ==
+    assert locations(lines) ==
              {["https://example.com/a", "https://example.com/b", "https://example.com/c"], []}
 
-    assert Sitemap.locations(bom) == {["https://example.com/plain"], []}
+    assert locations(bom) == {["https://example.com/plain"], []}
   end
 
   test "an rss item link is a page and the channel link is not" do
@@ -101,7 +102,7 @@ defmodule Crawler.SitemapTest do
     </rss>
     """
 
-    assert Sitemap.locations(xml) == {["https://example.com/post"], []}
+    assert locations(xml) == {["https://example.com/post"], []}
   end
 
   test "an atom entry keeps an alternate link and skips self" do
@@ -119,7 +120,7 @@ defmodule Crawler.SitemapTest do
     </atom:feed>
     """
 
-    assert Sitemap.locations(xml) ==
+    assert locations(xml) ==
              {[
                 "https://example.com/entry",
                 "https://example.com/missing",
@@ -144,7 +145,7 @@ defmodule Crawler.SitemapTest do
     </urlset>
     """
 
-    assert Sitemap.locations(xml) ==
+    assert locations(xml) ==
              {["https://example.com/en", "https://example.com/de", "/next"], []}
   end
 
@@ -165,8 +166,8 @@ defmodule Crawler.SitemapTest do
           {:utf16, :big}
         )
 
-    assert Sitemap.locations(little) == {["https://example.com/wide"], []}
-    assert Sitemap.locations(big) == {["https://example.com/wide-be"], []}
+    assert locations(little) == {["https://example.com/wide"], []}
+    assert locations(big) == {["https://example.com/wide-be"], []}
   end
 
   test "markup in a title or description does not hide the next address" do
@@ -189,7 +190,7 @@ defmodule Crawler.SitemapTest do
     </channel></rss>
     """
 
-    assert Sitemap.locations(raw) ==
+    assert locations(raw) ==
              {[
                 "https://example.com/title",
                 "https://example.com/raw",
@@ -223,7 +224,7 @@ defmodule Crawler.SitemapTest do
     </urlset>
     """
 
-    assert Sitemap.locations(video) ==
+    assert locations(video) ==
              {["https://example.com/page", "https://example.com/glued"], []}
   end
 
@@ -264,13 +265,13 @@ defmodule Crawler.SitemapTest do
     </channel></rss>
     """
 
-    assert Sitemap.locations(open_quote) ==
+    assert locations(open_quote) ==
              {["https://example.com/first", "https://example.com/later"], []}
 
-    assert Sitemap.locations(later_quote) ==
+    assert locations(later_quote) ==
              {["https://example.com/first", "https://example.com/later"], []}
 
-    assert Sitemap.locations(spaced) ==
+    assert locations(spaced) ==
              {[
                 "https://example.com/first",
                 "https://example.com/later",
@@ -280,7 +281,7 @@ defmodule Crawler.SitemapTest do
                 "https://example.com/cut-later"
               ], []}
 
-    assert Sitemap.locations(quoted) ==
+    assert locations(quoted) ==
              {[
                 "https://example.com/kept",
                 "https://example.com/spaced",
@@ -324,7 +325,7 @@ defmodule Crawler.SitemapTest do
     </channel></rss>
     """
 
-    assert Sitemap.locations(missing) ==
+    assert locations(missing) ==
              {[
                 "https://example.com/first",
                 "https://example.com/title",
@@ -340,20 +341,20 @@ defmodule Crawler.SitemapTest do
     </entry></feed>
     """
 
-    assert Sitemap.locations(caption) ==
+    assert locations(caption) ==
              {["https://example.com/page", "https://example.com/later"], []}
 
-    assert Sitemap.locations(content) ==
+    assert locations(content) ==
              {["https://example.com/full", "https://example.com/after"], []}
 
-    assert Sitemap.locations(quoted) ==
+    assert locations(quoted) ==
              {[
                 "https://example.com/kept",
                 "https://example.com/finished",
                 "https://example.com/empty"
               ], []}
 
-    assert Sitemap.locations(longer) ==
+    assert locations(longer) ==
              {[
                 "https://example.com/page",
                 "https://example.com/outer",
@@ -395,7 +396,7 @@ defmodule Crawler.SitemapTest do
     </channel></rss>
     """
 
-    assert Sitemap.locations(php) ==
+    assert locations(php) ==
              {[
                 "https://example.com/first",
                 "https://example.com/title",
@@ -404,7 +405,7 @@ defmodule Crawler.SitemapTest do
                 "https://example.com/later"
               ], []}
 
-    assert Sitemap.locations(named) ==
+    assert locations(named) ==
              {[
                 "https://example.com/start",
                 "https://example.com/end",
@@ -412,10 +413,10 @@ defmodule Crawler.SitemapTest do
                 "https://example.com/later"
               ], []}
 
-    assert Sitemap.locations(open_pi) ==
+    assert locations(open_pi) ==
              {["https://example.com/first", "https://example.com/later"], []}
 
-    assert Sitemap.locations(later) ==
+    assert locations(later) ==
              {["https://example.com/first", "https://example.com/second"], []}
   end
 
@@ -446,11 +447,11 @@ defmodule Crawler.SitemapTest do
         "<rss><channel><item><title>" <>
         <<0xE9>> <> "</title><link>https://example.com/page</link></item></channel></rss>"
 
-    assert Sitemap.locations(latin1) == {["https://example.com/page"], []}
-    assert Sitemap.locations(windows) == {["https://example.com/win"], []}
-    assert Sitemap.locations(utf16) == {["https://example.com/wide"], []}
-    assert Sitemap.locations(undeclared) == {[], []}
-    assert Sitemap.locations(unknown) == {[], []}
+    assert locations(latin1) == {["https://example.com/page"], []}
+    assert locations(windows) == {["https://example.com/win"], []}
+    assert locations(utf16) == {["https://example.com/wide"], []}
+    assert locations(undeclared) == {[], []}
+    assert locations(unknown) == {[], []}
   end
 
   test "a utf-8 body that still declares utf-16 yields the link" do
@@ -468,10 +469,10 @@ defmodule Crawler.SitemapTest do
 
     invalid = ~s(<?xml version="1.0" encoding="UTF-16"?>) <> <<0xE9>>
 
-    assert Sitemap.locations(utf16) == {["https://example.com/page"], []}
-    assert Sitemap.locations(little) == {["https://example.com/little"], []}
-    assert Sitemap.locations(big) == {["https://example.com/big"], []}
-    assert Sitemap.locations(invalid) == {[], []}
+    assert locations(utf16) == {["https://example.com/page"], []}
+    assert locations(little) == {["https://example.com/little"], []}
+    assert locations(big) == {["https://example.com/big"], []}
+    assert locations(invalid) == {[], []}
   end
 
   test "a utf-8 body that still declares a single-byte encoding keeps the link" do
@@ -490,10 +491,10 @@ defmodule Crawler.SitemapTest do
 
     opts = HeaderPreparer.prepare([{"content-type", "text/xml; charset=iso-8859-1"}], %{})
 
-    assert Sitemap.locations(latin1) == {["https://example.com/café"], []}
-    assert Sitemap.locations(windows) == {["https://example.com/café"], []}
-    assert Sitemap.locations(wire) == {["https://example.com/café"], []}
-    assert Sitemap.locations(Charset.decode(wire, opts)) == {["https://example.com/café"], []}
+    assert locations(latin1) == {["https://example.com/café"], []}
+    assert locations(windows) == {["https://example.com/café"], []}
+    assert locations(wire) == {["https://example.com/café"], []}
+    assert locations(Charset.decode(wire, opts)) == {["https://example.com/café"], []}
   end
 
   test "a text/xml document with no charset is decoded from its bytes" do
@@ -509,10 +510,10 @@ defmodule Crawler.SitemapTest do
     raw = :unicode.characters_to_binary(xml, :utf8, {:utf16, :little})
     opts = HeaderPreparer.prepare([{"content-type", "text/xml"}], %{})
 
-    assert Sitemap.locations(Charset.decode(latin1, opts)) == {["https://example.com/café"], []}
-    assert Sitemap.locations(Charset.decode(raw, opts)) == {["https://example.com/café"], []}
+    assert locations(Charset.decode(latin1, opts)) == {["https://example.com/café"], []}
+    assert locations(Charset.decode(raw, opts)) == {["https://example.com/café"], []}
 
-    assert Sitemap.locations(Charset.decode(<<0xFF, 0xFE>> <> raw, opts)) ==
+    assert locations(Charset.decode(<<0xFF, 0xFE>> <> raw, opts)) ==
              {["https://example.com/café"], []}
   end
 
@@ -526,11 +527,11 @@ defmodule Crawler.SitemapTest do
     opts = HeaderPreparer.prepare([{"content-type", "text/xml; charset=utf-16"}], %{})
     explicit = HeaderPreparer.prepare([{"content-type", "text/xml; charset=utf-16le"}], %{})
 
-    assert Sitemap.locations(Charset.decode(little, opts)) == {["https://example.com/café"], []}
-    assert Sitemap.locations(Charset.decode(big, opts)) == {["https://example.com/café"], []}
-    assert Sitemap.locations(Charset.decode(xml, opts)) == {["https://example.com/café"], []}
+    assert locations(Charset.decode(little, opts)) == {["https://example.com/café"], []}
+    assert locations(Charset.decode(big, opts)) == {["https://example.com/café"], []}
+    assert locations(Charset.decode(xml, opts)) == {["https://example.com/café"], []}
 
-    assert Sitemap.locations(Charset.decode(little, explicit)) ==
+    assert locations(Charset.decode(little, explicit)) ==
              {["https://example.com/café"], []}
   end
 
@@ -558,7 +559,7 @@ defmodule Crawler.SitemapTest do
     </channel></rss>
     """
 
-    assert Sitemap.locations(src) ==
+    assert locations(src) ==
              {[
                 "https://example.com/full",
                 "https://example.com/after",
@@ -566,7 +567,7 @@ defmodule Crawler.SitemapTest do
                 "https://example.com/glued-after"
               ], []}
 
-    assert Sitemap.locations(guid) ==
+    assert locations(guid) ==
              {[
                 "https://example.com/only-guid",
                 "https://example.com/post",
@@ -593,8 +594,8 @@ defmodule Crawler.SitemapTest do
     </entry></feed>
     """
 
-    assert Sitemap.locations(rss) == {["https://example.com/post"], []}
-    assert Sitemap.locations(atom) == {["https://example.com/article"], []}
+    assert locations(rss) == {["https://example.com/post"], []}
+    assert locations(atom) == {["https://example.com/article"], []}
   end
 
   test "locations keeps a relative address unresolved" do
@@ -605,12 +606,23 @@ defmodule Crawler.SitemapTest do
     </feed>
     """
 
-    assert Sitemap.locations(xml) == {["post", "other"], []}
+    assert locations(xml) == {["post", "other"], []}
 
     index = """
     <sitemapindex xml:base="/maps/"><sitemap><loc>child.xml</loc></sitemap></sitemapindex>
     """
 
-    assert Sitemap.locations(index) == {[], ["child.xml"]}
+    assert locations(index) == {[], ["child.xml"]}
+  end
+
+  defp locations(body) do
+    case Document.parse(body, "https://example.test/control.xml", Limits.defaults()) do
+      {:ok, %{entries: entries}} ->
+        {for(entry <- entries, entry.role == :page, do: entry.raw),
+         for(entry <- entries, entry.role == :control, do: entry.raw)}
+
+      {:error, _reason} ->
+        {[], []}
+    end
   end
 end

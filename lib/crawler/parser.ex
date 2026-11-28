@@ -13,14 +13,12 @@ defmodule Crawler.Parser do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Export.Producer
-  alias Crawler.HTMLSpans
   alias Crawler.MediaType
   alias Crawler.Parser.Callbacks
   alias Crawler.Parser.CssSheets
   alias Crawler.Parser.Guarder
   alias Crawler.Parser.Prepared
   alias Crawler.Sitemap
-  alias Crawler.URL
 
   require Logger
 
@@ -387,43 +385,5 @@ defmodule Crawler.Parser do
        :content_type,
        :headers
      ])}
-  end
-
-  @doc false
-  def with_document_base(body, opts) do
-    if MediaType.document_mode(opts[:content_type]) == :html do
-      case HTMLSpans.base_tags(body) do
-        [tag | _rest] -> put_base(HTMLSpans.value(tag, "href"), opts)
-        [] -> opts
-      end
-    else
-      opts
-    end
-  end
-
-  defp put_base(href, opts) do
-    case URL.resolve(href, opts[:referrer_url] || opts[:url] || "") do
-      {:ok, url} ->
-        path = URI.parse(URL.sanitize(href)).path || ""
-        uri = URI.parse(url)
-
-        url =
-          if String.ends_with?(path, "/"),
-            do: URI.to_string(%{uri | path: String.trim_trailing(uri.path || "", "/") <> "/"}),
-            else: url
-
-        Map.put(opts, :referrer_url, url)
-
-      :skip ->
-        opts
-    end
-  end
-
-  @doc false
-  def assigned_style_group(body, opts) do
-    case Analysis.analyze(body, opts) do
-      {:ok, analysis} -> source_options(analysis, opts)[:style_group]
-      {:error, _reason} -> nil
-    end
   end
 end

@@ -106,7 +106,6 @@ defmodule Crawler.Sitemap.DocumentAnalysisTest do
     functions = [
       {Budget, :new, 1},
       {Crawler.XMLSpans, :analyze_result, 3},
-      {Crawler.XMLSpans, :tags_result, 3},
       {Document, :parse, 3}
     ]
 

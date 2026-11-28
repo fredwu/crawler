@@ -81,7 +81,7 @@ defmodule Crawler.Store.ExportTest do
   end
 
   test "Session IO descriptors consume the same remaining cap without losing helper debit", c do
-    {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref())
+    {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
     operation = make_ref()
     {:ok, session} = Session.reserve(c.state.session, c.epoch, operation, plan)
     assert {:ok, state} = Export.put_session(c.state, session)
@@ -175,10 +175,10 @@ defmodule Crawler.Store.ExportTest do
     right_revision = make_ref()
 
     {:ok, left_plan} =
-      StagedIO.plan_source("source/left.bin", "left physical source", left_revision)
+      StagedIO.plan_source("source/left.bin", "left physical source", left_revision, :borrowed)
 
     {:ok, right_plan} =
-      StagedIO.plan_source("source/right.bin", "right physical source", right_revision)
+      StagedIO.plan_source("source/right.bin", "right physical source", right_revision, :borrowed)
 
     {state, left_operation, _ack} = stage(state, left_plan)
     {state, right_operation, _ack} = stage(state, right_plan)
@@ -753,7 +753,12 @@ defmodule Crawler.Store.ExportTest do
     revision = make_ref()
 
     {:ok, plan} =
-      StagedIO.plan_source("source/#{public_id(number)}.bin", <<0, 255, number>>, revision)
+      StagedIO.plan_source(
+        "source/#{public_id(number)}.bin",
+        <<0, 255, number>>,
+        revision,
+        :borrowed
+      )
 
     {state, operation, ack} = stage(state, plan)
     state = response(state, job.id, operation, "application/octet-stream")
@@ -804,7 +809,7 @@ defmodule Crawler.Store.ExportTest do
     revision = make_ref()
 
     {:ok, source_plan} =
-      StagedIO.plan_source("source/#{public_id(number)}.html", source, revision)
+      StagedIO.plan_source("source/#{public_id(number)}.html", source, revision, :borrowed)
 
     {state, source_operation, _ack} = stage(state, source_plan)
     state = response(state, job.id, source_operation, "text/html")

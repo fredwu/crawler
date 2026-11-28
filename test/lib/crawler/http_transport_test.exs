@@ -1,7 +1,7 @@
 defmodule Crawler.HTTPTransportTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.HTTP
+  alias Crawler.DirectRequest
 
   test "the Finch callback receives the correct empty query target and logical URI" do
     owner = self()
@@ -29,7 +29,7 @@ defmodule Crawler.HTTPTransportTest do
       uri = "http://example.com" <> suffix
 
       assert {:ok, response} =
-               HTTP.get(uri, [], adapter: adapter, finch_request: callback, retry: false)
+               DirectRequest.get(uri, [], adapter: adapter, finch_request: callback, retry: false)
 
       assert_received {:target, ^uri, ^target, Req.Finch, options}
       assert is_list(options)
@@ -86,7 +86,7 @@ defmodule Crawler.HTTPTransportTest do
       {request, Req.Response.new(status: 200, body: "OK")}
     end
 
-    assert {:ok, response} = HTTP.get(uri, [], adapter: adapter, retry: false)
+    assert {:ok, response} = DirectRequest.get(uri, [], adapter: adapter, retry: false)
     assert_received {:wire_uri, "http://example.com/caf%c3%a9?q=`{}|%ZZ"}
 
     assert Req.Response.get_private(response, :crawler_url) ==
@@ -124,7 +124,7 @@ defmodule Crawler.HTTPTransportTest do
     end
 
     assert {:ok, response} =
-             HTTP.get("http://example.com/start?", [],
+             DirectRequest.get("http://example.com/start?", [],
                adapter: adapter,
                retry: false,
                redirect_log_level: false
@@ -160,7 +160,7 @@ defmodule Crawler.HTTPTransportTest do
     end
 
     assert {:ok, response} =
-             HTTP.get("http://example.com/a|b", [],
+             DirectRequest.get("http://example.com/a|b", [],
                connect_options: [timeout: 1_000],
                finch_request: callback,
                retry: false,
@@ -201,7 +201,7 @@ defmodule Crawler.HTTPTransportTest do
     end
 
     assert {:ok, _response} =
-             HTTP.get("http://example.com/a|b", [],
+             DirectRequest.get("http://example.com/a|b", [],
                finch: :caller_pool,
                finch_request: callback,
                retry: false,
@@ -228,7 +228,7 @@ defmodule Crawler.HTTPTransportTest do
     end
 
     assert {:ok, response} =
-             HTTP.get("http://example.com/start?", [],
+             DirectRequest.get("http://example.com/start?", [],
                finch_request: callback,
                retry: false,
                redirect_log_level: false
@@ -292,7 +292,7 @@ defmodule Crawler.HTTPTransportTest do
     url = "http://127.0.0.1:#{port}" <> suffix
 
     assert {:ok, %Req.Response{body: "OK"} = response} =
-             HTTP.get(
+             DirectRequest.get(
                url,
                [],
                Keyword.merge(

@@ -1,6 +1,8 @@
 defmodule Crawler.Export.FilesystemTest do
   use ExUnit.Case, async: false
 
+  import Crawler.FilesystemHelpers
+
   alias Crawler.Export.Filesystem, as: FS
 
   @source Path.expand("../../../../lib/crawler/export/filesystem.ex", __DIR__)
@@ -63,13 +65,13 @@ defmodule Crawler.Export.FilesystemTest do
     send(filesystem, {:crawler_filesystem_activate, nonce, owner})
     send(filesystem, {:crawler_filesystem_activate, nonce, owner})
     assert_receive {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:ok, receipt}}, 5000
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     send(filesystem, {:crawler_filesystem_activate, make_ref(), owner})
     {:ok, prepared} = FS.prepare(filesystem)
     assert FS.prepared_for?(prepared, receipt)
     assert :ok = FS.promote(prepared)
     refute FS.prepared_for?(prepared, receipt)
-    assert {:ok, :promoted} = FS.finish(filesystem)
+    assert {:ok, :promoted} = finish(filesystem)
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
     refute_received {:crawler_filesystem_acquired, _, ^filesystem, _}
     assert File.read!(Path.join(root, "archive/one.bin")) == "one"
@@ -129,7 +131,7 @@ defmodule Crawler.Export.FilesystemTest do
     {:ok, filesystem, monitor} = FS.spawn_acquisition(root, "aborted", nonce)
     send(filesystem, {:crawler_filesystem_activate, nonce, self()})
     assert_receive {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:ok, receipt}}, 5000
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     assert {:ok, :aborted} = FS.abort(filesystem)
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
     refute File.exists?(receipt.stage)
@@ -171,7 +173,7 @@ defmodule Crawler.Export.FilesystemTest do
     claim = Path.join([root, ".crawler-fs-claims", "archive"])
     assert File.dir?(claim)
     assert File.ls!(claim) == []
-    assert {:error, :destination_owned} = FS.acquire(root, "archive")
+    assert {:error, :destination_owned} = acquire(root, "archive")
     assert {:error, :invalid_receipt} = FS.recover(%{})
     assert File.dir?(claim)
   end
@@ -188,51 +190,51 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "private stage and complete same-filesystem archive promotion", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
+    {:ok, owner, receipt} = acquire(root, "archive")
     assert Bitwise.band(File.stat!(receipt.stage).mode, 0o777) == 0o700
     assert File.stat!(receipt.stage).major_device == File.stat!(root).major_device
-    assert :ok = FS.write(owner, :source, "body.bin", "original")
-    assert :ok = FS.write(owner, :metadata, "analysis.bin", "analysis")
-    assert :ok = FS.write(owner, :archive, "assets/style.css", "body {}")
+    assert :ok = write_new(owner, :source, "body.bin", "original")
+    assert :ok = write_new(owner, :metadata, "analysis.bin", "analysis")
+    assert :ok = write_new(owner, :archive, "assets/style.css", "body {}")
     refute File.exists?(Path.join(root, "archive"))
     assert :ok = commit(owner)
     assert File.read!(Path.join(root, "archive/assets/style.css")) == "body {}"
-    assert {:error, :sealed} = FS.write(owner, :archive, "late.bin", "late")
+    assert {:error, :sealed} = write_new(owner, :archive, "late.bin", "late")
     assert {:ok, :promoted} = FS.abort(owner)
     refute File.exists?(receipt.stage)
     assert File.dir?(receipt.claim)
     assert {:ok, :promoted} = FS.recover(receipt)
     assert File.read!(Path.join(root, "archive/assets/style.css")) == "body {}"
-    assert {:error, :destination_exists} = FS.acquire(root, "archive")
-    assert {:error, :destination_owned} = FS.publish_file(root, "archive/new.bin", "intrude")
+    assert {:error, :destination_exists} = acquire(root, "archive")
+    assert {:error, :destination_owned} = publish_file(root, "archive/new.bin", "intrude")
 
     assert {:error, :destination_owned} =
-             FS.publish_file(Path.join(root, "archive"), "new.bin", "intrude")
+             publish_file(Path.join(root, "archive"), "new.bin", "intrude")
 
     assert {:error, :destination_owned} =
-             FS.publish_file(Path.join(root, "archive/assets"), "new.bin", "intrude")
+             publish_file(Path.join(root, "archive/assets"), "new.bin", "intrude")
   end
 
   test "source, metadata, and outstanding reservations share bounded disk accounting", %{
     root: root
   } do
     {:ok, owner, _} =
-      FS.acquire(root, "archive", max_bytes: 10, max_file_bytes: 8, max_metadata_bytes: 3)
+      acquire(root, "archive", max_bytes: 10, max_file_bytes: 8, max_metadata_bytes: 3)
 
     assert {:ok, reservation} = FS.reserve(owner, :source, "source.bin", 6)
     assert {:error, :file_limit} = FS.reserve(owner, :archive, "large.bin", 9)
-    assert {:error, :metadata_limit} = FS.write(owner, :metadata, "large.bin", "four")
-    assert :ok = FS.write(owner, :metadata, "meta.bin", "abc")
-    assert {:error, :byte_limit} = FS.write(owner, :archive, "result.bin", "ab")
+    assert {:error, :metadata_limit} = write_new(owner, :metadata, "large.bin", "four")
+    assert :ok = write_new(owner, :metadata, "meta.bin", "abc")
+    assert {:error, :byte_limit} = write_new(owner, :archive, "result.bin", "ab")
     assert :ok = FS.write(owner, reservation, "source")
     assert {:error, :invalid_reservation} = FS.write(owner, reservation, "source")
-    assert :ok = FS.write(owner, :archive, "result.bin", "x")
+    assert :ok = write_new(owner, :archive, "result.bin", "x")
     assert {:ok, :aborted} = FS.abort(owner)
     assert root_entries(root) == []
   end
 
   test "a reservation cannot be reused or written with a different size", %{root: root} do
-    {:ok, owner, _} = FS.acquire(root, "archive", max_files: 1)
+    {:ok, owner, _} = acquire(root, "archive", max_files: 1)
     {:ok, ticket} = FS.reserve(owner, :archive, "one.bin", 2)
     assert {:error, :file_count_limit} = FS.reserve(owner, :archive, "two.bin", 0)
     assert {:error, :reservation_size} = FS.write(owner, ticket, "bad")
@@ -243,12 +245,12 @@ defmodule Crawler.Export.FilesystemTest do
   test "exclusive artifact creation refuses colliding names and preserves the existing bytes", %{
     root: root
   } do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
-    assert :ok = FS.write(owner, :archive, "one.bin", "one")
-    assert {:error, :eexist} = FS.write(owner, :archive, "one.bin", "two")
+    {:ok, owner, receipt} = acquire(root, "archive")
+    assert :ok = write_new(owner, :archive, "one.bin", "one")
+    assert {:error, :eexist} = write_new(owner, :archive, "one.bin", "two")
     foreign = Path.join(receipt.stage, "archive/foreign.bin")
     File.write!(foreign, "unrelated")
-    assert {:error, :eexist} = FS.write(owner, :archive, "foreign.bin", "replace")
+    assert {:error, :eexist} = write_new(owner, :archive, "foreign.bin", "replace")
     assert File.read!(foreign) == "unrelated"
     assert {:error, :failed} = commit(owner)
     assert {:error, reason} = FS.abort(owner)
@@ -259,7 +261,7 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "pending reservations cannot be promoted", %{root: root} do
-    {:ok, owner, _} = FS.acquire(root, "archive")
+    {:ok, owner, _} = acquire(root, "archive")
     assert {:ok, _} = FS.reserve(owner, :source, "pending.bin", 8)
     assert {:error, :pending_reservations} = commit(owner)
     refute File.exists?(Path.join(root, "archive"))
@@ -268,17 +270,17 @@ defmodule Crawler.Export.FilesystemTest do
 
   test "rejects a shared root, symlink root, and symlink ancestors", %{root: root} do
     File.chmod!(root, 0o777)
-    assert {:error, :unsafe_root} = FS.acquire(root, "archive")
+    assert {:error, :unsafe_root} = acquire(root, "archive")
     File.chmod!(root, 0o700)
     real = Path.join(root, "real")
     File.mkdir!(real)
     File.chmod!(real, 0o700)
     link = Path.join(root, "link")
     File.ln_s!(real, link)
-    assert {:error, :unsafe_path} = FS.acquire(link, "archive")
+    assert {:error, :unsafe_path} = acquire(link, "archive")
     File.mkdir!(Path.join(real, "child"))
     File.chmod!(Path.join(real, "child"), 0o700)
-    assert {:error, :unsafe_path} = FS.acquire(Path.join(link, "child"), "archive")
+    assert {:error, :unsafe_path} = acquire(Path.join(link, "child"), "archive")
     assert File.ls!(real) == ["child"]
   end
 
@@ -289,10 +291,10 @@ defmodule Crawler.Export.FilesystemTest do
     File.chmod!(shared, 0o777)
     File.mkdir!(private)
     File.chmod!(private, 0o700)
-    assert {:error, :unsafe_root} = FS.acquire(private, "archive")
+    assert {:error, :unsafe_root} = acquire(private, "archive")
     assert File.ls!(private) == []
     assert {_, 0} = System.cmd("chmod", ["+t", shared])
-    {:ok, owner, _} = FS.acquire(private, "archive")
+    {:ok, owner, _} = acquire(private, "archive")
     assert {:ok, :aborted} = FS.abort(owner)
   end
 
@@ -302,31 +304,31 @@ defmodule Crawler.Export.FilesystemTest do
     File.chmod!(outside, 0o700)
     File.write!(Path.join(outside, "existing.bin"), "previous")
     File.ln_s!(outside, Path.join(root, "archive"))
-    assert {:error, :destination_exists} = FS.acquire(root, "archive")
-    assert {:error, :unsafe_path} = FS.publish_file(root, "archive/next.bin", "new")
+    assert {:error, :destination_exists} = acquire(root, "archive")
+    assert {:error, :unsafe_path} = publish_file(root, "archive/next.bin", "new")
     File.ln_s!(Path.join(outside, "existing.bin"), Path.join(root, "link.bin"))
-    assert {:error, :unsafe_path} = FS.publish_file(root, "link.bin", "replace")
+    assert {:error, :unsafe_path} = publish_file(root, "link.bin", "replace")
     assert File.read!(Path.join(outside, "existing.bin")) == "previous"
     refute File.exists?(Path.join(outside, "next.bin"))
   end
 
   test "rejects stage-area symlinks even for direct children", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
+    {:ok, owner, receipt} = acquire(root, "archive")
     outside = Path.join(root, "outside")
     File.mkdir!(outside)
     File.chmod!(outside, 0o700)
     area = Path.join(receipt.stage, "archive")
     File.rmdir!(area)
     File.ln_s!(outside, area)
-    assert {:error, :unsafe_path} = FS.write(owner, :archive, "escape.bin", "no")
+    assert {:error, :unsafe_path} = write_new(owner, :archive, "escape.bin", "no")
     assert {:error, :ownership_changed} = FS.abort(owner)
     assert File.ls!(outside) == []
     assert File.lstat!(area).type == :symlink
   end
 
   test "a replaced owned file and unrelated nested files survive cleanup", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
-    assert :ok = FS.write(owner, :source, "nested/source.bin", "owned")
+    {:ok, owner, receipt} = acquire(root, "archive")
+    assert :ok = write_new(owner, :source, "nested/source.bin", "owned")
     file = Path.join(receipt.stage, "source/nested/source.bin")
     File.rename!(file, file <> ".saved")
     File.write!(file, "replacement")
@@ -342,8 +344,8 @@ defmodule Crawler.Export.FilesystemTest do
   test "promotion refuses every existing destination and preserves the previous archive", %{
     root: root
   } do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
-    assert :ok = FS.write(owner, :archive, "new.bin", "new")
+    {:ok, owner, receipt} = acquire(root, "archive")
+    assert :ok = write_new(owner, :archive, "new.bin", "new")
     previous = Path.join(root, "archive")
     File.mkdir!(previous)
     File.write!(Path.join(previous, "previous.bin"), "previous complete archive")
@@ -352,12 +354,12 @@ defmodule Crawler.Export.FilesystemTest do
     refute File.exists?(receipt.stage)
     assert File.ls!(previous) == ["previous.bin"]
     assert File.read!(Path.join(previous, "previous.bin")) == "previous complete archive"
-    assert {:error, :destination_exists} = FS.acquire(root, "archive")
+    assert {:error, :destination_exists} = acquire(root, "archive")
   end
 
   test "entry exhaustion during promotion leaves no destination", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive", max_entries: 4)
-    assert :ok = FS.write(owner, :archive, "one.bin", "one")
+    {:ok, owner, receipt} = acquire(root, "archive", max_entries: 4)
+    assert :ok = write_new(owner, :archive, "one.bin", "one")
     assert {:error, :entry_limit} = commit(owner)
     refute File.exists?(Path.join(root, "archive"))
     assert {:ok, :aborted} = FS.abort(owner)
@@ -365,7 +367,7 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "bounded metadata refuses oversize and corrupt recovery journals", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive", max_journal_bytes: 8192)
+    {:ok, owner, receipt} = acquire(root, "archive", max_journal_bytes: 8192)
     journal = Path.join(receipt.claim, "journal")
     original = File.read!(journal)
     File.write!(journal, String.duplicate("x", 8193))
@@ -389,11 +391,11 @@ defmodule Crawler.Export.FilesystemTest do
           ".crawler-fs-secret",
           "a\\b"
         ] do
-      assert {:error, :invalid_path} = FS.publish_file(root, path, "no")
+      assert {:error, :invalid_path} = publish_file(root, path, "no")
     end
 
     for opts <- [[max_bytes: 0], [max_bytes: :infinity], [unknown: 1]] do
-      assert {:error, :invalid_limits} = FS.acquire(root, "archive", opts)
+      assert {:error, :invalid_limits} = acquire(root, "archive", opts)
     end
 
     assert root_entries(root) == []
@@ -402,8 +404,8 @@ defmodule Crawler.Export.FilesystemTest do
   test "only the selected owner can use the prepared handle, while an IO worker can abort", %{
     root: root
   } do
-    {:ok, filesystem, _} = FS.acquire(root, "archive")
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    {:ok, filesystem, _} = acquire(root, "archive")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     {:ok, prepared} = FS.prepare(filesystem)
     task = Task.async(fn -> {FS.promote(prepared), FS.cancel(prepared)} end)
     assert {{:error, :not_owner}, {:error, :not_owner}} = Task.await(task)
@@ -413,21 +415,20 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "an IO worker can prepare staging for a separately selected commit owner", %{root: root} do
-    commit_owner = self()
+    {:ok, filesystem, receipt} = acquire(root, "archive")
 
     worker =
       Task.async(fn ->
-        {:ok, filesystem, receipt} = FS.acquire(root, "archive", owner: commit_owner)
-        assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+        assert :ok = write_new(filesystem, :archive, "one.bin", "one")
         {:ok, prepared} = FS.prepare(filesystem)
         assert {:error, :not_owner} = FS.promote(prepared)
-        {filesystem, receipt, prepared}
+        prepared
       end)
 
-    {filesystem, receipt, prepared} = Task.await(worker)
+    prepared = Task.await(worker)
     assert Process.alive?(filesystem)
     assert :ok = FS.promote(prepared)
-    assert {:ok, :promoted} = FS.finish(filesystem)
+    assert {:ok, :promoted} = finish(filesystem)
     refute File.exists?(receipt.stage)
     assert File.read!(Path.join(root, "archive/one.bin")) == "one"
   end
@@ -437,8 +438,8 @@ defmodule Crawler.Export.FilesystemTest do
 
     {caller, ref} =
       spawn_monitor(fn ->
-        {:ok, owner, receipt} = FS.acquire(root, "archive")
-        :ok = FS.write(owner, :archive, "one.bin", "one")
+        {:ok, owner, receipt} = acquire(root, "archive")
+        :ok = write_new(owner, :archive, "one.bin", "one")
         send(parent, {:staged, owner, receipt})
 
         receive do
@@ -457,8 +458,8 @@ defmodule Crawler.Export.FilesystemTest do
 
   test "standalone replacement is complete and leaves unrelated files intact", %{root: root} do
     File.write!(Path.join(root, "keep.bin"), "keep")
-    assert :ok = FS.publish_file(root, "nested/file.bin", "old")
-    assert :ok = FS.publish_file(root, "nested/file.bin", String.duplicate("new", 10000))
+    assert :ok = publish_file(root, "nested/file.bin", "old")
+    assert :ok = publish_file(root, "nested/file.bin", String.duplicate("new", 10000))
     assert File.read!(Path.join(root, "nested/file.bin")) == String.duplicate("new", 10000)
     assert File.read!(Path.join(root, "keep.bin")) == "keep"
     assert Enum.sort(root_entries(root)) == ["keep.bin", "nested"]
@@ -470,29 +471,29 @@ defmodule Crawler.Export.FilesystemTest do
     container = Path.join(root, "container")
     File.mkdir!(container)
     File.chmod!(container, 0o700)
-    {:ok, owner, _} = FS.acquire(container, "archive")
-    assert :ok = FS.write(owner, :archive, "one.bin", "one")
+    {:ok, owner, _} = acquire(container, "archive")
+    assert :ok = write_new(owner, :archive, "one.bin", "one")
 
     assert {:error, :destination_owned} =
-             FS.publish_file(root, "container/archive/next.bin", "no")
+             publish_file(root, "container/archive/next.bin", "no")
 
     refute File.exists?(Path.join(container, "archive"))
     assert :ok = commit(owner)
     assert {:ok, :promoted} = FS.abort(owner)
 
     assert {:error, :destination_owned} =
-             FS.publish_file(root, "container/archive/next.bin", "no")
+             publish_file(root, "container/archive/next.bin", "no")
 
     assert File.ls!(Path.join(container, "archive")) == ["one.bin"]
   end
 
   test "a live managed claim refuses standalone access before promotion", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
-    assert {:error, :destination_owned} = FS.acquire(root, "archive")
-    assert {:error, :destination_owned} = FS.publish_file(root, "archive/entry.bin", "intrude")
+    {:ok, owner, receipt} = acquire(root, "archive")
+    assert {:error, :destination_owned} = acquire(root, "archive")
+    assert {:error, :destination_owned} = publish_file(root, "archive/entry.bin", "intrude")
     assert {:ok, :aborted} = FS.abort(owner)
     refute File.exists?(receipt.stage)
-    assert :ok = FS.publish_file(root, "archive/entry.bin", "standalone")
+    assert :ok = publish_file(root, "archive/entry.bin", "standalone")
   end
 
   test "two real VMs contend for one destination and only its receipt permits recovery", %{
@@ -506,11 +507,11 @@ defmodule Crawler.Export.FilesystemTest do
     {:ok, receipt} = Enum.find(results, &match?({:ok, _}, &1))
     kill(first)
     kill(second)
-    assert {:error, :destination_owned} = FS.acquire(root, "archive")
+    assert {:error, :destination_owned} = acquire(root, "archive")
     assert {:error, :ownership_changed} = FS.recover(%{receipt | header: "different capability"})
     assert {:ok, :aborted} = FS.recover(receipt)
     assert root_entries(root) == []
-    {:ok, owner, _} = FS.acquire(root, "archive")
+    {:ok, owner, _} = acquire(root, "archive")
     assert {:ok, :aborted} = FS.abort(owner)
   end
 
@@ -531,7 +532,7 @@ defmodule Crawler.Export.FilesystemTest do
 
       if outcome == :promoted do
         assert File.read!(Path.join(root, "archive/one.bin")) == "one"
-        assert {:error, :destination_owned} = FS.publish_file(root, "archive/next.bin", "intrude")
+        assert {:error, :destination_owned} = publish_file(root, "archive/next.bin", "intrude")
         assert {:ok, :promoted} = FS.recover(receipt)
       else
         refute File.exists?(Path.join(root, "archive"))
@@ -543,8 +544,8 @@ defmodule Crawler.Export.FilesystemTest do
     target = Path.join(root, "file.bin")
     File.write!(target, "previous")
     {:ok, owner, _} = FS.acquire_file(root, "file.bin")
-    assert {:error, :destination_owned} = FS.publish_file(root, "file.bin", "intrude")
-    assert :ok = FS.write(owner, :archive, "file.bin", "next")
+    assert {:error, :destination_owned} = publish_file(root, "file.bin", "intrude")
+    assert :ok = write_new(owner, :archive, "file.bin", "next")
     {:ok, _} = FS.reserve(owner, :source, "pending.bin", 1)
     assert {:error, :pending_reservations} = commit(owner)
     assert File.read!(target) == "previous"
@@ -553,8 +554,8 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "unknown stage children are preserved without a recursive cleanup scan", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
-    assert :ok = FS.write(owner, :archive, "owned.bin", "owned")
+    {:ok, owner, receipt} = acquire(root, "archive")
+    assert :ok = write_new(owner, :archive, "owned.bin", "owned")
     foreign = Path.join(receipt.stage, "unknown")
     File.mkdir!(foreign)
 
@@ -570,12 +571,12 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "changing the stage root or an area directory prevents writes and promotion", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
+    {:ok, owner, receipt} = acquire(root, "archive")
     area = Path.join(receipt.stage, "archive")
     File.rename!(area, area <> ".original")
     File.mkdir!(area)
     File.chmod!(area, 0o700)
-    assert {:error, :ownership_changed} = FS.write(owner, :archive, "next.bin", "no")
+    assert {:error, :ownership_changed} = write_new(owner, :archive, "next.bin", "no")
     assert {:error, :ownership_changed} = FS.abort(owner)
     assert File.ls!(area) == []
     assert File.dir?(area <> ".original")
@@ -583,12 +584,12 @@ defmodule Crawler.Export.FilesystemTest do
 
   test "existing empty destinations are also refused", %{root: root} do
     File.mkdir!(Path.join(root, "archive"))
-    assert {:error, :destination_exists} = FS.acquire(root, "archive")
+    assert {:error, :destination_exists} = acquire(root, "archive")
     assert File.ls!(Path.join(root, "archive")) == []
   end
 
   test "recovery rejects compressed external terms and malformed receipts", %{root: root} do
-    {:ok, owner, receipt} = FS.acquire(root, "archive")
+    {:ok, owner, receipt} = acquire(root, "archive")
     assert {:error, :invalid_receipt} = FS.recover(%{})
     journal = Path.join(receipt.claim, "journal")
     original = File.read!(journal)
@@ -620,11 +621,10 @@ defmodule Crawler.Export.FilesystemTest do
   test "prepared association binds each usable handle to its exact receipt and selected owner", %{
     root: root
   } do
-    selected_owner = self()
-    {:ok, first, first_receipt} = FS.acquire(root, "first", owner: selected_owner)
-    {:ok, second, second_receipt} = FS.acquire(root, "second", owner: selected_owner)
-    assert :ok = FS.write(first, :archive, "one.bin", "one")
-    assert :ok = FS.write(second, :archive, "two.bin", "two")
+    {:ok, first, first_receipt} = acquire(root, "first")
+    {:ok, second, second_receipt} = acquire(root, "second")
+    assert :ok = write_new(first, :archive, "one.bin", "one")
+    assert :ok = write_new(second, :archive, "two.bin", "two")
     {:ok, first_handle} = FS.prepare(first)
     {:ok, second_handle} = FS.prepare(second)
     :ok = :sys.suspend(first)
@@ -674,8 +674,8 @@ defmodule Crawler.Export.FilesystemTest do
       :sys.resume(second)
     end
 
-    assert {:ok, :promoted} = FS.finish(first)
-    assert {:ok, :aborted} = FS.finish(second)
+    assert {:ok, :promoted} = finish(first)
+    assert {:ok, :aborted} = finish(second)
     assert File.read!(Path.join(root, "first/one.bin")) == "one"
     refute File.exists?(Path.join(root, "second"))
     assert {:ok, :promoted} = FS.recover(first_receipt)
@@ -683,7 +683,7 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "prepared association rejects malformed handles and receipts", %{root: root} do
-    {:ok, filesystem, receipt} = FS.acquire(root, "archive")
+    {:ok, filesystem, receipt} = acquire(root, "archive")
     {:ok, prepared} = FS.prepare(filesystem)
 
     for invalid <- [
@@ -705,18 +705,17 @@ defmodule Crawler.Export.FilesystemTest do
 
     assert FS.prepared_for?(prepared, receipt)
     assert :ok = FS.cancel(prepared)
-    assert {:ok, :aborted} = FS.finish(filesystem)
+    assert {:ok, :aborted} = finish(filesystem)
     refute FS.prepared_for?(prepared, receipt)
   end
 
   test "preparation seals writes and owner-local promotion does not wait on the filesystem actor",
        %{root: root} do
-    {:ok, filesystem, _} = FS.acquire(root, "archive")
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    {:ok, filesystem, _} = acquire(root, "archive")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     {:ok, prepared} = FS.prepare(filesystem)
     assert {:error, :sealed} = FS.reserve(filesystem, :source, "late.bin", 1)
-    assert {:error, :sealed} = FS.write(filesystem, :archive, "late.bin", "no")
-    assert {:error, :not_terminal} = FS.finish(filesystem)
+    assert {:error, :sealed} = write_new(filesystem, :archive, "late.bin", "no")
     :ok = :sys.suspend(filesystem)
 
     try do
@@ -728,14 +727,14 @@ defmodule Crawler.Export.FilesystemTest do
       :sys.resume(filesystem)
     end
 
-    assert {:ok, :promoted} = Task.async(fn -> FS.finish(filesystem) end) |> Task.await()
+    assert {:ok, :promoted} = finish(filesystem)
   end
 
   test "owner-local cancellation does no worker IO and prevents stale prepared promotion", %{
     root: root
   } do
-    {:ok, filesystem, receipt} = FS.acquire(root, "archive")
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    {:ok, filesystem, receipt} = acquire(root, "archive")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     {:ok, prepared} = FS.prepare(filesystem)
     :ok = :sys.suspend(filesystem)
 
@@ -747,7 +746,7 @@ defmodule Crawler.Export.FilesystemTest do
       :sys.resume(filesystem)
     end
 
-    assert {:ok, :aborted} = Task.async(fn -> FS.finish(filesystem) end) |> Task.await()
+    assert {:ok, :aborted} = finish(filesystem)
     refute File.exists?(receipt.stage)
   end
 
@@ -757,7 +756,7 @@ defmodule Crawler.Export.FilesystemTest do
     parent = self()
 
     selected_owner =
-      spawn(fn ->
+      selected_owner(fn ->
         receive do
           {:ping, caller} -> send(caller, :owner_responsive)
         end
@@ -768,9 +767,9 @@ defmodule Crawler.Export.FilesystemTest do
       end)
 
     owner_ref = Process.monitor(selected_owner)
-    {:ok, filesystem, receipt} = FS.acquire(root, "archive", owner: selected_owner)
+    {:ok, filesystem, receipt} = acquire_for(selected_owner, root, "archive")
     fs_ref = Process.monitor(filesystem)
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     :ok = :sys.suspend(filesystem)
 
     worker =
@@ -797,15 +796,15 @@ defmodule Crawler.Export.FilesystemTest do
     parent = self()
 
     selected_owner =
-      spawn(fn ->
+      selected_owner(fn ->
         receive do
           :never -> :ok
         end
       end)
 
     owner_ref = Process.monitor(selected_owner)
-    {:ok, filesystem, receipt} = FS.acquire(root, "archive", owner: selected_owner)
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    {:ok, filesystem, receipt} = acquire_for(selected_owner, root, "archive")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     {:ok, prepared} = FS.prepare(filesystem)
     :ok = :sys.suspend(filesystem)
     fs_ref = Process.monitor(filesystem)
@@ -826,15 +825,15 @@ defmodule Crawler.Export.FilesystemTest do
   end
 
   test "fixed local checks preserve a destination created after preparation", %{root: root} do
-    {:ok, filesystem, receipt} = FS.acquire(root, "archive")
-    assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
+    {:ok, filesystem, receipt} = acquire(root, "archive")
+    assert :ok = write_new(filesystem, :archive, "one.bin", "one")
     {:ok, prepared} = FS.prepare(filesystem)
     File.mkdir!(Path.join(root, "archive"))
     File.write!(Path.join(root, "archive/previous.bin"), "previous")
     assert FS.prepared_for?(prepared, receipt)
     assert {:error, :destination_exists} = FS.promote(prepared)
     refute FS.prepared_for?(prepared, receipt)
-    assert {:ok, :aborted} = FS.finish(filesystem)
+    assert {:ok, :aborted} = finish(filesystem)
     assert File.read!(Path.join(root, "archive/previous.bin")) == "previous"
   end
 
@@ -844,12 +843,12 @@ defmodule Crawler.Export.FilesystemTest do
     file = Path.join(root, "file.bin")
     File.write!(file, "previous")
     {:ok, filesystem, _} = FS.acquire_file(root, "file.bin")
-    assert :ok = FS.write(filesystem, :archive, "file.bin", "next")
+    assert :ok = write_new(filesystem, :archive, "file.bin", "next")
     {:ok, prepared} = FS.prepare(filesystem)
     File.rename!(file, file <> ".previous")
     File.write!(file, "unrelated replacement")
     assert {:error, :ownership_changed} = FS.promote(prepared)
-    assert {:ok, :aborted} = FS.finish(filesystem)
+    assert {:ok, :aborted} = finish(filesystem)
     assert File.read!(file) == "unrelated replacement"
     assert File.read!(file <> ".previous") == "previous"
   end
@@ -859,30 +858,30 @@ defmodule Crawler.Export.FilesystemTest do
   } do
     File.chmod!(root, 0o755)
     destination = "My archive – 日本 (v1)"
-    {:ok, filesystem, receipt} = FS.acquire(root, destination)
+    {:ok, filesystem, receipt} = acquire(root, destination)
     assert Bitwise.band(File.stat!(root).mode, 0o777) == 0o755
     assert Bitwise.band(File.stat!(receipt.stage).mode, 0o777) == 0o700
     assert Bitwise.band(File.stat!(receipt.claim).mode, 0o777) == 0o700
-    assert :ok = FS.write(filesystem, :archive, "sub dir/café @2x.svg", "svg")
+    assert :ok = write_new(filesystem, :archive, "sub dir/café @2x.svg", "svg")
     assert :ok = commit(filesystem)
-    assert {:ok, :promoted} = FS.finish(filesystem)
+    assert {:ok, :promoted} = finish(filesystem)
     assert File.read!(Path.join([root, destination, "sub dir/café @2x.svg"])) == "svg"
     existing_parent = Path.join(root, "existing parent")
     File.mkdir!(existing_parent)
     File.chmod!(existing_parent, 0o755)
-    assert :ok = FS.publish_file(root, "existing parent/file name.json", "json")
+    assert :ok = publish_file(root, "existing parent/file name.json", "json")
     assert Bitwise.band(File.stat!(existing_parent).mode, 0o777) == 0o755
     assert Bitwise.band(File.stat!(root).mode, 0o777) == 0o755
   end
 
   test "ordinary safe destination segments retain filesystem name bounds", %{root: root} do
     destination = String.duplicate("a", 255)
-    {:ok, filesystem, _} = FS.acquire(root, destination)
+    {:ok, filesystem, _} = acquire(root, destination)
     assert {:ok, :aborted} = FS.abort(filesystem)
-    assert {:error, :invalid_path} = FS.acquire(root, destination <> "a")
+    assert {:error, :invalid_path} = acquire(root, destination <> "a")
 
     for name <- [".", "..", "has/slash", "has\\slash", "nul" <> <<0>>, ".CRAWLER-FS-reserved"] do
-      assert {:error, :invalid_path} = FS.acquire(root, name)
+      assert {:error, :invalid_path} = acquire(root, name)
     end
   end
 
@@ -892,12 +891,12 @@ defmodule Crawler.Export.FilesystemTest do
       File.mkdir!(probe)
       aliases = File.dir?(Path.join(root, right))
       File.rmdir!(probe)
-      {:ok, first, _} = FS.acquire(root, left)
+      {:ok, first, _} = acquire(root, left)
 
       if aliases do
-        assert {:error, :destination_owned} = FS.acquire(root, right)
+        assert {:error, :destination_owned} = acquire(root, right)
       else
-        {:ok, second, _} = FS.acquire(root, right)
+        {:ok, second, _} = acquire(root, right)
         assert {:ok, :aborted} = FS.abort(second)
       end
 
@@ -910,17 +909,17 @@ defmodule Crawler.Export.FilesystemTest do
     File.mkdir!(registry)
     File.chmod!(registry, 0o700)
     File.write!(Path.join(registry, "unrelated.bin"), "keep")
-    assert {:error, :destination_owned} = FS.acquire(root, "archive")
+    assert {:error, :destination_owned} = acquire(root, "archive")
     assert File.read!(Path.join(registry, "unrelated.bin")) == "keep"
     assert File.ls!(registry) == ["unrelated.bin"]
   end
 
   test "replaced journal files are never appended to or removed", %{root: root} do
-    {:ok, filesystem, receipt} = FS.acquire(root, "archive")
+    {:ok, filesystem, receipt} = acquire(root, "archive")
     journal = Path.join(receipt.claim, "journal")
     File.rename!(journal, journal <> ".original")
     File.write!(journal, "unrelated")
-    assert {:error, :ownership_changed} = FS.write(filesystem, :archive, "one.bin", "one")
+    assert {:error, :ownership_changed} = write_new(filesystem, :archive, "one.bin", "one")
     assert File.read!(journal) == "unrelated"
     assert {:error, :ownership_changed} = FS.abort(filesystem)
     assert File.read!(journal) == "unrelated"
@@ -929,7 +928,7 @@ defmodule Crawler.Export.FilesystemTest do
   test "preparation validates the bounded journal before issuing a promotion handle", %{
     root: root
   } do
-    {:ok, filesystem, receipt} = FS.acquire(root, "archive")
+    {:ok, filesystem, receipt} = acquire(root, "archive")
     journal = Path.join(receipt.claim, "journal")
     original = File.read!(journal)
     File.write!(journal, original <> <<1, 2, 3>>)
@@ -1005,6 +1004,22 @@ defmodule Crawler.Export.FilesystemTest do
     code = ~S"""
     alias Crawler.Export.Filesystem, as: FS
     [root, window] = System.argv()
+    acquire = fn root ->
+      nonce = make_ref()
+      with {:ok, filesystem, monitor} <- FS.spawn_acquisition(root, "archive", nonce) do
+        send(filesystem, {:crawler_filesystem_activate, nonce, self()})
+        receive do
+          {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:ok, receipt}} ->
+            Process.demonitor(monitor, [:flush])
+            {:ok, filesystem, receipt}
+          {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, _ownership, reason}} ->
+            Process.demonitor(monitor, [:flush])
+            {:error, reason}
+          {:DOWN, ^monitor, :process, ^filesystem, reason} ->
+            {:error, reason}
+        end
+      end
+    end
 
     if window in ["blocked_acquisition", "owner_down_acquisition"] do
       scripts = Path.join(root, "scripts")
@@ -1093,28 +1108,37 @@ defmodule Crawler.Export.FilesystemTest do
       result = if window == "owner_down_acquisition" do
         {:owner_down_acquisition, reason, File.exists?(claim)}
       else
-        {:blocked_acquisition, reason, FS.acquire(root, "archive"), acquired, File.ls!(claim)}
+        {:blocked_acquisition, reason, acquire.(root), acquired, File.ls!(claim)}
       end
       IO.puts("RESULT:" <> Base.encode64(:erlang.term_to_binary(result)))
       receive do :never -> :ok end
     end
     selected_owner = if window == "blocked_prepare_io" do
+      parent = self()
       spawn(fn ->
+        send(parent, {:selected_acquisition, self(), acquire.(root)})
         receive do {:ping, caller} -> send(caller, :owner_responsive) end
         receive do :never -> :ok end
       end)
     else
       self()
     end
-    acquired = if String.starts_with?(window, "standalone_") do
-      FS.acquire_file(root, "file.bin")
-    else
-      FS.acquire(root, "archive", owner: selected_owner)
+    acquired = cond do
+      String.starts_with?(window, "standalone_") ->
+        FS.acquire_file(root, "file.bin")
+      selected_owner == self() ->
+        acquire.(root)
+      true ->
+        receive do
+          {:selected_acquisition, ^selected_owner, result} -> result
+          after 5000 -> raise "selected owner did not acquire"
+        end
     end
     result = case acquired do
       {:ok, owner, receipt} ->
         path = if String.starts_with?(window, "standalone_"), do: "file.bin", else: "one.bin"
-        :ok = FS.write(owner, :archive, path, "one")
+        {:ok, ticket} = FS.reserve(owner, :archive, path, 3)
+        :ok = FS.write(owner, ticket, "one")
         if window == "blocked_prepare_io" do
           scripts = Path.join(root, "scripts")
           :ok = File.mkdir(scripts)
@@ -1223,6 +1247,27 @@ defmodule Crawler.Export.FilesystemTest do
       {^port, {:exit_status, _}} -> :ok
     after
       5000 -> flunk("child did not exit")
+    end
+  end
+
+  defp selected_owner(then) do
+    spawn(fn ->
+      receive do
+        {:acquire, caller, root, destination} ->
+          send(caller, {:acquired, self(), acquire(root, destination)})
+      end
+
+      then.()
+    end)
+  end
+
+  defp acquire_for(owner, root, destination) do
+    send(owner, {:acquire, self(), root, destination})
+
+    receive do
+      {:acquired, ^owner, result} -> result
+    after
+      5000 -> flunk("selected owner did not acquire")
     end
   end
 

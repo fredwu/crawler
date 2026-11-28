@@ -37,22 +37,29 @@ defmodule Crawler.Phase2.RepresentationIntegrationTest do
   end
 
   defmodule BackoffRetrier do
-    use Retry
-
     def perform(callback, opts) do
-      retry with: Stream.take(constant_backoff(60_000), 1), atoms: [:error], rescue_only: [] do
-        result = callback.()
+      case attempt(callback, opts) do
+        {:error, _} ->
+          :timer.sleep(60_000)
+          attempt(callback, opts)
 
-        if opts.javascript_goal == :script and match?({:error, _}, result) do
-          send(opts.representation_observer, {:retry_result, self(), opts.target_handle})
-
-          receive do
-            :enter_backoff -> :ok
-          end
-        end
-
-        result
+        result ->
+          result
       end
+    end
+
+    defp attempt(callback, opts) do
+      result = callback.()
+
+      if opts.javascript_goal == :script and match?({:error, _}, result) do
+        send(opts.representation_observer, {:retry_result, self(), opts.target_handle})
+
+        receive do
+          :enter_backoff -> :ok
+        end
+      end
+
+      result
     end
   end
 

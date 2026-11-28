@@ -244,13 +244,6 @@ defmodule Crawler.Store.State do
      }}
   end
 
-  def save_cookies(state, scope, url, headers, generation, context) do
-    case CookieProof.save(state, scope, url, headers, generation, context, :unbound) do
-      {{:ok, _}, state} -> state
-      _ -> state
-    end
-  end
-
   def cookie_header(state, scope, url, generation, context) do
     case CookieProof.snapshot(state, scope, url, generation, context, :unbound) do
       {{:ok, header, _}, state} -> {header, state}

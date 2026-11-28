@@ -147,21 +147,6 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
       :sys.get_state(CssSheets).scopes[{opts.scope, opts.generation}].groups[opts.style_group]
 
     assert [%{token: %{value: " #mask "}}] = cached.outcome.pictures
-    assert cached.urls == []
-    spans = Scanner.analyze(~s|.x{background:url(" #ordinary ")}|).resources
-
-    {urls, calls} =
-      traced(
-        fn -> CssSheets.take_urls(opts, @root_source, spans) end,
-        [{URL, :resolve, 2}, {URL, :resolve_result, 3}]
-      )
-
-    assert urls == []
-    refute Enum.any?(calls, &fragment_resolution?/1)
-
-    cached =
-      :sys.get_state(CssSheets).scopes[{opts.scope, opts.generation}].groups[opts.style_group]
-
     assert cached.emitted == MapSet.new()
   end
 

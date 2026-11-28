@@ -10,18 +10,17 @@ defmodule Crawler.Export.Filesystem do
   This isolated-ownership policy excludes hostile concurrent local modification;
   pathname checks do not provide directory-handle or no-follow guarantees.
 
-  `acquire/3` claims a fresh managed destination across OS VMs. Keep the returned
-  receipt privately for `recover/1` after the entire owning VM has stopped.
+  `spawn_acquisition/4` claims a fresh managed destination across OS VMs. Keep the
+  reported receipt privately for `recover/1` after the entire owning VM has stopped.
   Recovery is an explicit capability operation, never a PID/age-based takeover.
   It only cleans up; it cannot resume writing. Unknown, incomplete, or changed
   ownership records fail closed and can require manual inspection.
 
   `reserve/4` reserves bytes and a file slot before a producer materializes data.
-  `write/3` consumes that reservation exactly once. `write/4` combines these two
-  steps for an existing binary. Original sources, metadata, and archive files all
-  count against the disk budget. Reservations are not filesystem preallocation;
-  IO failures (including ENOSPC) remain explicit errors. Journal bytes have their
-  own fixed bound. A failed write poisons publication until the owner aborts.
+  `write/3` consumes that reservation exactly once. Original sources, metadata,
+  and archive files all count against the disk budget. Reservations are not
+  filesystem preallocation; IO failures (including ENOSPC) remain explicit errors.
+  Journal bytes have their own fixed bound. A failed write poisons publication until the owner aborts.
 
   `prepare/1` seals reservations and writes, validates paths, and journals rename
   intent in the filesystem worker. Run preparation outside Store. The returned
@@ -37,7 +36,7 @@ defmodule Crawler.Export.Filesystem do
   Its fixed raw identity checks and direct OTP `:prim_file.rename/2` do not queue
   work in the file server. Store must call it inside the authoritative commit
   callback that checks revocation and transitions to ready. `cancel/1` locally
-  closes a prepared handle without IO; an IO worker calls `finish/1` afterward.
+  closes a prepared handle without IO; the owner then calls `terminate_owned/3`.
   No process other than the selected owner can use a prepared handle, including
   after owner death. An OS rename syscall already issued cannot be cancelled.
   Owner death during that syscall leaves bounded recovery state instead of racing
@@ -50,10 +49,10 @@ defmodule Crawler.Export.Filesystem do
   Unicode-normalizing filesystems contend on the same directory entry. The empty
   registry stays in place to avoid races removing a registry used by another VM.
 
-  `acquire_file/3` supports retaining a standalone receipt before publication.
-  `publish_file/4` uses the same claim, exclusive staging, budgets, and cleanup for
-  atomic standalone file replacement. It returns a per-file result, never archive
-  readiness. Caller-supplied artifact paths must already exclude credentials;
+  `acquire_file/3` claims one standalone file, so its receipt can be retained
+  before publication. It uses the same claim, exclusive staging, budgets, and
+  cleanup for atomic standalone file replacement, and its promotion is a per-file
+  result, never archive readiness. Caller-supplied artifact paths must already exclude credentials;
   generated staging and recovery IDs are random. This module accepts no URL identity.
 
   The guarantees cover process/VM failure, not power-loss durability. Cleanup
@@ -90,11 +89,6 @@ defmodule Crawler.Export.Filesystem do
   # Only the dedicated staging process appends. Recovery never resumes journal writes.
   @journal_count {__MODULE__, :journal_entries}
 
-  @doc "Claims a fresh destination below an isolated parent root. Returns an owner and recovery receipt."
-  def acquire(root, destination, opts \\ []) do
-    start(root, destination, :managed, nil, opts)
-  end
-
   @doc """
   Spawns one dormant managed-filesystem actor, monitored by the calling owner.
 
@@ -129,7 +123,7 @@ defmodule Crawler.Export.Filesystem do
   @doc "Claims one standalone file before staging, so its recovery receipt can be retained."
   def acquire_file(root, path, opts \\ []) do
     with :ok <- relative(path) do
-      start(root, hd(Path.split(path)), :standalone, path, opts)
+      start_standalone(root, hd(Path.split(path)), path, opts)
     end
   end
 
@@ -138,11 +132,6 @@ defmodule Crawler.Export.Filesystem do
 
   @doc "Writes one binary to its reserved exclusive file."
   def write(owner, ticket, bytes), do: call(owner, {:write, ticket, bytes})
-
-  @doc "Reserves and writes one binary in the archive, source, or metadata area."
-  def write(owner, area, path, bytes) when is_binary(bytes) do
-    call(owner, {:write_new, area, path, bytes})
-  end
 
   @doc "Seals and validates staging outside the commit owner. No writes are accepted afterward."
   @spec prepare(pid()) :: {:ok, prepared()} | {:error, term()}
@@ -174,9 +163,6 @@ defmodule Crawler.Export.Filesystem do
   @doc "Closes a prepared handle locally in the selected owner, without filesystem IO."
   @spec cancel(prepared()) :: :ok | {:error, term()}
   def cancel({@prepared_tag, operation}) when is_function(operation, 1), do: operation.(:cancel)
-
-  @doc "Cleans a terminal preparation in an IO worker. Never waits on this from Store's commit callback."
-  def finish(filesystem), do: call(filesystem, :finish)
 
   @doc "Cancels and cleans staging in an IO worker. Never removes a promoted destination."
   def abort(filesystem), do: call(filesystem, :abort)
@@ -214,29 +200,10 @@ defmodule Crawler.Export.Filesystem do
 
   def recover(_), do: {:error, :invalid_receipt}
 
-  @doc "Atomically publishes one standalone file, refusing any managed destination."
-  def publish_file(root, path, bytes, opts \\ []) when is_binary(bytes) do
-    with {:ok, selected_owner, _} <- options(opts),
-         true <- selected_owner == self() or {:error, :not_owner},
-         {:ok, owner, receipt} <- acquire_file(root, path, opts) do
-      result =
-        with :ok <- write(owner, :archive, path, bytes),
-             {:ok, prepared} <- prepare(owner),
-             :ok <- promote(prepared) do
-          :ok
-        end
-
-      case abort(owner) do
-        {:ok, _} -> result
-        {:error, reason} -> {:error, {:cleanup, reason, receipt}}
-      end
-    end
-  end
-
-  defp start(root, destination, mode, file_path, opts) do
+  defp start_standalone(root, destination, file_path, opts) do
     with :ok <- name(destination),
          {:ok, owner, limits} <- options(opts) do
-      case GenServer.start(__MODULE__, {owner, root, destination, mode, file_path, limits}) do
+      case GenServer.start(__MODULE__, {owner, root, destination, file_path, limits}) do
         {:ok, pid} -> {:ok, pid, call(pid, :receipt)}
         {:error, reason} -> {:error, reason}
       end
@@ -246,8 +213,8 @@ defmodule Crawler.Export.Filesystem do
   defp call(owner, message), do: GenServer.call(owner, message, :infinity)
 
   @impl true
-  def init({owner, root, destination, mode, file_path, limits}) do
-    with {:ok, receipt} <- setup(root, destination, mode, file_path, limits) do
+  def init({owner, root, destination, file_path, limits}) do
+    with {:ok, receipt} <- setup(root, destination, :standalone, file_path, limits) do
       {:ok, initial_state(owner, Process.monitor(owner), receipt)}
     else
       {:error, reason} -> {:stop, reason}
@@ -317,17 +284,6 @@ defmodule Crawler.Export.Filesystem do
     {:reply, reply, state}
   end
 
-  def handle_call({:write_new, area, path, bytes}, _from, state) do
-    case reservation(state, area, path, byte_size(bytes)) do
-      {{:ok, ticket}, state} ->
-        {reply, state} = write_reserved(state, ticket, bytes)
-        {:reply, reply, state}
-
-      {error, state} ->
-        {:reply, error, state}
-    end
-  end
-
   def handle_call(:prepare, _from, state) do
     result =
       with :ok <- writable(state),
@@ -353,14 +309,6 @@ defmodule Crawler.Export.Filesystem do
       {:stop, :normal, recover(state.receipt), state}
     else
       error -> {:reply, error, state}
-    end
-  end
-
-  def handle_call(:finish, _from, state) do
-    if :atomics.get(state.gate, 1) in [@promoted, @cancelled, @failed] do
-      {:stop, :normal, recover(state.receipt), state}
-    else
-      {:reply, {:error, :not_terminal}, state}
     end
   end
 

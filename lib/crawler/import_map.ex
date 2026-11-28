@@ -6,23 +6,6 @@ defmodule Crawler.ImportMap do
 
   def empty, do: %{imports: %{}, scopes: []}
 
-  def parse(text, base) when is_binary(text) and is_binary(base) do
-    case JSON.decode_located(text) do
-      {:ok, decoded} -> from_located(decoded, base)
-      _other -> :error
-    end
-  end
-
-  def parse(_text, _base), do: :error
-
-  def from_located(decoded, base) do
-    case from_located_result(decoded, base, Budget.unlimited()) do
-      {:ok, map, _budget} -> map
-      {:error, _reason, _budget} -> :error
-      {:error, _reason} -> :error
-    end
-  end
-
   def from_located_result(decoded, base, budget) do
     case from_located_attempt(decoded, base, budget) do
       {:error, reason, latest} ->
@@ -47,18 +30,6 @@ defmodule Crawler.ImportMap do
 
   defp from_located_attempt(_decoded, _base, budget), do: {:error, :invalid_import_map, budget}
 
-  def merge_source(text, map, base) do
-    case parse(text, base || "") do
-      %{imports: _imports, scopes: _scopes} = parsed -> merge(parsed, map)
-      :error -> map
-    end
-  end
-
-  def merge(new, old) do
-    {:ok, map, _budget} = merge_result(new, old, Budget.unlimited())
-    map
-  end
-
   def merge_result(new, old, budget) do
     entries =
       map_size(new.imports) + map_size(old.imports) +
@@ -73,14 +44,6 @@ defmodule Crawler.ImportMap do
 
       with {:ok, budget} <- Budget.release(budget, Budget.cost(:map_entry, entries)),
            do: {:ok, map, budget}
-    end
-  end
-
-  def resolve(specifier, map, base) do
-    case resolve_result(specifier, map, base, Budget.unlimited()) do
-      {:ok, url, _budget} -> {:ok, url}
-      {:blocked, _budget} -> :blocked
-      {:unmapped, _budget} -> :unmapped
     end
   end
 

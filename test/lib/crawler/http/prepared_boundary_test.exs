@@ -2,6 +2,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
   use ExUnit.Case, async: false
 
   alias Crawler.Deadline
+  alias Crawler.DirectRequest
   alias Crawler.Fetcher.Requester
   alias Crawler.HTTP
   alias Crawler.HTTP.BodyTooLarge
@@ -193,21 +194,19 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end)
   end
 
-  test "make and call do not accept a caller control-accounting flag" do
-    for entrypoint <- [:make, :call] do
-      with_control_context(3, 4, fn context ->
-        adapter = fn request -> {request, Req.Response.new(status: 200, body: "abc")} end
+  test "make does not accept a caller control-accounting flag" do
+    with_control_context(3, 4, fn context ->
+      adapter = fn request -> {request, Req.Response.new(status: 200, body: "abc")} end
 
-        opts =
-          Map.merge(context, %{url: "https://seed.test/start", req_options: [adapter: adapter]})
+      opts =
+        Map.merge(context, %{url: "https://seed.test/start", req_options: [adapter: adapter]})
 
-        assert {:ok, direct} = apply(Requester, entrypoint, [opts])
-        assert Req.Response.get_private(direct, :crawler_control_sequence) == nil
-        assert {:ok, prepared} = control_prepare(context, adapter)
-        assert {:ok, _response} = Requester.send(prepared, context)
-        assert {:error, {:limit, :max_control_bytes}} = Requester.send(prepared, context)
-      end)
-    end
+      assert {:ok, direct} = Requester.make(opts)
+      assert Req.Response.get_private(direct, :crawler_control_sequence) == nil
+      assert {:ok, prepared} = control_prepare(context, adapter)
+      assert {:ok, _response} = Requester.send(prepared, context)
+      assert {:error, {:limit, :max_control_bytes}} = Requester.send(prepared, context)
+    end)
   end
 
   test "expiry charges only the current active first or second redirect transport" do
@@ -468,7 +467,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       end
 
       assert {:error, %BodyTooLarge{max_body: 4}} =
-               HTTP.get("https://seed.test/a", [],
+               DirectRequest.get("https://seed.test/a", [],
                  adapter: adapter,
                  crawler_max_body: 4,
                  compressed: true,
@@ -494,7 +493,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:ok, %Req.Response{body: "1234"}} =
-             HTTP.get("https://seed.test/a", [],
+             DirectRequest.get("https://seed.test/a", [],
                adapter: adapter,
                crawler_max_body: 4,
                compressed: true,
@@ -512,7 +511,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:error, %BodyTooLarge{}} =
-             HTTP.get("https://seed.test/a", [],
+             DirectRequest.get("https://seed.test/a", [],
                adapter: adapter,
                crawler_max_body: 1,
                retry: fn _, _ -> true end,
@@ -549,7 +548,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:error, {:deadline, :attempt}} =
-             HTTP.get("https://seed.test/a", [],
+             DirectRequest.get("https://seed.test/a", [],
                adapter: adapter,
                crawler_deadline: deadline,
                retry: false
@@ -566,7 +565,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:ok, %Req.Response{status: 503}} =
-             HTTP.get("https://seed.test/a", [],
+             DirectRequest.get("https://seed.test/a", [],
                adapter: adapter,
                crawler_deadline: deadline,
                retry: :transient,
@@ -620,7 +619,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:error, {:deadline, :attempt}} =
-             HTTP.get(
+             DirectRequest.get(
                "https://seed.test/a",
                [],
                [adapter: adapter, retry: false, crawler_deadline: Deadline.after_ms(15)],
@@ -644,9 +643,14 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:error, %HTTP.RedirectRejected{}} =
-             HTTP.get("https://seed.test/a", [], [adapter: adapter, retry: false], fn _ ->
-               false
-             end)
+             DirectRequest.get(
+               "https://seed.test/a",
+               [],
+               [adapter: adapter, retry: false],
+               fn _ ->
+                 false
+               end
+             )
   end
 
   test "adapter error cleanup releases active inflate state and preserves the error contract" do
@@ -665,7 +669,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:error, %Req.TransportError{reason: :closed}} =
-             HTTP.get("https://seed.test/a", [], adapter: adapter, retry: false)
+             DirectRequest.get("https://seed.test/a", [], adapter: adapter, retry: false)
 
     assert_receive {:decoder, zlib}
     assert catch_error(:zlib.safeInflate(zlib, "")) == :not_initialized
@@ -834,7 +838,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:error, {:limit, :max_retained_bytes}} =
-             HTTP.get(
+             DirectRequest.get(
                "https://seed.test/start",
                [],
                [
@@ -1122,7 +1126,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end)
 
     assert {:ok, %Req.Response{body: "OK"}} =
-             HTTP.get("https://seed.test/", [],
+             DirectRequest.get("https://seed.test/", [],
                crawler_scope: scope,
                max_cookie_updates: 1,
                plug: {Req.Test, name},
@@ -1209,7 +1213,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       case failure do
         :deadline ->
           assert {:error, {:deadline, :attempt}} =
-                   HTTP.get("https://seed.test/", [],
+                   DirectRequest.get("https://seed.test/", [],
                      adapter: adapter,
                      retry: false,
                      crawler_deadline: Deadline.after_ms(15)
@@ -1217,7 +1221,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
 
         :raised ->
           assert_raise RuntimeError, "adapter failed", fn ->
-            HTTP.get("https://seed.test/", [], adapter: adapter, retry: false)
+            DirectRequest.get("https://seed.test/", [], adapter: adapter, retry: false)
           end
       end
 
@@ -1267,7 +1271,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:ok, _} =
-             HTTP.get(
+             DirectRequest.get(
                "https://seed.test/first",
                [{"cookie", "caller=one"}, {"x-secret", "retained"}],
                adapter: adapter,
@@ -1306,7 +1310,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
 
     assert {:error, %BodyTooLarge{}} =
-             HTTP.get("https://seed.test/", [],
+             DirectRequest.get("https://seed.test/", [],
                adapter: adapter,
                plugins: [plugin],
                crawler_max_body: 1,
@@ -1334,7 +1338,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         assert {:ok, _} =
-                 HTTP.get("https://seed.test/first", [],
+                 DirectRequest.get("https://seed.test/first", [],
                    adapter: adapter,
                    retry: false,
                    redirect_log_level: :info
@@ -1361,7 +1365,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       end
 
       assert {:error, {:limit, ^key}} =
-               HTTP.get("https://seed.test/limited", [],
+               DirectRequest.get("https://seed.test/limited", [],
                  adapter: adapter,
                  retry: retry,
                  retry_delay: 0
@@ -1395,7 +1399,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       end
 
       assert {:error, {:limit, ^key}} =
-               HTTP.get(
+               DirectRequest.get(
                  "https://seed.test/first",
                  [],
                  [adapter: adapter, retry: retry, retry_delay: 0],

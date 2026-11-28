@@ -13,21 +13,6 @@ defmodule Crawler.Parser.ScriptReferences do
   alias Crawler.Parser.SourceMap
   alias Crawler.URL
 
-  def list(source, opts) when is_binary(source) do
-    list(source, opts, JsParser.Scanner.scan(source, goal(opts)))
-  end
-
-  def list(_source, _opts), do: []
-
-  def list(source, opts, scan) when is_binary(source) do
-    {:ok, refs, _budget} =
-      reduce(source, opts, scan, Budget.unlimited(), [], fn ref, refs, budget ->
-        {:ok, [ref | refs], budget}
-      end)
-
-    Enum.reverse(refs)
-  end
-
   def reduce(source, opts, scan, budget, acc, emit) when is_binary(source) do
     source_goal = goal(opts)
 
@@ -94,13 +79,6 @@ defmodule Crawler.Parser.ScriptReferences do
 
   defp map_sources(note, opts, budget, acc, emit),
     do: SourceMap.reduce_data_source_refs(note, opts, budget, acc, emit)
-
-  def elements(source, opts) when is_binary(source) do
-    opts = Map.put(opts, :link_html_tag, "link")
-    Enum.map(list(source, opts), &{:ref, &1})
-  end
-
-  def elements(_source, _opts), do: []
 
   defp reference_result({:note, note}, source, _opts, _map, budget) do
     with {:ok, _hypothetical} <- Budget.count(budget, :occurrences) do

@@ -2,7 +2,6 @@
 
 [![Build Status](https://github.com/fredwu/crawler/actions/workflows/ci.yml/badge.svg)](https://github.com/fredwu/crawler/actions)
 [![CodeBeat](https://codebeat.co/badges/76916047-5b66-466d-91d3-7131a269899a)](https://codebeat.co/projects/github-com-fredwu-crawler-master)
-[![Coverage](https://img.shields.io/coveralls/fredwu/crawler.svg)](https://coveralls.io/github/fredwu/crawler?branch=master)
 [![Module Version](https://img.shields.io/hexpm/v/crawler.svg)](https://hex.pm/packages/crawler)
 [![Hex Docs](https://img.shields.io/badge/hex-docs-lightgreen.svg)](https://hexdocs.pm/crawler/)
 [![Total Download](https://img.shields.io/hexpm/dt/crawler.svg)](https://hex.pm/packages/crawler)
@@ -462,7 +461,7 @@ Please see https://hexdocs.pm/crawler.
 
 Use the Erlang and Elixir versions in [`.tool-versions`](https://github.com/fredwu/crawler/blob/master/.tool-versions) (OTP 26.1.1 and Elixir 1.17.3 compiled for OTP 26). The project requires Elixir 1.17 or later for its Unicode dependencies. Install dependencies with `mix deps.get`.
 
-CI runs format, Recode, strict development and test compilation, coverage, and documentation checks on pushes and pull requests. The dependent `long` job runs Dialyzer and ten fresh suites with seeds 1 through 10 every Monday at 03:23 UTC and on manual workflow dispatch. Final acceptance requires successful quality and long jobs for the final revision; a skipped long job is insufficient. After a failure repair, rerun the full workflow to restart all ten seeds.
+CI runs format, Recode, strict development and test compilation, tests, and documentation checks on pushes and pull requests. The dependent `long` job runs Dialyzer and ten fresh suites with seeds 1 through 10 every Monday at 03:23 UTC and on manual workflow dispatch. Final acceptance requires successful quality and long jobs for the final revision; a skipped long job is insufficient. After a failure repair, rerun the full workflow to restart all ten seeds.
 
 Run these checks before submitting a change:
 
@@ -472,11 +471,11 @@ mix recode --dry --force --no-color
 mix compile --warnings-as-errors
 MIX_ENV=test mix compile --warnings-as-errors
 mix dialyzer
-mix test --cover
+mix test
 mix docs --warnings-as-errors
 ```
 
-Run format, Recode, and docs in the default development environment; their dependencies are development-only. The Recode command reports issues without applying corrections. `mix test --cover` uses ExCoveralls. Review the generated API documentation in `doc/index.html`.
+Run format, Recode, and docs in the default development environment; their dependencies are development-only. The Recode command reports issues without applying corrections. Review the generated API documentation in `doc/index.html`.
 
 If your shell still selects an older runtime, prefix these commands with `mise exec elixir@1.17.3-otp-26 erlang@26.1.1 --`.
 

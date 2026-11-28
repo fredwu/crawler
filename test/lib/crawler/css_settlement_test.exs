@@ -1,8 +1,8 @@
 defmodule Crawler.CssSettlementTest do
   use Crawler.TestCase, async: false
 
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.CssParser.Scanner
+  import Crawler.ParseHelpers
+
   alias Crawler.Parser.CssParser.Variables
   alias Crawler.Parser.CssSheets
   alias Crawler.Store
@@ -16,9 +16,9 @@ defmodule Crawler.CssSettlementTest do
     source = :crypto.hash(:sha256, "source")
 
     definitions =
-      Variables.sheet(Scanner.analyze(":root{--bg:url(found.png)}"), :definitions, opts.url, 0)
+      css_sheet(css_scan(":root{--bg:url(found.png)}"), :definitions, opts.url, 0)
 
-    uses = Variables.sheet(Scanner.analyze("a{background:var(--bg)}"), :uses, opts.url, 1)
+    uses = css_sheet(css_scan("a{background:var(--bg)}"), :uses, opts.url, 1)
 
     bundle = [
       %{
@@ -42,7 +42,7 @@ defmodule Crawler.CssSettlementTest do
                source = "a{background:url(one.png)}"
 
                sheet =
-                 Variables.sheet(Scanner.analyze(source), :root, owned.url, 0)
+                 css_sheet(css_scan(source), :root, owned.url, 0)
                  |> Map.put(:imports, [])
 
                bundle = [
@@ -128,8 +128,8 @@ defmodule Crawler.CssSettlementTest do
     refute executor == Process.whereis(CssSheets)
     other = options("css-other")
 
-    assert [%{value: "other.png"}] =
-             CssParser.spans("a{background:var(--none,url(other.png))}", other)
+    assert {:ok, [%{value: "other.png"}]} =
+             resolve_stylesheet(other, "a{background:var(--none,url(other.png))}")
 
     send(executor, :release)
     assert Task.await(task, 2_000) == :ok
@@ -146,8 +146,8 @@ defmodule Crawler.CssSettlementTest do
                  :erlang.trace(self(), true, [:call, {:tracer, observer}])
 
                  sheet =
-                   Variables.sheet(
-                     Scanner.analyze("a{background:var(--missing,url(trace.png))}"),
+                   css_sheet(
+                     css_scan("a{background:var(--missing,url(trace.png))}"),
                      :root,
                      owned.url,
                      0
@@ -192,7 +192,7 @@ defmodule Crawler.CssSettlementTest do
     later = %{opts | url: "https://css.test/tokens/late.css"}
 
     sheet =
-      Variables.sheet(Scanner.analyze(":root{--late:url(final.png)}"), :root, later.url, 0)
+      css_sheet(css_scan(":root{--late:url(final.png)}"), :root, later.url, 0)
       |> Map.put(:imports, [])
 
     assert {:ok, context} =
@@ -225,8 +225,7 @@ defmodule Crawler.CssSettlementTest do
     group =
       :sys.get_state(CssSheets).scopes[{opts.scope, opts.generation}].groups[opts.style_group]
 
-    assert group.urls == ["https://css.test/dir/final.png"]
-    refute Enum.any?(group.urls, &String.contains?(&1, "old-fallback"))
+    assert MapSet.to_list(group.emitted) == ["https://css.test/dir/final.png"]
   end
 
   test "reset terminates the snapshot executor and releases its charge after DOWN" do
@@ -361,28 +360,6 @@ defmodule Crawler.CssSettlementTest do
     wait(2_000, fn -> assert receipt_record(receipt) == nil end)
   end
 
-  test "cached emission metadata remains charged after its producer exits" do
-    opts = options("css-emission-charge")
-    body = "a{background:var(--missing,url(emitted.png))}"
-
-    assert {:ok, [%{value: "emitted.png"}]} =
-             CssSheets.remember(opts, body, Scanner.analyze(body))
-
-    assert ["https://css.test/dir/emitted.png"] = CssSheets.take_urls(opts, body, [])
-    cache = Process.whereis(CssSheets)
-    group = :sys.get_state(cache).scopes[{opts.scope, opts.generation}].groups[opts.style_group]
-    assert [receipt] = Map.keys(group.emission_receipts)
-
-    wait(2_000, fn ->
-      assert %{holders: holders} = receipt_record(receipt)
-      assert Map.has_key?(holders, cache)
-      assert Map.keys(holders) == [cache]
-    end)
-
-    Store.drop_scope(opts.scope)
-    wait(2_000, fn -> assert receipt_record(receipt) == nil end)
-  end
-
   test "absolute expiry revokes a held snapshot executor before it can commit" do
     opts = %{options("css-deadline") | attempt_timeout: 100}
     observer = self()
@@ -427,7 +404,7 @@ defmodule Crawler.CssSettlementTest do
     id = {revision, :root, opts.url}
 
     sheet =
-      Variables.sheet(Scanner.analyze(body), id, opts.url, 0)
+      css_sheet(css_scan(body), id, opts.url, 0)
       |> Map.merge(%{region_id: :root, source_revision: revision, imports: []})
 
     prepared = %{

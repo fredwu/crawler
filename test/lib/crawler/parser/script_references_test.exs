@@ -1,9 +1,11 @@
 defmodule Crawler.Parser.ScriptReferencesTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.ImportMap
   alias Crawler.Parser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/dir/page"
   @base "http://example.com/assets/"
@@ -128,7 +130,7 @@ defmodule Crawler.Parser.ScriptReferencesTest do
   end
 
   test "new URL and workers use the script or document base and skip the page map inside a worker" do
-    map = ImportMap.parse(~s|{"imports":{"vue":"/vue.js"}}|, @base)
+    map = import_map(~s|{"imports":{"vue":"/vue.js"}}|, @base)
 
     refs =
       js_refs(
@@ -229,7 +231,7 @@ defmodule Crawler.Parser.ScriptReferencesTest do
           worker_base: entry,
           url: nested_url,
           referrer_url: nested_url,
-          import_map: ImportMap.parse(~s|{"imports":{"vue":"/vue.js"}}|, @base)
+          import_map: import_map(~s|{"imports":{"vue":"/vue.js"}}|, @base)
         }
       )
 
@@ -245,7 +247,7 @@ defmodule Crawler.Parser.ScriptReferencesTest do
         worker_base: mod,
         url: mod,
         referrer_url: mod,
-        import_map: ImportMap.parse(~s|{"imports":{"vue":"/vue.js"}}|, @base)
+        import_map: import_map(~s|{"imports":{"vue":"/vue.js"}}|, @base)
       })
 
     assert Enum.map(worker, & &1.spec) == ["./inside.js"]
@@ -450,13 +452,13 @@ defmodule Crawler.Parser.ScriptReferencesTest do
   end
 
   test "one module rewrites a mapped name and import.meta.url to different files" do
-    map = ImportMap.parse(~s|{"imports":{"vue":"/vue.js"}}|, @base)
+    map = import_map(~s|{"imports":{"vue":"/vue.js"}}|, @base)
 
     source =
       ~s|import "vue";\nnew URL("vue", import.meta.url);\nnew URL("./pic.png", import.meta.url);|
 
     assert {:ok, body} =
-             LinkReplacer.replace_links(source, %{
+             StandaloneRewriteHelpers.replace_links(source, %{
                url: @script,
                referrer_url: @script,
                content_type: "application/javascript",
@@ -693,7 +695,7 @@ defmodule Crawler.Parser.ScriptReferencesTest do
     """
 
     assert {:ok, body} =
-             LinkReplacer.replace_links(source, %{
+             StandaloneRewriteHelpers.replace_links(source, %{
                url: script,
                referrer_url: script,
                document_url: page,
@@ -748,7 +750,7 @@ defmodule Crawler.Parser.ScriptReferencesTest do
     page = "https://example.com/dir/page.html"
     entry = "https://example.com/js/sw.js"
     lib = "https://example.com/js/lib.js"
-    map = ImportMap.parse(~s|{"imports":{"vue":"/vue.js"}}|, @base)
+    map = import_map(~s|{"imports":{"vue":"/vue.js"}}|, @base)
 
     refs =
       js_refs(
@@ -809,7 +811,7 @@ defmodule Crawler.Parser.ScriptReferencesTest do
   test "import(new URL) is a module import and keeps the caller's cookies" do
     page = "https://www.example.com/dir/page.html"
     base = "https://www.example.com/assets/"
-    map = ImportMap.parse(~s|{"imports":{"vue":"/vue.js","/js/lib.js":"/mapped.js"}}|, base)
+    map = import_map(~s|{"imports":{"vue":"/vue.js","/js/lib.js":"/mapped.js"}}|, base)
 
     refs =
       js_refs(
@@ -947,11 +949,11 @@ defmodule Crawler.Parser.ScriptReferencesTest do
   end
 
   defp resolve_carried(ref, spec) do
-    ImportMap.resolve(spec, ref.import_map || ImportMap.empty(), ref.document_base || @page)
+    import_map_resolve(spec, ref.import_map || ImportMap.empty(), ref.document_base || @page)
   end
 
   defp rewrite(source, opts \\ %{}) do
-    LinkReplacer.replace_links(
+    StandaloneRewriteHelpers.replace_links(
       source,
       Map.merge(
         %{

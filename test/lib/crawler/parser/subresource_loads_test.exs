@@ -1,8 +1,9 @@
 defmodule Crawler.Parser.SubresourceLoadsTest do
   use ExUnit.Case, async: true
 
+  import Crawler.CssReferenceHelpers
+
   alias Crawler.Parser
-  alias Crawler.Parser.CssParser
 
   @page "http://example.com/start"
   @origin "http://example.com"
@@ -99,11 +100,11 @@ defmodule Crawler.Parser.SubresourceLoadsTest do
     div { background: image-set("set.png" 1x); }
     """
 
-    assert CssParser.parse(source) == [
-             {"link", [{"href", "wide.png"}], []},
-             {"link", [{"href", "left.png"}], []},
-             {"link", [{"href", "already.png"}], []},
-             {"link", [{"href", "set.png"}], []}
+    assert css_values(source) == [
+             "wide.png",
+             "left.png",
+             "already.png",
+             "set.png"
            ]
   end
 

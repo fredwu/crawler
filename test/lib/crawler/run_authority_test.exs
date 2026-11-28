@@ -1,8 +1,8 @@
 defmodule Crawler.RunAuthorityTest do
   use Crawler.TestCase, async: false
 
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.CssParser.Scanner
+  import Crawler.ParseHelpers
+
   alias Crawler.Parser.CssSheets
   alias Crawler.Robots
   alias Crawler.Store
@@ -31,7 +31,6 @@ defmodule Crawler.RunAuthorityTest do
       origin = "http://authority.test"
       observer = self()
       old_body = ~s|:root { --old: url("old.png"); }|
-      old_analysis = Scanner.analyze(old_body)
 
       worker =
         Task.async(fn ->
@@ -40,17 +39,7 @@ defmodule Crawler.RunAuthorityTest do
 
           receive do
             :release ->
-              assert {:ok, []} = CssSheets.remember(opts, old_body, old_analysis)
-
-              assert {:ok, []} =
-                       CssSheets.remember(
-                         Map.put(opts, :css_sheet, :replace),
-                         old_body,
-                         old_analysis
-                       )
-
-              assert [] = CssSheets.take_urls(opts, old_body, [])
-              refute CssSheets.replay?(opts, old_body)
+              assert {:error, :stale} = resolve_stylesheet(opts, old_body)
               assert [] = CssSheets.settle(opts)
               assert {:error, :stale} = Store.claim_robots(scope, origin, generation, queue)
 
@@ -93,7 +82,7 @@ defmodule Crawler.RunAuthorityTest do
       assert :owner = Store.claim_robots(scope, origin, fresh_generation)
       assert :ok = Store.finish_robots(scope, origin, Robots.allow_all(), fresh_generation)
       fresh_body = ~s|body { background: var(--old, url("fresh.png")); }|
-      assert [%{value: "fresh.png"}] = CssParser.spans(fresh_body, fresh)
+      assert {:ok, [%{value: "fresh.png"}]} = resolve_stylesheet(fresh, fresh_body)
       css_before = Map.get(:sys.get_state(CssSheets).scopes, {scope, fresh_generation})
       send(worker.pid, :release)
       Task.await(worker)
@@ -113,7 +102,7 @@ defmodule Crawler.RunAuthorityTest do
     css = Process.whereis(CssSheets)
     :sys.suspend(css)
     on_exit(fn -> if Process.alive?(css), do: :sys.resume(css) end)
-    remembering = Task.async(fn -> CssSheets.remember(opts, body, Scanner.analyze(body)) end)
+    remembering = Task.async(fn -> resolve_stylesheet(opts, body) end)
 
     wait(2_000, fn ->
       {:messages, messages} = Process.info(css, :messages)
@@ -133,12 +122,12 @@ defmodule Crawler.RunAuthorityTest do
     resetting = Task.async(fn -> Store.drop_scope(scope) end)
     wait(2_000, fn -> refute Authority.current?(scope, generation, nil) end)
     :sys.resume(css)
-    assert {:ok, []} = Task.await(remembering)
+    assert {:error, :stale} = Task.await(remembering)
     fresh_generation = Task.await(resetting)
     fresh = sheet_opts(scope, fresh_generation, nil)
 
-    assert [%{value: "fresh.png"}] =
-             CssParser.spans(~s|body { background: var(--old, url("fresh.png")); }|, fresh)
+    assert {:ok, [%{value: "fresh.png"}]} =
+             resolve_stylesheet(fresh, ~s|body { background: var(--old, url("fresh.png")); }|)
 
     Store.dispose_scope(scope)
   end
@@ -156,7 +145,7 @@ defmodule Crawler.RunAuthorityTest do
     assert Authority.current?(scope, generation, survivor)
     opts = sheet_opts(scope, generation, self())
     body = ~s|:root { --old: url("old.png"); }|
-    assert {:ok, []} = CssSheets.remember(opts, body, Scanner.analyze(body))
+    assert {:error, :stale} = resolve_stylesheet(opts, body)
 
     assert {:error, :stale} =
              Store.claim_robots(scope, "http://authority.test", generation, self())
@@ -207,7 +196,7 @@ defmodule Crawler.RunAuthorityTest do
         generation = Store.generation(scope)
         opts = sheet_opts(scope, generation, nil)
         body = ~s|:root { --old: url("old.png"); }|
-        assert {:ok, []} = CssSheets.remember(opts, body, Scanner.analyze(body))
+        assert {:ok, []} = resolve_stylesheet(opts, body)
         assert :ok = Crawler.stop(opts)
         refute Store.current?(scope, generation)
         refute Authority.current?(scope, generation, nil)
@@ -231,10 +220,19 @@ defmodule Crawler.RunAuthorityTest do
 
   test "standalone scoped CSS parsing does not create run state" do
     scope = unique_scope("pure-css")
-    opts = %{scope: scope, url: "http://authority.test/app.css"}
 
-    assert [%{value: "local.png"}] =
-             CssParser.spans(~s|body { background: url("local.png"); }|, opts)
+    opts = %{
+      scope: scope,
+      url: "http://authority.test/app.css",
+      content_type: "text/css",
+      html_tag: "link",
+      assets: ["images"]
+    }
+
+    assert [{"link", "local.png", "href", "http://authority.test/local.png"}] =
+             ~s|body { background: url("local.png"); }|
+             |> Crawler.Parser.parse_links(opts, fn element, _opts -> element end)
+             |> List.flatten()
 
     refute Enum.any?(:sys.get_state(CssSheets).scopes, fn {{run_scope, _generation}, _} ->
              run_scope == scope

@@ -1,8 +1,7 @@
 defmodule Crawler.Parser.JsParserTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.JsParser
-  alias Crawler.Parser.JsParser.Scanner
+  import Crawler.ParseHelpers
 
   test "property keywords preserve division instead of starting regexes or statement headers" do
     for word <-
@@ -13,7 +12,7 @@ defmodule Crawler.Parser.JsParserTest do
         "const n = obj#{access}#{word}#{call} / 2;" <>
           ~S|import("./real.js"); const r = /import(".\/hidden.js")/;|
 
-      assert JsParser.specs(source) == ["./real.js"], source
+      assert js_specs(source) == ["./real.js"], source
     end
   end
 
@@ -27,7 +26,7 @@ defmodule Crawler.Parser.JsParserTest do
           {"for (;;) ", ""}
         ] do
       source = prefix <> ~S|/import(".\/hidden.js")/.test(text); import("./real.js");| <> suffix
-      assert JsParser.specs(source) == ["./real.js"], prefix
+      assert js_specs(source) == ["./real.js"], prefix
     end
   end
 
@@ -47,15 +46,15 @@ defmodule Crawler.Parser.JsParserTest do
         ] do
       source = identifier <> ~S|("./fake.js"); import("./real.js");|
 
-      assert JsParser.specs(source) == ["./real.js"], identifier
-      assert [{start, length, "./real.js"}] = JsParser.spans(source)
+      assert js_specs(source) == ["./real.js"], identifier
+      assert [{start, length, "./real.js"}] = js_spans(source)
       assert binary_part(source, start, length) == "./real.js"
-      {masked, _strings, _comments} = Scanner.scan(source)
+      {masked, _strings, _comments} = js_scan(source)
       assert byte_size(masked) == byte_size(source)
     end
 
     source = ~S|$export("./fake.js"); πimport("./fake.js"); import value from "./real.js";|
-    assert JsParser.specs(source) == ["./real.js"]
+    assert js_specs(source) == ["./real.js"]
   end
 
   test "distinguishes division after object expressions from regular expressions after blocks" do
@@ -64,8 +63,8 @@ defmodule Crawler.Parser.JsParserTest do
         ~S|const nested = {child: {}} / 2; import("./nested.js");| <>
         ~S|if (ready) {} /import\("\.\/hidden.js"\)/.test(text); import("./block.js");|
 
-    assert JsParser.specs(source) == ["./chunk.js", "./nested.js", "./block.js"]
-    {masked, _strings, _comments} = Scanner.scan(source)
+    assert js_specs(source) == ["./chunk.js", "./nested.js", "./block.js"]
+    {masked, _strings, _comments} = js_scan(source)
     assert byte_size(masked) == byte_size(source)
     assert masked =~ "{} / 2;"
     assert masked =~ "{}} / 2;"
@@ -88,8 +87,8 @@ defmodule Crawler.Parser.JsParserTest do
         "const n = #{expression} / 2;" <>
           ~S|import("./chunk.js"); const r = /import(".\/hidden.js")/;|
 
-      assert JsParser.specs(source) == ["./chunk.js"], expression
-      {masked, _strings, _comments} = Scanner.scan(source)
+      assert js_specs(source) == ["./chunk.js"], expression
+      {masked, _strings, _comments} = js_scan(source)
       assert masked =~ " / 2;"
       refute masked =~ "hidden.js"
     end
@@ -109,7 +108,7 @@ defmodule Crawler.Parser.JsParserTest do
         declaration <>
           ~S| /import(".\/hidden.js")/.test(text); import("./real.js");|
 
-      assert JsParser.specs(source) == ["./real.js"], declaration
+      assert js_specs(source) == ["./real.js"], declaration
     end
 
     for header <- ["const fn = () =>", "const fn = function()", "const fn = async function()"] do
@@ -117,7 +116,7 @@ defmodule Crawler.Parser.JsParserTest do
         header <>
           ~S| { {} /import(".\/hidden.js")/.test(text); return import("./body.js"); }; import("./after.js");|
 
-      assert JsParser.specs(source) == ["./body.js", "./after.js"], header
+      assert js_specs(source) == ["./body.js", "./after.js"], header
     end
   end
 
@@ -132,8 +131,8 @@ defmodule Crawler.Parser.JsParserTest do
           terminator <>
           ~S|/["']/.test(text); import("./real.js"); const hidden = /import(".\/hidden.js")/;|
 
-      assert JsParser.specs(source) == ["./real.js"]
-      assert [{start, length, "./real.js"}] = JsParser.spans(source)
+      assert js_specs(source) == ["./real.js"]
+      assert [{start, length, "./real.js"}] = js_spans(source)
       assert binary_part(source, start, length) == "./real.js"
     end
   end
@@ -146,8 +145,8 @@ defmodule Crawler.Parser.JsParserTest do
           separator <>
           ~S|{} /["']/.test(text); } import("./real.js");|
 
-      assert JsParser.specs(source) == ["./real.js"]
-      assert [{start, length, "./real.js"}] = JsParser.spans(source)
+      assert js_specs(source) == ["./real.js"]
+      assert [{start, length, "./real.js"}] = js_spans(source)
       assert binary_part(source, start, length) == "./real.js"
     end
 
@@ -156,7 +155,7 @@ defmodule Crawler.Parser.JsParserTest do
         "function f() { return#{opening}{}#{closing} / 2; }" <>
           ~S|import("./real.js"); const r = /x/;|
 
-      assert JsParser.specs(source) == ["./real.js"]
+      assert js_specs(source) == ["./real.js"]
     end
   end
 
@@ -167,8 +166,8 @@ defmodule Crawler.Parser.JsParserTest do
         "function f() { #{prefix}#{label}" <>
           ~S| {} /["']/.test(text); } import("./real.js");|
 
-      assert JsParser.specs(source) == ["./real.js"]
-      assert [{start, length, "./real.js"}] = JsParser.spans(source)
+      assert js_specs(source) == ["./real.js"]
+      assert [{start, length, "./real.js"}] = js_spans(source)
       assert binary_part(source, start, length) == "./real.js"
     end
 
@@ -179,7 +178,7 @@ defmodule Crawler.Parser.JsParserTest do
           "const n = ready ? {} : {} / 2"
         ] do
       source = expression <> ~S|; import("./real.js"); const r = /x/;|
-      assert JsParser.specs(source) == ["./real.js"]
+      assert js_specs(source) == ["./real.js"]
     end
   end
 
@@ -196,7 +195,7 @@ defmodule Crawler.Parser.JsParserTest do
           ~S| /["']/.test(text); import("./real.js"); break; }| <>
           ~S|const object = { case: function() {} / 2 }; import("./after.js"); const r = /x/;|
 
-      assert JsParser.specs(source) == ["./real.js", "./after.js"]
+      assert js_specs(source) == ["./real.js", "./after.js"]
     end
   end
 
@@ -211,7 +210,7 @@ defmodule Crawler.Parser.JsParserTest do
           "const n = obj?.#{terminator}class()"
         ] do
       source = expression <> ~S| / 2; import("./real.js"); const r = /import(".\/hidden.js")/;|
-      assert JsParser.specs(source) == ["./real.js"]
+      assert js_specs(source) == ["./real.js"]
     end
 
     source =
@@ -219,7 +218,7 @@ defmodule Crawler.Parser.JsParserTest do
         "\n" <>
         ~S|function inner() {} /["']/.test(text); import("./return.js"); }|
 
-    assert JsParser.specs(source) == ["./return.js"]
+    assert js_specs(source) == ["./return.js"]
   end
 
   test "quoted binding names do not hide the actual from specifier" do
@@ -232,10 +231,10 @@ defmodule Crawler.Parser.JsParserTest do
     // import { "name" as name } from "./fake.js";
     |
 
-    assert JsParser.specs(source) == ["./dep.js", "./user file.js", "./user's.js"]
-    assert length(JsParser.spans(source)) == 4
+    assert js_specs(source) == ["./dep.js", "./user file.js", "./user's.js"]
+    assert length(js_spans(source)) == 4
 
-    for {start, length, cooked} <- JsParser.spans(source) do
+    for {start, length, cooked} <- js_spans(source) do
       raw = binary_part(source, start, length)
       assert {:ok, ^cooked} = Crawler.Parser.JsParser.StringLiteral.decode(raw)
     end
@@ -264,8 +263,8 @@ defmodule Crawler.Parser.JsParserTest do
         ] do
       source = ~s|const label = "café";\n| <> statement
 
-      assert JsParser.specs(source) == [cooked]
-      assert [{start, length, ^cooked}] = JsParser.spans(source)
+      assert js_specs(source) == [cooked]
+      assert [{start, length, ^cooked}] = js_spans(source)
       assert binary_part(source, start, length) == binary_part(literal, 1, byte_size(literal) - 2)
     end
   end
@@ -279,7 +278,7 @@ defmodule Crawler.Parser.JsParserTest do
         ~S|import("re\u0061ct"); import("./bad\uXYZW.js"); import("./bad\uD800.js");| <>
         ~S|import("./real.js");|
 
-    assert JsParser.specs(source) == ["./real.js"]
+    assert js_specs(source) == ["./real.js"]
   end
 
   test "all JavaScript line terminators end a line comment and start a statement" do
@@ -287,8 +286,8 @@ defmodule Crawler.Parser.JsParserTest do
         prefix <- [~s|// import "./hidden.js"|, ~s|const note = "café"|] do
       source = prefix <> terminator <> ~s|import "./real.js";|
 
-      assert JsParser.specs(source) == ["./real.js"]
-      assert [{start, length, "./real.js"}] = JsParser.spans(source)
+      assert js_specs(source) == ["./real.js"]
+      assert [{start, length, "./real.js"}] = js_spans(source)
       assert binary_part(source, start, length) == "./real.js"
     end
   end
@@ -303,7 +302,7 @@ defmodule Crawler.Parser.JsParserTest do
     import "//cdn.example/other.js";
     """
 
-    assert Enum.sort(JsParser.specs(source)) ==
+    assert Enum.sort(js_specs(source)) ==
              Enum.sort([
                "./lib.js",
                "../util.js",
@@ -317,7 +316,7 @@ defmodule Crawler.Parser.JsParserTest do
   test "follows an import after a byte that is not utf-8" do
     source = "var name = \"caf" <> <<0xE9>> <> "\";\nimport \"./lib.js\";\n"
 
-    assert JsParser.specs(source) == ["./lib.js"]
+    assert js_specs(source) == ["./lib.js"]
   end
 
   test "follows specifiers separated from the keyword by a comment" do
@@ -329,7 +328,7 @@ defmodule Crawler.Parser.JsParserTest do
     import /* c */ ("./gap.js");
     """
 
-    assert Enum.sort(JsParser.specs(source)) ==
+    assert Enum.sort(js_specs(source)) ==
              Enum.sort(["/abs.js", "../util.js", "./lib.js", "./gap.js"])
   end
 
@@ -342,7 +341,7 @@ defmodule Crawler.Parser.JsParserTest do
     const x = a / b; import "./kept.js";
     """
 
-    assert Enum.sort(JsParser.specs(source)) ==
+    assert Enum.sort(js_specs(source)) ==
              Enum.sort(["./panel.js", "./later.js", "./slash.js", "./kept.js"])
   end
 
@@ -360,7 +359,7 @@ defmodule Crawler.Parser.JsParserTest do
     function* g(){ yield import("./real.js"); }
     """
 
-    assert JsParser.specs(source) == ["./real.js"]
+    assert js_specs(source) == ["./real.js"]
   end
 
   for expression <- ["n++", "n--", "++n", "--n"] do
@@ -369,7 +368,7 @@ defmodule Crawler.Parser.JsParserTest do
         ~s|let n=2;#{unquote(expression)} / 2;import("./chunk.js");| <>
           ~S|const quoted=/["']/;const decoy=/import\("\.\/hidden.js"\)/;|
 
-      assert JsParser.specs(source) == ["./chunk.js"]
+      assert js_specs(source) == ["./chunk.js"]
     end
   end
 
@@ -381,7 +380,7 @@ defmodule Crawler.Parser.JsParserTest do
     switch (x) { default: /["']/.test(x) } import "./c.js";
     """
 
-    assert Enum.sort(JsParser.specs(source)) == Enum.sort(["./a.js", "./b.js", "./c.js"])
+    assert Enum.sort(js_specs(source)) == Enum.sort(["./a.js", "./b.js", "./c.js"])
   end
 
   test "follows an import after a regular expression in a for-await loop" do
@@ -390,7 +389,7 @@ defmodule Crawler.Parser.JsParserTest do
     import "./a.js";
     """
 
-    assert JsParser.specs(source) == ["./a.js"]
+    assert js_specs(source) == ["./a.js"]
   end
 
   test "follows a regular expression in statement position" do
@@ -403,7 +402,7 @@ defmodule Crawler.Parser.JsParserTest do
     import "./a.js";
     """
 
-    assert Enum.sort(JsParser.specs(source)) == Enum.sort(["./panel.js", "./a.js"])
+    assert Enum.sort(js_specs(source)) == Enum.sort(["./panel.js", "./a.js"])
   end
 
   test "does not treat a slash after a call or a bracket as a regular expression" do
@@ -411,17 +410,17 @@ defmodule Crawler.Parser.JsParserTest do
     list = "const xs = [\"a\"]\n/[\"']/\nimport \"./b.js\";\n"
     index = "xs[0]\n/[\"']/\nimport \"./c.js\";\n"
 
-    assert JsParser.specs(call) == []
-    assert JsParser.specs(list) == []
-    assert JsParser.specs(index) == []
+    assert js_specs(call) == []
+    assert js_specs(list) == []
+    assert js_specs(index) == []
   end
 
   test "follows a dynamic import with options and skips concatenation" do
     kept = ~s|import("./lib.js", { assert: { type: "json" } });|
     skipped = ~s|import("./lib.js" + extra); import(`./lib.js` + extra);|
 
-    assert JsParser.specs(kept) == ["./lib.js"]
-    assert JsParser.specs(skipped) == []
+    assert js_specs(kept) == ["./lib.js"]
+    assert js_specs(skipped) == []
   end
 
   test "follows an import inside a template interpolation" do
@@ -431,7 +430,7 @@ defmodule Crawler.Parser.JsParserTest do
     import(`./${x}.js`);
     """
 
-    assert Enum.sort(JsParser.specs(source)) == Enum.sort(["./lib.js", "./top.js"])
+    assert Enum.sort(js_specs(source)) == Enum.sort(["./lib.js", "./top.js"])
   end
 
   test "keeps byte spans inside nested template interpolations" do
@@ -439,7 +438,7 @@ defmodule Crawler.Parser.JsParserTest do
       "const label = \"café\";\n" <>
         ~S|const result = `outer ${`inner ${import("./inner.js")} import('./text.js')`} ${import("./outer.js")}`;|
 
-    spans = JsParser.spans(source)
+    spans = js_spans(source)
 
     assert Enum.sort(Enum.map(spans, &elem(&1, 2))) == ["./inner.js", "./outer.js"]
 
@@ -449,11 +448,11 @@ defmodule Crawler.Parser.JsParserTest do
   end
 
   test "skips import text in unfinished strings and templates" do
-    assert JsParser.specs(~S|const text = "import('./string.js')|) == []
+    assert js_specs(~S|const text = "import('./string.js')|) == []
 
-    assert JsParser.specs("const text = `\nimport './template.js';") == []
+    assert js_specs("const text = `\nimport './template.js';") == []
 
-    assert JsParser.specs(~S|const text = `value ${import("./real.js")} import('./text.js')|) ==
+    assert js_specs(~S|const text = `value ${import("./real.js")} import('./text.js')|) ==
              ["./real.js"]
   end
 
@@ -465,7 +464,7 @@ defmodule Crawler.Parser.JsParserTest do
     import(`./${name}.js`);
     """
 
-    assert Enum.sort(JsParser.specs(source)) ==
+    assert Enum.sort(js_specs(source)) ==
              Enum.sort(["./dyn.js", "./tick.js", "HTTPS://cdn.example/lib.js"])
   end
 
@@ -480,7 +479,7 @@ defmodule Crawler.Parser.JsParserTest do
     import "./lib.js";
     """
 
-    assert Enum.sort(JsParser.specs(source)) ==
+    assert Enum.sort(js_specs(source)) ==
              Enum.sort(["../util.js", "/abs.js", "./lib.js"])
   end
 
@@ -497,7 +496,7 @@ defmodule Crawler.Parser.JsParserTest do
     import("./dyn.js");
     """
 
-    assert Enum.sort(JsParser.specs(source)) == Enum.sort(["./lib.js", "./dyn.js"])
+    assert Enum.sort(js_specs(source)) == Enum.sort(["./lib.js", "./dyn.js"])
   end
 
   test "skips packages and comments" do
@@ -511,6 +510,6 @@ defmodule Crawler.Parser.JsParserTest do
     import "./lib.js";
     """
 
-    assert JsParser.specs(source) == ["./lib.js"]
+    assert js_specs(source) == ["./lib.js"]
   end
 end

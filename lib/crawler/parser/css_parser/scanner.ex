@@ -20,14 +20,6 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   @scan_scratch 4_096
 
-  def resources(body), do: Map.fetch!(analyze(body), :resources)
-  def comment_spans(body), do: Map.fetch!(analyze(body), :comments)
-
-  def analyze(body, opts \\ []) when is_binary(body) do
-    {:ok, facts, _budget} = analyze_result(body, opts, Budget.unlimited())
-    facts
-  end
-
   def analyze_result(body, opts, budget) when is_binary(body) do
     budget = take!(Budget.reserve(budget, @scan_scratch))
     state = walk(body, 0, initial(Keyword.get(opts, :mode, :stylesheet), budget))

@@ -224,23 +224,6 @@ defmodule Crawler.Export.Session do
 
   def status(state), do: Manifest.status(state.manifest)
 
-  @doc "Project the owner's run result without deriving a second run outcome."
-  def status(state, %{outcome: outcome, reported_limit: limit, running?: running, paused?: paused})
-      when outcome in [:open, :completed, :succeeded, :limited, :failed, :cancelled] and
-             is_boolean(running) and is_boolean(paused) do
-    if safe_limit?(limit) do
-      {:ok,
-       %{
-         run: %{outcome: outcome, reported_limit: limit, running?: running, paused?: paused},
-         export: status(state)
-       }}
-    else
-      {:error, :invalid_public_run_status}
-    end
-  end
-
-  def status(_state, _owner_status), do: {:error, :invalid_public_run_status}
-
   defp change(state, {:ok, manifest}) do
     with :ok <- metadata_bound(manifest, state.descriptor_bytes),
          do: {:ok, %{state | manifest: manifest}}
@@ -266,8 +249,4 @@ defmodule Crawler.Export.Session do
         do: :ok,
         else: {:error, {:limit, :max_manifest_bytes}}
       )
-
-  defp safe_limit?(nil), do: true
-  defp safe_limit?({:limit, reason}) when is_atom(reason), do: true
-  defp safe_limit?(_reason), do: false
 end

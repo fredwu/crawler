@@ -14,11 +14,6 @@ defmodule Crawler.Parser.CssParser.Variables do
     def message(%{limit: limit}), do: "CSS graph exceeded #{limit} limit"
   end
 
-  def sheet(analysis, id, base, order) do
-    {:ok, sheet, _budget} = sheet_result(analysis, id, base, order, Budget.unlimited())
-    sheet
-  end
-
   def sheet_result(analysis, id, base, order, budget) do
     budget = take!(Budget.charge(budget, Budget.cost(:context)))
     {bindings, budget} = tag(analysis.bindings, id, base, budget)
@@ -36,22 +31,6 @@ defmodule Crawler.Parser.CssParser.Variables do
      }, budget}
   catch
     {:css_budget, reason} -> {:error, reason}
-  end
-
-  def span_tokens(analysis) do
-    sheet = sheet(analysis, :local, :local, 0)
-    variable_spans([sheet], :local, true)
-  end
-
-  def variable_spans(sheets, sheet_id, fallbacks? \\ true) do
-    sheets
-    |> all_pictures(fallbacks?)
-    |> picture_spans(sheet_id)
-  end
-
-  def picture_spans(pictures, sheet_id) do
-    {:ok, tokens, _budget} = picture_spans_result(pictures, sheet_id, Budget.unlimited())
-    tokens
   end
 
   def picture_spans_result(pictures, sheet_id, budget) do
@@ -95,13 +74,6 @@ defmodule Crawler.Parser.CssParser.Variables do
 
   def analyze_result(sheets, fallbacks?, opts, budget),
     do: VariableGraph.run_result(sheets, fallbacks?, opts, budget)
-
-  def all_pictures(sheets, fallbacks? \\ true) do
-    sheets |> analyze(fallbacks?) |> pictures!()
-  end
-
-  def pictures!(%{status: :ok, pictures: pictures}), do: pictures
-  def pictures!(%{status: {:limited, limit}}), do: raise(LimitError, limit: limit)
 
   defp same_fetch_result(%{token_base: base, base_url: base}, budget) when not is_nil(base),
     do: {true, budget}

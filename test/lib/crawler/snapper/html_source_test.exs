@@ -1,11 +1,12 @@
 defmodule Crawler.Snapper.HtmlSourceTest do
   use Crawler.OfflineLinkCase, async: false
 
+  import Crawler.CssReferenceHelpers
+
   import Crawler.TestHelpers, only: [tmp: 1]
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
 
   alias Crawler.ManagedSnapshotHelpers, as: Managed
-  alias Crawler.Parser.CssParser
   alias Crawler.Snapper
 
   test "charset scanning keeps non-UTF-8 tag names opaque before the real declaration" do
@@ -206,7 +207,7 @@ defmodule Crawler.Snapper.HtmlSourceTest do
     [src] = Floki.attribute(document, "img", "src")
     [srcset] = Floki.attribute(document, "img", "srcset")
     [style] = Floki.attribute(document, "div", "style")
-    [{"link", [{"href", style_src}], []}] = CssParser.parse(style)
+    [style_src] = css_values(style, mode: :declarations)
     assert srcset == src <> " 1x"
 
     for {reference, target, index} <- [
@@ -378,7 +379,7 @@ defmodule Crawler.Snapper.HtmlSourceTest do
     [src] = Floki.attribute(document, "img", "src")
     [srcset] = Floki.attribute(document, "img", "srcset")
     [style] = Floki.attribute(document, "div", "style")
-    [{"link", [{"href", style_src}], []}] = CssParser.parse(style)
+    [style_src] = css_values(style, mode: :declarations)
     assert src == image_url
     assert srcset == src <> " 1x"
     assert style_src == src

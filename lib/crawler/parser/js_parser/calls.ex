@@ -3,7 +3,6 @@ defmodule Crawler.Parser.JsParser.Calls do
 
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser.Matches
-  alias Crawler.Parser.JsParser.Scanner
   alias Crawler.Parser.JsParser.StringLiteral
 
   # UTF-8 bytes for the scanner's non-ASCII whitespace. Byte mode keeps a
@@ -43,16 +42,6 @@ defmodule Crawler.Parser.JsParser.Calls do
   # The scanner keeps `import` visible and masks every other identifier, so
   # these calls are matched on the original source. Paren depth still uses the
   # mask, where string and comment contents are spaces.
-  def spans(source, goal) when is_binary(source) and goal in [:script, :module] do
-    spans(source, goal, Scanner.scan(source, goal))
-  end
-
-  def spans(_source, _goal), do: []
-
-  def spans(source, goal, scan) when is_binary(source) and goal in [:script, :module] do
-    {:ok, spans, _budget} = spans_result(source, goal, scan, Budget.unlimited())
-    spans
-  end
 
   def spans_result(source, goal, {masked, strings, _comments}, budget)
       when is_binary(source) and goal in [:script, :module] do

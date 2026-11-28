@@ -12,27 +12,6 @@ defmodule Crawler.ImportMap.JSON do
   @raw_chunk_bytes 4096
   @number ~r/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/
 
-  def decode(input) do
-    case decode_located(input) do
-      {:ok, decoded} -> {:ok, plain(decoded)}
-      :error -> :error
-    end
-  end
-
-  def decode_located(input) do
-    case decode_located_result(input) do
-      {:ok, decoded} -> {:ok, decoded}
-      {:error, _reason} -> :error
-    end
-  end
-
-  def decode_located_result(input) do
-    case decode_located_result(input, Budget.unlimited()) do
-      {:ok, decoded, _budget} -> {:ok, decoded}
-      {:error, reason, _budget} -> {:error, reason}
-    end
-  end
-
   # A limit reports the first exhausted budget; the remaining input is not validated.
   def decode_located_result(input, %Budget{} = entry) do
     case parse(input, entry) do
@@ -73,15 +52,6 @@ defmodule Crawler.ImportMap.JSON do
 
     keys |> Enum.reverse() |> Enum.map(fn key -> {key, Map.fetch!(values, key)} end)
   end
-
-  defp plain({:str, value, _start, _length}), do: value
-
-  defp plain({:object, pairs}) do
-    {:object, Enum.map(pairs, fn {key, value} -> {key, plain(value)} end)}
-  end
-
-  defp plain(values) when is_list(values), do: Enum.map(values, &plain/1)
-  defp plain(value), do: value
 
   defp strip_bom(<<"\uFEFF", rest::binary>>), do: rest
   defp strip_bom(input), do: input

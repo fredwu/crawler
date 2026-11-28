@@ -28,17 +28,7 @@ defmodule Crawler.XMLSpans do
   @ncname Regex.compile!("\\A#{@ncname_pattern}\\z", "u")
   @name Regex.compile!("\\A(?:#{@ncname_pattern}:)?#{@ncname_pattern}\\z", "u")
 
-  def analyze(body, opts \\ []) when is_binary(body) do
-    case analyze_result(body, opts, Budget.unlimited()) do
-      {:ok, analysis, _budget} -> {:ok, analysis}
-      {:error, _reason} = error -> error
-    end
-  end
-
-  def analyze_result(body, opts, budget) when is_binary(body),
-    do: analyze(body, opts, budget, :all)
-
-  defp analyze(body, opts, budget, projection) do
+  def analyze_result(body, opts, budget) when is_binary(body) do
     opts = Map.new(opts)
     document_text? = opts[:document_text] == true
 
@@ -57,7 +47,7 @@ defmodule Crawler.XMLSpans do
         {:error, {:limit, :xml_bytes}}
 
       body == "" ->
-        if document_text? and projection == :all do
+        if document_text? do
           budget = charge!(budget, Budget.cost(:frame))
           {:ok, %{tags: [], instructions: [], document_summary: @empty_document_summary}, budget}
         else
@@ -87,11 +77,9 @@ defmodule Crawler.XMLSpans do
           tokens: 0,
           tag_count: 0,
           instruction_count: 0,
-          instruction_bytes: 0,
           content_count: 0,
           budget: budget,
           parser_scratch: scratch,
-          projection: projection,
           document_text?: document_text?,
           document_summary: if(document_text?, do: @empty_document_summary),
           default_namespace: namespace
@@ -101,25 +89,6 @@ defmodule Crawler.XMLSpans do
     end
   catch
     {:xml_budget_error, reason} -> {:error, reason}
-  end
-
-  def tags(body, opts \\ []) do
-    case tags_result(body, opts, Budget.unlimited()) do
-      {:ok, tags, _budget} -> tags
-      {:error, _reason} -> []
-    end
-  end
-
-  def tags_result(body, opts, budget) do
-    case analyze(body, opts, budget, :tags) do
-      {:ok, analysis, budget} -> {:ok, analysis.tags, budget}
-      {:error, _reason} = error -> error
-    end
-  end
-
-  def resolve_bases(tags, base) do
-    {:ok, tags, _budget} = resolve_bases_result(tags, base, Budget.unlimited())
-    tags
   end
 
   def resolve_bases_result(tags, base, budget) do
@@ -182,30 +151,6 @@ defmodule Crawler.XMLSpans do
         budget,
         active
       )
-    end
-  end
-
-  def decode(value) do
-    case decode_result(value, Budget.unlimited()) do
-      {:ok, decoded, _budget} -> {:ok, decoded}
-      {:error, _reason} -> :error
-    end
-  end
-
-  def decode_result(value, budget) do
-    case decode_with_spans_result(value, 0, :text, budget) do
-      {:ok, decoded, segments, budget} ->
-        {:ok, decoded, refund!(budget, segment_bytes(length(segments)))}
-
-      {:error, _reason} = error ->
-        error
-    end
-  end
-
-  def decode_with_spans(value, offset \\ 0, context \\ :text) do
-    case decode_with_spans_result(value, offset, context, Budget.unlimited()) do
-      {:ok, decoded, segments, _budget} -> {:ok, decoded, segments}
-      {:error, _reason} -> :error
     end
   end
 
@@ -365,17 +310,14 @@ defmodule Crawler.XMLSpans do
         |> Enum.reverse()
         |> Enum.map(fn tag -> Map.merge(tag, Map.get(state.contents, elem(tag.span, 0), %{})) end)
 
-      instructions = if state.projection == :all, do: Enum.reverse(state.instructions), else: []
+      instructions = Enum.reverse(state.instructions)
 
       budget =
         budget
         |> release!(scratch + state.parser_scratch)
         |> refund!(content_bytes(state.content_count))
 
-      budget =
-        if state.projection == :tags, do: refund!(budget, state.instruction_bytes), else: budget
-
-      if state.document_text? and state.projection == :all do
+      if state.document_text? do
         {:ok, %{tags: tags, instructions: instructions, document_summary: state.document_summary},
          budget}
       else
@@ -689,8 +631,6 @@ defmodule Crawler.XMLSpans do
                state
                | budget: budget,
                  instruction_count: state.instruction_count + 1,
-                 instruction_bytes:
-                   state.instruction_bytes + budget.retained - state.budget.retained,
                  instructions: [
                    %{
                      target: target,

@@ -1,8 +1,8 @@
 defmodule Crawler.CssCacheFailureTest do
   use Crawler.TestCase, async: false
 
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.CssParser.Scanner
+  import Crawler.ParseHelpers
+
   alias Crawler.Parser.CssParser.Variables
   alias Crawler.Parser.CssSheets
   alias Crawler.Store
@@ -16,7 +16,7 @@ defmodule Crawler.CssCacheFailureTest do
       Store.note_enqueued(scope, generation, self())
       opts = sheet_options(scope, generation)
       old_body = ~s|:root { --old: url("old.png"); }|
-      assert {:ok, []} = CssSheets.remember(opts, old_body, Scanner.analyze(old_body))
+      assert {:ok, []} = resolve_stylesheet(opts, old_body)
 
       page_url = context.url <> "/css-failure-survivor"
 
@@ -72,10 +72,10 @@ defmodule Crawler.CssCacheFailureTest do
       fresh_generation = Store.generation(scope)
       fresh = Map.put(sheet_options(scope, fresh_generation), :queue, nil)
 
-      assert [%{value: "fresh.png"}] =
-               CssParser.spans(~s|body { background: var(--old, url("fresh.png")); }|, fresh)
+      assert {:ok, [%{value: "fresh.png"}]} =
+               resolve_stylesheet(fresh, ~s|body { background: var(--old, url("fresh.png")); }|)
 
-      assert {:ok, []} = CssSheets.remember(opts, old_body, Scanner.analyze(old_body))
+      assert {:error, :stale} = resolve_stylesheet(opts, old_body)
       Store.dispose_scope(scope)
     end
   end
@@ -85,7 +85,7 @@ defmodule Crawler.CssCacheFailureTest do
     old_generation = Store.generation(scope)
     old = Map.put(sheet_options(scope, old_generation), :queue, nil)
     body = ~s|:root { --old: url("old.png"); }|
-    assert {:ok, []} = CssSheets.remember(old, body, Scanner.analyze(body))
+    assert {:ok, []} = resolve_stylesheet(old, body)
     css = Process.whereis(CssSheets)
     :sys.suspend(css)
     on_exit(fn -> if Process.alive?(css), do: :sys.resume(css) end)
@@ -94,48 +94,36 @@ defmodule Crawler.CssCacheFailureTest do
     :sys.resume(css)
     fresh = %{old | generation: generation}
 
-    assert [%{value: "fresh.png"}] =
-             CssParser.spans(~s|body { background: var(--old, url("fresh.png")); }|, fresh)
+    assert {:ok, [%{value: "fresh.png"}]} =
+             resolve_stylesheet(fresh, ~s|body { background: var(--old, url("fresh.png")); }|)
 
     Store.dispose_scope(scope)
   end
 
-  for action <- [:remember, :preview] do
-    test "#{action} contains graph failure and preserves the original group" do
-      scope = unique_scope("css-limit-#{unquote(action)}")
-      generation = Store.generation(scope)
-      assert :ok = Store.note_enqueued(scope, generation, self())
-      on_exit(fn -> Store.dispose_scope(scope) end)
-      opts = sheet_options(scope, generation)
-      original = ":root{--old:url(old.png)}a{background:var(--old)}"
-      assert {:ok, [_token]} = CssSheets.remember(opts, original, Scanner.analyze(original))
-      css = Process.whereis(CssSheets)
-      store = Process.whereis(Store)
-      before = cached_scope(scope, generation)
-      limited = deep_css("var(--v256)")
+  test "a graph failure is contained and preserves the original group" do
+    scope = unique_scope("css-limit")
+    generation = Store.generation(scope)
+    assert :ok = Store.note_enqueued(scope, generation, self())
+    on_exit(fn -> Store.dispose_scope(scope) end)
+    opts = sheet_options(scope, generation)
+    original = ":root{--old:url(old.png)}a{background:var(--old)}"
+    assert {:ok, [_token]} = resolve_stylesheet(opts, original)
+    css = Process.whereis(CssSheets)
+    store = Process.whereis(Store)
+    before = cached_scope(scope, generation)
+    limited = deep_css("var(--v256)")
 
-      request =
-        if unquote(action) == :preview, do: Map.put(opts, :css_sheet, :replace), else: opts
-
-      error =
-        assert_raise Variables.LimitError, fn ->
-          CssSheets.remember(request, limited, Scanner.analyze(limited))
-        end
-
-      assert error.limit == :depth
-      assert Process.whereis(CssSheets) == css
-      assert Process.whereis(Store) == store
-      assert cached_scope(scope, generation) == before
-      assert CssSheets.take_urls(opts, original, []) == ["http://cache.test/old.png"]
-      assert {:ok, [_token]} = CssSheets.remember(opts, original, Scanner.analyze(original))
-      assert_unrelated_group(opts)
-      fresh = Store.drop_scope(scope)
-      assert {:ok, []} = CssSheets.remember(request, limited, Scanner.analyze(limited))
-      assert CssSheets.take_urls(opts, limited, []) == []
-      assert CssSheets.settle(opts) == []
-      assert Store.current?(scope, fresh)
-      assert Process.whereis(CssSheets) == css
-    end
+    assert {:error, {:limit, {:css_graph, :depth}}} = resolve_stylesheet(opts, limited)
+    assert Process.whereis(CssSheets) == css
+    assert Process.whereis(Store) == store
+    assert cached_scope(scope, generation) == before
+    assert {:ok, [_token]} = resolve_stylesheet(opts, original)
+    assert_unrelated_group(opts)
+    fresh = Store.drop_scope(scope)
+    assert {:error, :stale} = resolve_stylesheet(opts, limited)
+    assert CssSheets.settle(opts) == []
+    assert Store.current?(scope, fresh)
+    assert Process.whereis(CssSheets) == css
   end
 
   test "a limited fallback settlement rolls back pending and failed import state" do
@@ -145,7 +133,7 @@ defmodule Crawler.CssCacheFailureTest do
     on_exit(fn -> Store.dispose_scope(scope) end)
     opts = sheet_options(scope, generation)
     body = "@import 'pending.css';" <> deep_css("var(--missing,var(--v256))")
-    assert {:ok, []} = CssSheets.remember(opts, body, Scanner.analyze(body))
+    assert {:ok, []} = resolve_stylesheet(opts, body)
     before = cached_scope(scope, generation)
     css = Process.whereis(CssSheets)
 
@@ -157,8 +145,7 @@ defmodule Crawler.CssCacheFailureTest do
     assert error.limit == :depth
     assert cached_scope(scope, generation) == before
     assert Process.whereis(CssSheets) == css
-    assert CssSheets.take_urls(opts, body, []) == []
-    assert {:ok, []} = CssSheets.remember(opts, body, Scanner.analyze(body))
+    assert {:ok, []} = resolve_stylesheet(opts, body)
     assert_unrelated_group(opts)
   end
 
@@ -174,8 +161,9 @@ defmodule Crawler.CssCacheFailureTest do
   defp assert_unrelated_group(opts) do
     opts = Map.put(opts, :url, "http://cache.test/unrelated.css")
     body = ":root{--healthy:url(healthy.png)}a{background:var(--healthy)}"
-    assert {:ok, [_token]} = CssSheets.remember(opts, body, Scanner.analyze(body))
-    assert CssSheets.take_urls(opts, body, []) == ["http://cache.test/healthy.png"]
+    assert {:ok, [_token]} = resolve_stylesheet(opts, body)
+    group = cached_scope(opts.scope, opts.generation).groups[opts.url]
+    assert MapSet.member?(group.emitted, "http://cache.test/healthy.png")
   end
 
   defp sheet_options(scope, generation) do

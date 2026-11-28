@@ -695,13 +695,6 @@ defmodule Crawler.Frontier do
 
   def run_key(%{authority: {scope, generation, _queue}}), do: {scope, generation}
 
-  def reset_count(state, key) do
-    case state.runs[key] do
-      nil -> state
-      run -> refresh_run(%{state | runs: Map.put(state.runs, key, %{run | completed: 0})}, key)
-    end
-  end
-
   def retire_run(state, key, outcome \\ Outcome.new(:cancelled, :run_retired), dispose? \\ true) do
     case state.runs[key] do
       nil ->

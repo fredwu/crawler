@@ -79,7 +79,7 @@ defmodule Crawler.FilterErrorTest do
     Enum.each(reasons, fn reason ->
       opts = %{opts | filter_result: {:error, reason}}
 
-      assert {:error, ^reason} = Policer.police(opts)
+      assert {:error, ^reason} = Policer.admitted(opts)
       assert {:error, ^reason} = Fetcher.fetch(opts)
       refute Store.find({opts.url, opts.scope})
       assert Store.ops_count(opts.scope) == 0
@@ -91,7 +91,7 @@ defmodule Crawler.FilterErrorTest do
   test "filter rejection remains a safe policy warning", %{opts: opts, requests: requests} do
     opts = %{opts | filter_result: {:ok, false}}
 
-    assert {:warn, message} = Policer.police(opts)
+    assert {:warn, message} = Policer.admitted(opts)
     assert message =~ "Fetch failed check 'perform_url_filtering'"
     assert {:warn, ^message} = Fetcher.fetch(opts)
     assert_private(message)
@@ -106,11 +106,11 @@ defmodule Crawler.FilterErrorTest do
     exception = ArgumentError.exception(@secret)
     raising = Map.merge(opts, %{url_filter: RaisingFilter, filter_exception: exception})
 
-    assert_raise ArgumentError, @secret, fn -> Policer.police(raising) end
+    assert_raise ArgumentError, @secret, fn -> Policer.admitted(raising) end
     assert_raise ArgumentError, @secret, fn -> Fetcher.fetch(raising) end
 
     invalid = %{opts | filter_result: {:ok, :invalid}}
-    assert_raise CaseClauseError, fn -> Policer.police(invalid) end
+    assert_raise CaseClauseError, fn -> Policer.admitted(invalid) end
     assert_raise CaseClauseError, fn -> Fetcher.fetch(invalid) end
     assert :counters.get(requests, 1) == 0
   end

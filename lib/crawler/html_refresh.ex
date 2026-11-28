@@ -1,8 +1,6 @@
 defmodule Crawler.HTMLRefresh do
   @moduledoc false
 
-  alias Crawler.HTMLSpans
-
   @delay ~r/^[\t\n\f\r ]*(?:[0-9]+[0-9.]*|\.[0-9.]*)/
   @separator ~r/^[\t\n\f\r ]*[;,]?[\t\n\f\r ]*/
   @prefix ~r/^url[\t\n\f\r ]*=[\t\n\f\r ]*/i
@@ -21,18 +19,6 @@ defmodule Crawler.HTMLRefresh do
   end
 
   def target(_value), do: nil
-
-  def replace(value, variant, offline) do
-    {decoded, segments} = HTMLSpans.decode_with_spans(value)
-
-    case target(decoded) do
-      %{url: ^variant, span: span} ->
-        HTMLSpans.rewrite(value, [{HTMLSpans.source_span(segments, span), offline}])
-
-      _ ->
-        value
-    end
-  end
 
   defp separator?(<<char, _rest::binary>>), do: char in [9, 10, 12, 13, 32, ?;, ?,]
 

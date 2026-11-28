@@ -1,8 +1,9 @@
 defmodule Crawler.Charset.XMLDocumentTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Charset
-  alias Crawler.XMLSpans
 
   test "UTF-16 SVG is decoded before namespace-aware source analysis" do
     source =
@@ -15,7 +16,7 @@ defmodule Crawler.Charset.XMLDocumentTest do
       encoded = prefix <> :unicode.characters_to_binary(source, :utf8, {:utf16, endian})
       body = Charset.decode(encoded, %{content_type: "image/svg+xml"})
       assert body == expected
-      assert {:ok, %{tags: [_svg, image, _close]}} = XMLSpans.analyze(body)
+      assert {:ok, %{tags: [_svg, image, _close]}} = xml_analyze(body)
       assert image.namespace == :svg
       assert hd(image.attributes).decoded == "café.png"
     end

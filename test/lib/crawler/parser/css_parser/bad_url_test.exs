@@ -1,8 +1,9 @@
 defmodule Crawler.Parser.CssParser.BadUrlTest do
   use ExUnit.Case, async: true
 
+  import Crawler.CssReferenceHelpers
+
   alias Crawler.Analysis
-  alias Crawler.Parser.CssParser
 
   test "invalid unquoted URL values stay opaque and preserve their original bytes" do
     values =
@@ -53,7 +54,7 @@ defmodule Crawler.Parser.CssParser.BadUrlTest do
   test "entity-decoded bad URLs preserve source bytes before a valid quoted value" do
     source = ~S|url(foo&quot;bar.png),url(&quot;real.png&quot;)|
 
-    assert Enum.map(CssParser.spans(source, entity_quotes: true), & &1.value) == ["real.png"]
+    assert css_values(source, mode: :attribute) == ["real.png"]
 
     assert render_css(attribute(source), "foo\"bar.png", "saved.png", "text/html") ==
              attribute(source)
@@ -62,7 +63,7 @@ defmodule Crawler.Parser.CssParser.BadUrlTest do
              attribute(~S|url(foo&quot;bar.png),url(&quot;saved.png&quot;)|)
   end
 
-  defp resources(source), do: Enum.map(CssParser.spans(source), & &1.value)
+  defp resources(source), do: Enum.map(css_tokens(source), & &1.value)
 
   defp attribute(source), do: ~s|<div style="#{source}"></div>|
 

@@ -1,14 +1,15 @@
 defmodule Crawler.Snapper.CssCommentsTest do
   use ExUnit.Case, async: false
 
+  import Crawler.CssReferenceHelpers
+
   import Crawler.TestHelpers, only: [tmp: 1]
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
 
   alias Crawler.Linker
   alias Crawler.ManagedSnapshotHelpers, as: Managed
-  alias Crawler.Parser.CssParser
   alias Crawler.Snapper
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/css/app.css"
 
@@ -24,7 +25,7 @@ defmodule Crawler.Snapper.CssCommentsTest do
       source = ~s|<div style="background:image-set(#{quote}images/*draft.png#{quote} 1x)"></div>|
 
       assert {:ok, body} =
-               LinkReplacer.replace_links(source, %{
+               StandaloneRewriteHelpers.replace_links(source, %{
                  url: @page,
                  html_tag: "a",
                  content_type: "text/html",
@@ -70,8 +71,7 @@ defmodule Crawler.Snapper.CssCommentsTest do
           |> Floki.parse_document!()
           |> Floki.attribute("div", "style")
           |> hd()
-          |> CssParser.parse()
-          |> Enum.map(fn {"link", [{"href", href}], []} -> href end)
+          |> css_values(mode: :declarations)
 
         assert length(hrefs) == length(names)
 
@@ -146,8 +146,7 @@ defmodule Crawler.Snapper.CssCommentsTest do
 
       [style] = body |> Floki.parse_document!() |> Floki.attribute("div", "style")
 
-      hrefs =
-        style |> CssParser.parse() |> Enum.map(fn {"link", [{"href", href}], []} -> href end)
+      hrefs = css_values(style, mode: :declarations)
 
       assert hrefs == Enum.map(targets, fn {name, _id} -> "http://example.com/" <> name end)
     end

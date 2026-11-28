@@ -1,6 +1,8 @@
 defmodule Crawler.Snapper.JavascriptDependenciesTest do
   use Crawler.TestCase, async: false
 
+  import Crawler.ParseHelpers
+
   import Crawler.ManagedSnapshotHelpers,
     only: [
       assert_opens: 4,
@@ -11,7 +13,6 @@ defmodule Crawler.Snapper.JavascriptDependenciesTest do
       resource_for_url: 2
     ]
 
-  alias Crawler.Parser.JsParser
   alias Crawler.Store
   alias Crawler.URL
 
@@ -99,9 +100,9 @@ defmodule Crawler.Snapper.JavascriptDependenciesTest do
       saved_body = if content_type == "text/html", do: <<0xEF, 0xBB, 0xBF>>, else: ""
       actual = read_resource(export, resource)
       assert actual == saved_body <> wrap(rewritten, content_type)
-      emitted = JsParser.specs(script_source(actual, content_type), :module)
+      emitted = js_specs(script_source(actual, content_type), :module)
       assert length(emitted) == length(targets)
-      assert length(JsParser.specs(rewritten)) == length(@imports)
+      assert length(js_specs(rewritten)) == length(@imports)
 
       for {target, dependency} <- targets do
         assert Store.find_processed({target, scope}).body == dependency

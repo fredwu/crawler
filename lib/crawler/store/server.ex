@@ -999,10 +999,6 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:fetch_in_flight?, key}, {worker, _tag}, state) do
-    {:reply, Aliases.in_use?(state, key, worker), state}
-  end
-
   def handle_call(
         {:note_picture_type, {_url, scope} = key, content_type, generation, queue},
         _from,
@@ -4850,7 +4846,7 @@ defmodule Crawler.Store.Server do
       result =
         Crawler.Store.Execution.run_css(opts, fn owned ->
           with {:ok, _} = result <-
-                 apply(Crawler.Parser.CssSheets, :run_settlement, [owned, group, revision]),
+                 Crawler.Parser.CssSheets.run_settlement(owned, group, revision),
                :ok <- Crawler.Export.Producer.refresh(owned),
                do: result
         end)

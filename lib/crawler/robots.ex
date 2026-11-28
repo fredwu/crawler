@@ -3,7 +3,6 @@ defmodule Crawler.Robots do
 
   alias Crawler.Analysis.Budget
   alias Crawler.Fetcher.Requester
-  alias Crawler.HTMLSpans
   alias Crawler.Robots.Directives
   alias Crawler.Site
   alias Crawler.Sitemap
@@ -54,8 +53,6 @@ defmodule Crawler.Robots do
 
   defp compile_agent(rules, user_agent),
     do: Map.put(rules, :agents, %{user_agent => agent_rules(rules, user_agent)})
-
-  def permitted?(opts), do: permitted_result(opts) == {:ok, true}
 
   def permitted_result(opts) do
     opts = opts |> Map.new() |> Crawler.Options.assign_defaults()
@@ -149,28 +146,6 @@ defmodule Crawler.Robots do
 
   def nofollow_result(tags, opts, %Budget{} = budget),
     do: Directives.nofollow_result(tags, opts, budget)
-
-  def header_nofollow?(headers, user_agent) when is_list(headers) do
-    case nofollow_result([], %{headers: headers, user_agent: user_agent}, Budget.unlimited()) do
-      {:ok, blocked, _budget} -> blocked
-      {:error, _reason} -> false
-    end
-  end
-
-  def header_nofollow?(_headers, _user_agent), do: false
-
-  def meta_nofollow?(body, user_agent) when is_binary(body) do
-    body |> HTMLSpans.tags() |> meta_nofollow_tags?(user_agent)
-  end
-
-  def meta_nofollow?(_body, _user_agent), do: false
-
-  def meta_nofollow_tags?(tags, user_agent) do
-    case nofollow_result(tags, %{headers: [], user_agent: user_agent}, Budget.unlimited()) do
-      {:ok, blocked, _budget} -> blocked
-      {:error, _reason} -> false
-    end
-  end
 
   defp load(opts) do
     case Site.origin(opts[:url]) do

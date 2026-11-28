@@ -1,6 +1,8 @@
 defmodule Crawler.Snapper.JavascriptBoundariesSnapshotTest do
   use Crawler.TestCase, async: false
 
+  import Crawler.ParseHelpers
+
   import Crawler.ManagedSnapshotHelpers,
     only: [
       assert_opens: 4,
@@ -11,7 +13,6 @@ defmodule Crawler.Snapper.JavascriptBoundariesSnapshotTest do
       resource_for_url: 2
     ]
 
-  alias Crawler.Parser.JsParser
   alias Crawler.Store
   alias Crawler.URL
 
@@ -101,7 +102,7 @@ defmodule Crawler.Snapper.JavascriptBoundariesSnapshotTest do
       prefix = if type == "text/html", do: <<0xEF, 0xBB, 0xBF>>, else: ""
       actual = read_resource(export, resource)
       assert actual == prefix <> wrap(rewritten, type, goal)
-      emitted = JsParser.specs(script_source(actual, type), goal)
+      emitted = js_specs(script_source(actual, type), goal)
       assert length(emitted) == length(targets)
       assert Store.find_processed({page, scope}).body == body
 

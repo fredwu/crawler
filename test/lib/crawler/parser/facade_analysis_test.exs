@@ -7,8 +7,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
   alias Crawler.Parser
   alias Crawler.Parser.Callbacks
   alias Crawler.Parser.HtmlParser
-  alias Crawler.Parser.LinkParser
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @opts %{
     url: "https://example.test/dir/page",
@@ -45,7 +44,9 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
              :ok
            end) == public
 
-    assert {:ok, output} = LinkReplacer.replace_prepared(prepared, &Analysis.online_fallback/1)
+    assert {:ok, output} =
+             StandaloneRewriteHelpers.replace_prepared(prepared, &Analysis.online_fallback/1)
+
     assert output =~ ~s|q:href="https://wrong.test/"|
     assert output =~ ~s|q:rel="manifest" href="foreign"|
     assert output =~ ~s|q:href="inert"|
@@ -274,12 +275,15 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
       end)
 
     assert map_size(admitted) == 3
-    assert {:ok, bound} = LinkReplacer.bind_prepared(prepared, &Map.fetch!(admitted, &1.id))
+
+    assert {:ok, bound} =
+             StandaloneRewriteHelpers.bind_prepared(prepared, &Map.fetch!(admitted, &1.id))
+
     assert bound.callback_members === prepared.callback_members
     assert bound.collection.budget.limit == prepared.collection.budget.limit
 
     assert {:ok, body} =
-             LinkReplacer.replace_prepared(bound, fn occurrence ->
+             StandaloneRewriteHelpers.replace_prepared(bound, fn occurrence ->
                assert occurrence.target == {:canonical_job, 17}
                {:local, "saved.png"}
              end)
@@ -337,14 +341,14 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
         assert length(Parser.emit(prepared, fn element, _opts -> element end)) == count
         assert length(Parser.emit(prepared, fn element, _opts -> element end)) == count
         assert prepared.occurrences === prepared.collection.occurrences
-        assert {:ok, bound} = LinkReplacer.bind_prepared(prepared, &{:job, &1.id})
+        assert {:ok, bound} = StandaloneRewriteHelpers.bind_prepared(prepared, &{:job, &1.id})
         assert bound.collection.source_revision == analysis.revision
         assert bound.collection.budget.limit == prepared.collection.budget.limit
         assert bound.collection.budget.retained > prepared.collection.budget.retained
         prepared = bound
 
         assert {:ok, output} =
-                 LinkReplacer.replace_prepared(prepared, fn occurrence ->
+                 StandaloneRewriteHelpers.replace_prepared(prepared, fn occurrence ->
                    assert occurrence.target == {:job, occurrence.id}
                    {:local, "saved/" <> occurrence.value}
                  end)
@@ -482,19 +486,21 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
              flunk("opaque bytes must not emit")
            end) == []
 
-    assert LinkReplacer.replace_links(body, opts) == {:ok, body}
+    assert StandaloneRewriteHelpers.replace_links(body, opts) == {:ok, body}
   end
 
   @tag :render
   test "standalone rewrite uses safe online targets and cannot invent local handles" do
     source = ~s|<a href="https://user:password@example.test/next#part">N</a>|
 
-    assert LinkReplacer.replace_links(source, @opts) ==
+    assert StandaloneRewriteHelpers.replace_links(source, @opts) ==
              {:ok, ~s|<a href="https://example.test/next#part">N</a>|}
 
     assert {:ok, prepared} = Parser.prepare_for_parse(source, @opts)
 
-    assert LinkReplacer.replace_prepared(prepared, fn _ -> {:local, "invented.html"} end) ==
+    assert StandaloneRewriteHelpers.replace_prepared(prepared, fn _ ->
+             {:local, "invented.html"}
+           end) ==
              {:error, :unbound_local_target}
   end
 
@@ -661,10 +667,10 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     opts = Map.put(@opts, :max_total_bytes, cap)
     assert {:ok, limited} = Parser.prepare_for_parse(source, opts)
 
-    assert LinkReplacer.bind_prepared(limited, &{:job, &1.id}) ==
+    assert StandaloneRewriteHelpers.bind_prepared(limited, &{:job, &1.id}) ==
              {:error, {:limit, :analysis_bytes}}
 
-    assert LinkReplacer.replace_prepared(limited, &Analysis.online_fallback/1) ==
+    assert StandaloneRewriteHelpers.replace_prepared(limited, &Analysis.online_fallback/1) ==
              {:error, {:limit, :analysis_bytes}}
 
     assert limited.collection.budget.limit == cap
@@ -676,13 +682,13 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
   @tag :render
   test "render consumes the bound collection even if a caller changes the list view" do
     assert {:ok, prepared} = Parser.prepare_for_parse(~s|<a href="next">N</a>|, @opts)
-    assert {:ok, bound} = LinkReplacer.bind_prepared(prepared, &{:job, &1.id})
+    assert {:ok, bound} = StandaloneRewriteHelpers.bind_prepared(prepared, &{:job, &1.id})
     bound = %{bound | occurrences: []}
 
     assert Parser.emit(bound, fn element, _opts -> element end) ==
              [{"link", "next", "href", "https://example.test/dir/next"}]
 
-    assert LinkReplacer.replace_prepared(bound, fn occurrence ->
+    assert StandaloneRewriteHelpers.replace_prepared(bound, fn occurrence ->
              assert occurrence.target == {:job, occurrence.id}
              {:local, "saved.html"}
            end) == {:ok, ~s|<a href="saved.html">N</a>|}
@@ -698,10 +704,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
              {:error, :incompatible_source_options}
   end
 
-  test "the tuple and DOM-child public APIs remain available" do
-    assert LinkParser.parse({"a", [{"href", "next"}], []}, @opts, fn element, _opts -> element end) ==
-             {"link", "next", "href", "https://example.test/dir/next"}
-
+  test "the DOM-child public API remains available" do
     assert HtmlParser.parse(~s|<a href="next">Out<b>Live</b></a>|, %{}) ==
              [{"a", [{"href", "next"}], ["Out", {"b", [], ["Live"]}]}]
   end

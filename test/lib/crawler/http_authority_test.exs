@@ -1,6 +1,7 @@
 defmodule Crawler.HTTPAuthorityTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.DirectRequest
   alias Crawler.HTTP
 
   test "invalid root authorities never reach the request adapter" do
@@ -18,7 +19,7 @@ defmodule Crawler.HTTPAuthorityTest do
           "http:///path"
         ] do
       assert {:error, %HTTP.InvalidURL{url: ^url}} =
-               HTTP.get(url, [], adapter: adapter, retry: false)
+               DirectRequest.get(url, [], adapter: adapter, retry: false)
     end
 
     refute_received {:requested, _url}
@@ -48,7 +49,7 @@ defmodule Crawler.HTTPAuthorityTest do
       end
 
       assert {:error, %HTTP.RedirectRejected{url: ^location}} =
-               HTTP.get(root, [], [adapter: adapter, retry: false], allow)
+               DirectRequest.get(root, [], [adapter: adapter, retry: false], allow)
 
       assert_received {:requested, ^root}
       refute_received {:requested, _target}
@@ -78,7 +79,7 @@ defmodule Crawler.HTTPAuthorityTest do
     end
 
     assert {:ok, %Req.Response{body: "TARGET"}} =
-             HTTP.get(root, [], [adapter: adapter, retry: false], allow)
+             DirectRequest.get(root, [], [adapter: adapter, retry: false], allow)
 
     assert_received {:requested, ^root}
     assert_received {:allowed, ^target}

@@ -1,8 +1,7 @@
 defmodule Crawler.Parser.JavascriptReturnedClassTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser.JsParser
-  alias Crawler.Parser.JsParser.Scanner
+  import Crawler.ParseHelpers
 
   @real ~S|import("./real.js");const r=/x/;|
   @decoy ~S|/import(".\/hidden.js")/|
@@ -71,10 +70,10 @@ defmodule Crawler.Parser.JavascriptReturnedClassTest do
   end
 
   defp assert_specs(source, goal) do
-    assert JsParser.specs(source, goal) == ["./real.js"], source
-    assert [{at, length, "./real.js"}] = JsParser.spans(source, goal)
+    assert js_specs(source, goal) == ["./real.js"], source
+    assert [{at, length, "./real.js"}] = js_spans(source, goal)
     assert binary_part(source, at, length) == "./real.js"
-    {masked, _strings, _comments} = Scanner.scan(source, goal)
+    {masked, _strings, _comments} = js_scan(source, goal)
     assert byte_size(masked) == byte_size(source)
   end
 end

@@ -1,13 +1,19 @@
 defmodule Crawler.Snapper.LinkReplacerTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
-  doctest LinkReplacer
+  test "resolves supported references to online URLs" do
+    assert StandaloneRewriteHelpers.replace_links("<a href='next'>Next</a>", %{
+             url: "https://example.test/dir/page",
+             content_type: "text/html",
+             html_tag: "a"
+           }) == {:ok, "<a href='https://example.test/dir/next'>Next</a>"}
+  end
 
   test "preserves absolute links that contain regex characters" do
     assert {:ok, body} =
-             LinkReplacer.replace_links(
+             StandaloneRewriteHelpers.replace_links(
                "<a href='http://example.com/search?q=1'></a>",
                %{
                  url: "http://example.com/dir/page",
@@ -34,7 +40,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     }
 
     assert {:ok, body} =
-             LinkReplacer.replace_links(
+             StandaloneRewriteHelpers.replace_links(
                "<a href='next'></a><a href='//cdn.example/lib.js'></a><a href='http://host/dir/page#a'></a>",
                opts
              )
@@ -63,7 +69,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     <a href="/search?q=1&amp;x=2"></a>
     """
 
-    assert {:ok, body} = LinkReplacer.replace_links(html, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(html, opts)
 
     refute body =~ ~s|srcset="a.jpg 1x, b.jpg 2x"|
     refute body =~ "url('bg2.png')"
@@ -92,7 +98,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     <div style=background:url(a.png)></div>
     """
 
-    assert {:ok, body} = LinkReplacer.replace_links(html, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(html, opts)
     image = "http://host/dir/a.png"
 
     assert body =~ ~s|<p>url("a.png"), image-set("a.png" 1x), @import "theme.css";</p>|
@@ -129,7 +135,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     </style>
     """
 
-    assert {:ok, body} = LinkReplacer.replace_links(html, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(html, opts)
     shown = "http://host/dir/shown.png"
     also = "http://host/dir/also.png"
 
@@ -163,7 +169,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     </style>
     """
 
-    assert {:ok, body} = LinkReplacer.replace_links(html, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(html, opts)
     shown = "http://host/dir/shown.png"
 
     refute body =~ ~s|url("shown.png")|
@@ -191,7 +197,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     html =
       ~s|<iframe srcdoc="<style>:root { --bg: url(&quot;shown.png&quot;); --idle: url(&quot;idle.png&quot;); }</style><style>body { background: var(--bg); color: var(--idle); }</style>"></iframe>|
 
-    assert {:ok, body} = LinkReplacer.replace_links(html, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(html, opts)
     shown = "http://host/dir/shown.png"
 
     refute body =~ "url(&quot;shown.png&quot;)"
@@ -218,7 +224,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     <div style="background: url(&quot;q.png&quot;); @import &#39;other.css&#39;;"></div>
     """
 
-    assert {:ok, body} = LinkReplacer.replace_links(html, opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(html, opts)
 
     assert body =~ "See a.jpg today"
     assert body =~ "See \"a.jpg\" today"
@@ -237,7 +243,7 @@ defmodule Crawler.Snapper.LinkReplacerTest do
         ~s|<link rel="stylesheet" href="https://cdn.test/app.css" integrity="style">|
 
     assert {:ok, body} =
-             LinkReplacer.replace_links(source, %{
+             StandaloneRewriteHelpers.replace_links(source, %{
                url: "https://user:secret@example.test/dir/page",
                content_type: "text/html",
                html_tag: "a",
@@ -336,11 +342,14 @@ defmodule Crawler.Snapper.LinkReplacerTest do
     assert {:ok, prepared} = Crawler.Parser.prepare_for_parse(source, opts)
 
     assert {:error, :unbound_local_target} =
-             LinkReplacer.replace_prepared(prepared, fn _occurrence ->
+             StandaloneRewriteHelpers.replace_prepared(prepared, fn _occurrence ->
                {:local, "fixtures/next.html"}
              end)
 
     assert {:ok, ~s|<a href="https://example.test/next#section">Next</a>|} =
-             LinkReplacer.replace_prepared(prepared, &Crawler.Analysis.online_fallback/1)
+             StandaloneRewriteHelpers.replace_prepared(
+               prepared,
+               &Crawler.Analysis.online_fallback/1
+             )
   end
 end

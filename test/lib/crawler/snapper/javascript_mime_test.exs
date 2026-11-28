@@ -1,7 +1,7 @@
 defmodule Crawler.Snapper.JavascriptMimeTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   @page "http://example.com/dir/page"
   @javascript ~w(
@@ -68,7 +68,7 @@ defmodule Crawler.Snapper.JavascriptMimeTest do
 
   defp rewrite(source, type) do
     assert {:ok, body} =
-             LinkReplacer.replace_links(source, %{
+             StandaloneRewriteHelpers.replace_links(source, %{
                url: @page,
                referrer_url: @page,
                content_type: type,

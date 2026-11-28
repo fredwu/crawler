@@ -3,7 +3,7 @@ defmodule Crawler.HTTPOptionsTest do
 
   import ExUnit.CaptureLog
 
-  alias Crawler.HTTP
+  alias Crawler.DirectRequest
 
   setup do
     original = Application.fetch_env(:req, :default_options)
@@ -39,7 +39,7 @@ defmodule Crawler.HTTPOptionsTest do
       assert_raise ArgumentError,
                    ":follow_redirects is not supported; use :redirect instead",
                    fn ->
-                     HTTP.get(
+                     DirectRequest.get(
                        "http://example.com/start",
                        [],
                        [adapter: adapter, redirect: false],
@@ -76,7 +76,12 @@ defmodule Crawler.HTTPOptionsTest do
     log =
       capture_log([level: :debug], fn ->
         assert {:ok, response} =
-                 HTTP.get("http://example.com/start", [], [adapter: adapter, retry: false], allow)
+                 DirectRequest.get(
+                   "http://example.com/start",
+                   [],
+                   [adapter: adapter, retry: false],
+                   allow
+                 )
 
         assert response.body == "OK"
         assert Req.Response.get_private(response, :crawler_url) == location
@@ -108,7 +113,7 @@ defmodule Crawler.HTTPOptionsTest do
     log =
       capture_log([level: :debug], fn ->
         assert {:ok, %Req.Response{body: "OK"}} =
-                 HTTP.get("http://example.com/start", [],
+                 DirectRequest.get("http://example.com/start", [],
                    adapter: adapter,
                    retry: false,
                    redirect_log_level: :info

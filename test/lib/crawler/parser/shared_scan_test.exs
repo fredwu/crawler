@@ -1,13 +1,10 @@
 defmodule Crawler.Parser.SharedScanTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
-  alias Crawler.Parser.CssParser
-  alias Crawler.Parser.JsParser
-  alias Crawler.Parser.JsParser.Calls
   alias Crawler.Parser.JsParser.Scanner
-  alias Crawler.Parser.ScriptReferences
-  alias Crawler.Parser.SourceMap
 
   @opts %{url: "https://example.test/scripts/app.js", content_type: "application/javascript"}
 
@@ -22,14 +19,14 @@ defmodule Crawler.Parser.SharedScanTest do
         Enum.map_join(1..count, "\n", &~s|import("./module#{&1}.js");|) <>
           ~s|\nnew URL("./image.png", import.meta.url);\n//# sourceMappingURL=app.js.map|
 
-      :erlang.trace_pattern({Scanner, :scan, 2}, true, [:call_count])
+      :erlang.trace_pattern({Scanner, :scan_result, 3}, true, [:call_count])
 
       try do
-        refs = ScriptReferences.list(source, @opts)
+        refs = script_references(source, @opts)
         assert length(refs) == count + 2
-        assert {:call_count, 1} = :erlang.trace_info({Scanner, :scan, 2}, :call_count)
+        assert {:call_count, 1} = :erlang.trace_info({Scanner, :scan_result, 3}, :call_count)
       after
-        :erlang.trace_pattern({Scanner, :scan, 2}, false, [:call_count])
+        :erlang.trace_pattern({Scanner, :scan_result, 3}, false, [:call_count])
       end
     end
   end
@@ -41,23 +38,23 @@ defmodule Crawler.Parser.SharedScanTest do
 
     for goal <- [:script, :module] do
       opts = Map.put(@opts, :javascript_goal, goal)
-      scan = Scanner.scan(source, goal)
+      scan = js_scan(source, goal)
 
-      assert JsParser.specifier_spans(source, goal, scan) ==
-               JsParser.specifier_spans(source, goal)
+      assert js_specifier_spans(source, goal, scan) ==
+               js_specifier_spans(source, goal)
 
-      assert Calls.spans(source, goal, scan) == Calls.spans(source, goal)
-      assert SourceMap.javascript(source, opts, scan) == SourceMap.javascript(source, opts)
-      assert ScriptReferences.list(source, opts, scan) == ScriptReferences.list(source, opts)
+      assert js_call_spans(source, goal, scan) == js_call_spans(source, goal)
+      assert source_map_javascript(source, opts, scan) == source_map_javascript(source, opts)
+      assert script_references(source, opts, scan) == script_references(source, opts)
     end
   end
 
   test "CSS source-map selection consumes the scanner analysis" do
     source = ".x { background: url(image.png) }\n/*# sourceMappingURL=app.css.map */"
     opts = Map.put(@opts, :content_type, "text/css")
-    analysis = CssParser.Scanner.analyze(source)
+    analysis = css_scan(source)
 
-    assert SourceMap.css(source, opts, analysis) == SourceMap.css(source, opts)
+    assert source_map_css(source, opts, analysis) == source_map_css(source, opts)
   end
 
   test "batched script edits preserve all bytes outside the reference spans" do

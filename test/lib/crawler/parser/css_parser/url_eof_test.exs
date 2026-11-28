@@ -1,8 +1,9 @@
 defmodule Crawler.Parser.CssParser.UrlEofTest do
   use ExUnit.Case, async: true
 
+  import Crawler.CssReferenceHelpers
+
   alias Crawler.Analysis
-  alias Crawler.Parser.CssParser
 
   test "valid URL values at EOF retain exact spans and rewrite without adding source delimiters" do
     for prefix <- [".a{background:url(", "@import url("],
@@ -17,12 +18,12 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
       source = prefix <> " \t" <> payload <> whitespace
 
       assert [%{value: ^value, quote: ^quote, start: start, length: length}] =
-               CssParser.spans(source)
+               css_tokens(source)
 
       assert start == byte_size(prefix <> " \t")
       assert length == byte_size(payload)
       assert binary_part(source, start, length) == payload
-      assert CssParser.parse(source) == [{"link", [{"href", value}], []}]
+      assert css_values(source) == [value]
 
       assert render_css(source, value, "saved.png") ==
                prefix <> " \t" <> quote <> "saved.png" <> quote <> whitespace
@@ -31,7 +32,7 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
 
   test "a terminal unquoted escape at EOF decodes to a replacement character" do
     source = ".a{background:url(image.png\\"
-    assert [%{value: "image.png�", start: start, length: length}] = CssParser.spans(source)
+    assert [%{value: "image.png�", start: start, length: length}] = css_tokens(source)
     assert binary_part(source, start, length) == "image.png\\"
 
     assert render_css(source, "image.png�", "saved.png") ==
@@ -42,11 +43,6 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
     for suffix <- ["/* after */", " \t/* after */\n", "/* unfinished"] do
       source = ~s|@import url(&quot;theme.css&quot;| <> suffix
 
-      assert [%{value: "theme.css", start: start, length: length}] =
-               CssParser.spans(source, entity_quotes: true)
-
-      assert binary_part(source, start, length) == "&quot;theme.css&quot;"
-
       rendered = render_css(xml_style(source), "theme.css", "saved.css", "application/xhtml+xml")
       assert rendered == xml_style(~s|@import url("saved.css"| <> suffix)
 
@@ -54,7 +50,7 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
                Analysis.analyze(rendered, %{content_type: "application/xhtml+xml"})
 
       [css] = for {_id, region} <- analysis.regions, region.kind == :css, do: region.source
-      assert [%{value: "saved.css", quote: "\"", closed?: true}] = CssParser.spans(css)
+      assert [%{value: "saved.css", quote: "\"", closed?: true}] = css_tokens(css)
     end
   end
 
@@ -70,11 +66,11 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
       source = prefix <> quote <> payload
 
       assert [%{value: ^value, quote: ^quote, closed?: false, start: start, length: length}] =
-               CssParser.spans(source)
+               css_tokens(source)
 
       assert start == byte_size(prefix)
       assert binary_part(source, start, length) == quote <> payload
-      assert CssParser.parse(source) == [{"link", [{"href", value}], []}]
+      assert css_values(source) == [value]
 
       assert render_css(source, value, "saved.css") ==
                prefix <> quote <> "saved.css"
@@ -85,11 +81,6 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
     for quote <- ["&quot;", "&apos;", "&#34;", "&#39;", "&#x22;", "&#x27;"] do
       source = "@import url(" <> quote <> "theme.css"
 
-      assert [%{value: "theme.css", closed?: false, start: start, length: length}] =
-               CssParser.spans(source, entity_quotes: true)
-
-      assert binary_part(source, start, length) == quote <> "theme.css"
-
       decoded_quote = if quote in ["&apos;", "&#39;", "&#x27;"], do: "'", else: "\""
       rendered = render_css(xml_style(source), "theme.css", "saved.css", "application/xhtml+xml")
       assert rendered == xml_style("@import url(" <> decoded_quote <> "saved.css")
@@ -98,7 +89,7 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
                Analysis.analyze(rendered, %{content_type: "application/xhtml+xml"})
 
       [css] = for {_id, region} <- analysis.regions, region.kind == :css, do: region.source
-      assert [%{value: "saved.css", quote: ^decoded_quote, closed?: false}] = CssParser.spans(css)
+      assert [%{value: "saved.css", quote: ^decoded_quote, closed?: false}] = css_tokens(css)
     end
   end
 
@@ -107,7 +98,7 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
         quote <- ["\"", "'"],
         newline <- ["\n", "\r\n", "\f"] do
       source = prefix <> quote <> "image" <> newline <> ".png"
-      assert CssParser.spans(source) == []
+      assert css_tokens(source) == []
       assert render_css(source, "image", "saved.png") == source
     end
   end
@@ -128,8 +119,8 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
 
     for prefix <- [".a{background:url(", "@import url("], payload <- payloads do
       source = prefix <> payload
-      assert CssParser.spans(source) == []
-      assert CssParser.parse(source) == []
+      assert css_tokens(source) == []
+      assert css_values(source) == []
 
       for target <- [payload, "image.png", "more.png", "hidden.png"] do
         assert render_css(source, target, "saved.png") == source

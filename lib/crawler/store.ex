@@ -80,11 +80,6 @@ defmodule Crawler.Store do
   end
 
   @doc false
-  def fetch_in_flight?({url, scope}) do
-    call({:fetch_in_flight?, identity(url, scope)})
-  end
-
-  @doc false
   def note_picture_type({url, scope}, content_type, generation, queue)
       when is_binary(content_type) do
     call({:note_picture_type, identity(url, scope), content_type, generation, queue})

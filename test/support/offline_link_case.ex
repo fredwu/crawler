@@ -5,7 +5,7 @@ defmodule Crawler.OfflineLinkCase do
 
   import ExUnit.Assertions
 
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   using do
     quote do
@@ -19,7 +19,7 @@ defmodule Crawler.OfflineLinkCase do
 
   def rewrite(body, url, content_type \\ "text/html", html_tag \\ "a") do
     assert {:ok, rewritten} =
-             LinkReplacer.replace_links(body, %{
+             StandaloneRewriteHelpers.replace_links(body, %{
                url: url,
                referrer_url: url,
                content_type: content_type,

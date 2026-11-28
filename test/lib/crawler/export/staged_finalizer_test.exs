@@ -1,6 +1,8 @@
 defmodule Crawler.Export.StagedFinalizerTest do
   use ExUnit.Case, async: false
 
+  import Crawler.FilesystemHelpers
+
   alias Crawler.Analysis
   alias Crawler.Export.Filesystem, as: FS
   alias Crawler.Export.Finalizer
@@ -74,7 +76,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       root = :binary.copy("x", 1_100_000)
       view = binary_part(root, 0, 100_000)
       assert :binary.referenced_byte_size(view) > byte_size(view)
-      {:ok, source} = StagedIO.plan_source("borrowed.bin", view, make_ref())
+      {:ok, source} = StagedIO.plan_source("borrowed.bin", view, make_ref(), :borrowed)
 
       assert {:error, {:limit, :backing_capacity}} =
                StagedIO.write(source, view, c.fs, overlap_only)
@@ -157,7 +159,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert {:ok, _, _, _} = StagedIO.encode(plan, converted, original, bound, funding)
       {:ok, source_plan} = StagedIO.plan_source("converted.source", source, make_ref(), :retained)
       assert {:ok, _} = StagedIO.write(source_plan, source, c.fs, funding)
-      {:ok, borrowed_plan} = StagedIO.plan_source("unpaid.source", source, make_ref())
+      {:ok, borrowed_plan} = StagedIO.plan_source("unpaid.source", source, make_ref(), :borrowed)
 
       assert {:error, {:limit, :backing_capacity}} =
                StagedIO.write(borrowed_plan, source, c.fs, funding)
@@ -593,7 +595,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
   test "released real receipt fences IO and delivered payloads" do
     with_context(fn c ->
-      {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref())
+      {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
 
       message =
         {:crawler_resource_delivery, c.resource, c.lease, self(), make_ref(),
@@ -623,7 +625,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       lease = c.lease
       owner = Process.whereis(Store)
       for receipt <- c.resources, do: assert(:ok == Store.release_resource(receipt))
-      {:ok, plan} = StagedIO.plan_source("transport.bin", "one", make_ref())
+      {:ok, plan} = StagedIO.plan_source("transport.bin", "one", make_ref(), :borrowed)
 
       {:ok, payload_bytes} =
         Crawler.Store.Retained.bytes({:write, plan, "one"}, c.opts.max_analysis_bytes)
@@ -684,7 +686,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
   test "empty staged sources retain digest, size and existence checks" do
     with_context(fn c ->
-      {:ok, plan} = StagedIO.plan_source("empty.source", "", make_ref())
+      {:ok, plan} = StagedIO.plan_source("empty.source", "", make_ref(), :borrowed)
       assert {:ok, _} = StagedIO.write(plan, "", c.fs, c.funding)
       assert {:ok, ""} = StagedIO.read(plan, c.receipt, c.funding)
 
@@ -808,9 +810,9 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert ready.finalizer.outcome.status == :succeeded
       assert {:error, _} = Session.terminate(ready, Outcome.new(:failed))
       assert {:error, :closed} = FS.promote(prepared)
-      assert {:ok, :promoted} = FS.finish(c.fs)
+      assert {:ok, :promoted} = finish(c.fs)
       assert File.exists?(Path.join(c.root, "archive/manifest.json"))
-      assert {:error, :destination_exists} = FS.acquire(c.root, "archive")
+      assert {:error, :destination_exists} = acquire(c.root, "archive")
     end)
   end
 
@@ -819,7 +821,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       target = job(c)
       {:ok, session} = Session.admit(c.session, c.epoch, target)
       bytes = <<1, 2, 3>>
-      {:ok, plan} = StagedIO.plan_source("binary.bin", bytes, make_ref())
+      {:ok, plan} = StagedIO.plan_source("binary.bin", bytes, make_ref(), :borrowed)
       {session, source_operation} = stage(c, session, plan, bytes)
 
       {:ok, session} =
@@ -858,7 +860,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       {:ok, session} = Session.terminate(session, Outcome.new(:cancelled))
       assert session.finalizer.outcome.status == :cancelled
       assert {:error, :closed} = FS.promote(prepared)
-      assert {:ok, :aborted} = FS.finish(c.fs)
+      assert {:ok, :aborted} = finish(c.fs)
       refute File.exists?(Path.join(c.root, "archive"))
     end)
   end
@@ -871,7 +873,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       {:ok, session} = Session.admit(session, c.epoch, second)
       source = ~s|import("./child");|
       source_revision = make_ref()
-      {:ok, plan} = StagedIO.plan_source("shared.source", source, source_revision)
+      {:ok, plan} = StagedIO.plan_source("shared.source", source, source_revision, :borrowed)
       {session, source_operation} = stage(c, session, plan, source)
 
       {:ok, session} =
@@ -968,7 +970,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
   test "standalone publication returns a per-file result and cannot intrude on a managed claim" do
     with_context(fn c ->
       assert {:error, :destination_owned} =
-               FS.publish_file(c.root, "archive/intrude.css", "x",
+               publish_file(c.root, "archive/intrude.css", "x",
                  owner: self(),
                  max_bytes: 1024,
                  max_file_bytes: 512,
@@ -979,7 +981,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                )
 
       assert :ok =
-               FS.publish_file(c.root, "solo.css", "body {}",
+               publish_file(c.root, "solo.css", "body {}",
                  owner: self(),
                  max_bytes: 1024,
                  max_file_bytes: 512,
@@ -1017,7 +1019,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
   end
 
   defp resource(c, session, target, source, type, letter, resolver) do
-    {:ok, plan} = StagedIO.plan_source(letter <> ".source", source, make_ref())
+    {:ok, plan} = StagedIO.plan_source(letter <> ".source", source, make_ref(), :borrowed)
     {session, source_operation} = stage(c, session, plan, source)
 
     {:ok, session} =
@@ -1121,7 +1123,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                      File.chmod!(root, 0o700)
 
                      assert {:ok, fs, receipt} =
-                              FS.acquire(root, "archive",
+                              acquire(root, "archive",
                                 owner: self(),
                                 max_bytes: @limits.max_staged_bytes,
                                 max_file_bytes: @limits.max_file_bytes,

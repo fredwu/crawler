@@ -1,6 +1,8 @@
 defmodule Crawler.Parser.SourceMapTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
   alias Crawler.Parser.SourceMap
 
@@ -51,18 +53,18 @@ defmodule Crawler.Parser.SourceMapTest do
 
     json = ~s|{"version":3,"sources":["src/app.ts"],"mappings":""}|
     encoded = "data:application/json;BASE64," <> Base.encode64(json)
-    refs = SourceMap.link_refs("//# sourceMappingURL=#{encoded}", opts, :javascript)
+    refs = source_map_refs("//# sourceMappingURL=#{encoded}", opts, :javascript)
     assert Enum.map(refs, & &1.url) == ["http://host/js/src/app.ts"]
 
     broken = "//# sourceMappingURL=data:application/json,%ZZ"
-    assert SourceMap.link_refs(broken, opts, :javascript) == []
+    assert source_map_refs(broken, opts, :javascript) == []
   end
 
   test "an external file resolves from the landed URL, not sourceURL or document base" do
     body = "//# sourceURL=generated/app.js\n//# sourceMappingURL=app.js.map\n"
 
     landed =
-      SourceMap.javascript(body, %{
+      source_map_javascript(body, %{
         content_type: "application/javascript",
         url: "http://host/base/app.js",
         referrer_url: "http://host/cdn/app.js",
@@ -78,9 +80,9 @@ defmodule Crawler.Parser.SourceMapTest do
       document_base: "http://host/assets/"
     }
 
-    assert SourceMap.javascript(body, fallback).url == "http://host/base/app.js.map"
+    assert source_map_javascript(body, fallback).url == "http://host/base/app.js.map"
 
-    assert Enum.map(SourceMap.link_refs(body, fallback, :javascript), & &1.url) == [
+    assert Enum.map(source_map_refs(body, fallback, :javascript), & &1.url) == [
              "http://host/base/app.js.map"
            ]
 
@@ -93,9 +95,9 @@ defmodule Crawler.Parser.SourceMapTest do
       document_base: "http://host/assets/"
     }
 
-    assert SourceMap.css(css, sheet).url == "http://host/base/app.css.map"
+    assert source_map_css(css, sheet).url == "http://host/base/app.css.map"
 
-    assert Enum.map(SourceMap.link_refs(css, sheet, :css), & &1.url) == [
+    assert Enum.map(source_map_refs(css, sheet, :css), & &1.url) == [
              "http://host/base/app.css.map"
            ]
   end
@@ -168,7 +170,7 @@ defmodule Crawler.Parser.SourceMapTest do
       referrer_url: script
     }
 
-    assert Enum.map(SourceMap.link_refs(body, opts, :javascript), & &1.url) == [source]
+    assert Enum.map(source_map_refs(body, opts, :javascript), & &1.url) == [source]
 
     text = render_data_map(body, opts)
 
@@ -237,7 +239,7 @@ defmodule Crawler.Parser.SourceMapTest do
       referrer_url: script
     }
 
-    assert Enum.map(SourceMap.link_refs(body, opts, :javascript), & &1.url) == [
+    assert Enum.map(source_map_refs(body, opts, :javascript), & &1.url) == [
              "http://example.com/src/app.ts"
            ]
 
@@ -285,7 +287,7 @@ defmodule Crawler.Parser.SourceMapTest do
       javascript_goal: :script
     }
 
-    assert SourceMap.javascript(body, opts).url == map
+    assert source_map_javascript(body, opts).url == map
 
     assert {:ok, analysis} = Analysis.analyze(body, opts)
     assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
@@ -310,7 +312,7 @@ defmodule Crawler.Parser.SourceMapTest do
     assert saved == "await /x//# sourceMappingURL=fixtures/app.js.map"
 
     module = Map.put(opts, :javascript_goal, :module)
-    assert SourceMap.javascript(body, module) == nil
+    assert source_map_javascript(body, module) == nil
   end
 
   test "a CSS string or a slash comment is not a source map note" do
@@ -321,7 +323,7 @@ defmodule Crawler.Parser.SourceMapTest do
     """
 
     note =
-      SourceMap.css(css, %{
+      source_map_css(css, %{
         url: "http://host/app.css",
         referrer_url: "http://host/app.css",
         content_type: "text/css"
@@ -350,7 +352,7 @@ defmodule Crawler.Parser.SourceMapTest do
       data = SourceMap.encode_data(payload, meta, encoding)
       source = "/* café */\n//# sourceMappingURL=" <> data <> "\n"
 
-      assert Enum.map(SourceMap.link_refs(source, opts, :javascript), & &1.url) == [
+      assert Enum.map(source_map_refs(source, opts, :javascript), & &1.url) == [
                "https://example.test/src/app.ts"
              ]
 
@@ -439,20 +441,20 @@ defmodule Crawler.Parser.SourceMapTest do
 
   defp urls(body) do
     body
-    |> SourceMap.entries(@map_opts)
+    |> source_map_entries(@map_opts)
     |> Enum.map(& &1.url)
   end
 
   defp assert_style_map(body, opts) do
-    assert SourceMap.css(body, opts).url == "http://example.com/assets/app.css.map"
+    assert source_map_css(body, opts).url == "http://example.com/assets/app.css.map"
 
-    assert Enum.map(SourceMap.link_refs(body, opts, :css), & &1.url) == [
+    assert Enum.map(source_map_refs(body, opts, :css), & &1.url) == [
              "http://example.com/assets/app.css.map"
            ]
   end
 
   defp assert_data_sources(body, opts, source, _page) do
-    assert Enum.map(SourceMap.link_refs(body, opts, :javascript), & &1.url) == [source]
+    assert Enum.map(source_map_refs(body, opts, :javascript), & &1.url) == [source]
 
     text = render_data_map(body, opts)
 

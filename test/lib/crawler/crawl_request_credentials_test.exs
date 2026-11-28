@@ -1,7 +1,8 @@
 defmodule Crawler.CrawlRequestCredentialsTest do
   use Crawler.TestCase, async: false
 
-  alias Crawler.Parser.CssParser
+  import Crawler.CssReferenceHelpers
+
   alias Crawler.Store
 
   defmodule AllowAll do
@@ -31,7 +32,7 @@ defmodule Crawler.CrawlRequestCredentialsTest do
     @font-face; body { background: url("after.png"); }
     """
 
-    kinds = source |> CssParser.spans() |> Map.new(&{&1.value, &1.kind})
+    kinds = source |> css_tokens() |> Map.new(&{&1.value, &1.kind})
 
     assert kinds["extra.css"] == :import
     assert kinds["font.woff2"] == :font

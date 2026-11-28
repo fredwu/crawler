@@ -236,13 +236,12 @@ defmodule Crawler.Analysis.CSSGroupProjectionTraceTest do
 
     calls = [
       {Crawler.HTMLSpans, :tags, 2},
-      {Crawler.XMLSpans, :analyze, 2},
+      {Crawler.XMLSpans, :analyze_result, 3},
       {Crawler.Parser.CssParser.Scanner, :analyze_result, 3},
-      {Crawler.Parser.CssParser.Variables, :analyze, 3},
-      {Crawler.Parser.CssParser.VariableGraph, :run, 3},
-      {Crawler.Parser.CssParser.DocumentStyles, :from_sheets, 2},
-      {Crawler.Parser.CssSheets, :remember, 3},
-      {Crawler.Parser.CssSheets, :take_urls, 3}
+      {Crawler.Parser.CssParser.Variables, :analyze_result, 4},
+      {Crawler.Parser.CssParser.VariableGraph, :run_result, 4},
+      {Crawler.Parser.CssParser.DocumentStyles, :from_sheets_result, 3},
+      {Crawler.Parser.CssSheets, :resolve_groups, 2}
     ]
 
     for {module, _fun, _arity} <- calls, do: Code.ensure_loaded!(module)
@@ -267,6 +266,8 @@ end
 
 defmodule Crawler.Analysis.SharedBudgetTest do
   use ExUnit.Case, async: false
+
+  import Crawler.ParseHelpers
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
 
@@ -517,7 +518,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     assert {:ok, limits} = Crawler.Analysis.Limits.new(%{max_facts: 14})
     assert {:ok, seed} = Budget.charge(Budget.new(limits), 4096, facts: 2)
     assert {:ok, seed} = Budget.reserve(seed, 700)
-    assert {:ok, [], first} = Crawler.Parser.SourceMap.data_source_refs_result(note, @opts, seed)
+    assert {:ok, [], first} = data_source_refs(note, @opts, seed)
     assert first.retained == seed.retained
     assert first.scratch == seed.scratch
     assert first.counts.facts == 8
@@ -538,7 +539,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     assert second.peak >= first.peak
 
     assert {:error, {:limit, :lexical_facts}} =
-             Crawler.Parser.SourceMap.data_source_refs_result(note, @opts, second)
+             data_source_refs(note, @opts, second)
 
     assert {:ok, roomy} =
              Budget.charge(Budget.new(Map.put(limits, :max_facts, 1000)), 4096, facts: 2)
@@ -546,7 +547,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     assert {:ok, roomy} = Budget.reserve(roomy, 700)
 
     assert {:ok, [], recovered} =
-             Crawler.Parser.SourceMap.data_source_refs_result(note, @opts, roomy)
+             data_source_refs(note, @opts, roomy)
 
     valid = %{
       note
@@ -559,7 +560,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     }
 
     assert {:ok, [ref], continued} =
-             Crawler.Parser.SourceMap.data_source_refs_result(valid, @opts, recovered)
+             data_source_refs(valid, @opts, recovered)
 
     assert ref.url == "https://example.test/original.js"
     assert continued.counts.facts > recovered.counts.facts
@@ -578,7 +579,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     }
 
     assert {:error, {:limit, {:json, :max_depth}}} =
-             Crawler.Parser.SourceMap.data_source_refs_result(
+             data_source_refs(
                invalid,
                @opts,
                Budget.new(Map.put(limits, :max_facts, 1000))
@@ -716,9 +717,9 @@ defmodule Crawler.Analysis.SharedBudgetTest do
       })
 
     assert {:ok, b} = Budget.count(b, :occurrences)
-    {:ok, manifest} = Crawler.ImportMap.JSON.decode_located(~s|{"start_url":"x"}|)
-    {:ok, rules} = Crawler.ImportMap.JSON.decode_located(~s|{"prefetch":[{"urls":["x"]}]}|)
-    {:ok, map} = Crawler.ImportMap.JSON.decode_located(~s|{"version":3,"sources":["x"]}|)
+    {:ok, manifest} = json_decode_located(~s|{"start_url":"x"}|)
+    {:ok, rules} = json_decode_located(~s|{"prefetch":[{"urls":["x"]}]}|)
+    {:ok, map} = json_decode_located(~s|{"version":3,"sources":["x"]}|)
     resolver = {Crawler.URL, :resolve_result, 3}
     :erlang.trace_pattern(resolver, true, [:call_count])
 
@@ -738,6 +739,16 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     after
       :erlang.trace_pattern(resolver, false, [:call_count])
     end
+  end
+
+  defp data_source_refs(note, opts, budget) do
+    with {:ok, refs, budget} <-
+           Crawler.Parser.SourceMap.reduce_data_source_refs(note, opts, budget, [], fn ref,
+                                                                                       acc,
+                                                                                       budget ->
+             {:ok, [ref | acc], budget}
+           end),
+         do: {:ok, Enum.reverse(refs), budget}
   end
 end
 

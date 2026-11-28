@@ -3,11 +3,11 @@ defmodule Crawler.Parser.Callbacks do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Occurrence
   alias Crawler.HTMLReferences
   alias Crawler.HTMLSpans
   alias Crawler.MediaType
   alias Crawler.Parser.HtmlParser
-  alias Crawler.Parser.LinkParser
   alias Crawler.Robots
 
   def prepare(analysis, opts, %{occurrences: occurrences, budget: budget} = collection) do
@@ -311,7 +311,7 @@ defmodule Crawler.Parser.Callbacks do
   end
 
   defp emit_occurrence(occurrence, opts, handler) do
-    LinkParser.emit_occurrence(occurrence, opts, handler)
+    handler.(Occurrence.handler_element(occurrence), Occurrence.handler_options(occurrence, opts))
   end
 
   defp normalize([]), do: nil

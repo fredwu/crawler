@@ -8,13 +8,6 @@ defmodule Crawler.HTTP.DocumentHeaders do
   @attribute_bytes 24
   @token_byte_overlap 4
 
-  def elements(headers) do
-    case elements_result(headers, Budget.unlimited()) do
-      {:ok, elements, _budget} -> elements
-      {:error, _reason} -> []
-    end
-  end
-
   def elements_result(headers, %Budget{} = budget) when is_list(headers) do
     with {:ok, acc, budget} <- header_elements(headers, "refresh", [], budget),
          {:ok, acc, budget} <- header_elements(headers, "link", acc, budget) do

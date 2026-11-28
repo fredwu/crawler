@@ -6,27 +6,6 @@ defmodule Crawler.Fetcher.Recorder do
   alias Crawler.Store
 
   @doc """
-  Records information about each crawl for internal use.
-
-  ## Examples
-
-      iex> Recorder.record(url: "url1", depth: 2)
-      {:ok, %{depth: 3, url: "url1"}}
-
-      iex> Recorder.record(url: "url2", depth: 2)
-      iex> %Page{url: "url2", storage_revision: revision} = Store.find({"url2", nil})
-      iex> is_reference(revision)
-      true
-  """
-  def record(opts) do
-    with opts <- Enum.into(opts, %{}),
-         {:ok, _pid} <- store_url(opts),
-         opts <- store_url_depth(opts) do
-      {:ok, opts}
-    end
-  end
-
-  @doc """
   Stores page data in `Crawler.Store.DB` for internal or external consumption, if enabled.
 
   ## Examples
@@ -34,7 +13,7 @@ defmodule Crawler.Fetcher.Recorder do
       iex> Recorder.maybe_store_page("body", %{store: nil})
       {:ok, nil}
 
-      iex> Recorder.record(url: "url", depth: 2)
+      iex> Store.add({"url", nil})
       iex> {:ok, {%Page{url: "url", body: "body", opts: %{store: Store, url: "url", scope: nil}, storage_revision: current}, %Page{url: "url", body: nil, storage_revision: previous}}} =
       ...>   Recorder.maybe_store_page("body", %{store: Store, url: "url", scope: nil})
       iex> is_reference(current) and is_reference(previous) and current != previous

@@ -4,7 +4,7 @@ defmodule Crawler.Snapper.BaseAttributesTest do
   alias Crawler.ManagedSnapshotHelpers, as: Managed
   alias Crawler.Parser
   alias Crawler.Snapper
-  alias Crawler.Snapper.LinkReplacer
+  alias Crawler.StandaloneRewriteHelpers
 
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
   import Crawler.TestHelpers, only: [tmp: 1, unique_scope: 1]
@@ -19,7 +19,7 @@ defmodule Crawler.Snapper.BaseAttributesTest do
 
     assert discovered(source) == [@target]
     href = @target
-    assert {:ok, body} = LinkReplacer.replace_links(source, @opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, @opts)
     assert body == ~s|<BASE data-note='a>b' TARGET='_blank' /><a href="#{href}">A</a>|
   end
 
@@ -29,7 +29,7 @@ defmodule Crawler.Snapper.BaseAttributesTest do
 
     assert discovered(source) == [@target]
     href = @target
-    assert {:ok, body} = LinkReplacer.replace_links(source, @opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, @opts)
     assert body == ~s|<base target="_blank"><base target="frame"><a href="#{href}">A</a>|
   end
 
@@ -37,7 +37,7 @@ defmodule Crawler.Snapper.BaseAttributesTest do
     inactive = ~s|<template><base href="/wrong/" target="wrong"></template><base target="_blank">|
     source = inactive <> ~s|<base href="/docs/" href="/ignored/"><a href="next.html">A</a>|
     href = @target
-    assert {:ok, body} = LinkReplacer.replace_links(source, @opts)
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, @opts)
     assert body == inactive <> ~s|<base><a href="#{href}">A</a>|
   end
 

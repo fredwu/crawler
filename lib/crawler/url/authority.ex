@@ -7,12 +7,6 @@ defmodule Crawler.URL.Authority do
 
   # URI.parse/1 drops malformed port text and accepts incomplete IPv6 syntax.
   # Validate the original text before rebuilding a URL from parsed fields.
-  def parse(url, %URI{} = uri) when is_binary(url) do
-    case parse_result(url, uri, Crawler.Analysis.Budget.unlimited()) do
-      {:ok, uri, _budget} -> {:ok, uri}
-      {:invalid, _budget} -> :error
-    end
-  end
 
   @doc false
   def parse_result(url, %URI{} = uri, budget) when is_binary(url) do
