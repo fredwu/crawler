@@ -108,7 +108,7 @@ defmodule Crawler.Store.SettlementCleanupTest do
           wait(fn -> assert {:ok, _, :fetch, _} = Store.checkout_job(opts.queue) end)
 
         assert :ok =
-                 Crawler.Store.Execution.run(admitted, fn owned ->
+                 Crawler.Execution.run(admitted, fn owned ->
                    assert {:ok, _} =
                             Store.add({owned.url, owned.scope}, owned.generation, owned.queue)
 

@@ -3,11 +3,11 @@ defmodule Crawler.CssSettlementTest do
 
   import Crawler.ParseHelpers
 
+  alias Crawler.Execution
   alias Crawler.Parser.CssParser.Variables
   alias Crawler.Parser.CssSheets
   alias Crawler.Store
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
   alias Crawler.Store.Retained
 
   test "already-scanned groups preserve opaque identities and settle later definitions" do

@@ -2,6 +2,9 @@ defmodule Crawler.HTTP.Exchange do
   @moduledoc false
 
   # The adapter, body callback, and body step installed on every prepared request.
+  # Streamed chunks reach `Crawler.HTTP.Body` through the body callback and are
+  # funded before they are kept. A whole body that an adapter delivers at once
+  # reaches the body step already allocated; `max_body` still bounds it.
 
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.Cleanup

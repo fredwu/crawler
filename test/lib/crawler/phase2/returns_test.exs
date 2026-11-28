@@ -3,7 +3,7 @@ defmodule Crawler.Store.ReturnsTest do
 
   alias Crawler.Store
 
-  alias Crawler.Store.Execution
+  alias Crawler.Execution
   alias Crawler.Store.Page
   alias Crawler.StoreInspection
 

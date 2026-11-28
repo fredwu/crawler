@@ -372,7 +372,7 @@ defmodule Crawler.HTMLSpans do
 
       with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment)) do
         segments = [{decoded_at, length, literal_at, length} | segments]
-        {:ok, [parts | binary_part(value, literal_at, length)], Enum.reverse(segments), budget}
+        {:ok, [parts, binary_part(value, literal_at, length)], Enum.reverse(segments), budget}
       end
     end
   end
@@ -394,7 +394,7 @@ defmodule Crawler.HTMLSpans do
             {decoded_at, literal, literal_at, literal} | segments
           ]
 
-          parts = [parts, binary_part(value, literal_at, literal) | replacement]
+          parts = [parts, binary_part(value, literal_at, literal), replacement]
 
           decode_references(
             value,

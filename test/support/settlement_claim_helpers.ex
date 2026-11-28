@@ -2,8 +2,8 @@ defmodule Crawler.SettlementClaimHelpers do
   @moduledoc false
 
   import ExUnit.Assertions
+  alias Crawler.Execution
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Page
 
   def start_source(context, opts, landing, body \\ "FALLBACK") do

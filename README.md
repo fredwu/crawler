@@ -127,6 +127,8 @@ The following built-in defaults come from [`Crawler.Limits`](lib/crawler/limits.
 | `:run_timeout` | `600_000` | Run deadline in milliseconds. |
 | `:robots_failure_ttl` | `60_000` | Milliseconds a failed robots.txt fetch disallows its origin. |
 
+A fetch reserves retained credit for its response body as the body arrives. With a streaming adapter, such as the default Finch adapter, each chunk is funded before Crawler keeps it. An adapter that delivers the whole body at once, such as `Req.Test` or a custom `:adapter` in `:req_options`, allocates that body before body funding runs; `:max_body` still bounds what Crawler keeps of it.
+
 Per-crawl options cannot enlarge the Store's shared resource ceilings. The queue-ticket service reads the application defaults for `:max_queue_tickets` and `:max_tracked_queues` when it starts; the built-in defaults are 32 and 1,024. A crawl's `:max_tracked_queues` can tighten the service roster ceiling for admitting a new queue, but cannot raise it or remove an existing enrollment. Reusing an enrolled queue does not consume another roster slot, even when the caller selects a smaller roster ceiling.
 
 A queue's selected ticket cap stays fixed for its physical lifetime. Requesting a different cap returns `{:error, {:queue_capacity_conflict, existing_cap}}`; a cap above the service ceiling returns `{:error, {:limit, :max_queue_tickets}}`. A full roster returns `{:error, {:limit, :max_tracked_queues}}`. Each issued ticket remains charged until acknowledgement or queue death, including across scope resets. An enrolled queue keeps its roster slot until queue death even after all tickets are acknowledged. These caps cover Crawler submissions, not work callers add directly to an external queue.

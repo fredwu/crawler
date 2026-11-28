@@ -3,7 +3,7 @@ defmodule Crawler.Store.PageResourcesTest do
 
   alias Crawler.Store
 
-  alias Crawler.Store.Execution
+  alias Crawler.Execution
   alias Crawler.StoreInspection
 
   import Crawler.TestHelpers, only: [wait: 1]
@@ -260,9 +260,9 @@ defmodule Crawler.Store.PageResourcesTest do
       receipt: record,
       arena: state.resources.arenas[record.arena],
       run: state.resources.runs[record.run],
-      count: state.persistent_counts[receipt],
-      persistent?: MapSet.member?(state.persistent_resources, receipt),
-      retained: state.retained_pages[scope]
+      count: StoreInspection.persistent_counts(state)[receipt],
+      persistent?: MapSet.member?(StoreInspection.persistent_resources(state), receipt),
+      retained: StoreInspection.scope_receipts(state)[scope]
     }
   end
 
@@ -284,9 +284,9 @@ defmodule Crawler.Store.PageResourcesTest do
 
   defp assert_retained(scope, receipt, count) do
     state = :sys.get_state(Store)
-    assert state.persistent_counts[receipt] == {count, 0}
-    assert MapSet.member?(state.persistent_resources, receipt)
-    assert Map.has_key?(state.retained_pages[scope].members, receipt)
+    assert StoreInspection.persistent_counts(state)[receipt] == {count, 0}
+    assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
+    assert Map.has_key?(StoreInspection.scope_receipts(state)[scope].members, receipt)
     assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
     assert state.resources.receipts[receipt].metadata >= 4_096
 
@@ -298,9 +298,9 @@ defmodule Crawler.Store.PageResourcesTest do
 
   defp assert_unindexed(scope, receipt) do
     state = :sys.get_state(Store)
-    refute Map.has_key?(state.persistent_counts, receipt)
-    refute MapSet.member?(state.persistent_resources, receipt)
-    ring = Map.get(state.retained_pages, scope, Crawler.Frontier.Ring.new())
+    refute Map.has_key?(StoreInspection.persistent_counts(state), receipt)
+    refute MapSet.member?(StoreInspection.persistent_resources(state), receipt)
+    ring = Map.get(StoreInspection.scope_receipts(state), scope, Crawler.Frontier.Ring.new())
     refute Map.has_key?(ring.members, receipt)
   end
 

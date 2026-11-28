@@ -462,7 +462,7 @@ defmodule Crawler.Phase2.ControlIntegrationTest do
     on_exit(fn -> Store.dispose_scope(scope) end)
 
     assert :ok =
-             Crawler.Store.Execution.run(
+             Crawler.Execution.run(
                %{scope: scope, url: "https://control.test/feed", max_control_documents: 2},
                fn opts ->
                  assert :ok = Store.account_control_document(opts)

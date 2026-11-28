@@ -3,6 +3,7 @@ defmodule Crawler.CustomStorageOnceTest do
 
   alias Crawler.Store
   alias Crawler.Store.CustomStorage
+  alias Crawler.StoreInspection
 
   defmodule HeldStore do
     def add_page_data(key, body, opts) do
@@ -247,17 +248,17 @@ defmodule Crawler.CustomStorageOnceTest do
   end
 
   defp assert_marker_retained(state, opts, receipt) do
-    {ordinary, issued} = state.persistent_counts[receipt]
+    {ordinary, issued} = StoreInspection.persistent_counts(state)[receipt]
     assert ordinary + issued > 0
-    assert MapSet.member?(state.persistent_resources, receipt)
+    assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
     assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
     assert state.resources.receipts[receipt].run === {opts.scope, opts.generation}
   end
 
   defp assert_marker_unindexed(state, opts, receipt) do
-    refute Map.has_key?(state.persistent_counts, receipt)
-    refute MapSet.member?(state.persistent_resources, receipt)
-    ring = Map.get(state.retained_pages, opts.scope, Crawler.Frontier.Ring.new())
+    refute Map.has_key?(StoreInspection.persistent_counts(state), receipt)
+    refute MapSet.member?(StoreInspection.persistent_resources(state), receipt)
+    ring = Map.get(StoreInspection.scope_receipts(state), opts.scope, Crawler.Frontier.Ring.new())
     refute Map.has_key?(ring.members, receipt)
   end
 

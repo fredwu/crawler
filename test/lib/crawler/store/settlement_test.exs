@@ -181,8 +181,8 @@ defmodule Crawler.Store.SettlementTest do
 
     for receipt <- receipts do
       assert Map.has_key?(state.resources.receipts, receipt)
-      assert MapSet.member?(state.persistent_resources, receipt)
-      assert state.persistent_counts[receipt] == {0, 1}
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
+      assert StoreInspection.persistent_counts(state)[receipt] == {0, 1}
     end
 
     assert paused_ticket(context.queue) == ticket
@@ -230,8 +230,8 @@ defmodule Crawler.Store.SettlementTest do
     finish_landing(rig)
     assert candidate(rig).status == :queued
     state = :sys.get_state(Store)
-    assert state.persistent_counts[receipt] == {1, 1}
-    assert Map.has_key?(state.retained_pages[context.scope].members, receipt)
+    assert StoreInspection.persistent_counts(state)[receipt] == {1, 1}
+    assert Map.has_key?(StoreInspection.scope_receipts(state)[context.scope].members, receipt)
     original = state.resources.receipts[receipt]
     assert original.actual > 0
     {actor, token} = issue_settlement(rig)
@@ -243,11 +243,11 @@ defmodule Crawler.Store.SettlementTest do
       assert Crawler.Frontier.Ring.size(state.retiring_runs) == 0
       assert Crawler.Store.Claims.owned?(state.claims, token, actor)
       assert candidate(rig).status == {:running, token}
-      assert state.persistent_counts[receipt] == {0, 1}
-      assert MapSet.member?(state.persistent_resources, receipt)
+      assert StoreInspection.persistent_counts(state)[receipt] == {0, 1}
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert state.resources.receipts[receipt].actual == original.actual
       assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
-      refute Map.has_key?(state.retained_pages, context.scope)
+      refute Map.has_key?(StoreInspection.scope_receipts(state), context.scope)
       refute Store.find(source)
     end)
 
@@ -664,7 +664,7 @@ defmodule Crawler.Store.SettlementTest do
     assert :skip = StoreInspection.start_settlement(rig.ref)
     assert Store.find({rig.landing, context.scope}).body == "OTHER"
     assert candidate(rig).status == :waiting
-    assert :ok = StoreInspection.finish_work(context.scope, context.generation, false, other)
+    assert :ok = StoreInspection.finish_work(context.scope, context.generation, other)
     assert candidate(rig).status == :queued
     OPQ.resume(context.queue)
     await_idle(rig.source_opts)
@@ -823,9 +823,9 @@ defmodule Crawler.Store.SettlementTest do
     assert candidate(rig).status == {:running, token}
 
     for receipt <- receipts do
-      assert state.persistent_counts[receipt] == {0, 1}
+      assert StoreInspection.persistent_counts(state)[receipt] == {0, 1}
       assert state.resources.receipts[receipt].actual > 0
-      assert MapSet.member?(state.persistent_resources, receipt)
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
     end
   end
@@ -844,7 +844,7 @@ defmodule Crawler.Store.SettlementTest do
       assert state.settlements.pending == %{}
 
       for receipt <- receipts do
-        assert state.persistent_counts[receipt] == {0, 1}
+        assert StoreInspection.persistent_counts(state)[receipt] == {0, 1}
         assert Map.has_key?(state.resources.receipts, receipt)
       end
     end)
@@ -886,7 +886,7 @@ defmodule Crawler.Store.SettlementTest do
 
     for receipt <- replacement_receipts do
       state = :sys.get_state(Store)
-      assert state.persistent_counts[receipt] == {1, 0}
+      assert StoreInspection.persistent_counts(state)[receipt] == {1, 0}
       assert Map.has_key?(state.resources.receipts, receipt)
     end
 
@@ -978,7 +978,10 @@ defmodule Crawler.Store.SettlementTest do
       )
 
     baseline = :sys.get_state(Store)
-    successful_counts = Map.take(baseline.persistent_counts, MapSet.to_list(successful_resources))
+
+    successful_counts =
+      Map.take(StoreInspection.persistent_counts(baseline), MapSet.to_list(successful_resources))
+
     assert Store.ops_count(context.scope) == 1
 
     observer = self()
@@ -989,9 +992,14 @@ defmodule Crawler.Store.SettlementTest do
     assert body_receipt === held.body_receipt
     state = :sys.get_state(Store)
     assert state.scheduler_workers[held.claim].completed_alias == {held.landing, held.receipt}
-    assert state.persistent_counts[held.receipt] == {1, 0}
-    assert MapSet.member?(state.persistent_resources, held.receipt)
-    assert Map.has_key?(state.retained_pages[context.scope].members, held.receipt)
+    assert StoreInspection.persistent_counts(state)[held.receipt] == {1, 0}
+    assert MapSet.member?(StoreInspection.persistent_resources(state), held.receipt)
+
+    assert Map.has_key?(
+             StoreInspection.scope_receipts(state)[context.scope].members,
+             held.receipt
+           )
+
     assert Map.has_key?(state.resources.receipts[held.receipt].holders, Process.whereis(Store))
 
     assert [_] =
@@ -1011,7 +1019,10 @@ defmodule Crawler.Store.SettlementTest do
       refute Store.find_processed(held.source)
       refute Store.find(held.landing)
       assert_released([held.receipt])
-      ring = Map.get(state.retained_pages, context.scope, Crawler.Frontier.Ring.new())
+
+      ring =
+        Map.get(StoreInspection.scope_receipts(state), context.scope, Crawler.Frontier.Ring.new())
+
       refute Map.has_key?(ring.members, held.receipt)
 
       assert :ets.lookup(Crawler.Store.Resources, {:grant, held.receipt, Process.whereis(Store)}) ==
@@ -1019,7 +1030,10 @@ defmodule Crawler.Store.SettlementTest do
 
       assert Store.find_processed(successful.source) === successful_source
       assert Store.find_processed(successful.landing) === successful_landing
-      assert Map.take(state.persistent_counts, Map.keys(successful_counts)) === successful_counts
+
+      assert Map.take(StoreInspection.persistent_counts(state), Map.keys(successful_counts)) ===
+               successful_counts
+
       assert Store.ops_count(context.scope) == 1
       assert state.resources.receipts[body_receipt].holders[holder].status == :adopted
       refute Map.has_key?(state.resources.receipts[body_receipt].holders, Process.whereis(Store))
@@ -1085,7 +1099,7 @@ defmodule Crawler.Store.SettlementTest do
 
   defp run_completed_alias(%{queue: nil} = opts, observer) do
     worker = self()
-    Crawler.Store.Execution.run_job(opts, &hold_completed_alias(&1, observer, worker))
+    Crawler.Execution.run_job(opts, &hold_completed_alias(&1, observer, worker))
   end
 
   defp run_completed_alias(opts, observer) do
@@ -1093,7 +1107,7 @@ defmodule Crawler.Store.SettlementTest do
     worker = self()
 
     assert :ok =
-             Crawler.Store.Execution.run(admitted, &hold_completed_alias(&1, observer, worker))
+             Crawler.Execution.run(admitted, &hold_completed_alias(&1, observer, worker))
 
     assert :ok = Store.complete_job(claim, Crawler.Job.Outcome.new(:succeeded))
   end
@@ -1299,7 +1313,7 @@ defmodule Crawler.Store.SettlementTest do
         source_worker = self()
 
         retained =
-          Crawler.Store.Execution.run(admitted, fn owned ->
+          Crawler.Execution.run(admitted, fn owned ->
             assert %Crawler.Store.Page{} = page = Crawler.Fetcher.fetch(owned)
             maybe_share_candidate_page(context, page, owned)
 
@@ -1387,8 +1401,8 @@ defmodule Crawler.Store.SettlementTest do
     state = :sys.get_state(Store)
 
     for receipt <- receipts do
-      refute Map.has_key?(state.persistent_counts, receipt)
-      refute MapSet.member?(state.persistent_resources, receipt)
+      refute Map.has_key?(StoreInspection.persistent_counts(state), receipt)
+      refute MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       refute Map.has_key?(state.resources.receipts, receipt)
     end
   end
@@ -1413,7 +1427,7 @@ defmodule Crawler.Store.SettlementTest do
         claimant = self()
 
         assert :ok =
-                 Crawler.Store.Execution.run(admitted, fn owned ->
+                 Crawler.Execution.run(admitted, fn owned ->
                    target = if bind_target?, do: owned.target_handle
 
                    case Store.add(

@@ -341,7 +341,7 @@ defmodule Crawler.ParseHelpers do
   end
 
   defp nofollow?(tags, opts) do
-    case Robots.nofollow_result(tags, opts, Budget.unlimited()) do
+    case Robots.Directives.nofollow_result(tags, opts, Budget.unlimited()) do
       {:ok, blocked, _budget} -> blocked
       {:error, _reason} -> false
     end

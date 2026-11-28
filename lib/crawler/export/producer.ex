@@ -5,6 +5,7 @@ defmodule Crawler.Export.Producer do
   alias Crawler.Analysis.Budget
   alias Crawler.Deadline
   alias Crawler.Dispatcher
+  alias Crawler.Export.Client
   alias Crawler.Export.Runtime
   alias Crawler.Export.Stage
   alias Crawler.Parser
@@ -55,13 +56,13 @@ defmodule Crawler.Export.Producer do
            :ok <- Stage.source(runtime, prepared, credit, export.assignment),
            :ok <- stage_current(runtime, prepared, credit, mode),
            :ok <- refresh_all(runtime, export.epoch),
-           do: Store.arm_export(opts, export.epoch)
+           do: Client.arm(opts, export.epoch)
     end)
   end
 
   defp with_runtime(opts, consume) do
     with_context(opts, fn export ->
-      with {:ok, filesystem} <- Store.export_filesystem(opts, export.epoch) do
+      with {:ok, filesystem} <- Client.filesystem(opts, export.epoch) do
         consume.(Runtime.new(opts, export.epoch, export.job, filesystem), export)
       end
     end)
@@ -73,7 +74,7 @@ defmodule Crawler.Export.Producer do
 
   defp refresh_all(runtime, epoch) do
     with :ok <- Deadline.check(runtime.opts.crawler_deadline) do
-      case Store.export_refresh_batch(runtime.opts, epoch) do
+      case Client.refresh_batch(runtime.opts, epoch) do
         {:ok, batch, receipt} ->
           {result, released} =
             try do
@@ -82,10 +83,10 @@ defmodule Crawler.Export.Producer do
                   refresh_row(runtime, row, replay, credit, consume)
                 end)
 
-              {result, Store.release_export_refresh(runtime.opts, epoch, receipt)}
+              {result, Client.release_refresh(runtime.opts, epoch, receipt)}
             catch
               kind, reason ->
-                Store.release_export_refresh(runtime.opts, epoch, receipt)
+                Client.release_refresh(runtime.opts, epoch, receipt)
                 :erlang.raise(kind, reason, __STACKTRACE__)
             after
               Store.release_resource(receipt)
@@ -210,7 +211,7 @@ defmodule Crawler.Export.Producer do
   defp staged(other), do: other
 
   defp with_context(opts, consume) do
-    case Store.export_context(opts) do
+    case Client.context(opts) do
       {:ok, %{context_receipt: receipt} = export} ->
         try do
           consume.(export)

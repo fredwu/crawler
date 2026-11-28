@@ -1,0 +1,240 @@
+defmodule Crawler.Store.Server.Robots do
+  @moduledoc false
+
+  # Cached robots rules per scope and origin: one loading owner, its waiters,
+  # funded readers, and retirement. Owns `robots`, `robots_monitors`, and
+  # `robots_receipts`.
+
+  alias Crawler.Robots.Rules
+  alias Crawler.Store.Authority
+  alias Crawler.Store.ResourceManager
+  alias Crawler.Store.Resources
+  alias Crawler.Store.Server.Shared
+  alias Crawler.Store.State
+
+  def handle({:claim_robots, scope, origin, generation, queue, user_agent}, from, state, lease) do
+    {pid, _tag} = from
+
+    if Shared.current_work?(state, lease, scope, generation, queue) and not is_nil(generation) do
+      case State.claim_robots(state, scope, origin, from, pid, queue, user_agent) do
+        {{:reply, {:ready, rules}}, state} ->
+          reply_robots_reader(state, scope, origin, pid, Rules.agent_rules(rules, user_agent))
+
+        {{:reply, reply}, state} ->
+          {:reply, reply, state}
+
+        {{:noreply, :wait}, state} ->
+          {:noreply, state}
+      end
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  def handle(
+        {:finish_robots, scope, origin, rules, generation, queue, context},
+        {pid, _tag},
+        state,
+        lease
+      ) do
+    receipt = context[:robots_receipt]
+
+    funded? =
+      if lease,
+        do: is_reference(receipt) and Authority.resource_current?(receipt, lease, self()),
+        else: true
+
+    if Shared.current_work?(state, lease, scope, generation, queue) and not is_nil(generation) and
+         funded? do
+      owner? = match?({:loading, _, ^pid, ^queue, _}, get_in(state.robots, [scope, origin]))
+
+      if owner? do
+        finish_owned_robots(state, scope, origin, rules, pid, queue, receipt)
+      else
+        {:reply, {:error, :stale}, state}
+      end
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  def handle(
+        {:cache_robots_failure, scope, origin, rules, generation, queue, ttl},
+        {pid, _tag},
+        state,
+        lease
+      ) do
+    if Shared.current_work?(state, lease, scope, generation, queue) and not is_nil(generation) do
+      {waiters, state} =
+        State.cache_robots_failure(state, scope, origin, rules, pid, queue, ttl)
+
+      reply_robots(waiters, {:ready, rules})
+      {:reply, :ok, state}
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  def handle(
+        {:forget_robots, scope, origin, rules, generation, queue},
+        {pid, _tag},
+        state,
+        lease
+      ) do
+    if Shared.current_work?(state, lease, scope, generation, queue) and not is_nil(generation) do
+      {waiters, state} = State.forget_robots(state, scope, origin, pid, queue)
+
+      reply_robots(waiters, robots_reply(rules))
+      {:reply, :ok, state}
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  def retire_robots_receipt(state, {scope, generation} = run) do
+    if Map.has_key?(state.scopes, scope) and State.current?(state, scope, generation) do
+      {false, state}
+    else
+      take_retired_robots_receipt(state, run)
+    end
+  end
+
+  defp take_retired_robots_receipt(state, run) do
+    origins = Map.get(state.robots_receipts, run, %{})
+
+    case :maps.next(:maps.iterator(origins)) do
+      :none ->
+        {false, state}
+
+      {origin, receipt, _iterator} ->
+        origins = Map.delete(origins, origin)
+
+        index =
+          if map_size(origins) == 0,
+            do: Map.delete(state.robots_receipts, run),
+            else: Map.put(state.robots_receipts, run, origins)
+
+        state = retire_robots_cache(%{state | robots_receipts: index}, run, origin)
+        {map_size(origins) > 0, ResourceManager.unhold(state, receipt, :robots)}
+    end
+  end
+
+  defp retire_robots_cache(state, {scope, generation}, origin) do
+    if Map.has_key?(state.scopes, scope) and State.generation(state, scope) === generation and
+         state.scopes[scope].outcome != :open do
+      State.forget_robot(state, scope, origin)
+    else
+      state
+    end
+  end
+
+  defp fund_robots_reader(state, scope, origin, worker) do
+    lease = state.execution_workers[worker]
+    receipt = get_in(state.robots_receipts, [{scope, State.generation(state, scope)}, origin])
+
+    case {state.executions[lease], Resources.receipt(state.resources, receipt)} do
+      {%{arena: arena}, %{holders: holders}} ->
+        if Map.has_key?(holders, worker) do
+          {:ok, state}
+        else
+          retain_robots_reader(state, receipt, arena, lease, worker)
+        end
+
+      _ ->
+        {:ok, state}
+    end
+  end
+
+  defp robots_reply({:error, reason} = error) do
+    if Crawler.Store.RunStatus.limit_reason(reason),
+      do: error,
+      else: {:ready, Rules.disallow_all()}
+  end
+
+  defp robots_reply(rules), do: {:ready, rules}
+
+  def fail_owned_robots(state, lease, {:error, reason} = result) do
+    with reason when not is_nil(reason) <- Crawler.Store.RunStatus.limit_reason(reason),
+         %{worker: worker, opts: opts} <- state.executions[lease],
+         %{revision: _} <- state.scopes[opts.scope],
+         true <- State.generation(state, opts.scope) === opts.generation,
+         true <- Map.has_key?(state.scopes[opts.scope].work, opts.queue) do
+      {waiters, state} = State.forget_robots_owner(state, opts.scope, worker, opts.queue)
+      reply_robots(waiters, result)
+      state
+    else
+      _ -> state
+    end
+  end
+
+  def reply_robots(waiters, reply) do
+    Enum.each(waiters, fn {from, _queue, user_agent} ->
+      GenServer.reply(from, agent_reply(reply, user_agent))
+    end)
+  end
+
+  defp agent_reply({:ready, rules}, user_agent),
+    do: {:ready, Rules.agent_rules(rules, user_agent)}
+
+  defp agent_reply(reply, _user_agent), do: reply
+
+  defp reply_robots_reader(state, scope, origin, pid, rules) do
+    {reply, state} = fund_robots_reader(state, scope, origin, pid)
+    {:reply, if(reply == :ok, do: {:ready, rules}, else: reply), state}
+  end
+
+  defp finish_owned_robots(state, scope, origin, rules, pid, queue, receipt) do
+    {waiters, state} = State.finish_robots(state, scope, origin, rules, pid, queue)
+    run = {scope, State.generation(state, scope)}
+
+    state =
+      if receipt do
+        {_, state} =
+          ResourceManager.transition(state, Resources.adopt(state.resources, receipt, self()))
+
+        robots =
+          Map.update(
+            state.robots_receipts,
+            run,
+            %{origin => receipt},
+            &Map.put(&1, origin, receipt)
+          )
+
+        ResourceManager.hold(%{state | robots_receipts: robots}, receipt, :robots, scope)
+      else
+        state
+      end
+
+    state =
+      Enum.reduce(waiters, state, fn {from, _queue, user_agent}, state ->
+        {worker, _} = from
+        {reply, state} = fund_robots_reader(state, scope, origin, worker)
+        ready = {:ready, Rules.agent_rules(rules, user_agent)}
+        GenServer.reply(from, if(reply == :ok, do: ready, else: reply))
+        state
+      end)
+
+    {:reply, :ok, state}
+  end
+
+  defp retain_robots_reader(state, receipt, arena, lease, worker) do
+    {reply, state} =
+      ResourceManager.transition(
+        state,
+        Resources.retain_from(
+          ResourceManager.ledger(state),
+          receipt,
+          arena,
+          lease,
+          self(),
+          worker
+        )
+      )
+
+    if reply == :ok do
+      ResourceManager.transition(state, Resources.adopt(state.resources, receipt, worker))
+    else
+      {reply, state}
+    end
+  end
+end

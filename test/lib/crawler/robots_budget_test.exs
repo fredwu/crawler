@@ -11,11 +11,15 @@ defmodule Crawler.RobotsBudgetTest do
     opts = %{headers: [{"x-robots-tag", "index"}]}
 
     assert {:error, {:limit, :lexical_facts}} =
-             Robots.nofollow_result(tags, opts, budget(max_facts: 8))
+             Robots.Directives.nofollow_result(tags, opts, budget(max_facts: 8))
 
-    assert {:ok, true, residual} = Robots.nofollow_result(tags, opts, budget(max_facts: 9))
+    assert {:ok, true, residual} =
+             Robots.Directives.nofollow_result(tags, opts, budget(max_facts: 9))
+
     assert residual.counts.facts == 9
-    assert {:error, {:limit, :lexical_facts}} = Robots.nofollow_result([], opts, residual)
+
+    assert {:error, {:limit, :lexical_facts}} =
+             Robots.Directives.nofollow_result([], opts, residual)
   end
 
   test "page and agent directives preserve comma and first-colon semantics" do
@@ -33,11 +37,11 @@ defmodule Crawler.RobotsBudgetTest do
 
     for {content, expected} <- fixtures do
       opts = %{headers: [{"X-Robots-Tag", content}], user_agent: "Crawler/1"}
-      assert {:ok, ^expected, _budget} = Robots.nofollow_result([], opts, budget())
+      assert {:ok, ^expected, _budget} = Robots.Directives.nofollow_result([], opts, budget())
       assert header_nofollow?(opts.headers, opts.user_agent) == expected
 
       assert {:ok, ^expected, _budget} =
-               Robots.nofollow_result(
+               Robots.Directives.nofollow_result(
                  [meta("robots", content)],
                  %{opts | headers: []},
                  budget()
@@ -57,17 +61,21 @@ defmodule Crawler.RobotsBudgetTest do
           {"fredwu", false}
         ] do
       opts = %{headers: [{"x-robots-tag", name <> ": nofollow"}], user_agent: ua}
-      assert {:ok, ^expected, _budget} = Robots.nofollow_result([], opts, budget())
+      assert {:ok, ^expected, _budget} = Robots.Directives.nofollow_result([], opts, budget())
 
       assert {:ok, ^expected, _budget} =
-               Robots.nofollow_result([meta(name, "nofollow")], %{user_agent: ua}, budget())
+               Robots.Directives.nofollow_result(
+                 [meta(name, "nofollow")],
+                 %{user_agent: ua},
+                 budget()
+               )
     end
   end
 
   test "inactive meta tags stay inert and eligible names retain normalization" do
     for flags <- [%{closing?: true}, %{in_template?: true}, %{in_shadow_root?: true}] do
       assert {:ok, false, _budget} =
-               Robots.nofollow_result(
+               Robots.Directives.nofollow_result(
                  [Map.merge(meta("robots", "nofollow"), flags)],
                  %{},
                  budget()
@@ -75,14 +83,19 @@ defmodule Crawler.RobotsBudgetTest do
     end
 
     for name <- [" Robots ", " CRAWLER "] do
-      assert {:ok, true, _budget} = Robots.nofollow_result([meta(name, "none")], %{}, budget())
+      assert {:ok, true, _budget} =
+               Robots.Directives.nofollow_result([meta(name, "none")], %{}, budget())
     end
 
     assert {:ok, false, _budget} =
-             Robots.nofollow_result([%{meta("robots", "nofollow") | name: "link"}], %{}, budget())
+             Robots.Directives.nofollow_result(
+               [%{meta("robots", "nofollow") | name: "link"}],
+               %{},
+               budget()
+             )
 
     assert {:ok, false, _budget} =
-             Robots.nofollow_result([meta("googlebot", "nofollow")], %{}, budget())
+             Robots.Directives.nofollow_result([meta("googlebot", "nofollow")], %{}, budget())
   end
 
   test "owned temporary structures retire while caller-held bytes remain" do
@@ -90,7 +103,7 @@ defmodule Crawler.RobotsBudgetTest do
     assert {:ok, initial} = Budget.charge(initial, 900)
     assert {:ok, initial} = Budget.reserve(initial, 700)
     opts = %{headers: [{"x-robots-tag", "index"}], user_agent: "Crawler/1"}
-    assert {:ok, false, result} = Robots.nofollow_result([], opts, initial)
+    assert {:ok, false, result} = Robots.Directives.nofollow_result([], opts, initial)
     assert result.retained == 900
     assert result.scratch == 700
     assert result.peak > result.retained + result.scratch
@@ -109,7 +122,7 @@ defmodule Crawler.RobotsBudgetTest do
 
     for {tags, opts} <- cases do
       assert {:error, {:limit, :analysis_bytes}} =
-               Robots.nofollow_result(tags, opts, budget(max_total_bytes: 4096))
+               Robots.Directives.nofollow_result(tags, opts, budget(max_total_bytes: 4096))
     end
   end
 
@@ -124,7 +137,7 @@ defmodule Crawler.RobotsBudgetTest do
         ~s|<html xmlns="http://www.w3.org/1999/xhtml" xmlns:q="urn:foreign"><meta #{name}="robots" #{content}="nofollow"/></html>|
 
       assert {:ok, %{tags: tags}} = xml_analyze(source)
-      assert {:ok, false, result} = Robots.nofollow_result(tags, %{}, budget())
+      assert {:ok, false, result} = Robots.Directives.nofollow_result(tags, %{}, budget())
       assert result.scratch == 0
     end
 
@@ -133,34 +146,48 @@ defmodule Crawler.RobotsBudgetTest do
                content_type: "application/xhtml+xml"
              )
 
-    assert {:ok, true, _budget} = Robots.nofollow_result(tags, %{}, budget())
+    assert {:ok, true, _budget} = Robots.Directives.nofollow_result(tags, %{}, budget())
     assert meta_nofollow?(~s|<META NAME="robots" CONTENT="nofollow">|, "crawler")
   end
 
   test "the root owns bypass and namespace decisions" do
     opts = %{respect_robots: false, robots_nofollow: false, headers: [{"x-robots-tag", "none"}]}
-    assert {:ok, true, _budget} = Robots.nofollow_result([], opts, budget())
-    assert {:ok, false, _budget} = Robots.nofollow_result([], %{robots_nofollow: true}, budget())
+    assert {:ok, true, _budget} = Robots.Directives.nofollow_result([], opts, budget())
+
+    assert {:ok, false, _budget} =
+             Robots.Directives.nofollow_result([], %{robots_nofollow: true}, budget())
   end
 
   test "safe heterogeneous names and native nonbinary fallbacks remain supported" do
     for name <- ["X-Robots-Tag", :"X-Robots-Tag", ~c"X-Robots-Tag", ["X-", ~c"Robots", "-Tag"]] do
       assert {:ok, true, result} =
-               Robots.nofollow_result([], %{headers: [{name, "none"}]}, budget())
+               Robots.Directives.nofollow_result([], %{headers: [{name, "none"}]}, budget())
 
       assert result.scratch == 0
     end
 
     assert {:ok, false, _budget} =
-             Robots.nofollow_result([], %{headers: [{1, "none"}, {1.5, "none"}]}, budget())
+             Robots.Directives.nofollow_result(
+               [],
+               %{headers: [{1, "none"}, {1.5, "none"}]},
+               budget()
+             )
 
     for ua <- [nil, 123, %URI{}] do
       assert {:ok, true, _budget} =
-               Robots.nofollow_result([meta("crawler", "none")], %{user_agent: ua}, budget())
+               Robots.Directives.nofollow_result(
+                 [meta("crawler", "none")],
+                 %{user_agent: ua},
+                 budget()
+               )
     end
 
     assert {:ok, false, _budget} =
-             Robots.nofollow_result([], %{headers: [{"x-robots-tag", %URI{}}]}, budget())
+             Robots.Directives.nofollow_result(
+               [],
+               %{headers: [{"x-robots-tag", %URI{}}]},
+               budget()
+             )
   end
 
   defp meta(name, content) do
@@ -198,7 +225,11 @@ defmodule Crawler.RobotsBudgetStopTest do
       value = "index," <> String.duplicate("x,", 1024) <> "nofollow"
 
       assert {:error, {:limit, :lexical_facts}} =
-               Robots.nofollow_result([], %{headers: [{"x-robots-tag", value}]}, budget(6))
+               Robots.Directives.nofollow_result(
+                 [],
+                 %{headers: [{"x-robots-tag", value}]},
+                 budget(6)
+               )
 
       assert {:call_count, 1} = :erlang.trace_info(call, :call_count)
     end)
@@ -207,7 +238,7 @@ defmodule Crawler.RobotsBudgetStopTest do
   test "fact exhaustion never inserts the next product into the token set" do
     traced({MapSet, :put, 2}, fn call ->
       assert {:error, {:limit, :lexical_facts}} =
-               Robots.nofollow_result([], %{user_agent: "a b c d"}, budget(7))
+               Robots.Directives.nofollow_result([], %{user_agent: "a b c d"}, budget(7))
 
       assert {:call_count, 1} = :erlang.trace_info(call, :call_count)
     end)
@@ -218,7 +249,7 @@ defmodule Crawler.RobotsBudgetStopTest do
 
     traced({String.Chars.URI, :to_string, 1}, fn call ->
       assert {:error, :unsupported_robots_scalar} =
-               Robots.nofollow_result(
+               Robots.Directives.nofollow_result(
                  [],
                  %{headers: [{%URI{path: "x-robots-tag"}, "none"}]},
                  budget(100)

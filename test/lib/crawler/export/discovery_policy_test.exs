@@ -114,7 +114,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
 
       if first == :fetch do
         refute_received {:requested, "/child", _}
-        assert {:ok, %{state: :admitting}} = Store.export_status(direct.opts)
+        assert {:ok, %{state: :admitting}} = Crawler.Export.Client.status(direct.opts)
         send(parser, {:continue_parser, parsed_target})
       end
 
@@ -127,7 +127,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       assert_receive {:requested, "/child", _}, 2_000
       assert_receive {:parser_called, child_url, _, _}, 2_000
       assert child_url == "https://discovery-policy.test/child"
-      wait(fn -> assert {:ok, %{state: :ready}} = Store.export_status(parsed.opts) end)
+      wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(parsed.opts) end)
       assert_separate_artifacts(c, direct, parsed)
       refute_receive {:requested, _, _}
       refute_receive {:parser_called, _, _, _}

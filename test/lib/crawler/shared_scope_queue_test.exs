@@ -292,7 +292,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Map.get(Agent.get(requests, & &1), "/retire/lost-queued", 0) == 0
 
     assert {:error, :stale} =
-             StoreInspection.finish_work(shared_scope, lost[:generation], true, owner[:queue])
+             StoreInspection.finish_work(shared_scope, lost[:generation], owner[:queue])
 
     assert Store.pending_count(shared_scope) == 2
     assert Store.inflight_count(shared_scope) == 1

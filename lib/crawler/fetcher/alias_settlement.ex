@@ -10,7 +10,7 @@ defmodule Crawler.Fetcher.AliasSettlement do
   def run(ref, token, options, bytes) do
     result =
       try do
-        Crawler.Store.Execution.run(options, fn owned ->
+        Crawler.Execution.run(options, fn owned ->
           Store.settlement_payload(ref, token, owned, bytes, &store/2)
         end)
       catch

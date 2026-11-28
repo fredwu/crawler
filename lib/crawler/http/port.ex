@@ -43,6 +43,12 @@ defmodule Crawler.HTTP.Port do
   @callback control_started(context :: map()) :: :ok | {:error, term()}
   @callback control_finished(context :: map()) :: :ok | {:error, term()}
 
+  @doc """
+  Raises the response receipt in `context` to `capacity` bytes before the body
+  grows past what it funds.
+  """
+  @callback fund_body(context :: map(), capacity :: non_neg_integer()) :: :ok | {:error, term()}
+
   @callback account_control(
               context :: map(),
               sequence :: pos_integer(),

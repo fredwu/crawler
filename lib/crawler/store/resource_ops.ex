@@ -17,6 +17,7 @@ defmodule Crawler.Store.ResourceOps do
   """
 
   alias Crawler.Store.Authority
+  alias Crawler.Store.Funding
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
 
@@ -108,7 +109,14 @@ defmodule Crawler.Store.ResourceOps do
     if live?(holder) do
       reserve(
         state,
-        Resources.reserve(state.resources, context.arena, context.lease, kind, bytes, holder)
+        Resources.reserve(
+          ResourceManager.ledger(state),
+          context.arena,
+          context.lease,
+          kind,
+          bytes,
+          holder
+        )
       )
     else
       {{:error, :stale}, state}
@@ -119,7 +127,7 @@ defmodule Crawler.Store.ResourceOps do
     if live?(holder) do
       operation =
         Resources.reserve_up_to(
-          state.resources,
+          ResourceManager.ledger(state),
           context.arena,
           context.lease,
           kind,
@@ -160,7 +168,7 @@ defmodule Crawler.Store.ResourceOps do
         unavailable: unavailable(credit.unavailable, results)
     }
 
-    case Crawler.Export.StagedIO.funding(state.resources, credit, context.lease, context.worker) do
+    case Funding.validate(state.resources, credit, context.lease, context.worker) do
       {:ok, funding} -> {{:ok, funding}, state, nil}
       error -> {error, state}
     end

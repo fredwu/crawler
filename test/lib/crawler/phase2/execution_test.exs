@@ -2,9 +2,9 @@ defmodule Crawler.Store.ExecutionTest do
   use ExUnit.Case, async: false
 
   alias Crawler.Deadline
+  alias Crawler.Execution
   alias Crawler.Store
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
 
   test "a stale run returns before starting a nested executor" do
     scope = make_ref()
@@ -131,7 +131,9 @@ defmodule Crawler.Store.ExecutionTest do
     assert Authority.current?(scope, generation, nil, sibling.execution_lease)
     send(task.pid, :finish)
     # The executor is distinct from the direct caller.
-    [{_, executor, _, _, _, _}] = :ets.lookup(Execution, sibling.execution_lease)
+    [{_, executor, _, _, _, _}] =
+      :ets.lookup(Crawler.Store.Authority.Executions, sibling.execution_lease)
+
     send(executor, :finish)
     assert Task.await(task) == :live
     assert Store.current?(scope, generation)

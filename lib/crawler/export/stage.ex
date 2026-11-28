@@ -34,9 +34,10 @@ defmodule Crawler.Export.Stage do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
+  alias Crawler.Export.Client
+  alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
-  alias Crawler.Export.StagedIO.Plan
   alias Crawler.Parser.Prepared
   alias Crawler.Store
   alias Crawler.Store.Retained
@@ -99,7 +100,7 @@ defmodule Crawler.Export.Stage do
   end
 
   defp with_context(runtime, consume) do
-    case Store.export_context(runtime.opts) do
+    case Client.context(runtime.opts) do
       {:ok, %{context_receipt: receipt} = export} ->
         try do
           consume.(export)
@@ -131,7 +132,7 @@ defmodule Crawler.Export.Stage do
   defp physical_source(_prepared), do: {:error, :source_revision_mismatch}
 
   defp with_source(runtime, epoch, consume) do
-    case Store.export_source_info(runtime.opts, epoch) do
+    case Client.source_info(runtime.opts, epoch) do
       {:ok, info, receipt} ->
         try do
           consume.(info)
@@ -170,7 +171,7 @@ defmodule Crawler.Export.Stage do
   end
 
   defp register(runtime, epoch, prepared, operation) do
-    Store.export_source(
+    Client.source(
       runtime.opts,
       epoch,
       operation,
@@ -205,7 +206,7 @@ defmodule Crawler.Export.Stage do
 
     with {:ok, version} <-
            candidate_result(
-             Store.export_candidate(
+             Client.candidate(
                runtime.opts,
                export.epoch,
                assignment.version,
@@ -214,7 +215,7 @@ defmodule Crawler.Export.Stage do
              )
            ),
          :ok <-
-           Store.export_discovered(
+           Client.discovered(
              runtime.opts,
              export.epoch,
              version,
@@ -248,7 +249,7 @@ defmodule Crawler.Export.Stage do
              lexical_candidate(runtime, prepared, bound, credit, assignment, info),
            {:ok, version} <-
              candidate_result(
-               Store.export_candidate(
+               Client.candidate(
                  runtime.opts,
                  export.epoch,
                  assignment.version,
@@ -454,7 +455,7 @@ defmodule Crawler.Export.Stage do
     {expected, revisions} = Enum.split(revisions, length(batch))
     ids = Enum.map(batch, & &1.style_group)
 
-    case Store.export_group_versions(runtime.opts, epoch, ids) do
+    case Client.group_versions(runtime.opts, epoch, ids) do
       {:ok, versions, receipt} ->
         try do
           matches? = css_matches?(ids, expected, versions)
@@ -510,7 +511,7 @@ defmodule Crawler.Export.Stage do
       source_revision: descriptor.source_revision,
       analysis_revision: nil,
       css_stamp: nil,
-      edges_digest: StagedIO.edge_digest([])
+      edges_digest: Plan.edge_digest([])
     }
   end
 
@@ -592,7 +593,7 @@ defmodule Crawler.Export.Stage do
       source_revision: descriptor.source_revision,
       analysis_revision: descriptor.analysis_revision,
       css_stamp: prepared.css_revision,
-      edges_digest: StagedIO.edge_digest(bound.occurrences)
+      edges_digest: Plan.edge_digest(bound.occurrences)
     }
 
   defp discovered_result(:ok, version), do: {:ok, version}
@@ -620,7 +621,7 @@ defmodule Crawler.Export.Stage do
 
   defp discovered(runtime, epoch, nil, version, memberships, record, collection),
     do:
-      Store.export_discovered(
+      Client.discovered(
         runtime.opts,
         epoch,
         version,
@@ -631,7 +632,7 @@ defmodule Crawler.Export.Stage do
 
   defp discovered(runtime, epoch, target, version, memberships, record, collection),
     do:
-      Store.export_refresh_discovered(
+      Client.refresh_discovered(
         runtime.opts,
         epoch,
         target,
@@ -642,12 +643,12 @@ defmodule Crawler.Export.Stage do
       )
 
   defp edges(nil), do: []
-  defp edges(collection), do: StagedIO.compact_edges(collection.occurrences)
+  defp edges(collection), do: Plan.compact_edges(collection.occurrences)
 
   defp refresh_row(runtime, epoch, %{descriptor: %{render_mode: :copy}} = row, _prepare) do
     with {:ok, version} <-
            candidate_result(
-             Store.export_refresh_candidate(
+             Client.refresh_candidate(
                runtime.opts,
                epoch,
                row.target,
@@ -686,7 +687,7 @@ defmodule Crawler.Export.Stage do
   defp refresh_bound(runtime, epoch, row, prepared, bound, credit, memberships) do
     with {:ok, version} <-
            candidate_result(
-             Store.export_refresh_candidate(
+             Client.refresh_candidate(
                runtime.opts,
                epoch,
                row.target,

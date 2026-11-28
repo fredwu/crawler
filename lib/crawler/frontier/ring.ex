@@ -6,6 +6,9 @@ defmodule Crawler.Frontier.Ring do
   def new, do: %__MODULE__{order: :gb_trees.empty()}
   def size(ring), do: map_size(ring.members)
 
+  @doc "The members in insertion order."
+  def to_list(ring), do: :gb_trees.values(ring.order)
+
   def put(ring, id) do
     if Map.has_key?(ring.members, id) do
       ring

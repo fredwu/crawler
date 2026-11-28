@@ -1,4 +1,4 @@
-defmodule Crawler.Store.Execution do
+defmodule Crawler.Execution do
   @moduledoc false
 
   defmodule Return do
@@ -357,7 +357,7 @@ defmodule Crawler.Store.Execution do
       deadline,
       fn ->
         with {:ok, claim, :finalize, admitted} <-
-               Store.await_finalizer(opts.target_handle, deadline) do
+               Crawler.Store.await_finalizer(opts.target_handle, deadline) do
           try do
             inherited = deadline(admitted)
             effective = if inherited.at < deadline.at, do: inherited, else: deadline
@@ -709,7 +709,7 @@ defmodule Crawler.Store.Execution do
     with {:ok, bytes} <-
            DecodedSource.context_bytes(
              %{content_type: nil, headers: [result]},
-             min(limit, DecodedSource.maximum_context_bytes()),
+             min(limit, Crawler.Limits.max_decoded_context()),
              %{retained_bytes: 0, workspace_bytes: DecodedSource.context_workspace()}
            ),
          {:ok, copied} <- Retained.copy_bytes(result, limit),

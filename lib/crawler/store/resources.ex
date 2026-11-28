@@ -3,10 +3,17 @@ defmodule Crawler.Store.Resources do
   Pure retained-resource accounting. Store must fence run/lease admission, validate live
   PIDs, and apply the returned effects before it replies or dispatches another job.
 
-  An envelope includes all pipeline backing bytes and receipt/holder metadata. Reserve
-  and retain only spend that envelope; neither requests global credit. Close refunds
-  unused credit, but does not assert that an executor dropped its references. Release
-  is an explicit assertion that a holder dropped all references for that receipt.
+  An arena starts with the credit it is acquired with and may grow, before each
+  reservation that needs more, up to its `:arena_cap` (the execution's worst-case
+  envelope, including all pipeline backing bytes and receipt/holder metadata).
+  Growth draws global and run credit at that moment against `budget`: the
+  external bytes that Store charges outside this ledger, which Store reads
+  live for each transition that can grow an arena. Without a budget an arena
+  does not grow. Growth that exceeds the cap
+  fails with `{:limit, :arena_capacity}`; growth that the budget cannot pay fails
+  with `{:limit, :max_retained_bytes}`. Close refunds unused credit, but does not
+  assert that an executor dropped its references. Release is an explicit
+  assertion that a holder dropped all references for that receipt.
   Callers must budget complete binary backing (including sub-binary parents), copied
   analysis structures, and concurrent scratch/snapshots before materializing them.
 
@@ -55,6 +62,7 @@ defmodule Crawler.Store.Resources do
             arenas: %{},
             receipts: %{},
             holders: %{},
+            budget: nil,
             stats: %{visited: 0, released: 0}
 
   def new(opts \\ %{}) do
@@ -142,6 +150,9 @@ defmodule Crawler.Store.Resources do
       lease: lease,
       executor: executor,
       free: envelope,
+      granted: envelope,
+      cap: max(Map.get(Map.new(opts), :arena_cap, envelope), envelope),
+      elastic?: Map.get(Map.new(opts), :arena_cap, envelope) > envelope,
       metadata: metadata,
       count: 0,
       open?: true
@@ -174,16 +185,68 @@ defmodule Crawler.Store.Resources do
   @doc "Transfer funded arena bytes to a separately counted persistent owner."
   def transfer_external(state, arena, lease, bytes) when is_integer(bytes) and bytes >= 0 do
     case live_arena(state, arena, lease) do
-      %{free: free} = record when free >= bytes ->
-        state = %{state | arenas: Map.put(state.arenas, arena, %{record | free: free - bytes})}
-        {:ok, account(state, record.run, -bytes), []}
-
       nil ->
         error(state, :stale)
 
-      _ ->
-        error(state, {:limit, :arena_capacity})
+      _record ->
+        case grow(state, arena, bytes) do
+          {:ok, state} ->
+            record = state.arenas[arena]
+
+            state = %{
+              state
+              | arenas: Map.put(state.arenas, arena, %{record | free: record.free - bytes})
+            }
+
+            {:ok, account(state, record.run, -bytes), []}
+
+          {:error, reason} ->
+            error(state, reason)
+        end
     end
+  end
+
+  @doc """
+  Ensures that `arena` has `bytes` free, growing it within its cap and the
+  current budget. Returns `{:ok, ledger}` or `{:error, {:limit, key}}`.
+  """
+  def grow(state, arena, bytes) do
+    record = state.arenas[arena]
+    needed = bytes - record.free
+
+    cond do
+      needed <= 0 -> {:ok, state}
+      record.granted + needed > record.cap -> {:error, {:limit, :arena_capacity}}
+      needed > headroom(state, record.run, needed) -> {:error, {:limit, :max_retained_bytes}}
+      true -> {:ok, draw(state, arena, needed)}
+    end
+  end
+
+  # Grows `arena` toward `bytes` free, as far as its cap allows. Like a
+  # reservation from a fully funded arena, only the cap limits the result.
+  defp grow_up_to(state, arena, bytes) do
+    record = state.arenas[arena]
+    grow(state, arena, min(bytes, record.free + record.cap - record.granted))
+  end
+
+  defp draw(state, arena, bytes) do
+    record = state.arenas[arena]
+    record = %{record | free: record.free + bytes, granted: record.granted + bytes}
+    account(%{state | arenas: Map.put(state.arenas, arena, record)}, record.run, bytes)
+  end
+
+  defp headroom(%{budget: nil}, _run, _needed), do: 0
+
+  # A large growth leaves an eighth of each budget for small reservations, so
+  # a few large transient reservations cannot starve the small steps that
+  # other executions need to finish and release credit.
+  defp headroom(%{budget: budget} = state, run, needed) do
+    record = state.runs[run]
+    global = state.limit - state.used - budget.global
+    run_room = record.limit - record.used - budget.run.(run)
+    margin = div(min(state.limit, record.limit), 8)
+    room = min(global, run_room)
+    if needed > margin, do: room - margin, else: room
   end
 
   def reserve(state, arena, lease, kind, capacity, holder \\ nil)
@@ -207,16 +270,47 @@ defmodule Crawler.Store.Resources do
           charge({kind, make_ref()}) + grant_cost(record.executor, nil) +
             if(holder == record.executor, do: 0, else: grant_cost(holder, record.executor))
 
-        if record.free < overhead do
-          error(state, {:limit, :arena_capacity})
-        else
+        with {:ok, grown} <- grow_up_to(state, arena, maximum + overhead),
+             record = grown.arenas[arena],
+             true <- record.free >= overhead or {:error, {:limit, :arena_capacity}} do
           capacity = min(maximum, record.free - overhead)
 
-          case reserve_in(state, arena, record, kind, capacity, holder) do
+          case reserve_in(grown, arena, record, kind, capacity, holder) do
             {{:ok, receipt}, state, effects} -> {{:ok, receipt, capacity}, state, effects}
             error -> error
           end
+        else
+          {:error, reason} -> error(state, reason)
         end
+    end
+  end
+
+  @doc """
+  Raises an uncommitted receipt's capacity to `capacity`, funding the increase
+  from its arena before the caller allocates into it.
+  """
+  def extend(state, ref, lease, capacity) when is_integer(capacity) and capacity >= 0 do
+    with %{lease: ^lease, actual: nil, arena: arena} = record <- state.receipts[ref],
+         %{} <- live_arena(state, arena, lease) do
+      extra = capacity - record.capacity
+
+      cond do
+        extra <= 0 ->
+          {:ok, state, []}
+
+        true ->
+          case grow(state, arena, extra) do
+            {:ok, state} ->
+              state = spend(state, arena, extra)
+              record = %{record | capacity: capacity}
+              {:ok, %{state | receipts: Map.put(state.receipts, ref, record)}, []}
+
+            {:error, reason} ->
+              error(state, reason)
+          end
+      end
+    else
+      _ -> error(state, :stale)
     end
   end
 
@@ -235,6 +329,10 @@ defmodule Crawler.Store.Resources do
             record = %{record | actual: actual}
             {:ok, %{state | receipts: Map.put(state.receipts, ref, record)}, []}
         end
+
+      # A batch that waited for credit sends its commits again.
+      %{lease: ^lease, actual: ^actual} ->
+        {:ok, state, []}
 
       _ ->
         error(state, :stale)
@@ -310,9 +408,7 @@ defmodule Crawler.Store.Resources do
               else: record.actual || record.capacity
             )
 
-        if target.free < cost do
-          error(state, {:limit, :arena_capacity})
-        else
+        with {:ok, state} <- grow(state, arena, cost) do
           state = spend(state, arena, cost)
           state = if arena == record.arena, do: state, else: dependency(state, arena, 1)
           grant = %{status: :pending, origin: origin, metadata: cost, arena: arena, lease: lease}
@@ -327,6 +423,8 @@ defmodule Crawler.Store.Resources do
           {state, effects} = index_put(state, holder, {:grant, ref}, [])
           {state, effects} = index_put(state, origin, {:probe, ref, holder}, effects)
           {:ok, state, effects(publish(state, record, ref, holder, effects))}
+        else
+          {:error, reason} -> error(state, reason)
         end
     end
   end
@@ -454,14 +552,19 @@ defmodule Crawler.Store.Resources do
       metadata + capacity + grant_cost(record.executor, nil) +
         if(holder == record.executor, do: 0, else: grant_cost(holder, record.executor))
 
+    grown = if holder_down?(state, holder), do: {:ok, state}, else: grow(state, arena, cost)
+
     cond do
       holder_down?(state, holder) or holder_down?(state, record.executor) ->
         error(state, :holder_down)
 
-      record.free < cost ->
-        error(state, {:limit, :arena_capacity})
+      match?({:error, _}, grown) ->
+        error(state, elem(grown, 1))
 
       true ->
+        {:ok, state} = grown
+        record = state.arenas[arena]
+
         grant = %{
           status: :owned,
           origin: nil,
@@ -670,9 +773,20 @@ defmodule Crawler.Store.Resources do
     %{state | arenas: Map.put(state.arenas, arena, %{record | free: record.free - bytes})}
   end
 
+  # An arena that grows on demand returns refunded credit to the run at once,
+  # so unused credit never waits in an open arena.
   defp refund(state, arena, bytes) do
-    record = state.arenas[arena]
-    if record.open?, do: spend(state, arena, -bytes), else: account(state, record.run, -bytes)
+    case state.arenas[arena] do
+      %{open?: true, elastic?: true} = record ->
+        record = %{record | granted: record.granted - bytes}
+        account(%{state | arenas: Map.put(state.arenas, arena, record)}, record.run, -bytes)
+
+      %{open?: true} ->
+        spend(state, arena, -bytes)
+
+      record ->
+        account(state, record.run, -bytes)
+    end
   end
 
   defp account(state, run, delta) do

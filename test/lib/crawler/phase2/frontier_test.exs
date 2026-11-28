@@ -125,12 +125,12 @@ defmodule Crawler.FrontierTest do
     key = Frontier.run_key(source)
     assert Frontier.counts(state, key) == %{completed: 0, reserved: 2, controls: 0}
     claims = state.claims
-    state = Frontier.seed(state, key, 0, :landing, true)
+    state = Frontier.seed(state, key, :landing, true)
     assert state.claims == claims
     assert Frontier.outcome(state, active.id) == nil
     assert Frontier.outcome(state, pending.id) == nil
     assert Frontier.counts(state, key) == %{completed: 0, reserved: 1, controls: 0}
-    assert Frontier.seed(state, key, 0, :landing, true) == state
+    assert Frontier.seed(state, key, :landing, true) == state
     state = drain_maintenance(state, key)
     assert {:ok, pending_claim, %{id: id}, state} = Frontier.checkout(state, context.queue)
     assert id == pending.id

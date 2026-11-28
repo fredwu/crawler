@@ -48,13 +48,19 @@ defmodule Crawler.RunAuthorityTest do
                        Store.finish_robots(
                          scope,
                          origin,
-                         Robots.disallow_all(),
+                         Robots.Rules.disallow_all(),
                          generation,
                          queue
                        )
 
               assert {:error, :stale} =
-                       Store.forget_robots(scope, origin, Robots.allow_all(), generation, queue)
+                       Store.forget_robots(
+                         scope,
+                         origin,
+                         Robots.Rules.allow_all(),
+                         generation,
+                         queue
+                       )
 
               assert {:error, :stale} =
                        Store.save_cookies(scope, origin, ["old=1"], generation, %{queue: queue})
@@ -81,7 +87,7 @@ defmodule Crawler.RunAuthorityTest do
       refute generation == fresh_generation
       fresh = sheet_opts(scope, fresh_generation, nil)
       assert :owner = Store.claim_robots(scope, origin, fresh_generation)
-      assert :ok = Store.finish_robots(scope, origin, Robots.allow_all(), fresh_generation)
+      assert :ok = Store.finish_robots(scope, origin, Robots.Rules.allow_all(), fresh_generation)
       fresh_body = ~s|body { background: var(--old, url("fresh.png")); }|
       assert {:ok, [%{value: "fresh.png"}]} = resolve_stylesheet(fresh, fresh_body)
       css_before = Map.get(:sys.get_state(CssSheets).scopes, {scope, fresh_generation})
@@ -89,7 +95,7 @@ defmodule Crawler.RunAuthorityTest do
       Task.await(worker)
       assert Map.get(:sys.get_state(CssSheets).scopes, {scope, fresh_generation}) == css_before
       assert {:ready, rules} = Store.claim_robots(scope, origin, fresh_generation)
-      assert Robots.allowed?(rules, origin <> "/private", "Crawler")
+      assert Robots.Rules.allowed?(rules, origin <> "/private", "Crawler")
       assert Store.cookie_header(scope, origin, fresh_generation) == nil
       assert :ok = Store.dispose_scope(scope)
     end
@@ -173,7 +179,7 @@ defmodule Crawler.RunAuthorityTest do
       Task.async(fn ->
         assert :retry = Store.claim_robots(scope, origin, generation, survivor)
         assert :owner = Store.claim_robots(scope, origin, generation, survivor)
-        Store.finish_robots(scope, origin, Robots.allow_all(), generation, survivor)
+        Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, survivor)
       end)
 
     wait(2_000, fn ->
@@ -183,7 +189,7 @@ defmodule Crawler.RunAuthorityTest do
     assert :ok = Store.release_queue(self())
     assert :ok = Task.await(waiter)
     assert {:ready, rules} = Store.claim_robots(scope, origin, generation, survivor)
-    assert Robots.allowed?(rules, origin <> "/page", "Crawler")
+    assert Robots.Rules.allowed?(rules, origin <> "/page", "Crawler")
     Store.dispose_scope(scope)
   end
 

@@ -9,7 +9,6 @@ defmodule Crawler.Store.Claims do
       :generation,
       :queue,
       :primary_key,
-      reserved?: true,
       aliases: MapSet.new()
     ]
   end
@@ -18,14 +17,13 @@ defmodule Crawler.Store.Claims do
   # primary key or an alias, and `workers` maps a worker to its claims.
   defstruct active: %{}, keys: %{}, workers: %{}
 
-  def track(claims, ref, worker, opts, reserved? \\ true) do
+  def track(claims, ref, worker, opts) do
     claim = %Claim{
       worker: worker,
       scope: opts[:scope],
       generation: opts[:generation],
       queue: opts[:queue],
-      primary_key: opts[:page_key],
-      reserved?: reserved?
+      primary_key: opts[:page_key]
     }
 
     put(claims, ref, claim)

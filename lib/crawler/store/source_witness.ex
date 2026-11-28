@@ -94,7 +94,7 @@ defmodule Crawler.Store.SourceWitness do
            %{
              state
              | executions: Map.put(state.executions, lease, execution),
-               persistent_resources: MapSet.put(state.persistent_resources, receipt)
+               holds: Crawler.Store.Holds.put(state.holds, receipt, :witness)
            }}
 
         {error, state} ->
@@ -151,7 +151,7 @@ defmodule Crawler.Store.SourceWitness do
       %{
         state
         | executions: Map.put(state.executions, lease, execution),
-          persistent_resources: MapSet.delete(state.persistent_resources, receipt)
+          holds: Crawler.Store.Holds.drop(state.holds, receipt, :witness)
       }
     else
       state

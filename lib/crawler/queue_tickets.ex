@@ -103,7 +103,7 @@ defmodule Crawler.QueueTickets do
           roster_key: roster_key,
           max_queues: max_queues,
           max_tickets: max_tickets,
-          credit_target: Keyword.get(opts, :credit_target, Crawler.Store),
+          credit_target: Keyword.get(opts, :credit_target),
           transport: Keyword.get(opts, :transport, Crawler.QueueTickets.OPQ)
         }
 

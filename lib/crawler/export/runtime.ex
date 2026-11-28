@@ -2,11 +2,11 @@ defmodule Crawler.Export.Runtime do
   @moduledoc """
   Funded staging steps inside one existing canonical Job execution.
 
-  Every write has three steps. `Store.export_write/5` reserves the Manifest slot
+  Every write has three steps. `Client.write/5` reserves the Manifest slot
   and gives the Store custody of the payload credit before any byte reaches the
   filesystem. The executor then calls the per-export filesystem directly, bounded
   by its deadline; the filesystem reports the result to the Store itself before
-  it replies. `Store.export_written/5` confirms the result. The Store settles the
+  it replies. `Client.written/5` confirms the result. The Store settles the
   credit on that completion or after verified filesystem shutdown, never on a
   caller timeout or exit, so no credit is refunded while queued work can run.
 
@@ -15,13 +15,14 @@ defmodule Crawler.Export.Runtime do
   """
 
   alias Crawler.Deadline
+  alias Crawler.Export.Client
   alias Crawler.Export.Filesystem
   alias Crawler.Export.Finalizer
+  alias Crawler.Export.Plan
   alias Crawler.Export.StagedIO
-  alias Crawler.Export.StagedIO.Funding
-  alias Crawler.Export.StagedIO.Plan
   alias Crawler.Job
   alias Crawler.Store
+  alias Crawler.Store.Funding
 
   @derive {Inspect, only: []}
   @enforce_keys [:job, :opts, :epoch, :filesystem, :recovery_receipt]
@@ -78,7 +79,7 @@ defmodule Crawler.Export.Runtime do
       operation = make_ref()
       credit = StagedIO.credit_spec(funding)
 
-      with :ok <- Store.export_write(runtime.opts, runtime.epoch, operation, plan, credit) do
+      with :ok <- Client.write(runtime.opts, runtime.epoch, operation, plan, credit) do
         runtime.filesystem
         |> Filesystem.link(
           operation,
@@ -107,17 +108,14 @@ defmodule Crawler.Export.Runtime do
   def prepare(runtime) do
     with :ok <- finalizer(runtime) do
       case Filesystem.prepare(runtime.filesystem, timeout(runtime)) do
-        {:ok, {:crawler_filesystem_prepared, callback}} = result when is_function(callback, 1) ->
-          result
+        {:ok, prepared} = result ->
+          if Filesystem.prepared?(prepared), do: result, else: {:error, :invalid_preparation}
 
         {:error, :timeout} ->
           deadline_error(runtime)
 
         {:error, _} = error ->
           error
-
-        _ ->
-          {:error, :invalid_preparation}
       end
     end
   end
@@ -137,7 +135,7 @@ defmodule Crawler.Export.Runtime do
 
     with :ok <- StagedIO.authorized(funding, 0),
          :ok <-
-           Store.export_write(
+           Client.write(
              runtime.opts,
              runtime.epoch,
              operation,
@@ -152,7 +150,7 @@ defmodule Crawler.Export.Runtime do
 
   defp written({:ok, ticket}, runtime, operation, rendered) do
     with :ok <-
-           Store.export_written(runtime.opts, runtime.epoch, operation, ticket, rendered),
+           Client.written(runtime.opts, runtime.epoch, operation, ticket, rendered),
          do: {:ok, operation}
   end
 

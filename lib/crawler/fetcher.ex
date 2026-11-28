@@ -11,6 +11,7 @@ defmodule Crawler.Fetcher do
   alias Crawler.Cookies
   alias Crawler.Deadline
   alias Crawler.Diagnostics
+  alias Crawler.Export.Client
   alias Crawler.Export.Producer
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher.HeaderPreparer
@@ -26,6 +27,9 @@ defmodule Crawler.Fetcher do
   alias Crawler.Store.DecodedSource
   alias Crawler.Store.Page
   alias Crawler.URL
+
+  # The body credit that a fetch reserves first; the body grows it as it arrives.
+  @initial_body 65_536
 
   @measure_workspace 98_304
 
@@ -44,9 +48,9 @@ defmodule Crawler.Fetcher do
   the caller's scope, including `nil`. A supplied stale generation is rejected.
   """
   def fetch(%{scheduler_claim: _} = opts),
-    do: Crawler.Store.Execution.run(opts, &fetch_owned/1)
+    do: Crawler.Execution.run(opts, &fetch_owned/1)
 
-  def fetch(opts), do: Crawler.Store.Execution.run_job(opts, &fetch_owned/1, :fetch)
+  def fetch(opts), do: Crawler.Execution.run_job(opts, &fetch_owned/1, :fetch)
 
   defp fetch_owned(%{scheduler_claim: _} = opts) do
     with {:ok, opts} <- Policer.admitted(opts),
@@ -92,7 +96,7 @@ defmodule Crawler.Fetcher do
   defp fetch_url(opts) do
     with :ok <- Store.note_response(opts, nil) do
       result = if stale?(opts), do: {:warn, :stale}, else: request(opts)
-      outcome = result |> Retryable.unwrap() |> Crawler.Store.Execution.request_outcome()
+      outcome = result |> Retryable.unwrap() |> Crawler.Execution.request_outcome()
       Store.note_request_result(opts, outcome)
       result
     end
@@ -153,19 +157,25 @@ defmodule Crawler.Fetcher do
   defp make_request(%{scheduler_mode: :interpret} = opts), do: Store.response_source(opts)
 
   defp make_request(%{prepared_request: prepared, scheduler_claim: _} = opts) do
+    funded = min(opts.max_body, @initial_body)
+
     with {:ok, receipt} <-
-           Store.reserve_resource(opts, :response, opts.max_body + 16_384, Process.whereis(Store)) do
+           Store.reserve_resource(opts, :response, funded + 16_384, Process.whereis(Store)) do
       result =
         send_request(
           prepared,
           Map.merge(Map.take(opts, [:scope, :generation, :queue, :execution_lease]), %{
             deadline: opts.crawler_deadline,
-            control_accounting: opts[:scheduler_kind] == :sitemap
+            control_accounting: opts[:scheduler_kind] == :sitemap,
+            body_receipt: receipt,
+            body_funded: funded
           })
         )
 
       case result do
         {:ok, %Req.Response{status: status} = response} when status in 200..299 ->
+          capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
+
           source = %{
             response
             | private:
@@ -185,6 +195,7 @@ defmodule Crawler.Fetcher do
           with {:ok, bytes} <- Crawler.Store.Retained.bytes(source, opts.max_body + 16_384),
                {:ok, copy_bytes} <-
                  Crawler.Store.Retained.bytes(%{source | body: nil}, opts.max_body + 16_384),
+               :ok <- fit_receipt(opts, receipt, capacity, bytes),
                :ok <-
                  Store.publish_source(
                    opts,
@@ -205,6 +216,13 @@ defmodule Crawler.Fetcher do
       end
     end
   end
+
+  # The body funded its own bytes; a response structure beyond the reserved
+  # overhead is funded before the Store keeps it.
+  defp fit_receipt(_opts, _receipt, capacity, bytes) when bytes <= capacity, do: :ok
+
+  defp fit_receipt(opts, receipt, _capacity, bytes),
+    do: Store.extend_resource(opts, receipt, bytes)
 
   defp send_request(prepared, context) do
     case Requester.send(prepared, context) do
@@ -235,7 +253,7 @@ defmodule Crawler.Fetcher do
     with {:ok, bound, workspace} <- key_bound(opts),
          {:ok, opts} <- retain_page_metadata(nil, response, opts, [workspace]),
          {:ok, body, opts, pipeline} <- decode_page(body, opts, bound),
-         :ok <- Store.witness_source(opts, body, pipeline.decoder_seed),
+         :ok <- Client.witness_source(opts, body, pipeline.decoder_seed),
          :ok <- note_picture_type(opts),
          {:ok, opts} <- record_referrer_url(response, opts),
          {:ok, _} <- Recorder.maybe_store_page(body, opts),
@@ -247,7 +265,7 @@ defmodule Crawler.Fetcher do
         :ok ->
           Logger.debug(fn -> "Fetched #{Diagnostics.url(opts[:url])}" end)
 
-          Crawler.Store.Execution.funded_page(%Page{
+          Crawler.Execution.funded_page(%Page{
             url: opts[:url],
             body: body,
             opts: opts,

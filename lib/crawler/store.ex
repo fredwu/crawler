@@ -365,8 +365,7 @@ defmodule Crawler.Store do
   def generation(scope), do: call({:generation, scope})
 
   @doc false
-  def bind_run(opts),
-    do: call({:bind_execution_run, Crawler.Options.assign_defaults(Map.new(opts))})
+  def bind_run(opts), do: call({:bind_execution_run, with_limits(opts)})
 
   @doc """
   Checks that `generation` (and `queue`, when given) is the scope's current
@@ -445,174 +444,7 @@ defmodule Crawler.Store do
 
   def run_deadline(scope, generation), do: call({:run_deadline, scope, generation})
 
-  @doc false
-  def export_options(opts) do
-    Map.take(
-      opts,
-      Map.keys(Crawler.Limits.defaults()) ++
-        [
-          :scope,
-          :generation,
-          :queue,
-          :execution_lease,
-          :scheduler_claim,
-          :target_handle,
-          :representation_id,
-          :source_revision,
-          :crawler_deadline,
-          :run_deadline,
-          :url,
-          :save_to
-        ]
-    )
-  end
-
-  def export_context(opts) do
-    case export_target_reply(opts, :context) do
-      {:ok, nil, receipt} ->
-        release_resource(receipt)
-        {:ok, nil}
-
-      {:ok, context, _receipt} ->
-        {:ok, context}
-
-      error ->
-        error
-    end
-  end
-
-  def export_status(opts, paused? \\ false), do: call({:export_status, Map.new(opts), paused?})
-
   def await_finalizer(target, deadline), do: call({:await_finalizer, target, deadline}, :infinity)
-
-  @doc false
-  def export_prepare(opts, epoch, token, cursor),
-    do: call({:export, export_options(opts), {:prepare, epoch, token, cursor}})
-
-  def export_seal(opts, epoch, token), do: export_reply(opts, {:seal, epoch, token})
-
-  def export_refresh_batch(opts, epoch, limit \\ 16) do
-    owner = Process.whereis(__MODULE__)
-
-    with {:ok, metadata} <-
-           reserve_resource(opts, :snapshot, Crawler.Store.ExportRun.refresh_bytes(), owner) do
-      try do
-        export_reply(opts, {:refresh_batch, epoch, limit, metadata})
-      after
-        release_resource(metadata, owner)
-        release_resource(metadata)
-      end
-    end
-  end
-
-  def release_export_refresh(opts, epoch, receipt),
-    do: call({:export, export_options(opts), {:refresh_release, epoch, receipt}})
-
-  def export_group_versions(opts, epoch, groups) do
-    with {:ok, receipt} <- reserve_resource(opts, :snapshot, min(opts.max_manifest_bytes, 65_536)) do
-      case export_command(opts, {:group_versions, epoch, groups, receipt}) do
-        {:ok, versions} ->
-          {:ok, versions, receipt}
-
-        error ->
-          release_resource(receipt)
-          error
-      end
-    end
-  end
-
-  def export_refresh_candidate(opts, epoch, target, version, descriptor, memberships),
-    do:
-      export_command(
-        opts,
-        {:refresh_candidate, epoch, target, version, descriptor, memberships}
-      )
-
-  def export_refresh_discovered(opts, epoch, target, version, groups, bound, edges),
-    do: export_command(opts, {:refresh_discovered, epoch, target, version, groups, bound, edges})
-
-  defp export_command(opts, command) do
-    opts = export_options(opts)
-
-    with {:ok, workspace} <- reserve_resource(opts, :scratch, 98_304) do
-      payload = {:export, opts, {:funded_command, make_ref(), workspace, command}}
-
-      case fund_payload_frame(opts, payload, []) do
-        {:ok, receipt} ->
-          call_releasing(
-            {:export, export_options(opts), {:funded_command, receipt, workspace, command}},
-            [receipt, workspace]
-          )
-
-        error ->
-          release_resources(opts, [workspace])
-          error
-      end
-    end
-  end
-
-  def export_commit(opts, epoch, token, seal, prepared, manifest_operation) do
-    call(
-      {:export, export_options(opts), {:commit, epoch, token, seal, prepared, manifest_operation}}
-    )
-  end
-
-  defp export_reply(opts, command) do
-    with {:ok, workspace} <- reserve_resource(opts, :scratch, 98_304) do
-      try do
-        with {:ok, receipt, _capacity} <-
-               reserve_resource_up_to(opts, :snapshot, opts.max_manifest_bytes) do
-          case call({:export, export_options(opts), {:funded_reply, receipt, command}}) do
-            {:ok, result} ->
-              {:ok, result, receipt}
-
-            error ->
-              release_resource(receipt)
-              error
-          end
-        end
-      after
-        release_resource(workspace)
-      end
-    end
-  end
-
-  def export_filesystem(opts, epoch) do
-    reference = make_ref()
-
-    with {:ok, receipt} <- reserve_resource(opts, :snapshot, 65_536) do
-      result =
-        case call({:export, export_options(opts), {:filesystem, epoch, reference, receipt}}) do
-          {:pending, ^reference} -> await_export_filesystem(reference, opts.crawler_deadline)
-          result -> result
-        end
-
-      if match?({:error, _}, result), do: release_resource(receipt)
-      result
-    end
-  end
-
-  defp await_export_filesystem(reference, deadline) do
-    receive do
-      {:crawler_export_filesystem, ^reference, result} ->
-        case Crawler.Deadline.check(deadline) do
-          :ok -> result
-          error -> error
-        end
-    after
-      Crawler.Deadline.remaining(deadline) ->
-        GenServer.cast(__MODULE__, {:export_waiter_done, reference, self()})
-        {:error, {:deadline, deadline.kind}}
-    end
-  end
-
-  @doc false
-  def export_write(opts, epoch, operation, plan, credit),
-    do: call({:export, export_options(opts), {:write, epoch, operation, plan, credit}})
-
-  @doc false
-  def export_written(opts, epoch, operation, ticket, rendered \\ nil),
-    do: call({:export, export_options(opts), {:written, epoch, operation, ticket, rendered}})
 
   @doc """
   Acquires the decoded source for this execution's representation.
@@ -703,7 +535,7 @@ defmodule Crawler.Store do
   # Funds the copy of a source-cache request, then sends it. The send releases
   # the copy and `hold`; funding releases `measure`.
   defp funded_source_request(opts, context, command, measure, hold) do
-    case fund_payload_frame(opts, {:source_cache, context, command}, [measure]) do
+    case fund_frame(opts, {:source_cache, context, command}, [measure]) do
       {:ok, receipt} ->
         call_releasing({:source_cache, context, with_copy_receipt(command, receipt)}, [
           receipt | hold
@@ -801,9 +633,10 @@ defmodule Crawler.Store do
     |> Map.put(:analysis_limits, Map.new(Crawler.Limits.analysis(opts)))
   end
 
+  @doc false
   # Funds a Store-held copy of `payload`. `release` holds the workspaces that
   # paid for the measurement; funding the copy consumes them.
-  defp fund_payload_frame(opts, payload, release) do
+  def fund_frame(opts, payload, release) do
     with {:ok, bytes} <- Crawler.Store.Retained.bytes(payload, opts.max_retained_bytes),
          {:ok, copy} <- Crawler.Store.Retained.copy_bytes(payload, opts.max_retained_bytes) do
       fund_export_receipt(opts, :response, max(bytes, copy), copy, release)
@@ -832,62 +665,6 @@ defmodule Crawler.Store do
     end
   end
 
-  @source_backoff 5
-
-  @doc """
-  Waits for the current owner of this representation's source, if any. When that
-  owner already has its bounded set of waiters, the caller backs off and asks
-  again within its deadline instead of failing the export.
-  """
-  def export_source_info(opts, epoch), do: export_source_info(opts, epoch, @source_backoff)
-
-  defp export_source_info(opts, epoch, delay) do
-    case export_target_reply(opts, {:source_info, epoch}) do
-      {:error, :source_busy} ->
-        with :ok <- backoff(opts.crawler_deadline, delay),
-             do: export_source_info(opts, epoch, min(delay * 2, 100))
-
-      result ->
-        result
-    end
-  end
-
-  defp backoff(deadline, delay) do
-    wait = min(delay + :rand.uniform(delay), Crawler.Deadline.remaining(deadline))
-    Process.sleep(wait)
-    Crawler.Deadline.check(deadline)
-  end
-
-  def export_source(opts, epoch, operation, type, final_url),
-    do: export_command(opts, {:source, epoch, operation, type, final_url})
-
-  def arm_export(opts, epoch), do: export_command(opts, {:arm, epoch})
-
-  def export_candidate(opts, epoch, version, descriptor, memberships),
-    do: export_command(opts, {:candidate, epoch, version, descriptor, memberships})
-
-  def export_discovered(opts, epoch, version, groups, bound, edges),
-    do: export_command(opts, {:discovered, epoch, version, groups, bound, edges})
-
-  defp export_target_reply(opts, command) do
-    with {:ok, workspace} <- reserve_resource(opts, :scratch, 98_304) do
-      try do
-        with {:ok, receipt} <- reserve_resource(opts, :snapshot, 65_536) do
-          case call({:export, export_options(opts), {:target_reply, receipt, command}}) do
-            {:ok, result} ->
-              {:ok, result, receipt}
-
-            error ->
-              release_resource(receipt)
-              error
-          end
-        end
-      after
-        release_resource(workspace)
-      end
-    end
-  end
-
   def target_outcome(handle), do: call({:target_outcome, handle})
 
   @doc false
@@ -903,54 +680,47 @@ defmodule Crawler.Store do
       else: {:error, :invalid_limit}
   end
 
-  def publish_source(opts, receipt, source), do: call({:publish_source, opts, receipt, source})
-
-  @doc false
-  def publish_source(opts, receipt, source, {bytes, copy}),
-    do: call({:publish_source, opts, receipt, source, {bytes, copy}})
-
-  def response_source(opts), do: call({:response_source, opts})
-  def retry_direct(claim, deadline), do: call({:retry_direct, claim, deadline}, :infinity)
-
-  def note_response(opts, reuse, release \\ []),
-    do: call_releasing({:note_response, opts, reuse}, release)
-
-  def witness_source(opts, body, seed) do
-    if Crawler.Store.Authority.export_managed?(opts.scope, opts.generation) do
-      with :ok <-
-             Crawler.Store.SourceManager.validate_decoder(
-               body,
-               %{budget: seed, unavailable: seed.retained},
-               :borrowed,
-               Crawler.Limits.analysis(opts)
-             ),
-           {:ok, workspace} <- reserve_resource(opts, :scratch, 98_304) do
-        witness = %{
-          revision: opts.source_revision,
-          digest: :crypto.hash(:sha256, body),
-          bytes: byte_size(body),
-          root_ownership: :borrowed,
-          decoder_seed: seed
-        }
-
-        with {:ok, receipt} <- fund_payload_frame(opts, witness, [workspace]) do
-          call_releasing({:source_witness, export_options(opts), witness, receipt}, [
-            {:pregrant, receipt},
-            receipt
-          ])
-        end
-      end
-    else
-      :ok
-    end
+  def publish_source(opts, receipt, source) do
+    authority = claim_authority(opts)
+    call_as(authority, {:publish_source, authority, receipt, source})
   end
 
-  def note_request_result(opts, outcome),
-    do: call({:note_request_result, claim_authority(opts), Crawler.Job.Outcome.bounded(outcome)})
+  @doc false
+  def publish_source(opts, receipt, source, {bytes, copy}) do
+    authority = claim_authority(opts)
+    call_as(authority, {:publish_source, authority, receipt, source, {bytes, copy}})
+  end
 
-  # The authority a claimed execution's Store calls carry, instead of its options.
-  defp claim_authority(opts),
-    do: Map.take(opts, [:scope, :generation, :queue, :execution_lease, :scheduler_claim])
+  def response_source(opts) do
+    authority = claim_authority(opts)
+    call_as(authority, {:response_source, authority})
+  end
+
+  def retry_direct(claim, deadline), do: call({:retry_direct, claim, deadline}, :infinity)
+
+  def note_response(opts, reuse, release \\ []) do
+    authority = claim_authority(opts)
+    call_as(authority, {:note_response, authority, reuse}, release)
+  end
+
+  def note_request_result(opts, outcome) do
+    authority = claim_authority(opts)
+    call_as(authority, {:note_request_result, authority, Crawler.Job.Outcome.bounded(outcome)})
+  end
+
+  @claim_authority [
+    :scope,
+    :generation,
+    :queue,
+    :execution_lease,
+    :scheduler_claim,
+    :target_handle,
+    :representation_id
+  ]
+
+  # The authority that a claimed execution's per-page Store calls carry,
+  # instead of its options.
+  defp claim_authority(opts), do: Map.new(@claim_authority, &{&1, opts[&1]})
 
   def prepare_control(opts, prepared, receipt),
     do: call({:prepare_control, opts, prepared, receipt})
@@ -991,15 +761,28 @@ defmodule Crawler.Store do
     do: GenServer.cast(__MODULE__, {:css_revision, self(), opts, group, revision, receipt})
 
   @doc false
-  def reserve_resource(opts, kind, bytes, holder \\ self()),
-    do:
-      GenServer.call(__MODULE__, {:reserve_resource, opts[:execution_lease], kind, bytes, holder})
+  def reserve_resource(opts, kind, bytes, holder \\ self()) do
+    request = {:reserve_resource, opts[:execution_lease], kind, bytes, holder}
+    with_credit(opts, fn _retry? -> GenServer.call(__MODULE__, request) end)
+  end
 
   def resource_funding(opts, credit, holder \\ self()),
     do: call({:resource_funding, opts, credit, holder})
 
   def reserve_resource_up_to(opts, kind, maximum, holder \\ self()),
-    do: call({:reserve_resource_up_to, opts, kind, maximum, holder})
+    do:
+      with_credit(opts, fn _ -> call({:reserve_resource_up_to, opts, kind, maximum, holder}) end)
+
+  @doc false
+  # Raises an uncommitted receipt's capacity before the caller allocates into
+  # it, waiting while other executions hold the credit.
+  def extend_resource(opts, receipt, capacity) do
+    lease = opts[:execution_lease] || resource_lease()
+
+    with_credit(opts, fn _ ->
+      GenServer.call(__MODULE__, {:extend_resource, lease, receipt, capacity})
+    end)
+  end
 
   def commit_resource(receipt, bytes),
     do:
@@ -1044,16 +827,13 @@ defmodule Crawler.Store do
   end
 
   @doc false
-  def begin_execution(opts, deadline, observer \\ nil),
-    do:
-      call(
-        {:begin_execution,
-         opts
-         |> Map.new()
-         |> Map.put(:execution_observer, observer)
-         |> Crawler.Options.assign_defaults(), deadline},
-        :infinity
-      )
+  def begin_execution(opts, deadline, observer \\ nil) do
+    request =
+      {:begin_execution, opts |> with_limits() |> Map.put(:execution_observer, observer),
+       deadline}
+
+    with_credit(%{crawler_deadline: deadline}, fn _ -> call(request, :infinity) end)
+  end
 
   @doc """
   Begins an execution and reserves `reserve` (`{kind, bytes}` scratch specs) in
@@ -1077,13 +857,18 @@ defmodule Crawler.Store do
   `first` is released before the copy is funded and `last` after the handoff.
   The execution ends even when the handoff fails.
   """
-  def finish_execution(opts, caller, credit, copy_bytes, first, last, end? \\ true),
-    do:
+  def finish_execution(opts, caller, credit, copy_bytes, first, last, end? \\ true) do
+    lease = Map.take(opts, [:execution_lease])
+
+    with_credit(opts, fn retry? ->
+      first = if retry?, do: [], else: first
+
       GenServer.call(
         __MODULE__,
-        {:finish_execution, Map.take(opts, [:execution_lease]), caller, credit, copy_bytes, first,
-         last, end?}
+        {:finish_execution, lease, caller, credit, copy_bytes, first, last, end?}
       )
+    end)
+  end
 
   def begin_preparation(opts, deadline, observer) do
     limits =
@@ -1152,8 +937,44 @@ defmodule Crawler.Store do
   `{:ok, results}` or the first error, after which the batch holds no charge.
   `release` is applied in every case.
   """
-  def resources(opts, ops, release \\ []),
-    do: GenServer.call(__MODULE__, {:resources, resource_authority(opts), ops, release})
+  def resources(opts, ops, release \\ []) do
+    authority = resource_authority(opts)
+
+    # A retry carries no release: the first attempt applied it.
+    with_credit(opts, fn retry? ->
+      GenServer.call(__MODULE__, {:resources, authority, ops, if(retry?, do: [], else: release)})
+    end)
+  end
+
+  @credit_backoff 2
+  @credit_wait 5_000
+
+  # A reservation that current credit cannot pay waits, within the caller's
+  # deadline, while other executions hold credit that they will release.
+  defp with_credit(opts, request) do
+    deadline =
+      case opts[:crawler_deadline] do
+        %Crawler.Deadline{} = deadline -> deadline
+        _ -> Crawler.Deadline.after_ms(@credit_wait, :attempt)
+      end
+
+    with_credit(request, deadline, false, @credit_backoff)
+  end
+
+  defp with_credit(request, deadline, retry?, delay) do
+    case request.(retry?) do
+      {:error, :credit_busy} ->
+        Process.sleep(min(delay + :rand.uniform(delay), Crawler.Deadline.remaining(deadline)))
+
+        case Crawler.Deadline.check(deadline) do
+          :ok -> with_credit(request, deadline, true, min(delay * 2, 50))
+          _ -> {:error, {:limit, :max_retained_bytes}}
+        end
+
+      reply ->
+        reply
+    end
+  end
 
   @doc false
   def reserve_resources(opts, specs, release \\ []) do
@@ -1185,6 +1006,33 @@ defmodule Crawler.Store do
     }
   end
 
+  # Sends `request` under the execution lease that `authority` names, and
+  # applies `release` after it in the same Store turn.
+  defp call_as(authority, request, release \\ []) do
+    case {authority.execution_lease, release} do
+      {nil, []} ->
+        GenServer.call(__MODULE__, request)
+
+      {nil, release} ->
+        result = GenServer.call(__MODULE__, request)
+        release_resources(%{}, release)
+        result
+
+      {lease, []} ->
+        GenServer.call(__MODULE__, {:execution, lease, request})
+
+      {lease, release} ->
+        GenServer.call(__MODULE__, {:execution, lease, request, release})
+    end
+  end
+
+  @doc false
+  # Sends `request` under the caller's execution lease, if any.
+  def request(request, timeout \\ 5_000), do: call(request, timeout)
+
+  @doc false
+  def request_releasing(request, release), do: call_releasing(request, release)
+
   # The Store applies `release` after it handles `request`, in the same turn.
   # Only for requests that reply in that turn.
   defp call_releasing(request, []), do: call(request)
@@ -1206,6 +1054,21 @@ defmodule Crawler.Store do
       nil -> GenServer.call(__MODULE__, request, timeout)
       lease -> GenServer.call(__MODULE__, {:execution, lease, request}, timeout)
     end
+  end
+
+  # The Store reads only limit options and the run authority; absent limits
+  # take their defaults, and a generation names its scope.
+  defp with_limits(opts) do
+    opts = Map.merge(Crawler.Limits.defaults(), Map.new(opts))
+
+    scope =
+      case opts do
+        %{scope: scope} -> scope
+        %{generation: {_incarnation, scope, _revision}} -> scope
+        _ -> nil
+      end
+
+    opts |> Map.put(:scope, scope) |> Map.put_new(:queue, nil)
   end
 
   defp identity(url, scope) when is_binary(url), do: {URL.canonical(url), scope}

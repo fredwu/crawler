@@ -125,8 +125,6 @@ defmodule Crawler.Store.DecodedSource do
   @spec context_workspace() :: 201_216
   def context_workspace, do: @context_workspace
 
-  def maximum_context_bytes, do: @max_count
-
   @doc """
   Measures the COMPLETE exact context without constructing a root or token.
   Funding is checked before limit validation or context traversal. The explicit

@@ -2,13 +2,14 @@ defmodule Crawler.Store.ExportRun do
   @moduledoc false
 
   alias Crawler.Export.Filesystem
-  alias Crawler.Export.StagedIO
-  alias Crawler.Export.StagedIO.Plan
+  alias Crawler.Export.Plan
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
   alias Crawler.Job.Outcome
   alias Crawler.Store.Authority
   alias Crawler.Store.Export
+  alias Crawler.Store.Funding
+  alias Crawler.Store.Holds
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.Retained
@@ -161,8 +162,7 @@ defmodule Crawler.Store.ExportRun do
 
   def quiescent?(state, key) do
     Frontier.pending(state.scheduler.frontier, key) == 0 and
-      Crawler.Store.State.count(state, :pending, elem(key, 0)) == 0 and
-      Crawler.Store.State.count(state, :inflight, elem(key, 0)) == 0 and
+      Crawler.Store.State.pending(state, elem(key, 0)) == 0 and
       Map.get(state.scheduler.notification_runs, key, 0) == 0 and
       Ring.size(Map.get(state.execution_runs, key, Ring.new())) == 0 and
       Map.get(state.css_unsettled, key, 0) == 0
@@ -490,7 +490,7 @@ defmodule Crawler.Store.ExportRun do
         record = %{record | failure: reason}
         state = put(state, key, record)
         state = reply_waiters(state, key, {:error, reason})
-        state = Crawler.Store.ExportSource.wake_all(state, key)
+        state = wake_sources(state, key)
 
         if is_pid(record.filesystem) and Process.alive?(record.filesystem),
           do: stop_filesystem(state, key, record),
@@ -517,7 +517,7 @@ defmodule Crawler.Store.ExportRun do
         record = %{record | retired?: true, failure: record.failure || :stale}
         state = put(state, key, record)
         state = reply_waiters(state, key, {:error, :stale})
-        state = Crawler.Store.ExportSource.wake_all(state, key)
+        state = wake_sources(state, key)
         if record.driver && is_pid(record.driver.pid), do: Process.exit(record.driver.pid, :kill)
 
         if is_nil(record.filesystem),
@@ -553,7 +553,6 @@ defmodule Crawler.Store.ExportRun do
   defp start_terminal(state, _key, _record, _operation), do: state
 
   def execution_ended(state, lease) do
-    state = Crawler.Store.ExportSource.execution_ended(state, lease)
     state = elem(release_refresh(state, lease), 1)
 
     state =
@@ -636,7 +635,7 @@ defmodule Crawler.Store.ExportRun do
 
     state = put(state, key, %{record | phase: :unacquired, failure: record.failure || failure})
     state = reply_waiters(state, key, {:error, failure})
-    Crawler.Store.ExportSource.wake_all(state, key)
+    wake_sources(state, key)
   end
 
   defp acquired_result(state, key, record, {:error, :partial, reason}) do
@@ -710,6 +709,28 @@ defmodule Crawler.Store.ExportRun do
       end
   end
 
+  @doc "Makes every waiter for the run's sources ready and schedules their replies."
+  def wake_sources(state, key) do
+    case state.exports[key] do
+      nil ->
+        state
+
+      record ->
+        schedule_sources(put(state, key, %{record | source_ready: record.source_waiters}), key)
+    end
+  end
+
+  def schedule_sources(state, key) do
+    record = state.exports[key]
+
+    if not record.source_scheduled? and Ring.size(record.source_ready) > 0 do
+      send(self(), {:export_source_ready, key})
+      put(state, key, %{record | source_scheduled?: true})
+    else
+      state
+    end
+  end
+
   def source_drained(state, key) do
     case state.exports[key] do
       %{retired?: true, filesystem: nil} -> drop(state, key)
@@ -731,7 +752,7 @@ defmodule Crawler.Store.ExportRun do
       record ->
         if Ring.size(record.source_waiters) == 0,
           do: drop_record(state, key, record),
-          else: Crawler.Store.ExportSource.wake_all(state, key)
+          else: wake_sources(state, key)
     end
   end
 
@@ -856,7 +877,7 @@ defmodule Crawler.Store.ExportRun do
 
   defp payload_receipts(state, opts, execution, plan, credit) do
     with {:ok, funding} <-
-           StagedIO.funding(state.resources, credit, opts.execution_lease, execution.worker),
+           Funding.validate(state.resources, credit, opts.execution_lease, execution.worker),
          true <- funding.arena == execution.arena,
          true <- funding.run === {opts[:scope], opts.generation},
          true <- map_size(funding.grants) <= @maximum_grants do
@@ -927,7 +948,7 @@ defmodule Crawler.Store.ExportRun do
 
         result =
           Resources.retain_from(
-            state.resources,
+            ResourceManager.ledger(state),
             receipt,
             execution.arena,
             execution.lease,
@@ -954,19 +975,8 @@ defmodule Crawler.Store.ExportRun do
   defp adopted({:ok, state}), do: {:created, state}
   defp adopted({error, state}), do: {error, state}
 
-  defp count(state, receipt, delta) do
-    counts =
-      case Map.get(state.export_custody, receipt, 0) + delta do
-        0 -> Map.delete(state.export_custody, receipt)
-        value -> Map.put(state.export_custody, receipt, value)
-      end
-
-    %{state | export_custody: counts}
-  end
-
-  @doc "Defer a Store owner release while a pending write still holds the receipt."
-  def defer_owner_release(state, receipt),
-    do: %{state | export_deferred: MapSet.put(state.export_deferred, receipt)}
+  defp count(state, receipt, 1), do: %{state | holds: Holds.put(state.holds, receipt, :export)}
+  defp count(state, receipt, -1), do: %{state | holds: Holds.drop(state.holds, receipt, :export)}
 
   defp release_custody(state, key, operation) do
     case state.exports[key] do
@@ -1001,18 +1011,14 @@ defmodule Crawler.Store.ExportRun do
   end
 
   defp release_held(state, receipt, created?) do
-    deferred? = MapSet.member?(state.export_deferred, receipt)
+    if Holds.custody?(state.holds, receipt) do
+      state
+    else
+      {deferred?, holds} = Holds.take_deferred(state.holds, receipt)
 
-    cond do
-      Map.has_key?(state.export_custody, receipt) ->
-        state
-
-      created? or deferred? ->
-        state = %{state | export_deferred: MapSet.delete(state.export_deferred, receipt)}
-        ResourceManager.release_owner(state, receipt)
-
-      true ->
-        state
+      if created? or deferred?,
+        do: ResourceManager.release_owner(%{state | holds: holds}, receipt),
+        else: state
     end
   end
 
@@ -1374,14 +1380,6 @@ defmodule Crawler.Store.ExportRun do
   end
 
   def source(state, opts, epoch, job, operation, content_type, final_url) do
-    {reply, state} = register_source(state, opts, epoch, job, operation, content_type, final_url)
-
-    if reply == :ok,
-      do: {:ok, Crawler.Store.ExportSource.registered(state, opts, job.representation_id)},
-      else: {reply, state}
-  end
-
-  defp register_source(state, opts, epoch, job, operation, content_type, final_url) do
     change(state, opts, epoch, fn record ->
       with %{source_revision: revision} when is_reference(revision) <-
              state.executions[opts.execution_lease],
@@ -1456,7 +1454,7 @@ defmodule Crawler.Store.ExportRun do
       case ResourceManager.transition(
              state,
              Resources.reserve(
-               state.resources,
+               ResourceManager.ledger(state),
                execution.arena,
                opts.execution_lease,
                :scratch,
@@ -2046,7 +2044,8 @@ defmodule Crawler.Store.ExportRun do
     options =
       Map.take(
         opts,
-        Map.keys(Crawler.Limits.defaults()) ++ [:scope, :generation, :run_deadline, :save_to]
+        Map.keys(Crawler.Limits.defaults()) ++
+          [:scope, :generation, :run_deadline, :save_to, :workers]
       )
 
     with {:ok, retained} <- Retained.bytes(options, @driver_bytes),
@@ -2122,12 +2121,12 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
-  def run_driver(owner, nonce, options, closed) do
+  def run_driver(owner, nonce, options, closed, finalize) do
     owner_monitor = Process.monitor(owner)
 
     receive do
       {:activate_export_driver, ^nonce, monitor} when is_reference(monitor) ->
-        result = Crawler.Export.Runner.finalize(options, closed)
+        result = finalize.(options, closed)
 
         result =
           case result do

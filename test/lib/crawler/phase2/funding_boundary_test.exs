@@ -1,9 +1,9 @@
 defmodule Crawler.Phase2.FundingBoundaryTest do
   use ExUnit.Case, async: false
 
-  alias Crawler.Export.StagedIO
+  alias Crawler.Execution
   alias Crawler.Store
-  alias Crawler.Store.Execution
+  alias Crawler.Store.Funding
 
   test "funding exports only current bounded grant proofs without exposing the ledger" do
     scope = make_ref()
@@ -15,7 +15,7 @@ defmodule Crawler.Phase2.FundingBoundaryTest do
                assert {:ok, overlap} = Store.reserve_resource(opts, :snapshot, 2_048)
                credit = %{retained: [retained], backing: [], overlap: overlap, unavailable: 17}
                before = :sys.get_state(Store).resources
-               assert {:ok, %StagedIO.Funding{} = funding} = Store.resource_funding(opts, credit)
+               assert {:ok, %Funding{} = funding} = Store.resource_funding(opts, credit)
                assert funding.retained_capacity == 1_024
                assert funding.overlap_capacity == 2_048
                assert funding.unavailable == 17

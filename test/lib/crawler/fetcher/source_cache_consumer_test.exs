@@ -2,10 +2,10 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   use ExUnit.Case, async: false
   alias Crawler.Analysis
   alias Crawler.Charset
+  alias Crawler.Execution
   alias Crawler.Fetcher
   alias Crawler.StandaloneRewriteHelpers
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Page
   alias Crawler.StoreInspection
 

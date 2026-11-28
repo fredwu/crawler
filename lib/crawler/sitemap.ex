@@ -5,6 +5,7 @@ defmodule Crawler.Sitemap do
   alias Crawler.Analysis.Budget
   alias Crawler.Charset
   alias Crawler.Deadline
+  alias Crawler.Execution
   alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Retrier
   alias Crawler.Fetcher.Retryable
@@ -17,7 +18,6 @@ defmodule Crawler.Sitemap do
   alias Crawler.Site
   alias Crawler.Sitemap.Document
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.URL
 
   @catalogs [:urlset, :sitemapindex, :rss, :atom, :rdf]

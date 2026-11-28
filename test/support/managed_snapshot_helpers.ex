@@ -5,6 +5,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   import Crawler.TestHelpers, only: [wait: 2]
 
   alias Crawler.Deadline
+  alias Crawler.Execution
   alias Crawler.Export.Paths
   alias Crawler.Export.Runtime
   alias Crawler.Export.Stage
@@ -14,7 +15,6 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.Options
   alias Crawler.Parser
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.StoreInspection
 
   defmodule GateParser do
@@ -186,7 +186,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   end
 
   defp produce_copy_context(owned, prepared, credit, export, transform) do
-    with {:ok, filesystem} <- Store.export_filesystem(owned, export.epoch) do
+    with {:ok, filesystem} <- Crawler.Export.Client.filesystem(owned, export.epoch) do
       runtime = transform.(Runtime.new(owned, export.epoch, export.job, filesystem))
 
       with :ok <- Stage.source(runtime, prepared, credit, export.assignment) do
@@ -215,7 +215,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   end
 
   defp finalize_copy_context(owned, closed, export, before_commit) do
-    with {:ok, filesystem} <- Store.export_filesystem(owned, export.epoch) do
+    with {:ok, filesystem} <- Crawler.Export.Client.filesystem(owned, export.epoch) do
       runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
       seal_copies(owned, closed, runtime, filesystem, before_commit)
     end
@@ -223,7 +223,8 @@ defmodule Crawler.ManagedSnapshotHelpers do
 
   defp seal_copies(owned, closed, runtime, filesystem, before_commit) do
     with :ok <- prepare_copies(owned, closed, nil),
-         {:ok, payload, receipt} <- Store.export_seal(owned, closed.epoch, closed.close_token) do
+         {:ok, payload, receipt} <-
+           Crawler.Export.Client.seal(owned, closed.epoch, closed.close_token) do
       try do
         commit_copies(owned, closed, runtime, filesystem, payload, before_commit)
       after
@@ -233,7 +234,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   end
 
   defp prepare_copies(owned, closed, cursor) do
-    case Store.export_prepare(owned, closed.epoch, closed.close_token, cursor) do
+    case Crawler.Export.Client.prepare(owned, closed.epoch, closed.close_token, cursor) do
       {:ok, {:more, next}} -> prepare_copies(owned, closed, next)
       {:ok, :done} -> :ok
       error -> error
@@ -259,7 +260,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
         manifest_operation: manifest_operation
       })
 
-      Store.export_commit(
+      Crawler.Export.Client.commit(
         owned,
         closed.epoch,
         closed.close_token,
@@ -301,7 +302,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   end
 
   defp with_context(opts, consume) do
-    with {:ok, export} <- Store.export_context(opts) do
+    with {:ok, export} <- Crawler.Export.Client.context(opts) do
       try do
         consume.(export)
       after

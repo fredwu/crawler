@@ -42,6 +42,10 @@ defmodule Crawler.Fetcher.HTTPPort do
   def control_finished(context), do: Store.control_transport_finished(context)
 
   @impl true
+  def fund_body(%{body_receipt: receipt} = context, capacity),
+    do: Store.extend_resource(context, receipt, capacity)
+
+  @impl true
   def account_control(context, sequence, bytes),
     do: Store.account_control_entity(context, sequence, bytes)
 

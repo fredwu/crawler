@@ -14,7 +14,7 @@ defmodule Crawler.Store.Returns do
          {:ok, refs} <- references(credit),
          true <- Enum.all?(refs, &Resources.current?(state.resources, &1, lease, worker)),
          {:ok, metadata, resources, effects} <-
-           reserve_return(state.resources, arena, lease, caller, credit, refs) do
+           reserve_return(ResourceManager.ledger(state), arena, lease, caller, credit, refs) do
       token = make_ref()
 
       record = %{

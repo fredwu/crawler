@@ -81,13 +81,12 @@ defmodule Crawler.StoreQueueCleanupTest do
     kept = {url <> "/kept-#{suffix}", scope}
 
     assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
-    assert :ok = StoreInspection.try_claim(scope, :infinity, generation, queue)
     assert {:ok, _} = Store.add(failed, generation, queue)
     assert {:ok, _} = Store.add(kept, generation, queue)
     Store.processed(kept, generation, queue)
 
     case event do
-      :finish -> assert :ok = StoreInspection.finish_work(scope, generation, true, queue)
+      :finish -> assert :ok = StoreInspection.finish_work(scope, generation, queue)
       :retire -> assert :ok = Store.release_queue(queue)
     end
 

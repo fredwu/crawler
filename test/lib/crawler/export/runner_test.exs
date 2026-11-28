@@ -5,6 +5,8 @@ defmodule Crawler.Export.RunnerTest do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
+  alias Crawler.Execution
+  alias Crawler.Export.Plan
   alias Crawler.Export.Runner
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
@@ -13,7 +15,6 @@ defmodule Crawler.Export.RunnerTest do
   alias Crawler.Options
   alias Crawler.Store
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
   alias Crawler.Store.Retained
   alias Crawler.StoreInspection
 
@@ -47,7 +48,8 @@ defmodule Crawler.Export.RunnerTest do
     assert Runner.finalize(opts, closed) == {:ok, :committed}
 
     wait(fn ->
-      assert {:ok, %{state: :ready, ready?: true, running?: false}} = Store.export_status(opts)
+      assert {:ok, %{state: :ready, ready?: true, running?: false}} =
+               Crawler.Export.Client.status(opts)
     end)
 
     manifest = manifest(c)
@@ -86,7 +88,7 @@ defmodule Crawler.Export.RunnerTest do
     assert Runner.finalize(opts, closed) == {:ok, :committed}
 
     wait(fn ->
-      assert {:ok, %{state: :ready}} = Store.export_status(opts)
+      assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(opts)
     end)
 
     [artifact] = manifest(c)["resources"]
@@ -118,7 +120,7 @@ defmodule Crawler.Export.RunnerTest do
     assert {:error, {:limit, limit}} = Runner.finalize(opts, closed)
     assert limit in [:max_manifest_bytes, :max_retained_bytes]
     refute File.exists?(Path.join(c.root, "archive"))
-    assert {:ok, %{ready?: false}} = Store.export_status(opts)
+    assert {:ok, %{ready?: false}} = Crawler.Export.Client.status(opts)
     assert_no_run_grants(opts)
   end
 
@@ -126,7 +128,7 @@ defmodule Crawler.Export.RunnerTest do
     opts = stage(%{c.opts | max_file_bytes: 16}, "/copy", "image/png", "png", :copy)
     assert Runner.finalize(opts, close(opts)) == {:error, {:limit, :max_file_bytes}}
     refute File.exists?(Path.join(c.root, "archive"))
-    assert {:ok, %{ready?: false}} = Store.export_status(opts)
+    assert {:ok, %{ready?: false}} = Crawler.Export.Client.status(opts)
     assert_no_run_grants(opts)
   end
 
@@ -154,15 +156,15 @@ defmodule Crawler.Export.RunnerTest do
         deadline = Crawler.Deadline.after_ms(10_000)
 
         assert {:ok, _claim, :finalize, admitted} =
-                 Store.await_finalizer(closed.target_handle, deadline)
+                 Crawler.Store.await_finalizer(closed.target_handle, deadline)
 
         assert {:ok, lease} = Store.begin_execution(admitted, deadline)
         Process.put(:crawler_execution_lease, lease)
         owned = Map.merge(admitted, %{execution_lease: lease, crawler_deadline: deadline})
-        assert {:ok, filesystem} = Store.export_filesystem(owned, closed.epoch)
+        assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, closed.epoch)
 
         assert {:ok, :done} =
-                 Store.export_prepare(owned, closed.epoch, closed.close_token, nil)
+                 Crawler.Export.Client.prepare(owned, closed.epoch, closed.close_token, nil)
 
         hold_seal(owned, closed, filesystem.filesystem, parent)
         Store.end_execution(lease)
@@ -211,7 +213,7 @@ defmodule Crawler.Export.RunnerTest do
     refute File.exists?(Path.join(c.root, "archive"))
 
     assert {:ok, %{state: :failed, reason: {:snapshot, :cleanup_failed}, ready?: false}} =
-             Store.export_status(opts)
+             Crawler.Export.Client.status(opts)
 
     :ok
   end
@@ -225,7 +227,7 @@ defmodule Crawler.Export.RunnerTest do
 
         wait(fn ->
           assert {:ok, %{state: :ready, ready?: true, running?: false}} =
-                   Store.export_status(opts)
+                   Crawler.Export.Client.status(opts)
         end)
 
         public = manifest(c)
@@ -274,7 +276,8 @@ defmodule Crawler.Export.RunnerTest do
       assert Runner.finalize(opts, closed) == {:ok, :committed}
 
       wait(fn ->
-        assert {:ok, %{state: :ready, ready?: true, running?: false}} = Store.export_status(opts)
+        assert {:ok, %{state: :ready, ready?: true, running?: false}} =
+                 Crawler.Export.Client.status(opts)
       end)
 
       assert Store.target_outcome(closed.target_handle).status == :succeeded
@@ -393,7 +396,9 @@ defmodule Crawler.Export.RunnerTest do
     assert {:ok, scratch} = Store.reserve_resource(owned, :scratch, 98_304)
 
     try do
-      assert {:ok, payload, receipt} = Store.export_seal(owned, closed.epoch, closed.close_token)
+      assert {:ok, payload, receipt} =
+               Crawler.Export.Client.seal(owned, closed.epoch, closed.close_token)
+
       credit = %{retained: [], backing: [], overlap: receipt, unavailable: 0}
       assert {:ok, funding} = Store.resource_funding(owned, credit)
       assert {:ok, complete} = Retained.return_bytes(payload, nil, owned.max_retained_bytes)
@@ -443,11 +448,11 @@ defmodule Crawler.Export.RunnerTest do
 
   defp produce_owned(owned, mode, resolver) do
     source = fetch_source(owned, mode)
-    assert {:ok, export} = Store.export_context(owned)
+    assert {:ok, export} = Crawler.Export.Client.context(owned)
     receipt = export.context_receipt
 
     try do
-      assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+      assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
       assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
 
       try do
@@ -505,7 +510,7 @@ defmodule Crawler.Export.RunnerTest do
     assert is_reference(source_operation)
 
     assert :ok =
-             Store.export_source(
+             Crawler.Export.Client.source(
                owned,
                export.epoch,
                source_operation,
@@ -524,7 +529,7 @@ defmodule Crawler.Export.RunnerTest do
       }
 
       assert {:ok, version} =
-               Store.export_candidate(
+               Crawler.Export.Client.candidate(
                  owned,
                  export.epoch,
                  export.assignment.version,
@@ -537,10 +542,10 @@ defmodule Crawler.Export.RunnerTest do
         source_revision: source.source_revision,
         analysis_revision: nil,
         css_stamp: nil,
-        edges_digest: StagedIO.edge_digest([])
+        edges_digest: Plan.edge_digest([])
       }
 
-      assert :ok = Store.export_discovered(owned, export.epoch, version, %{}, bound, [])
+      assert :ok = Crawler.Export.Client.discovered(owned, export.epoch, version, %{}, bound, [])
       :ok
     else
       produce_rewrite(owned, export, runtime, source, resolver, overlap, source_operation)
@@ -602,7 +607,7 @@ defmodule Crawler.Export.RunnerTest do
 
     assert {:ok, funding} = Store.resource_funding(owned, credit)
     css = page.interpretation.css_revision
-    assert {:ok, info, info_receipt} = Store.export_source_info(owned, export.epoch)
+    assert {:ok, info, info_receipt} = Crawler.Export.Client.source_info(owned, export.epoch)
     Store.release_resource(info_receipt)
 
     assert {:ok, plan} =
@@ -631,7 +636,7 @@ defmodule Crawler.Export.RunnerTest do
     }
 
     assert {:ok, version} =
-             Store.export_candidate(
+             Crawler.Export.Client.candidate(
                owned,
                export.epoch,
                export.assignment.version,
@@ -644,11 +649,14 @@ defmodule Crawler.Export.RunnerTest do
       source_revision: page.source_revision,
       analysis_revision: page.analysis.revision,
       css_stamp: css,
-      edges_digest: StagedIO.edge_digest(bound.occurrences)
+      edges_digest: Plan.edge_digest(bound.occurrences)
     }
 
-    edges = StagedIO.compact_edges(bound.occurrences)
-    assert :ok = Store.export_discovered(owned, export.epoch, version, %{}, frozen, edges)
+    edges = Plan.compact_edges(bound.occurrences)
+
+    assert :ok =
+             Crawler.Export.Client.discovered(owned, export.epoch, version, %{}, frozen, edges)
+
     :ok
   end
 

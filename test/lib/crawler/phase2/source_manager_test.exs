@@ -1,12 +1,13 @@
 defmodule Crawler.Phase2.SourceManagerTest do
   use ExUnit.Case, async: false
 
+  alias Crawler.Execution
   alias Crawler.Fetcher
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Page
   alias Crawler.Store.Resources
   alias Crawler.Store.Retained
+  alias Crawler.StoreInspection
 
   setup do
     Req.Test.set_req_test_to_shared()
@@ -61,8 +62,8 @@ defmodule Crawler.Phase2.SourceManagerTest do
                state = :sys.get_state(Store)
                assert state.resources.receipts[retained].lease == owned.execution_lease
                assert state.resources.receipts[backing].lease == owned.execution_lease
-               refute Map.has_key?(state.source_cache_resources, retained)
-               refute Map.has_key?(state.source_cache_resources, backing)
+               refute Map.has_key?(StoreInspection.source_cache_holds(state), retained)
+               refute Map.has_key?(StoreInspection.source_cache_holds(state), backing)
                :ok
              end)
 
@@ -121,7 +122,7 @@ defmodule Crawler.Phase2.SourceManagerTest do
 
                {{:ok, _}, virtual, _} =
                  Resources.reserve(
-                   state.resources,
+                   funded(state.resources),
                    arena,
                    owned.execution_lease,
                    :analysis,
@@ -129,7 +130,7 @@ defmodule Crawler.Phase2.SourceManagerTest do
                    Process.whereis(Store)
                  )
 
-               first = state.resources.arenas[arena].free - virtual.arenas[arena].free
+               first = room(state.resources, arena) - room(virtual, arena)
                blocker = leave_capacity(owned, first + 128)
                before = receipt_refs(:sys.get_state(Store), owned.execution_lease)
                worker = self()
@@ -165,7 +166,7 @@ defmodule Crawler.Phase2.SourceManagerTest do
                  else
                    {{:ok, _}, virtual, _} =
                      Resources.reserve(
-                       state.resources,
+                       funded(state.resources),
                        arena,
                        owned.execution_lease,
                        :scratch,
@@ -173,7 +174,7 @@ defmodule Crawler.Phase2.SourceManagerTest do
                        Process.whereis(Store)
                      )
 
-                   state.resources.arenas[arena].free - virtual.arenas[arena].free
+                   room(state.resources, arena) - room(virtual, arena)
                  end
 
                blocker = leave_capacity(owned, workspace + 128)
@@ -415,7 +416,7 @@ defmodule Crawler.Phase2.SourceManagerTest do
   end
 
   defp cache_resources(state, run) do
-    Map.filter(state.source_cache_resources, fn {receipt, _count} ->
+    Map.filter(StoreInspection.source_cache_holds(state), fn {receipt, _count} ->
       Map.fetch!(state.resources.receipts, receipt).run === run
     end)
   end
@@ -532,15 +533,25 @@ defmodule Crawler.Phase2.SourceManagerTest do
   defp leave_capacity(opts, bytes) do
     state = :sys.get_state(Store)
     arena = state.executions[opts.execution_lease].arena
-    free = state.resources.arenas[arena].free
+    room = room(state.resources, arena)
 
     {{:ok, _}, virtual, _} =
-      Resources.reserve(state.resources, arena, opts.execution_lease, :scratch, 0, self())
+      Resources.reserve(funded(state.resources), arena, opts.execution_lease, :scratch, 0, self())
 
-    overhead = free - virtual.arenas[arena].free
-    {:ok, blocker} = Store.reserve_resource(opts, :scratch, free - bytes - overhead)
+    overhead = room - room(virtual, arena)
+    {:ok, blocker} = Store.reserve_resource(opts, :scratch, room - bytes - overhead)
     blocker
   end
+
+  # Credit that an execution arena can still spend: its free credit and the
+  # growth left under its cap.
+  defp room(resources, arena) do
+    record = resources.arenas[arena]
+    record.free + record.cap - record.granted
+  end
+
+  # A ledger whose arenas may grow, as during a Store turn with ample credit.
+  defp funded(resources), do: %{resources | budget: %{global: 0, run: fn _run -> 0 end}}
 
   defp owner_call(opts, request),
     do: GenServer.call(Store, {:execution, opts.execution_lease, request})

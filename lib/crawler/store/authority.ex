@@ -4,7 +4,7 @@ defmodule Crawler.Store.Authority do
   alias Crawler.Store.State
 
   @table __MODULE__
-  @executions Crawler.Store.Execution
+  @executions Crawler.Store.Authority.Executions
   @resources Crawler.Store.Resources
   @export_writers Crawler.Store.Export.Writers
   @owners Crawler.Store.Authority.Owners

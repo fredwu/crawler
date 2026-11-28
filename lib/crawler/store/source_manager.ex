@@ -4,6 +4,7 @@ defmodule Crawler.Store.SourceManager do
   alias Crawler.Frontier.Ring
   alias Crawler.Store.Authority
   alias Crawler.Store.DecodedSource
+  alias Crawler.Store.Holds
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.Retained
@@ -310,7 +311,7 @@ defmodule Crawler.Store.SourceManager do
          {:ok, copy} <- Retained.copy_bytes({:decoded, root}, opts.max_retained_bytes),
          {{:ok, receipt}, resources, effects} <-
            independent(
-             state.resources,
+             ResourceManager.ledger(state),
              arena,
              opts.execution_lease,
              :response,
@@ -703,7 +704,7 @@ defmodule Crawler.Store.SourceManager do
       %{arena: arena, worker: worker} ->
         with {{:ok, receipt}, resources, reserved} <-
                Resources.reserve(
-                 state.resources,
+                 ResourceManager.ledger(state),
                  arena,
                  opts.execution_lease,
                  :scratch,
@@ -790,7 +791,12 @@ defmodule Crawler.Store.SourceManager do
       %{arena: arena} ->
         case ResourceManager.transition(
                state,
-               Resources.transfer_external(state.resources, arena, opts.execution_lease, bytes)
+               Resources.transfer_external(
+                 ResourceManager.ledger(state),
+                 arena,
+                 opts.execution_lease,
+                 bytes
+               )
              ) do
           {:ok, state} -> {:ok, %{state | source_cache_bytes: state.source_cache_bytes + bytes}}
           {error, state} -> {error, state}
@@ -842,13 +848,7 @@ defmodule Crawler.Store.SourceManager do
     case result do
       {:ok, resources, effects} ->
         {_, state} = ResourceManager.transition(state, {:ok, resources, effects})
-
-        held =
-          Enum.reduce(refs, state.source_cache_resources, fn ref, held ->
-            Map.update(held, ref, 1, &(&1 + 1))
-          end)
-
-        {:ok, %{state | source_cache_resources: held}}
+        {:ok, Enum.reduce(refs, state, &ResourceManager.hold(&2, &1, :source_cache))}
 
       error ->
         error
@@ -858,16 +858,9 @@ defmodule Crawler.Store.SourceManager do
   defp adopt_publication(state, _command, _result), do: {:ok, state}
 
   defp effect({:release, ref}, state, _id) do
-    case state.source_cache_resources[ref] do
-      count when is_integer(count) and count > 1 ->
-        %{state | source_cache_resources: Map.put(state.source_cache_resources, ref, count - 1)}
-
-      _ ->
-        defer_release(
-          %{state | source_cache_resources: Map.delete(state.source_cache_resources, ref)},
-          ref
-        )
-    end
+    last? = Holds.count(state.holds, ref, :source_cache) <= 1
+    state = %{state | holds: Holds.drop(state.holds, ref, :source_cache)}
+    if last?, do: defer_release(state, ref), else: state
   end
 
   defp effect({:wake, target, lease, reason}, state, id) do
@@ -972,7 +965,7 @@ defmodule Crawler.Store.SourceManager do
          root_bytes = :binary.referenced_byte_size(root) + 64,
          {{:ok, retained}, resources, first} <-
            independent(
-             state.resources,
+             ResourceManager.ledger(state),
              arena,
              lease,
              :analysis,

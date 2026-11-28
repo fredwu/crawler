@@ -1,8 +1,7 @@
 defmodule Crawler.Store.Scope do
   @moduledoc false
 
-  defstruct ops: 0,
-            control_documents: 0,
+  defstruct control_documents: 0,
             control_bytes: 0,
             revision: nil,
             cookie_revision: nil,

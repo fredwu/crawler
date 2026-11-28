@@ -188,6 +188,11 @@ defmodule Crawler.Export.Filesystem do
 
   def prepared_for?(_, _), do: false
 
+  @doc "Whether `term` has the shape of a prepared handle. It does not check ownership."
+  @spec prepared?(term()) :: boolean()
+  def prepared?({@prepared_tag, operation}), do: is_function(operation, 1)
+  def prepared?(_term), do: false
+
   @doc "Executes only the fixed final checks and rename locally in the selected owner."
   @spec promote(prepared()) :: :ok | {:error, term()}
   def promote({@prepared_tag, operation}) when is_function(operation, 1), do: operation.(:promote)

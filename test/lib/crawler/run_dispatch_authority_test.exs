@@ -261,7 +261,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
     queue = paused_queue()
     generation = Store.generation(nil)
     assert :ok = StoreInspection.note_enqueued(nil, generation, queue)
-    assert :ok = StoreInspection.finish_work(nil, generation, false, queue)
+    assert :ok = StoreInspection.finish_work(nil, generation, queue)
     install_route(context, "/sitemap-child", "CHILD", self())
 
     opts =
@@ -384,7 +384,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
     assert Authority.execution_current?(lease, worker)
     refute Authority.execution_current?(lease, self())
     assert :ets.info(Authority, :protection) == :protected
-    assert :ets.info(Crawler.Store.Execution, :protection) == :protected
+    assert :ets.info(Crawler.Store.Authority.Executions, :protection) == :protected
     assert :ets.info(Crawler.Store.Resources, :protection) == :protected
 
     assert {:error, :unadmitted_execution} =
@@ -443,7 +443,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
     state = :sys.get_state(Store)
 
     if retired_clean?(state, retired) do
-      assert :ets.lookup(Crawler.Store.Execution, retired.lease) == []
+      assert :ets.lookup(Crawler.Store.Authority.Executions, retired.lease) == []
       assert :ets.lookup(Crawler.Store.Resources, {:arena, retired.arena}) == []
       assert :ets.lookup(Crawler.Store.Resources, {:run, retired.run}) == []
 

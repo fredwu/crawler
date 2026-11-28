@@ -152,7 +152,7 @@ defmodule Crawler.Store.AliasesTest do
     admitted = admit_claim(context, landing_url)
 
     assert :ok =
-             Crawler.Store.Execution.run(admitted, fn owned ->
+             Crawler.Execution.run(admitted, fn owned ->
                assert {:ok, _} =
                         Store.add(key, owned.generation, owned.queue, nil, owned.target_handle)
 
@@ -237,7 +237,7 @@ defmodule Crawler.Store.AliasesTest do
     assert Store.find(key)
 
     assert :ok =
-             StoreInspection.finish_work(context.scope, context.generation, false, context.queue)
+             StoreInspection.finish_work(context.scope, context.generation, context.queue)
 
     assert Store.find(key)
   end
@@ -277,7 +277,7 @@ defmodule Crawler.Store.AliasesTest do
         assert {:ok, claim, :fetch, admitted} = Store.checkout_job(context.queue)
 
         result =
-          Crawler.Store.Execution.run(admitted, &run_claim(parent, url, alias_key, &1))
+          Crawler.Execution.run(admitted, &run_claim(parent, url, alias_key, &1))
 
         {executor, outcome} =
           case result do

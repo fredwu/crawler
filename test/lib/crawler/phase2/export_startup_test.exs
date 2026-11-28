@@ -3,8 +3,8 @@ defmodule Crawler.Phase2.ExportStartupTest do
 
   alias Crawler.Store
 
+  alias Crawler.Execution
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
   alias Crawler.StoreInspection
 
   defmodule Reject do
@@ -285,8 +285,8 @@ defmodule Crawler.Phase2.ExportStartupTest do
     task =
       Task.async(fn ->
         Execution.run_job(options(c), fn opts ->
-          assert {:ok, export} = Store.export_context(opts)
-          assert {:ok, ready} = Store.export_filesystem(opts, export.epoch)
+          assert {:ok, export} = Crawler.Export.Client.context(opts)
+          assert {:ok, ready} = Crawler.Export.Client.filesystem(opts, export.epoch)
           state = :sys.get_state(Store)
           record = state.exports[ready.run]
           assert record.filesystem == ready.filesystem
@@ -323,9 +323,9 @@ defmodule Crawler.Phase2.ExportStartupTest do
     first =
       Task.async(fn ->
         Execution.run_job(options(c) |> Map.put(:attempt_timeout, 150), fn opts ->
-          assert {:ok, export} = Store.export_context(opts)
+          assert {:ok, export} = Crawler.Export.Client.context(opts)
           send(parent, :first_starting)
-          Store.export_filesystem(opts, export.epoch)
+          Crawler.Export.Client.filesystem(opts, export.epoch)
         end)
       end)
 
@@ -340,9 +340,9 @@ defmodule Crawler.Phase2.ExportStartupTest do
     second =
       Task.async(fn ->
         Execution.run_job(options(c) |> Map.put(:url, "https://example.test/second"), fn opts ->
-          assert {:ok, export} = Store.export_context(opts)
+          assert {:ok, export} = Crawler.Export.Client.context(opts)
           send(parent, :second_starting)
-          result = Store.export_filesystem(opts, export.epoch)
+          result = Crawler.Export.Client.filesystem(opts, export.epoch)
           send(parent, {:second_result, result, self()})
 
           receive do
@@ -372,8 +372,8 @@ defmodule Crawler.Phase2.ExportStartupTest do
     task =
       Task.async(fn ->
         Execution.run_job(options(c), fn opts ->
-          assert {:ok, export} = Store.export_context(opts)
-          Store.export_filesystem(opts, export.epoch)
+          assert {:ok, export} = Crawler.Export.Client.context(opts)
+          Crawler.Export.Client.filesystem(opts, export.epoch)
         end)
       end)
 
@@ -406,8 +406,8 @@ defmodule Crawler.Phase2.ExportStartupTest do
       for index <- 1..16 do
         Task.async(fn ->
           Execution.run_job(Map.put(options(c), :url, "https://example.test/#{index}"), fn opts ->
-            {:ok, export} = Store.export_context(opts)
-            Store.export_filesystem(opts, export.epoch)
+            {:ok, export} = Crawler.Export.Client.context(opts)
+            Crawler.Export.Client.filesystem(opts, export.epoch)
           end)
         end)
       end
@@ -419,8 +419,8 @@ defmodule Crawler.Phase2.ExportStartupTest do
     assert map_size(state.export_waiter_leases) == 16
 
     assert Execution.run_job(Map.put(options(c), :url, "https://example.test/extra"), fn opts ->
-             {:ok, export} = Store.export_context(opts)
-             Store.export_filesystem(opts, export.epoch)
+             {:ok, export} = Crawler.Export.Client.context(opts)
+             Crawler.Export.Client.filesystem(opts, export.epoch)
            end) == {:error, {:limit, :export_waiters}}
 
     assert map_size(:sys.get_state(Store).export_waiters) == 16

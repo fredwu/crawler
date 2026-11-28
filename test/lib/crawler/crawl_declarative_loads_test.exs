@@ -462,7 +462,7 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
     assert read_resource(root, data) =~ ~s|href='/from-closed-json'|
   end
 
-  test "an iframe waits for an in-flight fetch preload of a document", context do
+  test "an iframe reuses the bytes of an in-flight fetch preload of a document", context do
     page = context.url <> "/fetch-wait"
     article = context.url <> "/wait-article"
     scope = unique_scope("fetch-wait")
@@ -526,16 +526,16 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
                })
              )
 
-    refute_receive {:managed_parser_held, ^document_key, _, _, _, _}, 200
-    refute Store.find_processed({context.url <> "/from-fetch-wait", scope})
-    assert {:ok, %{ready?: false}} = Crawler.export_status(opts)
-    send(fetch, {:managed_parser_release, fetch_key})
-
+    # The document interprets the bytes that the held fetch published; the
+    # page is requested once.
     assert_receive {:managed_parser_held, ^document_key, document, "text/html", ^revision,
                     document_target},
                    2_000
 
     refute document_target == fetch_target
+    refute Store.find_processed({context.url <> "/from-fetch-wait", scope})
+    assert {:ok, %{ready?: false}} = Crawler.export_status(opts)
+    send(fetch, {:managed_parser_release, fetch_key})
     send(document, {:managed_parser_release, document_key})
     send(seed, {:managed_parser_release, seed_key})
     export = ready_root(opts)

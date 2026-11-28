@@ -1,9 +1,9 @@
 defmodule Crawler.Phase2.DirectIntegrationTest do
   use ExUnit.Case, async: false
 
+  alias Crawler.Execution
   alias Crawler.Fetcher
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Page
 
   defmodule Parser do

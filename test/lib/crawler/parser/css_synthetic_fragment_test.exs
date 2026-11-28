@@ -3,6 +3,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
 
   alias Crawler.Analysis.Budget
   alias Crawler.Dispatcher
+  alias Crawler.Execution
   alias Crawler.HTMLReferences
   alias Crawler.Limits
   alias Crawler.Parser.CssParser.Scanner
@@ -11,7 +12,6 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
   alias Crawler.Queue
   alias Crawler.ReqTestSite
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Retained
   alias Crawler.URL
 

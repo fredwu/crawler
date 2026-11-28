@@ -3,6 +3,7 @@ defmodule Crawler.Store.ExportTest do
 
   alias Crawler.Analysis
   alias Crawler.Export.Manifest
+  alias Crawler.Export.Plan
   alias Crawler.Export.StagedIO
   alias Crawler.Job
   alias Crawler.Job.Outcome
@@ -236,7 +237,7 @@ defmodule Crawler.Store.ExportTest do
 
   test "wide nested tuple handles reject aggregate growth under the same tight cap", c do
     group = {:owner_group, List.to_tuple(Enum.map(1..128, &{make_ref(), &1}))}
-    {:ok, handle_cost} = StagedIO.measure(group, @limits.max_manifest_bytes)
+    {:ok, handle_cost} = Plan.measure(group, @limits.max_manifest_bytes)
     cap = max(c.state.charged_bytes + 1024, handle_cost + 1024)
     limits = %{@limits | max_manifest_bytes: cap}
 
@@ -735,7 +736,7 @@ defmodule Crawler.Store.ExportTest do
       source_revision: revision,
       analysis_revision: nil,
       css_stamp: nil,
-      edges_digest: StagedIO.edge_digest([])
+      edges_digest: Plan.edge_digest([])
     }
 
     {state, job.id, descriptor, bound, ack}
@@ -814,8 +815,7 @@ defmodule Crawler.Store.ExportTest do
       edges_digest: metadata_plan.edges_digest
     }
 
-    {state, job.id, descriptor, bound, StagedIO.compact_edges(collection.occurrences),
-     metadata_plan}
+    {state, job.id, descriptor, bound, Plan.compact_edges(collection.occurrences), metadata_plan}
   end
 
   defp stage(state, plan) do

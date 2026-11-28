@@ -3,14 +3,15 @@ defmodule Crawler.Store.ExportSourceTest do
 
   import Crawler.TestHelpers, only: [wait: 1]
 
+  alias Crawler.Execution
   alias Crawler.Export.Runtime
   alias Crawler.Export.Stage
   alias Crawler.Fetcher
   alias Crawler.Frontier.Ring
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Page
   alias Crawler.Store.Resources
+  alias Crawler.StoreInspection
 
   @moduletag :tmp_dir
   @body <<0, 255, 1, 128>>
@@ -186,7 +187,9 @@ defmodule Crawler.Store.ExportSourceTest do
 
         wait(fn ->
           state = :sys.get_state(Store)
-          for receipt <- held, do: refute(Map.has_key?(state.export_custody, receipt))
+
+          for receipt <- held,
+              do: refute(Map.has_key?(StoreInspection.export_custody(state), receipt))
         end)
 
         refute File.exists?(first.stage)
@@ -264,8 +267,8 @@ defmodule Crawler.Store.ExportSourceTest do
   defp produce(owned, barrier, label, observer) do
     assert %Page{} = page = Fetcher.fetch(Map.put(owned, :save_to, nil))
     assert page.body === @body
-    assert {:ok, export} = Store.export_context(owned)
-    assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+    assert {:ok, export} = Crawler.Export.Client.context(owned)
+    assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
 
     try do
       runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
@@ -293,7 +296,7 @@ defmodule Crawler.Store.ExportSourceTest do
   end
 
   defp stage_result(:ok, runtime, page, export, barrier, label, observer) do
-    assert {:ok, source, receipt} = Store.export_source_info(runtime.opts, export.epoch)
+    assert {:ok, source, receipt} = Crawler.Export.Client.source_info(runtime.opts, export.epoch)
 
     operation = source.response.source_handle
     Store.release_resource(receipt)

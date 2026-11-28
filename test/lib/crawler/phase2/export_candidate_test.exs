@@ -3,11 +3,12 @@ defmodule Crawler.Phase2.ExportCandidateTest do
 
   import Crawler.ParseHelpers
 
+  alias Crawler.Execution
+  alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Retained
   alias Crawler.StoreInspection
 
@@ -52,7 +53,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
 
     assert :ok =
              Execution.run_job(options(c), fn owned ->
-               assert {:ok, export} = Store.export_context(owned)
+               assert {:ok, export} = Crawler.Export.Client.context(owned)
                assert export.job.id === owned.target_handle
                assert export.job.opts == %{}
                assert export.job.prepared_request == nil
@@ -65,7 +66,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                assert :sys.get_state(Store).resources.receipts[export.context_receipt].actual >=
                         copied
 
-               assert {:ok, nil, empty_receipt} = Store.export_source_info(owned, export.epoch)
+               assert {:ok, nil, empty_receipt} =
+                        Crawler.Export.Client.source_info(owned, export.epoch)
+
                Store.release_resource(empty_receipt)
                assert {:ok, response} = Fetcher.control_request(owned)
                revision = Req.Response.get_private(response, :crawler_source_revision)
@@ -74,7 +77,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                assert :sys.get_state(Store).executions[owned.execution_lease].source_revision ===
                         revision
 
-               assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+               assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
                assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
                credit = %{retained: [], backing: [body_receipt], overlap: overlap, unavailable: 0}
                assert {:ok, funding} = Store.resource_funding(owned, credit)
@@ -97,7 +100,13 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                        {"image/png", "https://candidate.test/foreign.png"}
                      ] do
                    assert {:error, :source_witness_mismatch} =
-                            Store.export_source(owned, export.epoch, operation, type, url)
+                            Crawler.Export.Client.source(
+                              owned,
+                              export.epoch,
+                              operation,
+                              type,
+                              url
+                            )
                  end
 
                  assert {:ok, wrong} =
@@ -111,7 +120,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                           )
 
                  assert {:error, :source_witness_mismatch} =
-                          Store.export_source(
+                          Crawler.Export.Client.source(
                             owned,
                             export.epoch,
                             wrong,
@@ -120,7 +129,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                           )
 
                  assert :ok =
-                          Store.export_source(
+                          Crawler.Export.Client.source(
                             owned,
                             export.epoch,
                             operation,
@@ -128,7 +137,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             owned.url
                           )
 
-                 assert {:ok, info, receipt} = Store.export_source_info(owned, export.epoch)
+                 assert {:ok, info, receipt} =
+                          Crawler.Export.Client.source_info(owned, export.epoch)
+
                  assert info.response.source_revision === revision
                  assert info.response.source_handle === operation
 
@@ -141,7 +152,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                  Store.release_resource(receipt)
 
                  assert :ok =
-                          Store.export_source(
+                          Crawler.Export.Client.source(
                             owned,
                             export.epoch,
                             operation,
@@ -149,7 +160,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             owned.url
                           )
 
-                 assert {:ok, current} = Store.export_context(owned)
+                 assert {:ok, current} = Crawler.Export.Client.context(owned)
                  assert current.assignment.public_id === export.assignment.public_id
                  assert current.assignment.source_path === export.assignment.source_path
                  assert current.assignment.dispatch_context.depth == owned.depth + 1
@@ -166,37 +177,43 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    render_mode: :copy
                  }
 
-                 assert {:ok, 1} = Store.export_candidate(owned, export.epoch, 0, descriptor, %{})
-                 assert {:ok, 1} = Store.export_candidate(owned, export.epoch, 1, descriptor, %{})
+                 assert {:ok, 1} =
+                          Crawler.Export.Client.candidate(owned, export.epoch, 0, descriptor, %{})
+
+                 assert {:ok, 1} =
+                          Crawler.Export.Client.candidate(owned, export.epoch, 1, descriptor, %{})
 
                  record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
                  assert record.helper.targets[owned.target_handle].bound == nil
 
                  assert {:ok, {:batch, [], 1}, skipped_receipt} =
-                          Store.export_refresh_batch(owned, export.epoch, 1)
+                          Crawler.Export.Client.refresh_batch(owned, export.epoch, 1)
 
                  Store.release_resource(skipped_receipt)
-                 assert :waiting = Store.export_refresh_batch(owned, export.epoch, 1)
+                 assert :waiting = Crawler.Export.Client.refresh_batch(owned, export.epoch, 1)
 
                  bound = %{
                    operation: operation,
                    source_revision: revision,
                    analysis_revision: nil,
                    css_stamp: nil,
-                   edges_digest: StagedIO.edge_digest([])
+                   edges_digest: Plan.edge_digest([])
                  }
 
-                 assert :ok = Store.export_discovered(owned, export.epoch, 1, %{}, bound, [])
+                 assert :ok =
+                          Crawler.Export.Client.discovered(owned, export.epoch, 1, %{}, bound, [])
 
                  assert :superseded =
-                          Store.export_discovered(owned, export.epoch, 0, %{}, bound, [])
+                          Crawler.Export.Client.discovered(owned, export.epoch, 0, %{}, bound, [])
 
-                 assert :ok = Store.export_discovered(owned, export.epoch, 1, %{}, bound, [])
+                 assert :ok =
+                          Crawler.Export.Client.discovered(owned, export.epoch, 1, %{}, bound, [])
+
                  record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
                  assert record.helper.dirty_count == 0
 
                  assert {:error, :stale_refresh} =
-                          Store.export_refresh_discovered(
+                          Crawler.Export.Client.refresh_discovered(
                             owned,
                             export.epoch,
                             owned.target_handle,
@@ -207,7 +224,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                           )
 
                  assert :superseded =
-                          Store.export_discovered(owned, export.epoch, 0, %{}, bound, [])
+                          Crawler.Export.Client.discovered(owned, export.epoch, 0, %{}, bound, [])
 
                  send(
                    caller,
@@ -230,11 +247,11 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                  generation: generation
                }),
                fn owned ->
-                 assert {:ok, export} = Store.export_context(owned)
+                 assert {:ok, export} = Crawler.Export.Client.context(owned)
 
                  try do
                    assert {:ok, {:batch, [refresh], 1}, refresh_receipt} =
-                            Store.export_refresh_batch(owned, export.epoch, 1)
+                            Crawler.Export.Client.refresh_batch(owned, export.epoch, 1)
 
                    try do
                      assert refresh.target === target
@@ -253,7 +270,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                               bytes
 
                      assert {:error, :stale_refresh} =
-                              Store.export_refresh_candidate(
+                              Crawler.Export.Client.refresh_candidate(
                                 owned,
                                 export.epoch,
                                 make_ref(),
@@ -263,7 +280,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                               )
 
                      assert {:ok, 1} =
-                              Store.export_refresh_candidate(
+                              Crawler.Export.Client.refresh_candidate(
                                 owned,
                                 export.epoch,
                                 target,
@@ -273,7 +290,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                               )
 
                      assert :ok =
-                              Store.export_refresh_discovered(
+                              Crawler.Export.Client.refresh_discovered(
                                 owned,
                                 export.epoch,
                                 target,
@@ -287,7 +304,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                      assert record.helper.targets[target].dirty? == false
 
                      assert :superseded =
-                              Store.export_refresh_discovered(
+                              Crawler.Export.Client.refresh_discovered(
                                 owned,
                                 export.epoch,
                                 target,
@@ -298,12 +315,16 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                               )
                    after
                      assert {:ok, true} =
-                              Store.release_export_refresh(owned, export.epoch, refresh_receipt)
+                              Crawler.Export.Client.release_refresh(
+                                owned,
+                                export.epoch,
+                                refresh_receipt
+                              )
 
                      Store.release_resource(refresh_receipt)
                    end
 
-                   assert :done = Store.export_refresh_batch(owned, export.epoch, 1)
+                   assert :done = Crawler.Export.Client.refresh_batch(owned, export.epoch, 1)
                    :ok
                  after
                    Store.release_resource(export.context_receipt)
@@ -326,10 +347,10 @@ defmodule Crawler.Phase2.ExportCandidateTest do
       spawn_monitor(fn ->
         try do
           Execution.run_job(opts, fn owned ->
-            assert {:ok, export} = Store.export_context(owned)
+            assert {:ok, export} = Crawler.Export.Client.context(owned)
 
             assert {:ok, {:batch, [completed, pending], 2}, receipt} =
-                     Store.export_refresh_batch(owned, export.epoch, 2)
+                     Crawler.Export.Client.refresh_batch(owned, export.epoch, 2)
 
             assert MapSet.new([completed.target, pending.target]) == MapSet.new([first, second])
             consume_copy(owned, export, completed, bounds[completed.target])
@@ -387,12 +408,12 @@ defmodule Crawler.Phase2.ExportCandidateTest do
              Execution.run_job(
                Map.put(opts, :url, "https://candidate.test/later-consumer"),
                fn owned ->
-                 assert {:ok, export} = Store.export_context(owned)
+                 assert {:ok, export} = Crawler.Export.Client.context(owned)
                  assert export.epoch === epoch
 
                  try do
                    assert {:ok, {:batch, [refresh], 1}, receipt} =
-                            Store.export_refresh_batch(owned, epoch, 1)
+                            Crawler.Export.Client.refresh_batch(owned, epoch, 1)
 
                    assert refresh.target === pending
                    assert refresh.version == 1
@@ -403,7 +424,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    assert batch.metadata !== old_metadata
 
                    try do
-                     assert {:ok, false} = Store.release_export_refresh(owned, epoch, old_receipt)
+                     assert {:ok, false} =
+                              Crawler.Export.Client.release_refresh(owned, epoch, old_receipt)
+
                      assert {:error, :unknown_grant} = Store.release_resource(old_receipt)
                      state = :sys.get_state(Store)
                      assert state.executions[owned.execution_lease].export_refresh === batch
@@ -412,7 +435,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                      assert row.refresh_owner === batch.owner
                      consume_copy(owned, export, refresh, bounds[pending])
                    after
-                     assert {:ok, true} = Store.release_export_refresh(owned, epoch, receipt)
+                     assert {:ok, true} =
+                              Crawler.Export.Client.release_refresh(owned, epoch, receipt)
+
                      Store.release_resource(receipt)
                    end
 
@@ -420,7 +445,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    assert state.executions[owned.execution_lease][:export_refresh] == nil
                    refute Map.has_key?(state.resources.receipts, batch.metadata)
                    assert state.exports[{c.scope, generation}].helper.dirty_count == 0
-                   assert :done = Store.export_refresh_batch(owned, epoch, 1)
+                   assert :done = Crawler.Export.Client.refresh_batch(owned, epoch, 1)
                    :ok
                  after
                    Store.release_resource(export.context_receipt)
@@ -457,10 +482,16 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    assert %Crawler.Store.Page{body: ^text} =
                             page = Fetcher.fetch(Map.put(owned, :save_to, nil))
 
-                   assert {:ok, export} = Store.export_context(owned)
-                   assert {:ok, info, receipt} = Store.export_source_info(owned, export.epoch)
+                   assert {:ok, export} = Crawler.Export.Client.context(owned)
+
+                   assert {:ok, info, receipt} =
+                            Crawler.Export.Client.source_info(owned, export.epoch)
+
                    Store.release_resource(receipt)
-                   assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+
+                   assert {:ok, filesystem} =
+                            Crawler.Export.Client.filesystem(owned, export.epoch)
+
                    assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
 
                    credit =
@@ -494,7 +525,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                          end
 
                        assert :ok =
-                                Store.export_source(
+                                Crawler.Export.Client.source(
                                   owned,
                                   export.epoch,
                                   operation,
@@ -503,7 +534,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                                 )
 
                        assert :ok =
-                                Store.export_source(
+                                Crawler.Export.Client.source(
                                   owned,
                                   export.epoch,
                                   operation,
@@ -511,13 +542,13 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                                   page.opts.url
                                 )
 
-                       assert {:ok, updated} = Store.export_context(owned)
+                       assert {:ok, updated} = Crawler.Export.Client.context(owned)
                        refute is_nil(updated.assignment.dispatch_context)
                        assert updated.assignment.dispatch_context.style_group === group
                        Store.release_resource(updated.context_receipt)
 
                        assert {:error, :source_witness_mismatch} =
-                                Store.export_source(
+                                Crawler.Export.Client.source(
                                   owned,
                                   export.epoch,
                                   operation,
@@ -555,9 +586,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
   test "an unrelated staged source cannot become the target response", c do
     assert :ok =
              Execution.run_job(options(c), fn owned ->
-               assert {:ok, export} = Store.export_context(owned)
+               assert {:ok, export} = Crawler.Export.Client.context(owned)
                assert {:ok, response} = Fetcher.control_request(owned)
-               assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+               assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
                assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
 
                credit = %{
@@ -583,7 +614,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                  assert is_reference(operation)
 
                  assert {:error, :source_revision_mismatch} =
-                          Store.export_source(
+                          Crawler.Export.Client.source(
                             owned,
                             export.epoch,
                             operation,
@@ -591,7 +622,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             owned.url
                           )
 
-                 assert {:ok, nil, receipt} = Store.export_source_info(owned, export.epoch)
+                 assert {:ok, nil, receipt} =
+                          Crawler.Export.Client.source_info(owned, export.epoch)
+
                  Store.release_resource(receipt)
                  assert Process.alive?(Process.whereis(Store))
                  :ok
@@ -604,7 +637,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
 
     assert {:error, :fixture_failure} =
              Execution.run_job(options(c), fn owned ->
-               assert {:ok, export} = Store.export_context(owned)
+               assert {:ok, export} = Crawler.Export.Client.context(owned)
 
                css =
                  Map.merge(owned, %{
@@ -623,7 +656,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                assert :sys.get_state(Store).exports[run].helper.pending_fanouts == 1
 
                assert {:ok, versions, versions_receipt} =
-                        Store.export_group_versions(owned, export.epoch, [css.style_group])
+                        Crawler.Export.Client.group_versions(owned, export.epoch, [
+                          css.style_group
+                        ])
 
                assert versions[css.style_group] ===
                         :sys.get_state(Store).exports[run].helper.groups[css.style_group].version
@@ -634,13 +669,13 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                Store.release_resource(versions_receipt)
 
                assert {:error, :unknown_css_group} =
-                        Store.export_group_versions(owned, export.epoch, [make_ref()])
+                        Crawler.Export.Client.group_versions(owned, export.epoch, [make_ref()])
 
                assert {:ok, {:batch, [], 1}, receipt} =
-                        Store.export_refresh_batch(owned, export.epoch, 1)
+                        Crawler.Export.Client.refresh_batch(owned, export.epoch, 1)
 
                Store.release_resource(receipt)
-               assert :done = Store.export_refresh_batch(owned, export.epoch, 1)
+               assert :done = Crawler.Export.Client.refresh_batch(owned, export.epoch, 1)
                assert :sys.get_state(Store).exports[run].helper.pending_fanouts == 0
                send(parent, {:refreshed_owner, owned})
                {:error, :fixture_failure}
@@ -686,7 +721,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    assert %Crawler.Store.Page{body: ^text} =
                             page = Fetcher.fetch(Map.put(owned, :save_to, nil))
 
-                   assert {:ok, export} = Store.export_context(owned)
+                   assert {:ok, export} = Crawler.Export.Client.context(owned)
                    execution = :sys.get_state(Store).executions[owned.execution_lease]
                    assert execution.physical_witness.digest == :crypto.hash(:sha256, wire)
                    assert execution.decoded_witness.digest == :crypto.hash(:sha256, text)
@@ -694,7 +729,9 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    assert execution.decoded_witness.revision === page.source_revision
                    assert execution.decoded_witness.decoder_seed.retained > 0
 
-                   assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+                   assert {:ok, filesystem} =
+                            Crawler.Export.Client.filesystem(owned, export.epoch)
+
                    assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
                    credit = Map.take(page.credit, [:retained, :backing, :unavailable])
                    credit = Map.put(credit, :overlap, overlap)
@@ -712,7 +749,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                               )
 
                      assert :ok =
-                              Store.export_source(
+                              Crawler.Export.Client.source(
                                 owned,
                                 export.epoch,
                                 operation,
@@ -738,8 +775,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                assert {:ok, response} = Fetcher.control_request(owned)
                revision = Req.Response.get_private(response, :crawler_source_revision)
                body_receipt = Req.Response.get_private(response, :crawler_response_receipt)
-               assert {:ok, export} = Store.export_context(owned)
-               assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+               assert {:ok, export} = Crawler.Export.Client.context(owned)
+               assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
                assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
                credit = %{retained: [], backing: [body_receipt], overlap: overlap, unavailable: 0}
                assert {:ok, funding} = Store.resource_funding(owned, credit)
@@ -757,7 +794,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             )
 
                    assert :ok =
-                            Store.export_source(
+                            Crawler.Export.Client.source(
                               owned,
                               export.epoch,
                               operation,
@@ -779,11 +816,17 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                      source_revision: revision,
                      analysis_revision: nil,
                      css_stamp: nil,
-                     edges_digest: StagedIO.edge_digest([])
+                     edges_digest: Plan.edge_digest([])
                    }
 
                    assert {:ok, 1} =
-                            Store.export_candidate(owned, export.epoch, 0, descriptor, %{})
+                            Crawler.Export.Client.candidate(
+                              owned,
+                              export.epoch,
+                              0,
+                              descriptor,
+                              %{}
+                            )
 
                    send(caller, {key, owned.generation, owned.target_handle, bound})
                    :ok
@@ -799,7 +842,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
 
   defp consume_copy(owned, export, refresh, bound) do
     assert {:ok, version} =
-             Store.export_refresh_candidate(
+             Crawler.Export.Client.refresh_candidate(
                owned,
                export.epoch,
                refresh.target,
@@ -809,7 +852,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
              )
 
     assert :ok =
-             Store.export_refresh_discovered(
+             Crawler.Export.Client.refresh_discovered(
                owned,
                export.epoch,
                refresh.target,

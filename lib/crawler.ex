@@ -24,15 +24,27 @@ defmodule Crawler do
   """
   def start(_type, _args) do
     children = [
-      {Crawler.QueueTickets, Crawler.QueueTickets.application_options()},
+      {Crawler.QueueTickets,
+       Keyword.put(Crawler.QueueTickets.application_options(), :credit_target, Store)},
       {Task.Supervisor, name: Crawler.CssRunners},
-      Store,
+      {Store, store_options()},
       {DynamicSupervisor, name: Crawler.QueueSupervisor, strategy: :one_for_one},
       CssSheets
     ]
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Crawler)
   end
+
+  @doc false
+  # The work that the Store starts but does not own: export finalization and
+  # CSS settlement runners.
+  def store_options,
+    do: [
+      ports: %{
+        finalize: &Crawler.Export.Runner.finalize/2,
+        css_settlement: &Worker.settle_css/3
+      }
+    ]
 
   @doc """
   Enqueues a crawl, via `Crawler.QueueHandler.enqueue/1`.
@@ -158,7 +170,7 @@ defmodule Crawler do
   end
 
   defp published_cleanup?(opts),
-    do: match?({:ok, %{state: :finalizing, running?: true}}, Store.export_status(opts))
+    do: match?({:ok, %{state: :finalizing, running?: true}}, Crawler.Export.Client.status(opts))
 
   @doc """
   Returns the current run's bounded status for options returned by `crawl/2`.
@@ -199,7 +211,7 @@ defmodule Crawler do
   while no replacement scope exists. Its receipt and credit remain owned until
   cleanup is proved; other retired status ends when cleanup removes its record.
   """
-  def export_status(opts), do: Store.export_status(opts, paused?(Map.new(opts)))
+  def export_status(opts), do: Crawler.Export.Client.status(opts, paused?(Map.new(opts)))
 
   defp owning_queue(%{queue: queue} = opts) when is_pid(queue) do
     scope = opts[:scope]

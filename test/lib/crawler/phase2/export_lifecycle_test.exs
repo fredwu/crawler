@@ -3,12 +3,12 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
 
   import Crawler.FilesystemHelpers
 
+  alias Crawler.Execution
   alias Crawler.Export.Filesystem
   alias Crawler.Export.Runtime
   alias Crawler.IsolatedOwnerHelpers
   alias Crawler.Store
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
   alias Crawler.Store.ExportRun
   alias Crawler.StoreInspection
 
@@ -58,8 +58,11 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
   test "close parks one canonical finalizer and refuses late admission without revoking its run",
        c do
     opts = failed_target(c.opts)
-    assert {:ok, %{state: :admitting, targets: 1, ready?: false}} = Store.export_status(opts)
-    assert {:ok, %{state: :paused, running?: false}} = Store.export_status(opts, true)
+
+    assert {:ok, %{state: :admitting, targets: 1, ready?: false}} =
+             Crawler.Export.Client.status(opts)
+
+    assert {:ok, %{state: :paused, running?: false}} = Crawler.Export.Client.status(opts, true)
     assert {:ok, closed} = StoreInspection.close_export(opts)
     state = :sys.get_state(Store)
     target = state.scheduler.frontier.jobs[closed.target_handle]
@@ -73,7 +76,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
              Store.admit_job(%{opts | url: "https://example.test/late"}, nil, :sitemap)
 
     assert {:error, :closed_export} = StoreInspection.close_export(opts)
-    assert {:ok, %{state: :finalizing, ready?: false}} = Store.export_status(opts)
+    assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(opts)
   end
 
   test "close waits for a live executor and no-source terminals reach the manifest before close",
@@ -163,8 +166,9 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     pressure =
       Task.async(fn ->
         Execution.run_job(pressure_opts, fn owned ->
-          assert {:ok, receipt} = Store.reserve_resource(owned, :source, 1_048_576)
-          assert :ok = Store.commit_resource(receipt, 1_048_576)
+          # Arenas grow on demand, so the pressure takes the credit it holds.
+          assert {:ok, receipt} = Store.reserve_resource(owned, :source, 4_190_208)
+          assert :ok = Store.commit_resource(receipt, 4_190_208)
           send(parent, {:retained_pressure, self(), receipt})
 
           receive do
@@ -177,7 +181,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
 
     on_exit(fn -> if Process.alive?(pressure.pid), do: Process.exit(pressure.pid, :kill) end)
     assert_receive {:retained_pressure, executor, receipt}, 5000
-    assert :sys.get_state(Store).resources.receipts[receipt].actual == 1_048_576
+    assert :sys.get_state(Store).resources.receipts[receipt].actual == 4_190_208
     assert retained_headroom(:sys.get_state(Store), opts) < 16_384
 
     assert_capacity_refusal(closed.target_handle, {:limit, :max_retained_bytes})
@@ -197,7 +201,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     assert eventually(fn ->
              match?(
                {:ok, %{state: :ready, ready?: true, running?: false}},
-               Store.export_status(opts)
+               Crawler.Export.Client.status(opts)
              )
            end)
 
@@ -237,7 +241,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert File.regular?(Path.join([c.root, "archive", "manifest.json"]))
 
       assert {:ok, %{state: :finalizing, ready?: false, running?: true}} =
-               Store.export_status(opts)
+               Crawler.Export.Client.status(opts)
 
       assert Task.await(task, 5000) == {:ok, :committed}
       assert Store.target_outcome(closed.target_handle).status == :succeeded
@@ -251,7 +255,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     end
 
     assert eventually(fn ->
-             match?({:ok, %{state: :ready, ready?: true}}, Store.export_status(opts))
+             match?({:ok, %{state: :ready, ready?: true}}, Crawler.Export.Client.status(opts))
            end)
 
     assert Store.target_outcome(closed.target_handle).status == :succeeded
@@ -437,7 +441,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
         assert Jason.decode!(manifest)["resources"] == []
 
         assert {:ok, %{state: :finalizing, ready?: false, running?: true}} =
-                 Store.export_status(opts)
+                 Crawler.Export.Client.status(opts)
 
         assert Crawler.running?(opts)
         assert eventually(fn -> not Authority.execution_current?(owned.execution_lease) end)
@@ -473,11 +477,11 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
         refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
         assert File.read!(manifest_path) == manifest
 
-        assert {:ok, %{state: :finalizing, ready?: false}} = Store.export_status(opts)
+        assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(opts)
         assert :erlang.resume_process(filesystem)
 
         assert eventually(fn ->
-                 match?({:ok, %{state: :ready, ready?: true}}, Store.export_status(opts))
+                 match?({:ok, %{state: :ready, ready?: true}}, Crawler.Export.Client.status(opts))
                end)
 
         assert File.read!(manifest_path) == manifest
@@ -537,7 +541,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert record.phase == :finishing
       assert record.terminal.pid == filesystem
       assert record.terminal.operation == :finish
-      assert {:ok, %{state: :finalizing, ready?: false}} = Store.export_status(opts)
+      assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(opts)
       manifest_path = Path.join([c.root, "archive", "manifest.json"])
       manifest = File.read!(manifest_path)
       monitor = Process.monitor(filesystem)
@@ -547,7 +551,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert eventually(fn ->
                match?(
                  {:ok, %{state: :failed, reason: {:snapshot, :cleanup_failed}, ready?: false}},
-                 Store.export_status(opts)
+                 Crawler.Export.Client.status(opts)
                )
              end)
 
@@ -577,7 +581,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert disposed.export_bytes >= record.reserved_bytes
 
       assert {:ok, %{state: :failed, reason: {:snapshot, :cleanup_failed}}} =
-               Store.export_status(opts)
+               Crawler.Export.Client.status(opts)
 
       assert File.dir?(record.receipt.stage)
       assert File.dir?(record.receipt.claim)
@@ -655,7 +659,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert :ok = :sys.resume(owner)
 
       assert eventually(fn ->
-               match?({:ok, %{state: :ready, ready?: true}}, Store.export_status(opts))
+               match?({:ok, %{state: :ready, ready?: true}}, Crawler.Export.Client.status(opts))
              end)
 
       complete = :sys.get_state(Store)
@@ -743,7 +747,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     assert eventually(fn ->
              match?(
                {:ok, %{state: :failed, reason: {:snapshot, :cleanup_failed}}},
-               Store.export_status(opts)
+               Crawler.Export.Client.status(opts)
              )
            end)
 
@@ -776,8 +780,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     task =
       Task.async(fn ->
         Execution.run_job(c.opts, fn owned ->
-          assert {:ok, export} = Store.export_context(owned)
-          Store.export_filesystem(owned, export.epoch)
+          assert {:ok, export} = Crawler.Export.Client.context(owned)
+          Crawler.Export.Client.filesystem(owned, export.epoch)
         end)
       end)
 
@@ -864,7 +868,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       key = {opts.scope, opts.generation}
       state = :sys.get_state(Store)
       assert state.exports[key].phase == :finishing
-      assert {:ok, %{state: :finalizing, ready?: false}} = Store.export_status(opts)
+      assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(opts)
       assert Crawler.running?(opts)
       manifest_path = Path.join([c.root, "archive", "manifest.json"])
       manifest = File.read!(manifest_path)
@@ -896,8 +900,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       refute replacement.generation == opts.generation
       replacement_key = {replacement.scope, replacement.generation}
       replacement_record = :sys.get_state(Store).exports[replacement_key]
-      assert {:ok, %{state: :admitting}} = Store.export_status(replacement)
-      assert {:error, :stale} = Store.export_status(opts)
+      assert {:ok, %{state: :admitting}} = Crawler.Export.Client.status(replacement)
+      assert {:error, :stale} = Crawler.Export.Client.status(opts)
       assert :erlang.resume_process(filesystem)
 
       assert eventually(fn ->
@@ -917,8 +921,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert other_close in remaining
       refute publication in remaining
       assert Store.target_outcome(closed.target_handle) == nil
-      assert {:error, :stale} = Store.export_status(opts)
-      assert {:ok, %{state: :admitting}} = Store.export_status(replacement)
+      assert {:error, :stale} = Crawler.Export.Client.status(opts)
+      assert {:ok, %{state: :admitting}} = Crawler.Export.Client.status(replacement)
       assert :sys.get_state(Store).exports[replacement_key] == replacement_record
       assert File.read!(manifest_path) == manifest
       refute Authority.execution_current?(owned.execution_lease)
@@ -1153,7 +1157,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
                flunk("stale finalizer ran")
              end)
 
-    assert {:error, :stale} = Store.export_status(opts)
+    assert {:error, :stale} = Crawler.Export.Client.status(opts)
     refute File.exists?(Path.join(c.root, "archive"))
   end
 
@@ -1164,8 +1168,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
 
       execute = fn ->
         Execution.run_job(c.opts, fn owned ->
-          assert {:ok, export} = Store.export_context(owned)
-          assert {:ok, _} = Store.export_filesystem(owned, export.epoch)
+          assert {:ok, export} = Crawler.Export.Client.context(owned)
+          assert {:ok, _} = Crawler.Export.Client.filesystem(owned, export.epoch)
 
           assert {:ok, plan} =
                    Crawler.Export.StagedIO.plan_source(
@@ -1178,7 +1182,13 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
           operation = make_ref()
 
           assert :ok =
-                   Store.export_write(owned, export.epoch, operation, plan, write_credit(owned))
+                   Crawler.Export.Client.write(
+                     owned,
+                     export.epoch,
+                     operation,
+                     plan,
+                     write_credit(owned)
+                   )
 
           send(parent, {:reserved_write, owned, export.epoch, operation})
 
@@ -1202,7 +1212,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert eventually(fn ->
                match?(
                  {:ok, %{state: :failed, reason: {:snapshot, :export_io_failed}}},
-                 Store.export_status(opts)
+                 Crawler.Export.Client.status(opts)
                )
              end)
 
@@ -1219,17 +1229,19 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
       assert owned.target_handle == closed.target_handle
       assert owned.scheduler_kind == :finalize
-      assert {:ok, export} = Store.export_context(owned)
+      assert {:ok, export} = Crawler.Export.Client.context(owned)
       assert export.job.id == closed.target_handle
 
       assert {:error, :stale_close} =
-               Store.export_prepare(owned, export.epoch, make_ref(), nil)
+               Crawler.Export.Client.prepare(owned, export.epoch, make_ref(), nil)
 
-      assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
-      assert {:ok, :done} = Store.export_prepare(owned, export.epoch, closed.close_token, nil)
+      assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
+
+      assert {:ok, :done} =
+               Crawler.Export.Client.prepare(owned, export.epoch, closed.close_token, nil)
 
       assert {:ok, %{snapshot: snapshot, staged: %{}}, snapshot_receipt} =
-               Store.export_seal(owned, export.epoch, closed.close_token)
+               Crawler.Export.Client.seal(owned, export.epoch, closed.close_token)
 
       assert snapshot.artifacts == %{}
       assert snapshot.targets[opts.target_handle].outcome == :failed
@@ -1257,10 +1269,10 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert {:ok, prepared} = Runtime.prepare(runtime)
       before_commit.(filesystem, owned)
       assert Filesystem.prepared_for?(prepared, filesystem.receipt) == false
-      assert {:ok, %{state: :finalizing, ready?: false}} = Store.export_status(owned)
+      assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(owned)
 
       assert {:ok, :committed} =
-               Store.export_commit(
+               Crawler.Export.Client.commit(
                  owned,
                  export.epoch,
                  closed.close_token,
@@ -1294,8 +1306,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
   defp request_filesystem(opts, observer) do
     Execution.run_job(opts, fn owned ->
       send(observer, {:acquisition_owned, owned})
-      assert {:ok, export} = Store.export_context(owned)
-      Store.export_filesystem(owned, export.epoch)
+      assert {:ok, export} = Crawler.Export.Client.context(owned)
+      Crawler.Export.Client.filesystem(owned, export.epoch)
     end)
   end
 
@@ -1315,7 +1327,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     before = finalizer_wait_snapshot(target)
     assert before.target.status == {:waiting, :finalizer_driver}
 
-    for await <- [&StoreInspection.await_direct/2, &Store.await_finalizer/2] do
+    for await <- [&StoreInspection.await_direct/2, &Crawler.Store.await_finalizer/2] do
       assert {:error, ^reason} = await.(target, Crawler.Deadline.after_ms(5000))
       assert finalizer_wait_snapshot(target) === before
       assert Process.alive?(Process.whereis(Store))
@@ -1335,8 +1347,6 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
           :direct_runs,
           :direct_workers,
           :direct_monitors,
-          :waiting_workers,
-          :waiting_refs,
           :waiting_bytes
         ])
     }
@@ -1442,7 +1452,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
   defp assert_paused_publication(opts, phase) do
     assert {:paused, _, _} = OPQ.info(opts.queue)
 
-    for status <- [Crawler.export_status(opts), Store.export_status(opts, true)] do
+    for status <- [Crawler.export_status(opts), Crawler.Export.Client.status(opts, true)] do
       assert {:ok, %{state: ^phase, paused?: true, running?: false} = public} = status
       assert public.ready? == (phase == :ready)
     end
@@ -1465,8 +1475,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     parent = self()
 
     assert Execution.run_job(opts, fn owned ->
-             assert {:ok, export} = Store.export_context(owned)
-             assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
+             assert {:ok, export} = Crawler.Export.Client.context(owned)
+             assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
              send(parent, {:acquired_filesystem, owned, filesystem.filesystem})
              {:error, :fixture_failure}
            end) == {:error, :fixture_failure}

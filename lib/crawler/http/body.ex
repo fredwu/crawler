@@ -19,11 +19,19 @@ end
 defmodule Crawler.HTTP.Body do
   @moduledoc false
 
+  # Decodes and bounds a response body. A response with a receipt asks the
+  # port to fund more credit before it keeps output past what is funded. A
+  # streaming adapter (the default Finch) is funded per chunk. An adapter that
+  # delivers the whole body at once has allocated it before this step runs;
+  # `max_body` still bounds what is kept.
+
   alias Crawler.Deadline
   alias Crawler.HTTP.BodyLimitExceeded
   alias Crawler.HTTP.DeadlineExceeded
 
   @default_max 10_485_760
+  # The response structure beyond its body bytes, as the fetch layer reserves it.
+  @receipt_overhead 16_384
   # These caps bound header tokenization and native decoder allocation before body decoding.
   @max_content_encoding_bytes 8192
   @max_content_encoding_layers 8
@@ -37,7 +45,7 @@ defmodule Crawler.HTTP.Body do
 
   defp stream_data(data, request, response) do
     data = iodata(data)
-    state = state(response) || open(response, max_body(request), deadline(request))
+    state = state(response) || request |> open_body(response) |> fund_with(request)
 
     case consume(state, data) do
       {:ok, state} ->
@@ -123,7 +131,7 @@ defmodule Crawler.HTTP.Body do
   def release(_other), do: :ok
 
   defp finish_unstreamed(request, response) do
-    state = open(response, max_body(request), deadline(request))
+    state = request |> open_body(response) |> fund_with(request)
 
     case consume(state, body_data(response.body)) do
       {:ok, state} ->
@@ -151,7 +159,7 @@ defmodule Crawler.HTTP.Body do
         close(state)
 
         case check_deadline(request, response) do
-          :ok -> {request, %{response | body: IO.iodata_to_binary(state.chunks)}}
+          :ok -> {request, funded(%{response | body: IO.iodata_to_binary(state.chunks)}, state)}
           {:error, error} -> Req.Request.halt(request, error)
         end
 
@@ -173,12 +181,35 @@ defmodule Crawler.HTTP.Body do
     })
   end
 
+  defp halt_stream(request, %{error: {:funding, reason}}),
+    do: Req.Request.halt(request, Crawler.HTTP.Failure.new(reason))
+
   defp halt_stream(request, %{error: {:deadline, kind}}) do
     Req.Request.halt(request, %DeadlineExceeded{kind: kind, reason: {:deadline, kind}})
   end
 
   defp halt_stream(request, state) do
     Req.Request.halt(request, %Crawler.HTTP.UnsupportedEncoding{encoding: state.error})
+  end
+
+  defp funded(response, %{funded: funded}) when is_integer(funded),
+    do: Req.Response.put_private(response, :crawler_body_funded, funded)
+
+  defp funded(response, _state), do: response
+
+  defp open_body(request, response), do: open(response, max_body(request), deadline(request))
+
+  # A response with a receipt holds credit for `body_funded` bytes; the body
+  # asks the port for more before it keeps output past that.
+  defp fund_with(state, request) do
+    case Crawler.HTTP.Execution.context(request) do
+      %{body_receipt: receipt, body_funded: funded, port: port} = context
+      when is_reference(receipt) and is_integer(funded) ->
+        %{state | funded: funded, fund: &port.fund_body(context, &1)}
+
+      _ ->
+        state
+    end
   end
 
   defp open(response, max, deadline) do
@@ -206,7 +237,9 @@ defmodule Crawler.HTTP.Body do
       overflow: false,
       error: nil,
       closed?: false,
-      finished?: false
+      finished?: false,
+      funded: nil,
+      fund: nil
     }
   end
 
@@ -436,10 +469,25 @@ defmodule Crawler.HTTP.Body do
   defp take_output(state, output) do
     size = state.size + IO.iodata_length(output)
 
-    if size > state.max do
-      {:stop, %{state | overflow: true, chunks: [], size: size}}
-    else
-      {:ok, %{state | chunks: [state.chunks, output], size: size}}
+    cond do
+      size > state.max ->
+        {:stop, %{state | overflow: true, chunks: [], size: size}}
+
+      is_integer(state.funded) and size > state.funded ->
+        fund_output(state, output, size)
+
+      true ->
+        {:ok, %{state | chunks: [state.chunks, output], size: size}}
+    end
+  end
+
+  # Funding doubles toward `max`, so a large body costs few Store calls.
+  defp fund_output(state, output, size) do
+    funded = min(max(2 * state.funded, size), state.max)
+
+    case state.fund.(funded + @receipt_overhead) do
+      :ok -> take_output(%{state | funded: funded}, output)
+      {:error, reason} -> {:stop, %{state | error: {:funding, reason}, chunks: []}}
     end
   end
 

@@ -4,11 +4,31 @@ defmodule Crawler.Store.ResourceManager do
   alias Crawler.Frontier
   alias Crawler.Store.Authority
   alias Crawler.Store.DB
+  alias Crawler.Store.Holds
   alias Crawler.Store.Page
   alias Crawler.Store.Resources
   alias Crawler.Store.State
 
+  @doc """
+  The most one execution may hold: its arena's cap. An execution starts with no
+  credit and draws it as its reservations need it.
+  """
   def envelope(opts), do: max(2 * opts.max_body, opts.max_body + opts.max_analysis_bytes) + 65_536
+
+  @doc """
+  Turns a reservation that current credit cannot pay into `{:error, :credit_busy}`
+  while other work holds credit that it will release, so the caller can wait.
+  """
+  def credit_reply(state, {:error, {:limit, :max_retained_bytes}} = reply),
+    do: if(credit_waits?(state), do: {:error, :credit_busy}, else: reply)
+
+  def credit_reply(_state, reply), do: reply
+
+  @doc "Whether other work holds credit that it will release."
+  def credit_waits?(state),
+    do:
+      state.resources.open_arenas > 1 or state.resources.pending_grants > 0 or
+        Crawler.Frontier.Ring.size(state.retiring_runs) > 0
 
   def releasable?(state),
     do:
@@ -16,38 +36,72 @@ defmodule Crawler.Store.ResourceManager do
         Crawler.Frontier.Ring.size(state.retiring_runs) > 0
 
   def options(state, opts) do
-    bytes = Frontier.bytes(state.scheduler.frontier)
-    key = {opts[:scope], opts[:generation]}
-    run = Frontier.bytes(state.scheduler.frontier, key)
-    run_bytes = run.metadata_bytes + run.payload_bytes
-
     Map.merge(opts, %{
-      external_frontier_bytes:
-        bytes.metadata + bytes.payload +
-          state.waiting_bytes + state.cookie_bytes + state.export_bytes + state.source_cache_bytes,
-      external_run_bytes:
-        run_bytes + Crawler.Cookies.Jar.retained_cost(state.cookies[opts[:scope]]) +
-          Map.get(state.source_cache_run_bytes, key, 0) +
-          case state.exports[key] do
-            nil -> 0
-            export -> export.reserved_bytes
-          end
+      external_frontier_bytes: external_bytes(state),
+      external_run_bytes: external_run_bytes(state, {opts[:scope], opts[:generation]})
     })
   end
 
+  @doc """
+  The ledger with the budget that arena growth checks: the bytes charged
+  outside it, read from `state` now. Pass it to every Resources transition that
+  can grow an arena, so growth and bytes charged earlier in the same turn never
+  exceed the global or per-run limit together.
+  """
+  def ledger(state) do
+    budget = %{global: external_bytes(state), run: &external_run_bytes(state, &1)}
+    %{state.resources | budget: budget}
+  end
+
+  @doc "Drops a budget the ledger still carries, so it keeps no earlier Store state."
+  def close_budget(state), do: %{state | resources: %{state.resources | budget: nil}}
+
+  # Bytes charged against the retained budget outside the Resources ledger.
+  defp external_bytes(state) do
+    bytes = Frontier.bytes(state.scheduler.frontier)
+
+    bytes.metadata + bytes.payload + state.waiting_bytes + state.cookie_bytes +
+      state.export_bytes + state.source_cache_bytes
+  end
+
+  defp external_run_bytes(state, {scope, _generation} = key) do
+    run = Frontier.bytes(state.scheduler.frontier, key)
+
+    run.metadata_bytes + run.payload_bytes +
+      Crawler.Cookies.Jar.retained_cost(state.cookies[scope]) +
+      Map.get(state.source_cache_run_bytes, key, 0) +
+      case state.exports[key] do
+        nil -> 0
+        export -> export.reserved_bytes
+      end
+  end
+
+  @doc """
+  Releases the Store's hold on `receipt` once no typed holder in
+  `Crawler.Store.Holds` keeps it. While export custody remains, the release is
+  deferred until custody ends.
+  """
   def release_owner(state, receipt) do
     cond do
-      MapSet.member?(state.source_resources, receipt) or
-        MapSet.member?(state.persistent_resources, receipt) or
-          Map.get(state.source_cache_resources, receipt, 0) > 0 ->
+      Holds.held?(state.holds, receipt) ->
         state
 
-      Map.get(state.export_custody, receipt, 0) > 0 ->
-        Crawler.Store.ExportRun.defer_owner_release(state, receipt)
+      Holds.custody?(state.holds, receipt) ->
+        %{state | holds: Holds.defer(state.holds, receipt)}
 
       true ->
         elem(transition(state, Resources.release(state.resources, receipt, self())), 1)
     end
+  end
+
+  @doc "Adds a typed holder to the Store's hold on `receipt`."
+  def hold(state, receipt, kind, scope \\ nil),
+    do: %{state | holds: Holds.put(state.holds, receipt, kind, scope)}
+
+  @doc "Removes one typed holder, then releases the Store's hold if none remains."
+  def unhold(state, receipt, kind) do
+    state = %{state | holds: Holds.drop(state.holds, receipt, kind)}
+    release_owner(state, receipt)
   end
 
   def page_receipts(opts) when is_map(opts),
@@ -71,93 +125,29 @@ defmodule Crawler.Store.ResourceManager do
   def retain_persistent(state, receipt, scope, role \\ :ordinary)
       when role in [:ordinary, :issued] do
     {:ok, state} = transition(state, Resources.adopt(state.resources, receipt, self()))
-    counts = Map.get(state.persistent_counts, receipt, {0, 0})
-    state = put_persistent_counts(state, receipt, increment_persistent(counts, role))
-
-    if role == :ordinary do
-      %{
-        state
-        | retained_pages:
-            Map.update(
-              state.retained_pages,
-              scope,
-              Crawler.Frontier.Ring.put(Crawler.Frontier.Ring.new(), receipt),
-              &Crawler.Frontier.Ring.put(&1, receipt)
-            )
-      }
-    else
-      state
-    end
+    hold(state, receipt, persistent_kind(role), scope)
   end
 
   def release_persistent(state, receipt, role \\ :ordinary)
       when role in [:ordinary, :issued] do
-    case {state.persistent_counts[receipt], role} do
-      {{ordinary, issued}, :ordinary} when ordinary > 0 ->
-        put_persistent_counts(state, receipt, {ordinary - 1, issued})
+    kind = persistent_kind(role)
 
-      {{ordinary, issued}, :issued} when issued > 0 ->
-        put_persistent_counts(state, receipt, {ordinary, issued - 1})
-
-      _ ->
-        state
-    end
+    if Holds.count(state.holds, receipt, kind) > 0,
+      do: unhold(state, receipt, kind),
+      else: state
   end
 
-  def drop_ordinary(state, receipt) do
-    case state.persistent_counts[receipt] do
-      {_ordinary, issued} -> put_persistent_counts(state, receipt, {0, issued})
-      nil -> release_owner(state, receipt)
-    end
+  @doc "Drops the holders that a scope's disposal ends: its pages and robots rules."
+  def dispose_scope_receipt(state, receipt) do
+    holds = state.holds |> Holds.clear(receipt, :page) |> Holds.clear(receipt, :robots)
+    release_owner(%{state | holds: holds}, receipt)
   end
 
-  defp increment_persistent({ordinary, issued}, :ordinary), do: {ordinary + 1, issued}
-  defp increment_persistent({ordinary, issued}, :issued), do: {ordinary, issued + 1}
-
-  defp put_persistent_counts(state, receipt, {ordinary, issued} = counts) do
-    retained =
-      case {ordinary, Resources.receipt(state.resources, receipt)} do
-        {0, %{run: {scope, _}}} -> forget_retained(state.retained_pages, scope, receipt)
-        _ -> state.retained_pages
-      end
-
-    if ordinary + issued == 0 do
-      state = %{
-        state
-        | retained_pages: retained,
-          persistent_counts: Map.delete(state.persistent_counts, receipt),
-          persistent_resources: MapSet.delete(state.persistent_resources, receipt)
-      }
-
-      release_owner(state, receipt)
-    else
-      %{
-        state
-        | retained_pages: retained,
-          persistent_counts: Map.put(state.persistent_counts, receipt, counts),
-          persistent_resources: MapSet.put(state.persistent_resources, receipt)
-      }
-    end
-  end
-
-  defp forget_retained(retained, scope, receipt) do
-    case retained[scope] do
-      nil ->
-        retained
-
-      ring ->
-        ring = Crawler.Frontier.Ring.delete(ring, receipt)
-
-        if Crawler.Frontier.Ring.size(ring) == 0,
-          do: Map.delete(retained, scope),
-          else: Map.put(retained, scope, ring)
-    end
-  end
-
-  def credit(state), do: effect(:credit, state)
+  defp persistent_kind(:ordinary), do: :page
+  defp persistent_kind(:issued), do: :issued
 
   def transition(state, {reply, resources, effects}) do
-    state = %{state | resources: resources}
+    state = %{state | resources: %{resources | budget: nil}}
     state = Enum.reduce(effects, state, &effect/2)
     {reply, state}
   end
@@ -242,10 +232,6 @@ defmodule Crawler.Store.ResourceManager do
     state
   end
 
-  defp effect(:credit, %{resource_credit_scheduled?: true} = state), do: state
-
-  defp effect(:credit, state) do
-    send(self(), :resource_credit)
-    %{state | resource_credit_scheduled?: true}
-  end
+  # Executions that wait for credit ask again; freed credit wakes no one.
+  defp effect(:credit, state), do: state
 end

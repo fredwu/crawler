@@ -82,7 +82,7 @@ defmodule Crawler.QueueHandler do
              Crawler.QueueTickets,
              opts.max_tracked_queues
            ) do
-      Crawler.Store.Execution.admit(opts, kind, ingress)
+      Crawler.Execution.admit(opts, kind, ingress)
     else
       false -> {:error, {:queue_unavailable, opts[:queue]}}
       error -> error

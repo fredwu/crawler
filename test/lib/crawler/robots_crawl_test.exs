@@ -44,6 +44,47 @@ defmodule Crawler.RobotsCrawlTest do
     refute Store.find({"#{context.url}/robots.txt", opts.scope})
   end
 
+  test "a scope reset drops cached robots rules, so the recrawl reads the current file",
+       context do
+    scope = unique_scope("robots-reset")
+    on_exit(fn -> Store.drop_scope(scope) end)
+    home = context.url <> "/reset-home"
+    private = context.url <> "/reset-private"
+    reads = :counters.new(1, [])
+
+    ReqTestSite.stub(context.site, "GET", "/robots.txt", fn conn ->
+      :counters.add(reads, 1, 1)
+
+      if :counters.get(reads, 1) == 1,
+        do: resp(conn, 200, "User-agent: *\nDisallow: /reset-private\n"),
+        else: resp(conn, 200, "User-agent: *\nAllow: /\n")
+    end)
+
+    ReqTestSite.stub(
+      context.site,
+      "GET",
+      "/reset-home",
+      &html(&1, ~s(<a href="/reset-private">p</a>))
+    )
+
+    ReqTestSite.stub(context.site, "GET", "/reset-private", &html(&1, "private"))
+
+    first = crawl(home, context, scope: scope, respect_robots: true)
+    assert Store.find_processed({home, first.scope})
+    refute Store.find({private, first.scope})
+    assert :counters.get(reads, 1) == 1
+
+    joined = crawl(home <> "?again", context, scope: scope, respect_robots: true)
+    assert joined.generation == first.generation
+    refute Store.find({private, scope})
+    assert :counters.get(reads, 1) == 1
+
+    reset = crawl(home, context, scope: scope, respect_robots: true, force: true)
+    refute reset.generation == first.generation
+    assert :counters.get(reads, 1) == 2
+    assert Store.find_processed({private, scope}).body == "private"
+  end
+
   test "the last queue releases robots receipts and preserves completed pages", context do
     url = context.url <> "/robots-retained-page"
     body = "completed page remains readable"
@@ -76,11 +117,14 @@ defmodule Crawler.RobotsCrawlTest do
 
     assert [_ | _] = receipts
     state = :sys.get_state(Store)
-    robots_receipt = state.robots_receipts |> Map.fetch!(run) |> Map.fetch!(origin)
+
+    robots_receipt =
+      StoreInspection.robots_receipts(state) |> Map.fetch!(run) |> Map.fetch!(origin)
+
     assert is_reference(robots_receipt)
     assert state.resources.receipts[robots_receipt].run === run
     assert Map.has_key?(state.resources.receipts[robots_receipt].holders, store)
-    assert Map.has_key?(state.retained_pages[opts.scope].members, robots_receipt)
+    assert Map.has_key?(StoreInspection.scope_receipts(state)[opts.scope].members, robots_receipt)
 
     assert :gb_sets.is_member(
              {:grant, robots_receipt},
@@ -88,14 +132,14 @@ defmodule Crawler.RobotsCrawlTest do
            )
 
     assert [_] = :ets.lookup(Crawler.Store.Resources, {:grant, robots_receipt, store})
-    refute MapSet.member?(state.persistent_resources, robots_receipt)
+    refute MapSet.member?(StoreInspection.persistent_resources(state), robots_receipt)
     refute robots_receipt in receipts
-    counts = Map.take(state.persistent_counts, receipts)
+    counts = Map.take(StoreInspection.persistent_counts(state), receipts)
     assert map_size(counts) == length(receipts)
 
     for receipt <- receipts do
       assert Map.fetch!(counts, receipt) > 0
-      assert MapSet.member?(state.persistent_resources, receipt)
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert Map.has_key?(state.resources.receipts[receipt].holders, store)
     end
 
@@ -108,10 +152,14 @@ defmodule Crawler.RobotsCrawlTest do
 
       wait(fn ->
         state = :sys.get_state(Store)
-        refute Map.has_key?(state.robots_receipts, run)
+        refute Map.has_key?(StoreInspection.robots_receipts(state), run)
         refute Map.has_key?(state.robots, opts.scope)
         refute Map.has_key?(state.resources.receipts, robots_receipt)
-        refute Map.has_key?(state.retained_pages[opts.scope].members, robots_receipt)
+
+        refute Map.has_key?(
+                 StoreInspection.scope_receipts(state)[opts.scope].members,
+                 robots_receipt
+               )
 
         refute :gb_sets.is_member(
                  {:grant, robots_receipt},
@@ -121,11 +169,11 @@ defmodule Crawler.RobotsCrawlTest do
         assert :ets.lookup(Crawler.Store.Resources, {:grant, robots_receipt, store}) == []
         assert Store.find_processed(key) === completed
         assert Store.find_processed(key).body === body
-        assert Map.take(state.persistent_counts, receipts) === counts
+        assert Map.take(StoreInspection.persistent_counts(state), receipts) === counts
 
         for receipt <- receipts do
-          assert MapSet.member?(state.persistent_resources, receipt)
-          assert Map.has_key?(state.retained_pages[opts.scope].members, receipt)
+          assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
+          assert Map.has_key?(StoreInspection.scope_receipts(state)[opts.scope].members, receipt)
           assert Map.has_key?(state.resources.receipts[receipt].holders, store)
         end
       end)
@@ -156,8 +204,8 @@ defmodule Crawler.RobotsCrawlTest do
     assert {:ready, other} =
              Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, "Other/1")
 
-    assert Robots.allowed?(matched, url, agent)
-    refute Robots.allowed?(other, url, "Other/1")
+    assert Robots.Rules.allowed?(matched, url, agent)
+    refute Robots.Rules.allowed?(other, url, "Other/1")
   end
 
   test "a run deadline releases robots custody without removing completed pages", context do
@@ -199,11 +247,14 @@ defmodule Crawler.RobotsCrawlTest do
     assert Process.alive?(opts.queue)
     assert Process.alive?(opts.queue_owner)
     assert {:ready, rules} = get_in(state.robots, [opts.scope, origin])
-    assert Robots.allowed?(rules, url, opts.user_agent)
-    robots_receipt = state.robots_receipts |> Map.fetch!(run) |> Map.fetch!(origin)
+    assert Robots.Rules.allowed?(rules, url, opts.user_agent)
+
+    robots_receipt =
+      StoreInspection.robots_receipts(state) |> Map.fetch!(run) |> Map.fetch!(origin)
+
     assert state.resources.receipts[robots_receipt].run === run
     assert Map.has_key?(state.resources.receipts[robots_receipt].holders, store)
-    assert Map.has_key?(state.retained_pages[opts.scope].members, robots_receipt)
+    assert Map.has_key?(StoreInspection.scope_receipts(state)[opts.scope].members, robots_receipt)
 
     assert :gb_sets.is_member(
              {:grant, robots_receipt},
@@ -211,14 +262,14 @@ defmodule Crawler.RobotsCrawlTest do
            )
 
     assert [_] = :ets.lookup(Crawler.Store.Resources, {:grant, robots_receipt, store})
-    refute MapSet.member?(state.persistent_resources, robots_receipt)
+    refute MapSet.member?(StoreInspection.persistent_resources(state), robots_receipt)
     refute robots_receipt in receipts
-    counts = Map.take(state.persistent_counts, receipts)
+    counts = Map.take(StoreInspection.persistent_counts(state), receipts)
     assert map_size(counts) == length(receipts)
 
     for receipt <- receipts do
       assert Map.fetch!(counts, receipt) > 0
-      assert MapSet.member?(state.persistent_resources, receipt)
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert Map.has_key?(state.resources.receipts[receipt].holders, store)
     end
 
@@ -231,9 +282,13 @@ defmodule Crawler.RobotsCrawlTest do
       assert Process.alive?(opts.queue_owner)
       assert StoreInspection.queue_scopes(opts.queue) == [opts.scope]
       refute Map.has_key?(Map.get(state.robots, opts.scope, %{}), origin)
-      refute Map.has_key?(state.robots_receipts, run)
+      refute Map.has_key?(StoreInspection.robots_receipts(state), run)
       refute Map.has_key?(state.resources.receipts, robots_receipt)
-      refute Map.has_key?(state.retained_pages[opts.scope].members, robots_receipt)
+
+      refute Map.has_key?(
+               StoreInspection.scope_receipts(state)[opts.scope].members,
+               robots_receipt
+             )
 
       refute :gb_sets.is_member(
                {:grant, robots_receipt},
@@ -243,11 +298,11 @@ defmodule Crawler.RobotsCrawlTest do
       assert :ets.lookup(Crawler.Store.Resources, {:grant, robots_receipt, store}) == []
       assert Store.find_processed(key) === completed
       assert Store.find_processed(key).body === body
-      assert Map.take(state.persistent_counts, receipts) === counts
+      assert Map.take(StoreInspection.persistent_counts(state), receipts) === counts
 
       for receipt <- receipts do
-        assert MapSet.member?(state.persistent_resources, receipt)
-        assert Map.has_key?(state.retained_pages[opts.scope].members, receipt)
+        assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
+        assert Map.has_key?(StoreInspection.scope_receipts(state)[opts.scope].members, receipt)
         assert Map.has_key?(state.resources.receipts[receipt].holders, store)
         assert [_] = :ets.lookup(Crawler.Store.Resources, {:grant, receipt, store})
       end
@@ -509,7 +564,7 @@ defmodule Crawler.RobotsCrawlTest do
     refute Map.has_key?(Map.get(state.robots, opts.scope, %{}), Crawler.Site.origin(destination))
 
     refute Map.has_key?(
-             Map.get(state.robots_receipts, run, %{}),
+             Map.get(StoreInspection.robots_receipts(state), run, %{}),
              Crawler.Site.origin(destination)
            )
 
@@ -683,9 +738,9 @@ defmodule Crawler.RobotsCrawlTest do
     Process.exit(owner, :kill)
 
     assert {:ready, rules} = Task.await(waiter, 2_000)
-    refute Robots.allowed?(rules, origin <> "/private", "Crawler/1")
+    refute Robots.Rules.allowed?(rules, origin <> "/private", "Crawler/1")
     assert Store.claim_robots(scope, origin, generation) == :owner
-    assert Store.finish_robots(scope, origin, Robots.allow_all(), generation) == :ok
+    assert Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation) == :ok
   end
 
   test "a sitemap on another host lists only same-site pages" do
@@ -894,7 +949,7 @@ defmodule Crawler.RobotsCrawlTest do
     wait(fn ->
       state = :sys.get_state(Store)
       refute Map.has_key?(Map.get(state.robots, opts.scope, %{}), origin)
-      refute Map.has_key?(state.robots_receipts, run)
+      refute Map.has_key?(StoreInspection.robots_receipts(state), run)
       refute Map.has_key?(state.resources.runs, run)
       refute Enum.any?(state.resources.receipts, fn {_ref, receipt} -> receipt.run == run end)
       refute Enum.any?(state.scheduler.claims, fn {_ref, claim} -> claim.run == run end)

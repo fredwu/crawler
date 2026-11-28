@@ -2,6 +2,7 @@ defmodule Crawler.WorkerClaimTest do
   use Crawler.TestCase, async: false
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   defmodule LinkedExitScraper do
     @moduledoc false
@@ -130,7 +131,7 @@ defmodule Crawler.WorkerClaimTest do
     assert is_reference(failed.opts.page_resource)
 
     for receipt <- failed_resources do
-      assert MapSet.member?(:sys.get_state(Store).persistent_resources, receipt)
+      assert MapSet.member?(StoreInspection.persistent_resources(), receipt)
     end
 
     assert {:ok, _} = Store.add(direct_key, owner[:generation])
@@ -295,8 +296,8 @@ defmodule Crawler.WorkerClaimTest do
     state = :sys.get_state(Store)
 
     for receipt <- resources do
-      assert state.persistent_counts[receipt] == {1, 0}
-      assert MapSet.member?(state.persistent_resources, receipt)
+      assert StoreInspection.persistent_counts(state)[receipt] == {1, 0}
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert retained_resource?(state, scope, receipt)
       assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
     end
@@ -304,8 +305,8 @@ defmodule Crawler.WorkerClaimTest do
 
   defp assert_page_unindexed(state, scope, resources) do
     for receipt <- resources do
-      refute Map.has_key?(state.persistent_counts, receipt)
-      refute MapSet.member?(state.persistent_resources, receipt)
+      refute Map.has_key?(StoreInspection.persistent_counts(state), receipt)
+      refute MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       refute retained_resource?(state, scope, receipt)
     end
   end
@@ -367,7 +368,7 @@ defmodule Crawler.WorkerClaimTest do
         {:ok, claim, :fetch, admitted} =
           wait(fn -> assert {:ok, _, :fetch, _} = Store.checkout_job(queue) end)
 
-        assert :ok = Crawler.Store.Execution.run(admitted, fn _owned -> :ok end)
+        assert :ok = Crawler.Execution.run(admitted, fn _owned -> :ok end)
         send(observer, {:canonical_claim, self(), claim})
 
         receive do
@@ -410,7 +411,7 @@ defmodule Crawler.WorkerClaimTest do
   end
 
   defp retained_resource?(state, scope, receipt) do
-    ring = Map.get(state.retained_pages, scope, Crawler.Frontier.Ring.new())
+    ring = Map.get(StoreInspection.scope_receipts(state), scope, Crawler.Frontier.Ring.new())
     Map.has_key?(ring.members, receipt)
   end
 end

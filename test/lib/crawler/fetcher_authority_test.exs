@@ -371,7 +371,7 @@ defmodule Crawler.FetcherAuthorityTest do
         end)
 
     if clean? do
-      assert :ets.lookup(Crawler.Store.Execution, retired.lease) == []
+      assert :ets.lookup(Crawler.Store.Authority.Executions, retired.lease) == []
       assert :ets.lookup(Crawler.Store.Resources, {:arena, retired.arena}) == []
       assert :ets.lookup(Crawler.Store.Resources, {:run, retired.run}) == []
 

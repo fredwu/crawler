@@ -106,7 +106,7 @@ defmodule Crawler.Export.ProducerTest do
     assert %Page{} = page = Crawler.crawl_now(opts)
     assert page.interpretation.opts.discovery_mode == :parse
     assert_receive {:requested, "/root"}
-    wait(fn -> assert {:ok, %{state: :ready}} = Store.export_status(page.opts) end)
+    wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
     assert_receive {:requested, "/child"}
     assert length(manifest(c)["resources"]) == 2
     assert :ok = StoreInspection.release_page(page)
@@ -128,7 +128,7 @@ defmodule Crawler.Export.ProducerTest do
     assert page.opts.store == nil
     assert is_reference(page.credit.return_token)
     assert_receive {:requested, "/root"}
-    wait(fn -> assert {:ok, %{state: :ready}} = Store.export_status(page.opts) end)
+    wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
     refute_receive {:requested, "/child"}
     [resource] = manifest(c)["resources"]
 
@@ -152,7 +152,7 @@ defmodule Crawler.Export.ProducerTest do
     opts = Options.assign_defaults(Map.merge(c.opts, %{html_tag: "link", mode: :stylesheet}))
     assert %Page{} = page = Fetcher.fetch(opts)
     assert_receive {:requested, "/root"}
-    wait(fn -> assert {:ok, %{state: :ready}} = Store.export_status(page.opts) end)
+    wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
     refute_receive {:requested, _}
     [resource] = manifest(c)["resources"]
     output = File.read!(Path.join([c.root, "archive", resource["path"]]))
@@ -226,7 +226,7 @@ defmodule Crawler.Export.ProducerTest do
 
     assert_receive {:requested, "/root"}
     assert_receive {:requested, "/child"}, 2_000
-    wait(fn -> assert {:ok, %{state: :ready}} = Store.export_status(page.opts) end)
+    wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
     assert length(manifest(c)["resources"]) == 2
     assert :ok = StoreInspection.release_page(page)
   end

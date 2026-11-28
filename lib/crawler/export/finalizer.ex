@@ -12,8 +12,8 @@ defmodule Crawler.Export.Finalizer do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Export.Manifest
+  alias Crawler.Export.Plan
   alias Crawler.Export.StagedIO
-  alias Crawler.Export.StagedIO.Plan
   alias Crawler.MediaType
 
   def render(snapshot, target, staged, receipt, funding) do
@@ -87,7 +87,7 @@ defmodule Crawler.Export.Finalizer do
       when is_integer(max_bytes) and max_bytes > 0 do
     with :ok <- StagedIO.authorized(funding, max_bytes),
          manifest = Manifest.public_manifest(snapshot),
-         {:ok, metadata_bytes} <- StagedIO.measure(manifest, max_bytes),
+         {:ok, metadata_bytes} <- Plan.measure(manifest, max_bytes),
          {:ok, output_bound} <- json_bound(manifest, max_bytes - metadata_bytes),
          :ok <- StagedIO.authorized(funding, metadata_bytes + output_bound),
          {:ok, bytes} <- Jason.encode(manifest),

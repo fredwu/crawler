@@ -3,12 +3,12 @@ defmodule Crawler.SitemapAccountingTest do
 
   import Crawler.TestHelpers, only: [unique_scope: 1]
 
+  alias Crawler.Execution
   alias Crawler.Fetcher.Requester
   alias Crawler.HTTP
   alias Crawler.Options
   alias Crawler.Sitemap
   alias Crawler.Store
-  alias Crawler.Store.Execution
 
   setup do
     scope = unique_scope("sitemap-accounting")

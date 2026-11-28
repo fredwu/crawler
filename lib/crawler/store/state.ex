@@ -1,15 +1,13 @@
 defmodule Crawler.Store.State do
   @moduledoc false
 
-  alias Crawler.Store.Budget
-  alias Crawler.Store.Claims
   alias Crawler.Store.CookieProof
   alias Crawler.Store.Scope
-  alias Crawler.Store.Settlements
   alias Crawler.Store.Work
 
   @enforce_keys [:incarnation]
   defstruct incarnation: nil,
+            ports: %{},
             scopes: %{},
             executions: %{},
             exports: %{},
@@ -21,8 +19,6 @@ defmodule Crawler.Store.State do
             export_pending: Crawler.Frontier.Ring.new(),
             export_scheduled?: false,
             export_drivers: %{},
-            export_custody: %{},
-            export_deferred: MapSet.new(),
             source_caches: %{},
             source_cache_bytes: 0,
             source_cache_run_bytes: %{},
@@ -34,7 +30,6 @@ defmodule Crawler.Store.State do
             source_cache_refund: 0,
             source_cache_refund_scheduled?: false,
             source_cache_releases: Crawler.Frontier.Ring.new(),
-            source_cache_resources: %{},
             source_cache_workspaces: %{},
             source_cache_leases: %{},
             scheduler: nil,
@@ -42,9 +37,6 @@ defmodule Crawler.Store.State do
             resource_monitors: %{},
             resource_refs: %{},
             resource_relays: %{},
-            resource_credit_scheduled?: false,
-            resource_waiters: Crawler.Frontier.Index.new(),
-            pending_executions: %{},
             execution_returns: %{},
             return_producers: %{},
             return_callers: %{},
@@ -57,8 +49,6 @@ defmodule Crawler.Store.State do
             retired_direct_runs: Crawler.Frontier.Ring.new(),
             direct_workers: %{},
             direct_monitors: %{},
-            waiting_workers: %{},
-            waiting_refs: %{},
             waiting_bytes: 0,
             scheduler_scheduled?: false,
             retiring_runs: Crawler.Frontier.Ring.new(),
@@ -79,32 +69,24 @@ defmodule Crawler.Store.State do
             css_jobs: %{},
             css_unsettled: %{},
             css_runners: %{},
+            css_runs: %{},
+            css_blocked: %{},
             css_run_jobs: %{},
             css_executions: %{},
             css_pending: Crawler.Frontier.Ring.new(),
             owners: %{},
             closing: MapSet.new(),
             monitors: %{},
-            claims: %Claims{},
-            settlements: %Settlements{},
+            claims: nil,
+            settlements: nil,
             cookies: %{},
-            retained_pages: %{},
-            persistent_resources: MapSet.new(),
-            persistent_counts: %{},
-            source_resources: MapSet.new(),
+            holds: nil,
             robots: %{},
             robots_monitors: %{},
             robots_receipts: %{},
             authority_dirty: MapSet.new(),
             owner_dirty: MapSet.new(),
             queue_scopes: %{}
-
-  def new,
-    do: %__MODULE__{
-      incarnation: make_ref(),
-      scheduler: Crawler.Store.Scheduler.new(),
-      resources: Crawler.Store.Resources.new()
-    }
 
   @doc """
   Replaces one scope record and marks the scope for the Authority mirror that
@@ -169,54 +151,36 @@ defmodule Crawler.Store.State do
   def queue_active?(_state, _scope, nil), do: true
   def queue_active?(state, scope, queue), do: Map.has_key?(get_scope(state, scope).work, queue)
 
-  def work_pending?(state, scope, queue) do
-    work = Map.get(get_scope(state, scope).work, queue, %Work{})
-    work.pending > 0 or work.inflight > 0
+  @doc "The scope's completed-page count, read from its current Frontier run."
+  def ops(state, scope) do
+    if Map.has_key?(state.scopes, scope),
+      do: Crawler.Frontier.completed(state.scheduler.frontier, {scope, generation(state, scope)}),
+      else: 0
   end
 
-  def count(state, :ops, scope), do: get_scope(state, scope).ops
+  def ops_count(state),
+    do: Enum.reduce(Map.keys(state.scopes), 0, &(&2 + ops(state, &1)))
 
-  def count(state, counter, scope) when counter in [:pending, :inflight] do
+  def pending(state, scope) do
     state
     |> get_scope(scope)
     |> Map.fetch!(:work)
     |> Map.values()
-    |> Enum.reduce(0, fn work, sum -> sum + Map.fetch!(work, counter) end)
+    |> Enum.reduce(0, &(&2 + &1.pending))
   end
 
-  def ops_count(state),
-    do: Enum.reduce(state.scopes, 0, fn {_, scope}, sum -> sum + scope.ops end)
+  defp increment_pending(state, scope, queue),
+    do: update_work(state, scope, queue, &%{&1 | pending: &1.pending + 1})
 
-  def reset_ops(state) do
-    %{state | scopes: Map.new(state.scopes, fn {name, scope} -> {name, %{scope | ops: 0}} end)}
-  end
+  defp decrement_pending(state, scope, queue),
+    do: update_work(state, scope, queue, &%{&1 | pending: max(&1.pending - 1, 0)})
 
-  def increment(state, :ops, scope, _queue) do
-    update_scope(state, scope, &%{&1 | ops: &1.ops + 1})
-  end
+  def work_pending?(state, scope, queue),
+    do: Map.get(get_scope(state, scope).work, queue, %Work{}).pending > 0
 
-  def increment(state, counter, scope, queue) do
-    update_work(state, scope, queue, &Map.update!(&1, counter, fn count -> count + 1 end))
-  end
+  def note_enqueued(state, scope, queue), do: increment_pending(state, scope, queue)
 
-  def decrement(state, counter, scope, queue) do
-    update_work(state, scope, queue, &Map.update!(&1, counter, fn count -> max(count - 1, 0) end))
-  end
-
-  def try_claim(state, scope, max_pages, queue) do
-    if budget_status(state, scope, max_pages) == :ok do
-      {:ok, increment(state, :inflight, scope, queue)}
-    else
-      {:full, state}
-    end
-  end
-
-  def note_enqueued(state, scope, queue), do: increment(state, :pending, scope, queue)
-
-  def finish_work(state, scope, claimed?, queue) do
-    state = if claimed?, do: decrement(state, :inflight, scope, queue), else: state
-    decrement(state, :pending, scope, queue)
-  end
+  def finish_work(state, scope, queue), do: decrement_pending(state, scope, queue)
 
   def track_page(state, {_, scope} = key, queue) do
     update_work(state, scope, queue, &%{&1 | pages: MapSet.put(&1.pages, key)})
@@ -257,7 +221,7 @@ defmodule Crawler.Store.State do
   defp take_idle_queue(
          state,
          run,
-         {queue, %Work{pending: 0, inflight: 0} = work},
+         {queue, %Work{pending: 0} = work},
          {queues, pages}
        )
        when is_pid(queue) or is_nil(queue) do
@@ -469,12 +433,13 @@ defmodule Crawler.Store.State do
       state
       |> queue_scopes(queue)
       |> Enum.reduce({MapSet.new(), state}, fn name, {pages, state} ->
+        previous = generation(state, name)
         {scope, removed} = release_scope_queue(state.scopes[name], queue)
 
         state =
-          if scope.work == %{} and scope.ops == 0,
+          if scope.work == %{} and ops(state, name) == 0,
             do: delete_scope(state, name),
-            else: put_scope(state, name, scope)
+            else: state |> put_scope(name, scope) |> carry_ops(name, previous)
 
         {MapSet.union(pages, removed), state}
       end)
@@ -487,6 +452,24 @@ defmodule Crawler.Store.State do
     }
 
     {pages, state}
+  end
+
+  # A rotated generation keeps the scope's completed-page count.
+  defp carry_ops(state, name, previous) do
+    case generation(state, name) do
+      ^previous ->
+        state
+
+      current ->
+        frontier =
+          Crawler.Frontier.carry_completed(
+            state.scheduler.frontier,
+            {name, previous},
+            {name, current}
+          )
+
+        %{state | scheduler: %{state.scheduler | frontier: frontier}}
+    end
   end
 
   defp release_scope_queue(scope, queue) do
@@ -511,9 +494,5 @@ defmodule Crawler.Store.State do
       work = fun.(Map.get(scope.work, queue, %Work{}))
       %{scope | work: Map.put(scope.work, queue, work)}
     end)
-  end
-
-  defp budget_status(state, scope, limit) do
-    Budget.status(count(state, :ops, scope), count(state, :inflight, scope), limit)
   end
 end

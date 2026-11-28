@@ -291,7 +291,7 @@ defmodule Crawler.PreparationFailureTest do
       })
 
     assert :ok =
-             Crawler.Store.Execution.run_job(opts, fn owned ->
+             Crawler.Execution.run_job(opts, fn owned ->
                assert owned.queue == nil
                refute Store.current?(scope, generation, observer)
                child = Map.put(owned, :queue, observer)

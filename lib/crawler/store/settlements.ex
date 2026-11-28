@@ -313,8 +313,7 @@ defmodule Crawler.Store.Settlements do
         Crawler.Store.Scheduler.mark_processed(
           state.scheduler,
           {scope, candidate.generation},
-          logical,
-          State.count(state, :ops, scope)
+          logical
         )
 
       State.forget_page(%{state | scheduler: scheduler}, key)
@@ -505,7 +504,7 @@ defmodule Crawler.Store.Settlements do
     if Map.has_key?(state.scopes, scope) and
          State.generation(state, scope) === candidate.generation and
          State.queue_active?(state, scope, candidate.queue),
-       do: State.finish_work(state, scope, false, candidate.queue),
+       do: State.finish_work(state, scope, candidate.queue),
        else: state
   end
 

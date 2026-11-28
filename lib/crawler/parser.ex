@@ -125,7 +125,7 @@ defmodule Crawler.Parser do
               credit: credit
           }
 
-          Crawler.Store.Execution.advance_funded_page(previous, updated)
+          Crawler.Execution.advance_funded_page(previous, updated)
         else
           page
         end

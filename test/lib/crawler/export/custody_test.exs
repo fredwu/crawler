@@ -2,10 +2,10 @@ defmodule Crawler.Export.CustodyTest do
   # Sync: the tests suspend real filesystem actors and read the global Store ledger.
   use ExUnit.Case, async: false
 
+  alias Crawler.Execution
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Resources
 
   @body "custody fixture body"
@@ -136,8 +136,8 @@ defmodule Crawler.Export.CustodyTest do
   end
 
   defp writer(opts, controller, barrier, mode) do
-    {:ok, export} = Store.export_context(opts)
-    {:ok, fs} = Store.export_filesystem(opts, export.epoch)
+    {:ok, export} = Crawler.Export.Client.context(opts)
+    {:ok, fs} = Crawler.Export.Client.filesystem(opts, export.epoch)
     runtime = Runtime.new(opts, export.epoch, export.job, fs)
     backing = committed(opts, :source, byte_size(@body))
     overlap = committed(opts, :snapshot, 0)
@@ -170,7 +170,7 @@ defmodule Crawler.Export.CustodyTest do
 
       :reserve_only ->
         {:ok, plan} = StagedIO.plan_source("custody.bin", @body, make_ref(), :borrowed)
-        :ok = Store.export_write(opts, export.epoch, make_ref(), plan, credit)
+        :ok = Crawler.Export.Client.write(opts, export.epoch, make_ref(), plan, credit)
         send(controller, {:custody, self()})
         receive do: (:never -> :ok)
     end
@@ -199,7 +199,7 @@ defmodule Crawler.Export.CustodyTest do
   end
 
   defp export_state(_c, writer) do
-    case Store.export_status(writer.opts) do
+    case Crawler.Export.Client.status(writer.opts) do
       {:ok, %{state: state}} -> state
       other -> other
     end

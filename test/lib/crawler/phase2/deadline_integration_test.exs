@@ -229,7 +229,7 @@ defmodule Crawler.Phase2.DeadlineIntegrationTest do
     assert second.generation === first.generation
     before = :sys.get_state(Store).scopes[scope]
     assert map_size(before.work) == 2
-    assert before.ops == 0
+    assert Store.ops_count(scope) == 0
     assert is_reference(before.run_timer)
     [first_owner, second_owner] = owners
     assert :ok = Crawler.Queue.stop(first_owner)

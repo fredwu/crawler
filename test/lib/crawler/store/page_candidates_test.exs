@@ -3,6 +3,7 @@ defmodule Crawler.Store.PageCandidatesTest do
 
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
+  alias Crawler.StoreInspection
 
   defmodule GatedParser do
     @behaviour Crawler.Parser.Spec
@@ -87,11 +88,11 @@ defmodule Crawler.Store.PageCandidatesTest do
     options = Map.merge(rig.opts, %{queue: nil, style_group: make_ref()})
 
     assert {:error, :bad_direct_variant} =
-             Crawler.Store.Execution.run_job(options, fn owned ->
+             Crawler.Execution.run_job(options, fn owned ->
                assert %Store.Page{} = page = Crawler.Fetcher.fetch(owned)
                assert_accepted(rig)
                receipt = page.opts.page_resource
-               assert :sys.get_state(Store).persistent_counts[receipt] == {0, 1}
+               assert StoreInspection.persistent_counts()[receipt] == {0, 1}
                send(observer, {:direct_candidate_failed, owned.target_handle, receipt})
                {:error, :bad_direct_variant}
              end)
@@ -103,7 +104,7 @@ defmodule Crawler.Store.PageCandidatesTest do
       state = :sys.get_state(Store)
       assert_accepted(rig)
       assert_counts_restored(rig)
-      refute Map.has_key?(state.persistent_counts, receipt)
+      refute Map.has_key?(StoreInspection.persistent_counts(state), receipt)
       refute Map.has_key?(state.resources.receipts, receipt)
     end)
 
@@ -214,7 +215,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     assert accepted.opts.generation === fresh.generation
     refute accepted.storage_revision === rig.page.storage_revision
     refs = ResourceManager.page_receipts(accepted.opts)
-    counts = Map.take(:sys.get_state(Store).persistent_counts, MapSet.to_list(refs))
+    counts = Map.take(StoreInspection.persistent_counts(), MapSet.to_list(refs))
     assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 5_000
 
     wait(fn ->
@@ -222,7 +223,7 @@ defmodule Crawler.Store.PageCandidatesTest do
       refute Map.has_key?(state.scheduler_workers, variant.page.opts.scheduler_claim)
       assert_candidate_released(variant)
       assert Store.find_processed(rig.key) === accepted
-      assert Map.take(state.persistent_counts, Map.keys(counts)) === counts
+      assert Map.take(StoreInspection.persistent_counts(state), Map.keys(counts)) === counts
       assert Store.ops_count(fresh.scope) == 1
       assert_persistent(accepted)
     end)
@@ -343,7 +344,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     assert is_reference(page.storage_revision)
     assert Store.ops_count(opts.scope) == 1
     refs = ResourceManager.page_receipts(page.opts)
-    counts = Map.take(:sys.get_state(Store).persistent_counts, MapSet.to_list(refs))
+    counts = Map.take(StoreInspection.persistent_counts(), MapSet.to_list(refs))
     assert map_size(counts) == MapSet.size(refs)
     %{key: key, opts: opts, page: page, refs: refs, counts: counts, hits: hits}
   end
@@ -386,34 +387,48 @@ defmodule Crawler.Store.PageCandidatesTest do
     state = :sys.get_state(Store)
 
     for receipt <- rig.refs do
-      {ordinary, issued} = state.persistent_counts[receipt]
+      {ordinary, issued} = StoreInspection.persistent_counts(state)[receipt]
       {accepted_ordinary, accepted_issued} = rig.counts[receipt]
       assert ordinary == accepted_ordinary
       assert issued >= accepted_issued
-      assert MapSet.member?(state.persistent_resources, receipt)
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
     end
   end
 
   defp assert_counts_restored(rig) do
-    assert Map.take(:sys.get_state(Store).persistent_counts, Map.keys(rig.counts)) === rig.counts
+    assert Map.take(StoreInspection.persistent_counts(), Map.keys(rig.counts)) === rig.counts
   end
 
   defp assert_candidate_retained(variant) do
     state = :sys.get_state(Store)
     receipt = variant.page.opts.page_resource
-    assert state.persistent_counts[receipt] == {0, 1}
-    assert MapSet.member?(state.persistent_resources, receipt)
+    assert StoreInspection.persistent_counts(state)[receipt] == {0, 1}
+    assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
     assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
-    ring = Map.get(state.retained_pages, variant.opts.scope, Crawler.Frontier.Ring.new())
+
+    ring =
+      Map.get(
+        StoreInspection.scope_receipts(state),
+        variant.opts.scope,
+        Crawler.Frontier.Ring.new()
+      )
+
     refute Map.has_key?(ring.members, receipt)
   end
 
   defp assert_candidate_unindexed(state, variant) do
     receipt = variant.page.opts.page_resource
-    refute Map.has_key?(state.persistent_counts, receipt)
-    refute MapSet.member?(state.persistent_resources, receipt)
-    ring = Map.get(state.retained_pages, variant.opts.scope, Crawler.Frontier.Ring.new())
+    refute Map.has_key?(StoreInspection.persistent_counts(state), receipt)
+    refute MapSet.member?(StoreInspection.persistent_resources(state), receipt)
+
+    ring =
+      Map.get(
+        StoreInspection.scope_receipts(state),
+        variant.opts.scope,
+        Crawler.Frontier.Ring.new()
+      )
+
     refute Map.has_key?(ring.members, receipt)
   end
 
@@ -429,9 +444,9 @@ defmodule Crawler.Store.PageCandidatesTest do
     state = :sys.get_state(Store)
 
     for receipt <- ResourceManager.page_receipts(page.opts) do
-      {ordinary, _issued} = state.persistent_counts[receipt]
+      {ordinary, _issued} = StoreInspection.persistent_counts(state)[receipt]
       assert ordinary > 0
-      assert MapSet.member?(state.persistent_resources, receipt)
+      assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
     end
   end

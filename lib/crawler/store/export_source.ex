@@ -140,28 +140,10 @@ defmodule Crawler.Store.ExportSource do
         }
 
         state = clear(put(state, key, record), lease)
-        schedule(state, key)
+        ExportRun.schedule_sources(state, key)
 
       _ ->
         state
-    end
-  end
-
-  def wake_all(state, key) do
-    case state.exports[key] do
-      nil -> state
-      record -> schedule(put(state, key, %{record | source_ready: record.source_waiters}), key)
-    end
-  end
-
-  defp schedule(state, key) do
-    record = state.exports[key]
-
-    if not record.source_scheduled? and Ring.size(record.source_ready) > 0 do
-      send(self(), {:export_source_ready, key})
-      put(state, key, %{record | source_scheduled?: true})
-    else
-      state
     end
   end
 
@@ -173,7 +155,7 @@ defmodule Crawler.Store.ExportSource do
       record ->
         state = put(state, key, %{record | source_scheduled?: false})
         state = drain(state, key, @batch)
-        state |> schedule(key) |> ExportRun.source_drained(key)
+        state |> ExportRun.schedule_sources(key) |> ExportRun.source_drained(key)
     end
   end
 

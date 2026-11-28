@@ -7,12 +7,12 @@ defmodule Crawler.Parser.CssSheets do
   alias Crawler.Analysis.Occurrence
   alias Crawler.Deadline
   alias Crawler.Dispatcher
+  alias Crawler.Execution
   alias Crawler.HTMLReferences
   alias Crawler.Limits
   alias Crawler.Parser.CssParser.Variables
   alias Crawler.Store
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
   alias Crawler.Store.Retained
   alias Crawler.URL
 
@@ -134,7 +134,7 @@ defmodule Crawler.Parser.CssSheets do
     do: {:ok, revision}
 
   defp settle_snapshot(snapshot, opts, key, group) do
-    with {:ok, :compute} <- Store.schedule_css(opts, group, snapshot.revision) do
+    with {:ok, :compute} <- Store.schedule_css(runner_options(opts), group, snapshot.revision) do
       case compute_and_commit(snapshot, opts, key) do
         {:ok, context} ->
           discover_settled_pictures(context, opts)
@@ -387,7 +387,7 @@ defmodule Crawler.Parser.CssSheets do
   end
 
   defp schedule_snapshot(snapshot, opts, key) do
-    case Store.schedule_css(opts, elem(key, 2), snapshot.revision) do
+    case Store.schedule_css(runner_options(opts), elem(key, 2), snapshot.revision) do
       {:ok, :compute} ->
         case compute_and_commit(snapshot, opts, key) do
           {:superseded, _latest} -> committed_context(snapshot, opts)
@@ -793,7 +793,7 @@ defmodule Crawler.Parser.CssSheets do
           retained: MapSet.put(state.retained, receipt)
       }
 
-      Store.notify_css_revision(opts, elem(key, 2), revision, receipt)
+      Store.notify_css_revision(runner_options(opts), elem(key, 2), revision, receipt)
       state = %{state | jobs: Map.put(state.jobs, key, job)}
       snapshot(state, key, job, request, origin, ref, opts, snapshot, output)
       state
@@ -1192,4 +1192,29 @@ defmodule Crawler.Parser.CssSheets do
       end
     end
   end
+
+  @runner_keys [
+    :url,
+    :site,
+    :generation,
+    :queue_owner,
+    :referrer_url,
+    :style_group,
+    :style_sheet_url,
+    :reference_tag,
+    :document_url,
+    :worker_base,
+    :cookie_site,
+    :cookie_navigation,
+    :credentials,
+    :run_deadline,
+    :execution_lease,
+    :scheduler_kind,
+    :css_obligation_receipt
+  ]
+
+  # The options that the Store keeps for a later CSS runner of this group,
+  # with the authority of the call that records them.
+  defp runner_options(opts),
+    do: Map.take(opts, Map.keys(Crawler.Options.assign_defaults(%{})) ++ @runner_keys)
 end

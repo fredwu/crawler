@@ -2,11 +2,12 @@ defmodule Crawler.Phase2.DecodedSourceManagerTest do
   use ExUnit.Case, async: false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Execution
   alias Crawler.Fetcher
   alias Crawler.Fetcher.HeaderPreparer
   alias Crawler.Store
-  alias Crawler.Store.Execution
   alias Crawler.Store.Retained
+  alias Crawler.StoreInspection
 
   setup do
     Req.Test.set_req_test_to_shared()
@@ -292,7 +293,7 @@ defmodule Crawler.Phase2.DecodedSourceManagerTest do
   end
 
   defp cache_resources(state, scope) do
-    Map.filter(state.source_cache_resources, fn {receipt, _count} ->
+    Map.filter(StoreInspection.source_cache_holds(state), fn {receipt, _count} ->
       match?({^scope, _generation}, Map.fetch!(state.resources.receipts, receipt).run)
     end)
   end

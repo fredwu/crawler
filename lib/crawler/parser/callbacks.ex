@@ -6,7 +6,7 @@ defmodule Crawler.Parser.Callbacks do
   alias Crawler.Analysis.Occurrence
   alias Crawler.HTMLReferences
   alias Crawler.MediaType
-  alias Crawler.Robots
+  alias Crawler.Robots.Directives
 
   def prepare(analysis, opts, %{occurrences: occurrences, budget: budget} = collection) do
     {scratch, retained} = projection_bytes(analysis, occurrences, opts)
@@ -209,7 +209,7 @@ defmodule Crawler.Parser.Callbacks do
             do: Enum.filter(region.facts.tags, &(&1.namespace == :html)),
             else: []
 
-        Robots.nofollow_result(meta, opts, budget)
+        Directives.nofollow_result(meta, opts, budget)
     end
   end
 

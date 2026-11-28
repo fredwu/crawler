@@ -24,10 +24,10 @@ defmodule Crawler.Store.Scheduler do
 
   def new, do: %__MODULE__{frontier: Frontier.new()}
 
-  def mark_processed(scheduler, key, logical, completed) do
+  def mark_processed(scheduler, key, logical) do
     case scheduler.frontier.runs[key] do
       %{retired?: false, groups: groups} when is_map_key(groups, logical) ->
-        frontier = Frontier.seed(scheduler.frontier, key, completed, logical, true)
+        frontier = Frontier.seed(scheduler.frontier, key, logical, true)
         schedule(%{scheduler | frontier: frontier}, key)
 
       _ ->
@@ -36,10 +36,9 @@ defmodule Crawler.Store.Scheduler do
   end
 
   def reset_completed(scheduler) do
-    Enum.reduce(scheduler.runs, scheduler, fn {key, _queues}, scheduler ->
-      frontier = Frontier.reset_completed(scheduler.frontier, key)
-      schedule(%{scheduler | frontier: frontier}, key)
-    end)
+    frontier = Frontier.reset_completed(scheduler.frontier)
+
+    Enum.reduce(Map.keys(scheduler.runs), %{scheduler | frontier: frontier}, &schedule(&2, &1))
   end
 
   def admit(scheduler, opts, prepared, kind \\ :fetch, ingress \\ :reference) do

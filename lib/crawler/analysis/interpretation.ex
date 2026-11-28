@@ -11,7 +11,7 @@ defmodule Crawler.Analysis.Interpretation do
   alias Crawler.Parser.SourceMap
   alias Crawler.Parser.SpeculationRules
   alias Crawler.Parser.WebManifest
-  alias Crawler.Robots
+  alias Crawler.Robots.Directives
   alias Crawler.URL
   alias Crawler.XMLSpans
 
@@ -332,7 +332,7 @@ defmodule Crawler.Analysis.Interpretation do
               do: Enum.filter(tags, &(&1.namespace == :html)),
               else: []
 
-          with {:ok, nofollow, budget} <- Robots.nofollow_result(meta, opts, budget),
+          with {:ok, nofollow, budget} <- Directives.nofollow_result(meta, opts, budget),
                do: {:ok, Map.put(opts, :robots_nofollow, nofollow), budget}
         end
     end

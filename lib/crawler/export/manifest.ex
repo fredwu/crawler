@@ -15,13 +15,14 @@ defmodule Crawler.Export.Manifest do
   analysis, archive outputs, and the public manifest. The filesystem owner separately
   enforces actual writes. Reservations stay charged until `release/2` drops an
   unpublished staged file that no record references, or the export ends.
-  Record charges are the structural walk of `StagedIO.measure/2`.
+  Record charges are the structural walk of the export plan measure (Crawler.Export.Plan).
   """
 
   alias Crawler.Export.Paths
+  alias Crawler.Export.Plan
+
   import Bitwise
 
-  alias Crawler.Export.StagedIO
   alias Crawler.Job.Outcome
 
   @limit_keys [
@@ -502,7 +503,7 @@ defmodule Crawler.Export.Manifest do
   end
 
   defp charge(key, value) do
-    case StagedIO.measure({key, value}, state_limit()) do
+    case Plan.measure({key, value}, state_limit()) do
       {:ok, bytes} -> 64 + bytes
       {:error, _} -> state_limit()
     end

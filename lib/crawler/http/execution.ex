@@ -31,7 +31,9 @@ defmodule Crawler.HTTP.Execution do
     live =
       authority
       |> Map.merge(%{deadline: deadline, crawler_deadline: deadline, port: port})
-      |> Map.merge(Map.take(context, [:control_accounting, :max_body]))
+      |> Map.merge(
+        Map.take(context, [:control_accounting, :max_body, :body_receipt, :body_funded])
+      )
 
     {Req.Request.merge_options(request, [{:crawler_deadline, deadline} | options]), live}
   end

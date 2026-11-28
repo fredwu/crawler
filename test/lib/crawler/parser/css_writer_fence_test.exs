@@ -5,10 +5,10 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
   import Crawler.TestHelpers, only: [wait: 1]
 
+  alias Crawler.Execution
   alias Crawler.Parser.CssSheets
   alias Crawler.Store
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
   alias Crawler.StoreInspection
 
   @body "a{background:var(--missing,url(frozen.png))}"
@@ -215,7 +215,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     retiring_queue = Crawler.Queue.feeder(retiring_owner)
     generation = Store.generation(c.scope)
     assert :ok = StoreInspection.note_enqueued(c.scope, generation, retiring_queue)
-    assert :ok = StoreInspection.finish_work(c.scope, generation, false, retiring_queue)
+    assert :ok = StoreInspection.finish_work(c.scope, generation, retiring_queue)
 
     assert {:ok, opts} =
              Crawler.TestHelpers.start_crawl(
@@ -252,7 +252,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
     assert [_ | _] = page_receipts
     state = :sys.get_state(Store)
-    counts = Map.take(state.persistent_counts, page_receipts)
+    counts = Map.take(StoreInspection.persistent_counts(state), page_receipts)
     assert map_size(counts) == length(page_receipts)
     assert Enum.all?(counts, fn {_receipt, count} -> count > 0 end)
     assert state.scopes[c.scope].outcome == :open
@@ -300,10 +300,10 @@ defmodule Crawler.Parser.CssWriterFenceTest do
       assert Store.find_processed({url, c.scope}) === completed
       assert Store.find_processed({url, c.scope}).body === body
       state = :sys.get_state(Store)
-      assert Map.take(state.persistent_counts, page_receipts) === counts
+      assert Map.take(StoreInspection.persistent_counts(state), page_receipts) === counts
 
       for receipt <- page_receipts do
-        assert MapSet.member?(state.persistent_resources, receipt)
+        assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
         assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
       end
     end)

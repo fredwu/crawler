@@ -1,0 +1,539 @@
+defmodule Crawler.Store.Server.Css do
+  @moduledoc false
+
+  # Stylesheet group settlement: revisions, owners, and bounded runners. Owns
+  # `css_*`.
+
+  alias Crawler.Store.Authority
+  alias Crawler.Store.ResourceManager
+  alias Crawler.Store.Resources
+
+  def handle({:schedule_css, opts, group, revision}, {worker, _}, state, _lease) do
+    lease = opts[:execution_lease]
+    key = {{opts[:scope], opts[:generation]}, group}
+
+    if Authority.execution_current?(lease, worker) and
+         Authority.export_writable?(opts[:scope], opts[:generation], opts[:queue], lease) do
+      record = state.css_jobs[key]
+
+      cond do
+        record && record.settled == revision and opts[:scheduler_kind] != :css_settlement ->
+          {:reply, {:ok, :settled}, state}
+
+        record && record.owner && record.owner != lease ->
+          record = %{record | revision: revision}
+          {:reply, {:ok, :queued}, put_css_record(state, key, record)}
+
+        true ->
+          record =
+            record || css_record(opts, revision)
+
+          record = %{
+            record
+            | owner: lease,
+              revision: revision,
+              active_revision: revision,
+              queued?: false
+          }
+
+          keys =
+            Map.get(state.css_executions, lease, Crawler.Frontier.Ring.new())
+            |> Crawler.Frontier.Ring.put(key)
+
+          state = put_css_record(state, key, record)
+
+          {:reply, {:ok, :compute},
+           %{
+             state
+             | css_run_jobs: index_css_run(state, key),
+               css_executions: Map.put(state.css_executions, lease, keys)
+           }}
+      end
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  def handle({:complete_css, lease, group, revision, outcome}, {worker, _}, state, _execution) do
+    case state.executions[lease] do
+      %{opts: %{scope: scope, generation: generation}} ->
+        key = {{scope, generation}, group}
+
+        case state.css_jobs[key] do
+          %{owner: ^lease} = record ->
+            complete_owned_css(state, lease, worker, key, record, revision, outcome)
+
+          _ ->
+            {:reply, {:error, :stale}, state}
+        end
+
+      _ ->
+        {:reply, {:error, :stale}, state}
+    end
+  end
+
+  def cast({:css_revision, holder, opts, group, revision, receipt}, state) do
+    run = {opts[:scope], opts[:generation]}
+
+    valid =
+      case Resources.receipt(state.resources, receipt) do
+        %{run: ^run, holders: holders} ->
+          Map.has_key?(holders, holder) and
+            Authority.export_writable?(opts[:scope], opts[:generation], opts[:queue])
+
+        _ ->
+          false
+      end
+
+    if valid do
+      {_, state} =
+        ResourceManager.transition(state, Resources.adopt(state.resources, receipt, self()))
+
+      key = {run, group}
+      previous = state.css_jobs[key]
+
+      state =
+        if previous && previous.receipt && previous.receipt != receipt do
+          elem(
+            ResourceManager.transition(
+              state,
+              Resources.release(state.resources, previous.receipt, self())
+            ),
+            1
+          )
+        else
+          state
+        end
+
+      record =
+        state.css_jobs[key] || css_record(opts, revision)
+
+      origin = opts[:execution_lease]
+      live_origin? = Authority.execution_current?(origin)
+      owner = record.owner || if(live_origin?, do: origin)
+      record = %{record | revision: revision, owner: owner, receipt: receipt}
+
+      pending =
+        if owner || record.settled == revision,
+          do: state.css_pending,
+          else: Crawler.Frontier.Ring.put(state.css_pending, key)
+
+      executions =
+        if owner do
+          Map.update(
+            state.css_executions,
+            owner,
+            Crawler.Frontier.Ring.put(Crawler.Frontier.Ring.new(), key),
+            &Crawler.Frontier.Ring.put(&1, key)
+          )
+        else
+          state.css_executions
+        end
+
+      state = put_css_record(state, key, record)
+      state = Crawler.Store.ExportRun.css_revision(state, run, group, revision)
+
+      state = %{
+        state
+        | css_run_jobs: index_css_run(state, key),
+          css_pending: pending,
+          css_executions: executions
+      }
+
+      if is_nil(record.owner) and record.settled != revision, do: send(self(), :css_pending)
+      {:noreply, state}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def info(:css_pending, state), do: {:noreply, dispatch_css(state, 16)}
+
+  def info({:css_runner_finished, pid, key, revision, outcome}, state) do
+    case state.css_jobs[key] do
+      %{runner: ^pid} = record ->
+        current? = record.revision === revision
+
+        record = %{
+          record
+          | settled: if(current?, do: revision, else: record.settled),
+            outcome: if(current?, do: outcome, else: record.outcome),
+            queued?: false,
+            active_refresh?: false,
+            runner: nil
+        }
+
+        state = put_css_record(state, key, record)
+        state = Crawler.Store.ExportRun.progress(state, elem(key, 0))
+
+        pending =
+          if record.refresh_pending? or record.settled !== record.revision,
+            do: Crawler.Frontier.Ring.put(state.css_pending, key),
+            else: state.css_pending
+
+        if Crawler.Frontier.Ring.size(pending) > 0, do: send(self(), :css_pending)
+        {:noreply, %{state | css_pending: pending}}
+
+      _ ->
+        _ = pid
+        {:noreply, state}
+    end
+  end
+
+  def info({:release_css_owner, lease}, state),
+    do: {:noreply, release_css_owner(state, lease, 32)}
+
+  def schedule_export_refresh(state, job) do
+    run = Crawler.Frontier.run_key(job)
+
+    with %{automatic: automatic, failure: nil, helper: helper} when not is_nil(automatic) <-
+           state.exports[run],
+         %{dirty?: true, descriptor: descriptor, memberships: memberships}
+         when not is_nil(descriptor) <- helper.targets[job.id],
+         {group, _, _} <- :maps.next(:maps.iterator(memberships)),
+         %{revision: _revision} = record <- state.css_jobs[{run, group}] do
+      record = %{record | refresh_pending?: true}
+      state = put_css_record(state, {run, group}, record)
+      pending = Crawler.Frontier.Ring.put(state.css_pending, {run, group})
+      if Crawler.Frontier.Ring.size(state.css_pending) == 0, do: send(self(), :css_pending)
+      %{state | css_pending: pending}
+    else
+      _ -> state
+    end
+  end
+
+  defp index_css_run(state, {run, _group} = key),
+    do:
+      Map.update(
+        state.css_run_jobs,
+        run,
+        Crawler.Frontier.Ring.put(Crawler.Frontier.Ring.new(), key),
+        &Crawler.Frontier.Ring.put(&1, key)
+      )
+
+  def retire_css_group(state, run) do
+    case Crawler.Frontier.Ring.take(Map.get(state.css_run_jobs, run, Crawler.Frontier.Ring.new())) do
+      :empty ->
+        {false, %{state | css_run_jobs: Map.delete(state.css_run_jobs, run)}}
+
+      {:ok, key, ring} ->
+        record = state.css_jobs[key]
+        state = put_css_record(state, key, nil)
+        jobs = state.css_jobs
+
+        state = %{
+          unpark_css(state, key)
+          | css_jobs: jobs,
+            css_pending: Crawler.Frontier.Ring.delete(state.css_pending, key),
+            css_run_jobs: Map.put(state.css_run_jobs, run, ring)
+        }
+
+        state =
+          if record && record.receipt do
+            elem(
+              ResourceManager.transition(
+                state,
+                Resources.release(state.resources, record.receipt, self())
+              ),
+              1
+            )
+          else
+            state
+          end
+
+        {true, state}
+    end
+  end
+
+  defp put_css_record(state, {run, _group} = key, record) do
+    active = fn
+      nil ->
+        0
+
+      row ->
+        if row.revision === row.settled and not row.refresh_pending? and not row.active_refresh?,
+          do: 0,
+          else: 1
+    end
+
+    count = Map.get(state.css_unsettled, run, 0) + active.(record) - active.(state.css_jobs[key])
+
+    counts =
+      if count == 0,
+        do: Map.delete(state.css_unsettled, run),
+        else: Map.put(state.css_unsettled, run, count)
+
+    jobs =
+      if record, do: Map.put(state.css_jobs, key, record), else: Map.delete(state.css_jobs, key)
+
+    %{state | css_jobs: jobs, css_unsettled: counts}
+  end
+
+  # The CSS layer trims `opts` to the options its runner needs; the record
+  # keeps them without the caller's execution authority.
+  defp css_record(opts, revision) do
+    %{
+      owner: nil,
+      revision: revision,
+      active_revision: nil,
+      committed: nil,
+      settled: nil,
+      outcome: nil,
+      queued?: false,
+      runner: nil,
+      refresh_pending?: false,
+      active_refresh?: false,
+      receipt: opts[:css_obligation_receipt],
+      opts: Map.drop(opts, [:execution_lease, :scheduler_kind, :css_obligation_receipt])
+    }
+  end
+
+  defp dispatch_css(state, 0) do
+    if Crawler.Frontier.Ring.size(state.css_pending) > 0, do: send(self(), :css_pending)
+    state
+  end
+
+  defp dispatch_css(state, remaining) do
+    case Crawler.Frontier.Ring.take(state.css_pending) do
+      :empty ->
+        state
+
+      {:ok, key, pending} ->
+        dispatch_css_key(%{state | css_pending: pending}, remaining, key, state.css_jobs[key])
+    end
+  end
+
+  defp dispatch_css_key(state, remaining, key, %{owner: nil, queued?: false} = record)
+       when record.revision != record.settled or record.refresh_pending? do
+    if runner_slot?(state, key, record),
+      do: dispatch_css_record(state, remaining, key, record, record.revision),
+      else: dispatch_css(block_css(state, key), remaining - 1)
+  end
+
+  defp dispatch_css_key(state, remaining, _key, _record), do: dispatch_css(state, remaining - 1)
+
+  defp runner_slot?(state, {run, _group}, record),
+    do: Map.get(state.css_runs, run, 0) < runner_limit(record.opts)
+
+  # A run settles at most as many stylesheet groups at once as it has workers.
+  # Each runner's execution funds what it uses as it goes.
+  defp runner_limit(opts), do: max(opts[:workers] || 1, 1)
+
+  # Parks a group whose run has no free runner until one of its runners ends.
+  defp block_css(state, {run, _group} = key) do
+    ring = Map.get(state.css_blocked, run, Crawler.Frontier.Ring.new())
+    %{state | css_blocked: Map.put(state.css_blocked, run, Crawler.Frontier.Ring.put(ring, key))}
+  end
+
+  # A freed slot returns every parked group of the run to the pending ring, so
+  # a parked group that no longer needs a runner cannot hold back the others.
+  defp unblock_css(state, run) do
+    {ring, blocked} = Map.pop(state.css_blocked, run, Crawler.Frontier.Ring.new())
+
+    pending =
+      Enum.reduce(
+        Crawler.Frontier.Ring.to_list(ring),
+        state.css_pending,
+        &Crawler.Frontier.Ring.put(&2, &1)
+      )
+
+    %{state | css_blocked: blocked, css_pending: pending}
+  end
+
+  defp unpark_css(state, {run, _group} = key) do
+    case state.css_blocked[run] do
+      nil ->
+        state
+
+      ring ->
+        ring = Crawler.Frontier.Ring.delete(ring, key)
+
+        blocked =
+          if Crawler.Frontier.Ring.size(ring) == 0,
+            do: Map.delete(state.css_blocked, run),
+            else: Map.put(state.css_blocked, run, ring)
+
+        %{state | css_blocked: blocked}
+    end
+  end
+
+  @doc "Ends the runner that `ref` monitors and frees its run's slot."
+  def runner_down(state, ref, pid) do
+    case Map.pop(state.css_runners, ref) do
+      {nil, _} ->
+        state
+
+      {{run, _group} = key, runners} ->
+        state = clear_css_runner(state, key, pid)
+        record = state.css_jobs[key]
+
+        pending =
+          if record && (record.settled != record.revision or record.refresh_pending?),
+            do: Crawler.Frontier.Ring.put(state.css_pending, key),
+            else: state.css_pending
+
+        count = Map.get(state.css_runs, run, 1) - 1
+
+        runs =
+          if count > 0,
+            do: Map.put(state.css_runs, run, count),
+            else: Map.delete(state.css_runs, run)
+
+        send(self(), :css_pending)
+        unblock_css(%{state | css_runners: runners, css_pending: pending, css_runs: runs}, run)
+    end
+  end
+
+  def release_css_owner(state, lease, 0) do
+    send(self(), {:release_css_owner, lease})
+    state
+  end
+
+  def release_css_owner(state, lease, remaining) do
+    ring = Map.get(state.css_executions, lease, Crawler.Frontier.Ring.new())
+
+    case Crawler.Frontier.Ring.take(ring) do
+      :empty ->
+        %{state | css_executions: Map.delete(state.css_executions, lease)}
+
+      {:ok, key, ring} ->
+        state = %{state | css_executions: Map.put(state.css_executions, lease, ring)}
+
+        state =
+          case state.css_jobs[key] do
+            %{owner: ^lease} = record ->
+              clear_css_owner_record(state, key, record)
+
+            _ ->
+              state
+          end
+
+        release_css_owner(state, lease, remaining - 1)
+    end
+  end
+
+  defp complete_owned_css(state, lease, worker, key, record, revision, outcome) do
+    if Authority.execution_current?(lease, worker) do
+      current? =
+        record.revision == revision and not match?({:superseded, _}, outcome) and
+          outcome != :superseded
+
+      record = %{
+        record
+        | owner: nil,
+          active_revision: nil,
+          committed:
+            if(current? and match?({:ok, _}, outcome),
+              do: revision,
+              else: record.committed
+            ),
+          settled: if(current?, do: revision, else: record.settled),
+          outcome: if(current?, do: outcome, else: record.outcome)
+      }
+
+      keys =
+        Map.get(state.css_executions, lease, Crawler.Frontier.Ring.new())
+        |> Crawler.Frontier.Ring.delete(key)
+
+      pending =
+        if current? and not record.refresh_pending?,
+          do: state.css_pending,
+          else: Crawler.Frontier.Ring.put(state.css_pending, key)
+
+      state = put_css_record(state, key, record)
+
+      state = %{
+        state
+        | css_executions: Map.put(state.css_executions, lease, keys),
+          css_pending: pending
+      }
+
+      if not current? or record.refresh_pending?, do: send(self(), :css_pending)
+      {:reply, if(current?, do: :ok, else: :superseded), state}
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  defp dispatch_css_record(state, remaining, key, record, revision) do
+    {run, group} = key
+    {scope, generation} = run
+
+    opts =
+      Map.drop(record.opts, [
+        :execution_lease,
+        :crawler_deadline,
+        :scheduler_claim,
+        :prepared_request
+      ])
+
+    if Authority.current?(scope, generation, opts[:queue]) do
+      owner = self()
+
+      {:ok, pid} =
+        start_css_runner(state.ports.css_settlement, opts, group, revision, owner, key)
+
+      ref = Process.monitor(pid)
+
+      state = %{
+        state
+        | css_runners: Map.put(state.css_runners, ref, key),
+          css_runs: Map.update(state.css_runs, run, 1, &(&1 + 1)),
+          css_jobs:
+            Map.put(state.css_jobs, key, %{
+              record
+              | queued?: true,
+                runner: pid,
+                active_refresh?: record.refresh_pending?,
+                refresh_pending?: false
+            })
+      }
+
+      dispatch_css(state, remaining - 1)
+    else
+      dispatch_css(state, remaining - 1)
+    end
+  end
+
+  defp start_css_runner(settle, opts, group, revision, owner, key) do
+    Task.Supervisor.start_child(Crawler.CssRunners, fn ->
+      result = settle.(opts, group, revision)
+
+      completed =
+        case result do
+          {:ok, actual} -> actual
+          _ -> revision
+        end
+
+      send(owner, {:css_runner_finished, self(), key, completed, result})
+    end)
+  end
+
+  def clear_css_runner(state, key, pid) do
+    case state.css_jobs[key] do
+      %{runner: ^pid} = record ->
+        put_css_record(state, key, %{
+          record
+          | runner: nil,
+            queued?: false,
+            active_refresh?: false,
+            refresh_pending?: record.refresh_pending? or record.active_refresh?
+        })
+
+      _ ->
+        state
+    end
+  end
+
+  defp clear_css_owner_record(state, key, record) do
+    record = %{record | owner: nil, active_revision: nil, queued?: false}
+
+    pending =
+      if record.settled != record.revision or record.refresh_pending?,
+        do: Crawler.Frontier.Ring.put(state.css_pending, key),
+        else: state.css_pending
+
+    send(self(), :css_pending)
+    %{put_css_record(state, key, record) | css_pending: pending}
+  end
+end

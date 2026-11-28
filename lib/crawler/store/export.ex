@@ -13,13 +13,12 @@ defmodule Crawler.Store.Export do
   Manifest share the caller's manifest metadata cap. Pending writes share the
   existing file and staged-byte caps. A superseded bound version is released
   when a newer one replaces it. Record tariffs are the structural walk of
-  `StagedIO.measure/2`, which overcharges the measured heap of these records;
+  the export plan measure (Crawler.Export.Plan), which overcharges the measured heap of these records;
   they include prepaid ordered-index and optional ring slots.
   """
 
   alias Crawler.Export.Manifest
-  alias Crawler.Export.StagedIO
-  alias Crawler.Export.StagedIO.Plan
+  alias Crawler.Export.Plan
   alias Crawler.Frontier.Ring
   alias Crawler.Job
   alias Crawler.Job.Outcome
@@ -391,7 +390,7 @@ defmodule Crawler.Store.Export do
 
   defp edges(bound, edges) when is_list(edges) do
     if Enum.all?(edges, &(is_map(&1) and Enum.sort(Map.keys(&1)) == @edge_keys)) and
-         StagedIO.edge_digest(edges) === bound.edges_digest,
+         Plan.edge_digest(edges) === bound.edges_digest,
        do: :ok,
        else: {:error, :changed_occurrence_collection}
   end
@@ -842,7 +841,7 @@ defmodule Crawler.Store.Export do
       case row.descriptor.render_mode do
         :copy ->
           if bound.operation === row.descriptor.source_operation and is_nil(bound.css_stamp) and
-               bound.edges_digest == StagedIO.edge_digest([]),
+               bound.edges_digest == Plan.edge_digest([]),
              do: :ok,
              else: {:error, :invalid_copy_bound}
 
@@ -1165,7 +1164,7 @@ defmodule Crawler.Store.Export do
   end
 
   defp measured_handle(value, state) do
-    case StagedIO.measure(value, state.manifest.limits.max_manifest_bytes) do
+    case Plan.measure(value, state.manifest.limits.max_manifest_bytes) do
       {:ok, _cost} -> if opaque?(value), do: :ok, else: {:error, :invalid_handle}
       _ -> {:error, :invalid_handle}
     end
@@ -1204,7 +1203,7 @@ defmodule Crawler.Store.Export do
   end
 
   defp measured(term, state, overhead) do
-    case StagedIO.measure(term, state.manifest.limits.max_manifest_bytes) do
+    case Plan.measure(term, state.manifest.limits.max_manifest_bytes) do
       {:ok, cost} -> {:ok, overhead + cost}
       {:error, _reason} -> {:error, {:limit, :max_manifest_bytes}}
     end
@@ -1263,7 +1262,7 @@ defmodule Crawler.Store.Export do
   defp ring_growth(ring, id), do: if(Map.has_key?(ring.members, id), do: 0, else: 1)
 
   defp plan_cost(state, operation, plan) do
-    case StagedIO.measure({operation, plan}, state.manifest.limits.max_manifest_bytes) do
+    case Plan.measure({operation, plan}, state.manifest.limits.max_manifest_bytes) do
       {:ok, cost} -> {:ok, cost}
       {:error, _reason} -> {:error, {:limit, :max_manifest_bytes}}
     end

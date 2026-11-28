@@ -6,6 +6,7 @@ defmodule Crawler.Fetcher.Requester do
   """
 
   alias Crawler.Cookies
+  alias Crawler.Execution
   alias Crawler.Fetcher.HTTPPort
   alias Crawler.Fetcher.UrlFilter
   alias Crawler.HTTP
@@ -13,7 +14,6 @@ defmodule Crawler.Fetcher.Requester do
   alias Crawler.Limits
   alias Crawler.Robots
   alias Crawler.Site
-  alias Crawler.Store.Execution
 
   @fetch_opts [
     redirect: true,

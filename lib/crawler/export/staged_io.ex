@@ -5,7 +5,7 @@ defmodule Crawler.Export.StagedIO do
 
   Plans contain descriptors and trusted budget capsules, never payloads. The
   owner must reserve Resources credit before sending any backing to a worker.
-  `funding/4` validates that reservation against the real ledger. At use time,
+  `Funding.validate/4` validates that reservation against the real ledger. At use time,
   the worker checks the existing protected Authority grant and execution lease.
   Plans and funding tokens are trusted internal capabilities, not public input.
   The owner freezes receipt capacities while a Funding token is live. A receipt
@@ -32,142 +32,17 @@ defmodule Crawler.Export.StagedIO do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Export.Paths
-  alias Crawler.Store.Authority
-  alias Crawler.Store.Resources
-
-  defmodule Plan do
-    @moduledoc false
-    @derive {Inspect, only: [:kind, :area, :path, :bytes]}
-    @enforce_keys [:kind, :area, :path, :bytes, :digest]
-    defstruct [
-      :kind,
-      :area,
-      :path,
-      :bytes,
-      :digest,
-      :source_revision,
-      :source_digest,
-      :analysis_revision,
-      :css_revision,
-      :source_path,
-      :source_bytes,
-      :analysis_budget,
-      :original_budget,
-      :bound_budget,
-      :decoded_bytes,
-      :read_capacity,
-      :edges_digest,
-      :unavailable,
-      :root_ownership,
-      :root_bytes
-    ]
-  end
-
-  defmodule Funding do
-    @moduledoc false
-    @derive {Inspect, only: [:retained_capacity, :backing_capacity, :overlap_capacity]}
-    @enforce_keys [
-      :retained,
-      :backing,
-      :overlap,
-      :grants,
-      :lease,
-      :holder,
-      :arena,
-      :run,
-      :retained_capacity,
-      :backing_capacity,
-      :overlap_capacity,
-      :unavailable
-    ]
-    defstruct @enforce_keys
-  end
-
-  def funding(
-        ledger,
-        %{retained: retained, backing: backing, overlap: overlap, unavailable: unavailable} =
-          capsule,
-        lease,
-        holder
-      )
-      when is_list(retained) and is_list(backing) and is_reference(overlap) and
-             is_integer(unavailable) and unavailable >= 0 and is_reference(lease) and
-             is_pid(holder) and map_size(capsule) == 4 do
-    with true <- bounded_refs?(retained, 4) and bounded_refs?(backing, 4),
-         refs = retained ++ backing ++ [overlap],
-         true <- length(Enum.uniq(refs)) == length(refs),
-         {:ok, grants} <- grants(ledger, refs, lease, holder),
-         [first | _] = Map.values(grants),
-         true <-
-           Enum.all?(grants, fn {_ref, grant} ->
-             grant.arena == first.arena and grant.run == first.run
-           end),
-         funding = %Funding{
-           retained: retained,
-           backing: backing,
-           overlap: overlap,
-           grants: grants,
-           lease: lease,
-           holder: holder,
-           arena: first.arena,
-           run: first.run,
-           retained_capacity: total(grants, retained),
-           backing_capacity: total(grants, backing),
-           overlap_capacity: grants[overlap].capacity,
-           unavailable: unavailable
-         },
-         :ok <- current(funding) do
-      {:ok, funding}
-    else
-      _ -> {:error, :unfunded}
-    end
-  end
-
-  def funding(_ledger, _capsule, _lease, _holder), do: {:error, :unfunded}
+  alias Crawler.Export.Plan
+  alias Crawler.Store.Funding
 
   def credit_spec(%Funding{} = funding),
     do: Map.take(funding, [:retained, :backing, :overlap, :unavailable])
-
-  defp bounded_refs?([], _remaining), do: true
-
-  defp bounded_refs?([ref | rest], remaining) when remaining > 0 and is_reference(ref),
-    do: bounded_refs?(rest, remaining - 1)
-
-  defp bounded_refs?(_refs, _remaining), do: false
-
-  defp grants(ledger, refs, lease, holder) do
-    Enum.reduce_while(refs, {:ok, %{}}, fn ref, {:ok, found} ->
-      with %{holders: holders} = record <- Resources.receipt(ledger, ref),
-           %{status: status, lease: ^lease, arena: arena} <- holders[holder],
-           true <- status in [:owned, :pending, :adopted, :retained],
-           %{open?: true, lease: ^lease, run: run} <- ledger.arenas[arena],
-           %{retired?: false} <- ledger.runs[run],
-           capacity = record.actual || record.capacity,
-           true <- is_integer(capacity) and capacity >= 0 do
-        {:cont, {:ok, Map.put(found, ref, %{arena: arena, run: run, capacity: capacity})}}
-      else
-        _ -> {:halt, {:error, :unfunded}}
-      end
-    end)
-  end
-
-  defp total(grants, refs), do: Enum.reduce(refs, 0, &(&2 + grants[&1].capacity))
-
-  defp current(%Funding{} = funding) do
-    if Authority.execution_current?(funding.lease) and
-         Enum.all?(funding.grants, fn {ref, grant} ->
-           grant.arena == funding.arena and grant.run == funding.run and
-             Authority.resource_current?(ref, funding.lease, funding.holder)
-         end),
-       do: :ok,
-       else: {:error, :stale_resource}
-  end
 
   @doc "Check incremental workspace only; borrowed backing never funds copies."
   def authorized(%Funding{holder: holder} = funding, bytes)
       when is_integer(bytes) and bytes >= 0 do
     with true <- holder == self() or {:error, :wrong_holder},
-         :ok <- current(funding),
+         :ok <- Funding.current(funding),
          true <- bytes <= funding.overlap_capacity or {:error, {:limit, :receipt_capacity}} do
       :ok
     end
@@ -259,7 +134,7 @@ defmodule Crawler.Export.StagedIO do
              budget.retained - unavailable >= root_bytes(analysis) or {:error, :invalid_lineage},
          bundle =
            bundle(analysis, original, bound, css_revision, source.source_revision, lineage),
-         {:ok, decoded_bytes} <- measure(bundle, budget.limit),
+         {:ok, decoded_bytes} <- Plan.measure(bundle, budget.limit),
          bytes = :erlang.external_size(strip(bundle)),
          {:ok, _} <- Budget.reserve(budget, bytes),
          replacement = decoded_bytes + bytes,
@@ -283,7 +158,7 @@ defmodule Crawler.Export.StagedIO do
          bound_budget: bound.budget,
          decoded_bytes: decoded_bytes,
          read_capacity: replacement,
-         edges_digest: edge_digest(bound.occurrences),
+         edges_digest: Plan.edge_digest(bound.occurrences),
          unavailable: unavailable,
          root_ownership: root_ownership,
          root_bytes: root_bytes(analysis)
@@ -345,25 +220,6 @@ defmodule Crawler.Export.StagedIO do
       digest: plan.source_digest
     }
 
-  def measure(term, limit) when is_integer(limit) and limit >= 0,
-    do: walk(term, 0, 0, limit)
-
-  def edge_digest(occurrences) do
-    occurrences
-    |> Enum.reduce(:crypto.hash_init(:sha256), fn occurrence, hash ->
-      :crypto.hash_update(
-        hash,
-        :erlang.term_to_binary(
-          {occurrence.id, occurrence.source_revision, occurrence.target, occurrence.url}
-        )
-      )
-    end)
-    |> :crypto.hash_final()
-  end
-
-  def compact_edges(occurrences),
-    do: Enum.map(occurrences, &Map.take(&1, [:id, :source_revision, :target, :url]))
-
   defp decode(_plan, <<131, 80, _::binary>>, _source, _reserved, _funding),
     do: {:error, :compressed_metadata}
 
@@ -373,11 +229,11 @@ defmodule Crawler.Export.StagedIO do
          true <- used == plan.bytes or {:error, :trailing_metadata},
          {:ok, bundle} <- attach(stripped, source),
          :ok <- capsules(plan, bundle),
-         {:ok, measured} <- measure(bundle, plan.decoded_bytes),
+         {:ok, measured} <- Plan.measure(bundle, plan.decoded_bytes),
          true <- measured == plan.decoded_bytes or {:error, :metadata_shape_mismatch},
          {:ok, budget} <- Budget.settle(reserved, plan.read_capacity + 1, plan.read_capacity),
          {:ok, original_bytes} <-
-           measure(Map.delete(bundle.original, :budget), plan.decoded_bytes),
+           Plan.measure(Map.delete(bundle.original, :budget), plan.decoded_bytes),
          {:ok, budget} <- Budget.refund(budget, original_bytes) do
       analysis = %{bundle.analysis | budget: %{budget | counts: plan.analysis_budget.counts}}
       bound = %{bundle.bound | budget: budget}
@@ -536,65 +392,4 @@ defmodule Crawler.Export.StagedIO do
       _ -> {:error, :ownership_changed}
     end
   end
-
-  defp walk(_term, _depth, used, limit) when used > limit,
-    do: {:error, {:limit, :analysis_bytes}}
-
-  defp walk(_term, depth, _used, _limit) when depth > 256,
-    do: {:error, {:limit, :analysis_depth}}
-
-  defp walk(term, _depth, used, limit) when is_binary(term),
-    do: add(used, 64 + byte_size(term), limit)
-
-  defp walk([], _depth, used, limit), do: add(used, 8, limit)
-
-  defp walk([head | tail], depth, used, limit) do
-    with {:ok, used} <- add(used, 16, limit),
-         {:ok, used} <- walk(head, depth + 1, used, limit),
-         do: walk(tail, depth, used, limit)
-  end
-
-  defp walk(term, depth, used, limit) when is_map(term) do
-    with {:ok, used} <- add(used, 64, limit),
-         do: walk_map(:maps.iterator(term), depth, used, limit)
-  end
-
-  defp walk(term, depth, used, limit) when is_tuple(term) do
-    with {:ok, used} <- add(used, 16 + 8 * tuple_size(term), limit),
-         do: walk_tuple(term, 0, depth, used, limit)
-  end
-
-  defp walk(term, _depth, used, limit) when is_atom(term), do: add(used, 8, limit)
-
-  defp walk(term, _depth, used, limit) when is_integer(term) or is_float(term),
-    do: add(used, 16 + :erlang.external_size(term), limit)
-
-  defp walk(term, _depth, used, limit) when is_reference(term),
-    do: add(used, 64 + :erlang.external_size(term), limit)
-
-  defp walk(_term, _depth, _used, _limit), do: {:error, :unsupported_metadata}
-
-  defp walk_map(iterator, depth, used, limit) do
-    case :maps.next(iterator) do
-      :none ->
-        {:ok, used}
-
-      {key, value, next} ->
-        with {:ok, used} <- add(used, 32, limit),
-             {:ok, used} <- walk(key, depth + 1, used, limit),
-             {:ok, used} <- walk(value, depth + 1, used, limit),
-             do: walk_map(next, depth, used, limit)
-    end
-  end
-
-  defp walk_tuple(term, index, _depth, used, _limit) when index == tuple_size(term),
-    do: {:ok, used}
-
-  defp walk_tuple(term, index, depth, used, limit) do
-    with {:ok, used} <- walk(elem(term, index), depth + 1, used, limit),
-         do: walk_tuple(term, index + 1, depth, used, limit)
-  end
-
-  defp add(used, bytes, limit) when used + bytes <= limit, do: {:ok, used + bytes}
-  defp add(_used, _bytes, _limit), do: {:error, {:limit, :analysis_bytes}}
 end

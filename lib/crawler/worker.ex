@@ -22,18 +22,18 @@ defmodule Crawler.Worker do
   def run(opts),
     do:
       run_safely(opts, fn ->
-        Crawler.Store.Execution.run_job(opts, &run_admitted(:fetch, &1))
+        Crawler.Execution.run_job(opts, &run_admitted(:fetch, &1))
       end)
 
   defp run_checked_out({:alias_settlement, ref, token, options, bytes}),
     do: AliasSettlement.run(ref, token, options, bytes)
 
   defp run_checked_out({:ok, claim, kind, opts}) do
-    Crawler.Store.Execution.run(opts, fn owned -> run_admitted(kind, owned) end, claim)
+    Crawler.Execution.run(opts, fn owned -> run_admitted(kind, owned) end, claim)
   catch
     caught, reason ->
       result = worker_failed(opts, caught, reason, __STACKTRACE__)
-      Store.complete_job(claim, Crawler.Store.Execution.outcome(result), :local)
+      Store.complete_job(claim, Crawler.Execution.outcome(result), :local)
       result
   end
 
@@ -87,11 +87,22 @@ defmodule Crawler.Worker do
     end
   end
 
-  defp run_admitted(:css_settlement, opts) do
-    with {:ok, revision} <-
-           Crawler.Parser.CssSheets.run_settlement(opts, opts.css_group, opts.css_revision),
+  defp run_admitted(:css_settlement, opts),
+    do: settle_css_group(opts, opts.css_group, opts.css_revision)
+
+  @doc false
+  # Settles one stylesheet group revision in its own funded execution, for the
+  # Store's CSS runners.
+  def settle_css(opts, group, revision) do
+    opts
+    |> Crawler.Options.assign_defaults()
+    |> Crawler.Execution.run_css(&settle_css_group(&1, group, revision))
+  end
+
+  defp settle_css_group(opts, group, revision) do
+    with {:ok, _} = result <- Crawler.Parser.CssSheets.run_settlement(opts, group, revision),
          :ok <- Crawler.Export.Producer.refresh(opts),
-         do: {:ok, revision}
+         do: result
   end
 
   defp parse_page(page, opts) do

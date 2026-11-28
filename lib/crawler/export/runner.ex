@@ -9,15 +9,16 @@ defmodule Crawler.Export.Runner do
   Store retains publication and readiness authority.
   """
 
+  alias Crawler.Execution
+  alias Crawler.Export.Client
   alias Crawler.Export.Runtime
   alias Crawler.Store
-  alias Crawler.Store.Execution
 
   def finalize(original_opts, %{epoch: epoch, close_token: close, target_handle: target} = closed)
       when is_map(original_opts) and is_reference(epoch) and is_reference(close) and
              is_reference(target) do
     Execution.run_finalizer(Map.merge(original_opts, closed), fn owned ->
-      case Store.export_context(owned) do
+      case Client.context(owned) do
         {:ok, export} ->
           receipt = export.context_receipt
 
@@ -36,14 +37,14 @@ defmodule Crawler.Export.Runner do
   defp consume_context(owned, closed, export) do
     with true <- export.epoch === closed.epoch or {:error, :stale_export},
          true <- export.job.id === closed.target_handle or {:error, :stale_finalizer},
-         {:ok, filesystem} <- Store.export_filesystem(owned, closed.epoch),
+         {:ok, filesystem} <- Client.filesystem(owned, closed.epoch),
          :ok <- prepare_all(owned, closed, nil) do
       seal_and_render(owned, closed, Runtime.new(owned, closed.epoch, export.job, filesystem))
     end
   end
 
   defp prepare_all(owned, closed, cursor) do
-    case Store.export_prepare(owned, closed.epoch, closed.close_token, cursor) do
+    case Client.prepare(owned, closed.epoch, closed.close_token, cursor) do
       {:ok, {:more, next}} when is_integer(next) and (is_nil(cursor) or next > cursor) ->
         prepare_all(owned, closed, next)
 
@@ -59,7 +60,7 @@ defmodule Crawler.Export.Runner do
   end
 
   defp seal_and_render(owned, closed, runtime) do
-    case Store.export_seal(owned, closed.epoch, closed.close_token) do
+    case Client.seal(owned, closed.epoch, closed.close_token) do
       {:ok, payload, receipt} ->
         try do
           render_and_commit(owned, closed, runtime, payload)
@@ -76,7 +77,7 @@ defmodule Crawler.Export.Runner do
     with :ok <- render_all(owned, runtime, payload),
          {:ok, manifest_operation} <- public_manifest(owned, runtime, snapshot),
          {:ok, prepared} <- Runtime.prepare(runtime) do
-      Store.export_commit(
+      Client.commit(
         owned,
         closed.epoch,
         closed.close_token,

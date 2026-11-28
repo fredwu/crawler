@@ -4,15 +4,17 @@ defmodule Crawler.Export.StagedFinalizerTest do
   import Crawler.FilesystemHelpers
 
   alias Crawler.Analysis
+  alias Crawler.Execution
   alias Crawler.Export.Filesystem, as: FS
   alias Crawler.Export.Finalizer
   alias Crawler.Export.Manifest
+  alias Crawler.Export.Plan
   alias Crawler.Export.StagedIO
   alias Crawler.Job
   alias Crawler.Job.Outcome
   alias Crawler.Store
   alias Crawler.Store.Authority
-  alias Crawler.Store.Execution
+  alias Crawler.Store.Funding
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
 
@@ -49,14 +51,14 @@ defmodule Crawler.Export.StagedFinalizerTest do
             %{c.credit | backing: [make_ref()]},
             %{c.credit | unavailable: -1}
           ] do
-        assert {:error, :unfunded} = StagedIO.funding(c.ledger, malformed, c.lease, self())
+        assert {:error, :unfunded} = Funding.validate(c.ledger, malformed, c.lease, self())
       end
 
       {analysis, original, bound} = analyze("<p>credits</p>", "text/html", fn _ -> nil end)
       {:ok, plan} = plan_metadata(c, "credits.etf", analysis, original, bound, nil)
 
       assert {:ok, overlap_only} =
-               StagedIO.funding(
+               Funding.validate(
                  c.ledger,
                  %{retained: [], backing: [], overlap: c.resource, unavailable: 0},
                  c.lease,
@@ -67,14 +69,14 @@ defmodule Crawler.Export.StagedFinalizerTest do
                StagedIO.encode(plan, analysis, original, bound, overlap_only)
 
       assert {:ok, no_backing} =
-               StagedIO.funding(c.ledger, %{c.credit | backing: []}, c.lease, self())
+               Funding.validate(c.ledger, %{c.credit | backing: []}, c.lease, self())
 
       assert {:error, {:limit, :backing_capacity}} =
                StagedIO.encode(plan, analysis, original, bound, no_backing)
 
       assert :ok = Store.release_resource(hd(c.credit.backing))
       assert {:error, :stale_resource} = StagedIO.authorized(c.funding, 0)
-      assert {:error, :unfunded} = StagedIO.funding(c.ledger, c.credit, c.lease, self())
+      assert {:error, :unfunded} = Funding.validate(c.ledger, c.credit, c.lease, self())
     end)
   end
 
@@ -86,7 +88,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
         analyze(~s|<a href="/seed">seed</a>|, "text/html", fn _ -> nil end, unavailable)
 
       assert {:ok, funding} =
-               StagedIO.funding(c.ledger, %{c.credit | unavailable: unavailable}, c.lease, self())
+               Funding.validate(c.ledger, %{c.credit | unavailable: unavailable}, c.lease, self())
 
       assert {:ok, plan} =
                plan_metadata(c, "seed.etf", analysis, original, bound, :css_final, %{
@@ -104,7 +106,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       assert replay.bound.budget.retained ==
                unavailable + plan.read_capacity -
-                 elem(StagedIO.measure(Map.delete(original, :budget), plan.decoded_bytes), 1)
+                 elem(Plan.measure(Map.delete(original, :budget), plan.decoded_bytes), 1)
 
       assert replay.bound.budget.limit == 16_000_000
       assert replay.bound.budget.counts == bound.budget.counts
@@ -128,7 +130,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       {:ok, bound} = Analysis.bind(original, fn _ -> nil end)
 
       assert {:ok, funding} =
-               StagedIO.funding(c.ledger, %{c.credit | backing: []}, c.lease, self())
+               Funding.validate(c.ledger, %{c.credit | backing: []}, c.lease, self())
 
       {:ok, plan} =
         plan_metadata(c, "converted.etf", converted, original, bound, nil, %{
@@ -184,7 +186,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert analysis.budget.retained < unavailable
 
       assert {:ok, funding} =
-               StagedIO.funding(c.ledger, %{c.credit | unavailable: unavailable}, c.lease, self())
+               Funding.validate(c.ledger, %{c.credit | unavailable: unavailable}, c.lease, self())
 
       assert {:ok, plan} =
                plan_metadata(c, "later.etf", analysis, original, bound, nil, %{
@@ -344,7 +346,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                      }
 
                      assert {:ok, funding} =
-                              StagedIO.funding(ledger, credit, bound.execution_lease, self())
+                              Funding.validate(ledger, credit, bound.execution_lease, self())
 
                      assert :ok = StagedIO.authorized(funding, 100_000)
                      send(caller, {second, :callback_ran})
@@ -387,7 +389,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                 }
 
                 {:ok, funding} =
-                  StagedIO.funding(
+                  Funding.validate(
                     :sys.get_state(Store).resources,
                     credit,
                     bound.execution_lease,
@@ -427,7 +429,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       for ref <- historical, do: assert(Resources.receipt(ledger, ref) == nil)
 
       assert {:ok, funding} =
-               StagedIO.funding(
+               Funding.validate(
                  ledger,
                  %{retained: [], backing: [], overlap: c.resource, unavailable: 0},
                  c.lease,
@@ -463,7 +465,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert replay.bound.budget.counts == bound.budget.counts
       assert replay.bound.budget.limit == 16_000_000
 
-      {:ok, original_bytes} = StagedIO.measure(Map.delete(original, :budget), plan.decoded_bytes)
+      {:ok, original_bytes} = Plan.measure(Map.delete(original, :budget), plan.decoded_bytes)
 
       assert replay.bound.budget.retained ==
                plan.decoded_bytes + plan.bytes - original_bytes
@@ -529,7 +531,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       try do
         assert {:ok, funding} =
-                 StagedIO.funding(
+                 Funding.validate(
                    :sys.get_state(Store).resources,
                    %{c.credit | overlap: narrow},
                    c.lease,
@@ -560,7 +562,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert {:error, :stale_resource} = StagedIO.read(plan, c.receipt, c.funding)
 
       assert {:error, :unfunded} =
-               StagedIO.funding(c.ledger, %{c.credit | overlap: make_ref()}, c.lease, self())
+               Funding.validate(c.ledger, %{c.credit | overlap: make_ref()}, c.lease, self())
     end)
   end
 
@@ -799,7 +801,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
               pipeline,
               target,
               String.duplicate(letter, 24),
-              {:rewrite, metadata_operation, StagedIO.compact_edges(bound.occurrences)}
+              {:rewrite, metadata_operation, Plan.compact_edges(bound.occurrences)}
             )
 
           {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
@@ -915,7 +917,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
         pipeline,
         target,
         String.duplicate(letter, 24),
-        {:rewrite, metadata_operation, StagedIO.compact_edges(bound.occurrences)}
+        {:rewrite, metadata_operation, Plan.compact_edges(bound.occurrences)}
       )
 
     {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
@@ -1032,7 +1034,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                    ledger = :sys.get_state(Store).resources
 
                    assert {:ok, funding} =
-                            StagedIO.funding(ledger, credit, bound.execution_lease, self())
+                            Funding.validate(ledger, credit, bound.execution_lease, self())
 
                    {physical_tmp, 0} = System.cmd("pwd", ["-P"], cd: System.tmp_dir!())
 

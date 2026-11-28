@@ -244,10 +244,9 @@ defmodule Crawler.Frontier do
     end
   end
 
-  def seed(state, key, completed, logical, succeeded?) do
+  def seed(state, key, logical, succeeded?) do
     run = Map.get(state.runs, key, new_run())
     previous = run.groups[logical]
-    run = %{run | completed: max(completed, run.completed)}
     run = if succeeded?, do: seed_succeeded(run, logical), else: run
     state = %{state | runs: Map.put(state.runs, key, run)}
 
@@ -290,6 +289,48 @@ defmodule Crawler.Frontier do
 
       _ ->
         state
+    end
+  end
+
+  @doc "Resets the completed-page count of every active run."
+  def reset_completed(state) do
+    Enum.reduce(state.runs, state, fn
+      {key, %{retired?: false}}, state -> reset_completed(state, key)
+      _, state -> state
+    end)
+  end
+
+  @doc """
+  The completed-page count of one run. This is the crawl's only page counter;
+  `:max_pages` is enforced against it.
+  """
+  def completed(state, key) do
+    case state.runs[key] do
+      %{completed: completed} -> completed
+      nil -> 0
+    end
+  end
+
+  @doc "Counts `count` completed pages in an active run, without a job."
+  def add_completed(state, key, count) when is_integer(count) and count > 0 do
+    case Map.get(state.runs, key, new_run()) do
+      %{retired?: false} = run ->
+        run = %{run | completed: run.completed + count}
+        refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
+
+      _ ->
+        state
+    end
+  end
+
+  @doc """
+  Starts run `to` with the completed-page count of run `from`, so a scope keeps
+  its count when its generation rotates.
+  """
+  def carry_completed(state, from, to) do
+    case completed(state, from) do
+      0 -> state
+      count -> add_completed(state, to, count)
     end
   end
 

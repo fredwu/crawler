@@ -44,8 +44,7 @@ defmodule Crawler.Store.RunStatus do
     terminal? = quiescent? and (not is_nil(root) or not is_nil(closed_limit))
     phase = phase(closed_limit, terminal?, paused?, limit, root)
 
-    pending =
-      State.count(state, :pending, scope) + Frontier.pending(state.scheduler.frontier, key)
+    pending = State.pending(state, scope) + Frontier.pending(state.scheduler.frontier, key)
 
     %{
       state: phase,
@@ -56,8 +55,7 @@ defmodule Crawler.Store.RunStatus do
       paused?: paused?,
       terminal?: terminal?,
       pending: if(pending == 0 and automatic?, do: 1, else: pending),
-      inflight:
-        State.count(state, :inflight, scope) + Frontier.inflight(state.scheduler.frontier, key)
+      inflight: Frontier.inflight(state.scheduler.frontier, key)
     }
   end
 

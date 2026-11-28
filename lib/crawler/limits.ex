@@ -94,9 +94,12 @@ defmodule Crawler.Limits do
       Map.fetch!(opts, :max_frontier_bytes),
       Map.fetch!(opts, :max_analysis_bytes),
       Map.fetch!(opts, :max_retained_bytes),
-      Crawler.Store.DecodedSource.maximum_context_bytes()
+      max_decoded_context()
     ])
   end
+
+  @doc "The largest decoded-source context, in bytes: the largest small integer."
+  def max_decoded_context, do: 134_217_727
 
   def export(opts) do
     opts

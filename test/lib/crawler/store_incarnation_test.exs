@@ -334,14 +334,12 @@ defmodule Crawler.StoreIncarnationTest do
     key = {old.url, scope}
     assert {:error, :stale} = start_crawl(old.url <> "/stale-child", old)
     refute Store.current?(scope, generation, queue)
-    refute StoreInspection.work_pending?(scope, generation, queue)
 
     assert {:error, :stale} =
              StoreInspection.await_direct(target, Crawler.Deadline.after_ms(1_000, :attempt))
 
     assert {:error, :stale} = StoreInspection.note_enqueued(scope, generation, queue)
-    assert {:error, :stale} = StoreInspection.try_claim(scope, 3, generation, queue)
-    assert {:error, :stale} = StoreInspection.finish_work(scope, generation, true, queue)
+    assert {:error, :stale} = StoreInspection.finish_work(scope, generation, queue)
     assert {:error, :stale} = Store.add(key, generation, queue)
     assert {:error, :stale} = Store.add_page_data(key, "STALE", old)
     assert {:error, :stale} = Store.register_alias(key, generation, queue)
@@ -359,15 +357,14 @@ defmodule Crawler.StoreIncarnationTest do
     assert {:error, :stale} = Store.claim_robots(scope, origin, generation, queue)
 
     assert {:error, :stale} =
-             Store.finish_robots(scope, origin, Robots.allow_all(), generation, queue)
+             Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, queue)
 
     assert {:error, :stale} =
-             Store.forget_robots(scope, origin, Robots.allow_all(), generation, queue)
+             Store.forget_robots(scope, origin, Robots.Rules.allow_all(), generation, queue)
 
     Store.save_cookies(scope, old.url, ["retired=1"], generation, %{queue: queue})
     assert Store.cookie_header(scope, old.url, generation, %{queue: queue}) == nil
     assert :ok = Store.ops_inc(scope, generation, queue)
-    assert :ok = StoreInspection.inflight_dec(scope, generation, queue)
     assert {:error, :stale} = StoreInspection.close_export(old)
     assert {:error, :stale} = Store.reserve_resource(old, :snapshot, 1)
   end
