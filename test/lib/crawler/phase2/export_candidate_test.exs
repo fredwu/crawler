@@ -4,7 +4,6 @@ defmodule Crawler.Phase2.ExportCandidateTest do
   import Crawler.ParseHelpers
 
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Runtime.Context
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
   alias Crawler.Store
@@ -79,8 +78,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                credit = %{retained: [], backing: [body_receipt], overlap: overlap, unavailable: 0}
                assert {:ok, funding} = Store.resource_funding(owned, credit)
 
-               Runtime.with_io(context(export, filesystem, owned), fn runtime ->
-                 assert {:ok, ack} =
+               with_runtime(context(export, filesystem, owned), fn runtime ->
+                 assert {:ok, operation} =
                           Runtime.stage_source(
                             runtime,
                             "sources/root",
@@ -90,7 +89,6 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             funding
                           )
 
-                 operation = ack.operation
                  assert is_reference(operation)
 
                  for {type, url} <- [
@@ -115,7 +113,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                           Store.export_source(
                             owned,
                             export.epoch,
-                            wrong.operation,
+                            wrong,
                             "image/png",
                             owned.url
                           )
@@ -132,7 +130,11 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                  assert {:ok, info, receipt} = Store.export_source_info(owned, export.epoch)
                  assert info.response.source_revision === revision
                  assert info.response.source_handle === operation
-                 assert info.plan === ack.plan
+
+                 assert {:ok, plan} =
+                          StagedIO.plan_source("sources/root", response.body, revision, :borrowed)
+
+                 assert info.plan === plan
                  assert {:ok, copy} = Retained.copy_bytes(info, owned.max_retained_bytes)
                  assert :sys.get_state(Store).resources.receipts[receipt].actual >= copy
                  Store.release_resource(receipt)
@@ -183,9 +185,12 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    edges_digest: StagedIO.edge_digest([])
                  }
 
-                 assert :ok = Store.export_discovered(owned, export.epoch, 1, %{}, bound)
-                 assert :superseded = Store.export_discovered(owned, export.epoch, 0, %{}, bound)
-                 assert :ok = Store.export_discovered(owned, export.epoch, 1, %{}, bound)
+                 assert :ok = Store.export_discovered(owned, export.epoch, 1, %{}, bound, [])
+
+                 assert :superseded =
+                          Store.export_discovered(owned, export.epoch, 0, %{}, bound, [])
+
+                 assert :ok = Store.export_discovered(owned, export.epoch, 1, %{}, bound, [])
                  record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
                  assert record.helper.dirty_count == 0
 
@@ -196,17 +201,19 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             owned.target_handle,
                             1,
                             %{},
-                            bound
+                            bound,
+                            []
                           )
 
-                 assert :superseded = Store.export_discovered(owned, export.epoch, 0, %{}, bound)
+                 assert :superseded =
+                          Store.export_discovered(owned, export.epoch, 0, %{}, bound, [])
 
                  send(
                    caller,
-                   {key, owned.generation, owned.target_handle, descriptor, ack.plan, bound}
+                   {key, owned.generation, owned.target_handle, descriptor, plan, bound}
                  )
 
-                 assert record.helper.session.manifest.targets[owned.target_handle].representation_id ===
+                 assert record.helper.manifest.targets[owned.target_handle].representation_id ===
                           owned.representation_id
 
                  :ok
@@ -271,7 +278,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                                 target,
                                 1,
                                 %{},
-                                bound
+                                bound,
+                                []
                               )
 
                      record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
@@ -284,7 +292,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                                 target,
                                 1,
                                 %{},
-                                bound
+                                bound,
+                                []
                               )
                    after
                      assert {:ok, true} =
@@ -463,14 +472,14 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    assert {:ok, funding} = Store.resource_funding(owned, credit)
 
                    try do
-                     Runtime.with_io(context(export, filesystem, owned), fn runtime ->
+                     with_runtime(context(export, filesystem, owned), fn runtime ->
                        operation =
                          if info do
                            assert info.response.source_revision === page.source_revision
                            assert info.plan.digest == :crypto.hash(:sha256, text)
                            info.response.source_handle
                          else
-                           assert {:ok, ack} =
+                           assert {:ok, operation} =
                                     Runtime.stage_source(
                                       runtime,
                                       export.assignment.source_path,
@@ -480,7 +489,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                                       funding
                                     )
 
-                           ack.operation
+                           operation
                          end
 
                        assert :ok =
@@ -559,8 +568,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
 
                assert {:ok, funding} = Store.resource_funding(owned, credit)
 
-               Runtime.with_io(context(export, filesystem, owned), fn runtime ->
-                 assert {:ok, ack} =
+               with_runtime(context(export, filesystem, owned), fn runtime ->
+                 assert {:ok, operation} =
                           Runtime.stage_source(
                             runtime,
                             "sources/unrelated",
@@ -570,7 +579,6 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             funding
                           )
 
-                 operation = ack.operation
                  assert is_reference(operation)
 
                  assert {:error, :source_revision_mismatch} =
@@ -691,8 +699,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    credit = Map.put(credit, :overlap, overlap)
                    assert {:ok, funding} = Store.resource_funding(owned, credit)
 
-                   Runtime.with_io(context(export, filesystem, owned), fn runtime ->
-                     assert {:ok, ack} =
+                   with_runtime(context(export, filesystem, owned), fn runtime ->
+                     assert {:ok, operation} =
                               Runtime.stage_source(
                                 runtime,
                                 "sources/converted",
@@ -706,7 +714,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                               Store.export_source(
                                 owned,
                                 export.epoch,
-                                ack.operation,
+                                operation,
                                 "application/xml",
                                 owned.url
                               )
@@ -736,8 +744,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                assert {:ok, funding} = Store.resource_funding(owned, credit)
 
                try do
-                 Runtime.with_io(context(export, filesystem, owned), fn runtime ->
-                   assert {:ok, ack} =
+                 with_runtime(context(export, filesystem, owned), fn runtime ->
+                   assert {:ok, operation} =
                             Runtime.stage_source(
                               runtime,
                               export.assignment.source_path,
@@ -751,13 +759,13 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                             Store.export_source(
                               owned,
                               export.epoch,
-                              ack.operation,
+                              operation,
                               "image/png",
                               owned.url
                             )
 
                    descriptor = %{
-                     source_operation: ack.operation,
+                     source_operation: operation,
                      source_revision: revision,
                      lexical_operation: nil,
                      analysis_revision: nil,
@@ -766,7 +774,7 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                    }
 
                    bound = %{
-                     operation: ack.operation,
+                     operation: operation,
                      source_revision: revision,
                      analysis_revision: nil,
                      css_stamp: nil,
@@ -806,7 +814,8 @@ defmodule Crawler.Phase2.ExportCandidateTest do
                refresh.target,
                version,
                %{},
-               bound
+               bound,
+               []
              )
   end
 
@@ -822,25 +831,10 @@ defmodule Crawler.Phase2.ExportCandidateTest do
     end
   end
 
-  defp context(export, filesystem, owned) do
-    %Context{
-      job: export.job,
-      opts: owned,
-      executor: self(),
-      filesystem: filesystem.filesystem,
-      recovery_receipt: filesystem.receipt,
-      resource_owner: Process.whereis(Store),
-      start_io: &Store.start_export_io(owned, export.epoch, &1),
-      render_funding: &Store.export_render_funding(owned, export.epoch, &1),
-      finish_render: &Store.export_finish_render(owned, export.epoch, &1, &2),
-      reserve: &Store.export_reserve(owned, export.epoch, &1, &2),
-      written: &Store.export_written(owned, export.epoch, &1, &2),
-      custody: &Store.export_custody(owned, export.epoch, &1, &2, &3),
-      deliver: &Store.export_deliver(owned, export.epoch, &1, &2, &3),
-      settled: &Store.export_settled(owned, export.epoch, &1, &2),
-      abandon: &Store.export_abandon(owned, export.epoch, &1, &2)
-    }
-  end
+  defp context(export, filesystem, owned),
+    do: Runtime.new(owned, export.epoch, export.job, filesystem)
+
+  defp with_runtime(runtime, consume), do: consume.(runtime)
 
   defp options(c) do
     %{

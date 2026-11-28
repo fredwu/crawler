@@ -5,7 +5,6 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
 
   alias Crawler.Export.Filesystem
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Runtime.Context
   alias Crawler.IsolatedOwnerHelpers
   alias Crawler.Store
   alias Crawler.Store.Authority
@@ -99,8 +98,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     assert eventually(fn -> idle?(opts) end)
     assert {:ok, closed} = Store.close_export(opts)
     record = :sys.get_state(Store).exports[{opts.scope, opts.generation}]
-    assert record.helper.session.manifest.targets[opts.target_handle].outcome == :failed
-    assert record.helper.session.manifest.responses == %{}
+    assert record.helper.manifest.targets[opts.target_handle].outcome == :failed
+    assert record.helper.manifest.responses == %{}
     assert closed.target_handle != opts.target_handle
   end
 
@@ -428,8 +427,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
         state = :sys.get_state(Store)
         record = state.exports[key]
         assert record.phase == :finishing
-        assert record.helper.session.manifest.state == :ready
-        assert record.helper.session.finalizer.outcome.status == :succeeded
+        assert record.helper.manifest.state == :ready
+        assert record.helper.finalizer_outcome.status == :succeeded
         assert record.terminal.pid == filesystem
         assert map_size(filesystem_actors_for_run(state, key)) == 1
         manifest_path = Path.join([c.root, "archive", "manifest.json"])
@@ -463,7 +462,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
 
         expired = :sys.get_state(Store)
         assert Crawler.Store.State.generation(expired, opts.scope) == opts.generation
-        assert expired.exports[key].helper.session.manifest.state == :ready
+        assert expired.exports[key].helper.manifest.state == :ready
         assert expired.exports[key].terminal.nonce == record.terminal.nonce
         assert expired.exports[key].terminal.pid == record.terminal.pid
         assert filesystem_actors_for_run(expired, key) == filesystem_actors_for_run(state, key)
@@ -555,8 +554,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       recovery = failed.exports[key]
       assert recovery.phase == :cleanup_failed
       assert recovery.failure == nil
-      assert recovery.helper.session.manifest.state == :ready
-      assert recovery.helper.session.finalizer.outcome.status == :succeeded
+      assert recovery.helper.manifest.state == :ready
+      assert recovery.helper.finalizer_outcome.status == :succeeded
       assert recovery.filesystem == nil
       assert recovery.terminal.down?
       assert recovery.terminal.result == {:error, :cleanup_failed}
@@ -1157,66 +1156,8 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
     refute File.exists?(Path.join(c.root, "archive"))
   end
 
-  test "render funding narrows an unshared reservation once after the sealed render frame", c do
-    opts = failed_target(c.opts)
-    assert {:ok, closed} = Store.close_export(opts)
-
-    assert :ok =
-             Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
-               assert {:ok, export} = Store.export_context(owned)
-               assert {:ok, _} = Store.export_filesystem(owned, export.epoch)
-               assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
-               credit = %{retained: [], backing: [], overlap: overlap, unavailable: 128}
-               assert {:ok, funding} = Store.resource_funding(owned, credit)
-
-               assert {:error, :invalid_render_funding} =
-                        Store.export_render_funding(owned, export.epoch, funding)
-
-               assert {:ok, {:batch, [], cursor}, batch} =
-                        Store.export_prepare_next(owned, export.epoch, closed.close_token, nil)
-
-               Store.release_resource(batch)
-
-               assert :done =
-                        Store.export_prepare_next(owned, export.epoch, closed.close_token, cursor)
-
-               assert {:ok, _, snapshot} =
-                        Store.export_seal(owned, export.epoch, closed.close_token)
-
-               assert {:ok, ^funding} =
-                        Store.export_render_funding(owned, export.epoch, funding)
-
-               assert {:error, {:limit, :receipt_capacity}} =
-                        Store.export_finish_render(owned, export.epoch, funding, 65_537)
-
-               assert :sys.get_state(Store).resources.receipts[overlap].actual == nil
-
-               assert {:ok, fresh} =
-                        Store.export_finish_render(owned, export.epoch, funding, 80)
-
-               assert fresh == %{
-                        funding
-                        | overlap_capacity: 80,
-                          grants: %{overlap => %{funding.grants[overlap] | capacity: 80}}
-                      }
-
-               assert Crawler.Export.StagedIO.credit_spec(fresh) == credit
-               assert :sys.get_state(Store).resources.receipts[overlap].actual == 80
-
-               assert {:error, :invalid_render_funding} =
-                        Store.export_render_funding(owned, export.epoch, funding)
-
-               assert {:error, :invalid_render_funding} =
-                        Store.export_finish_render(owned, export.epoch, fresh, 1)
-
-               Store.release_resource(overlap)
-               Store.release_resource(snapshot)
-               :ok
-             end)
-  end
-
-  for ending <- [:abandon, :return, :killed] do
-    test "a reserved write fails visibly before custody on #{ending}", c do
+  for ending <- [:return, :killed] do
+    test "a reserved write with no filesystem completion fails visibly on #{ending}", c do
       parent = self()
       ending = unquote(ending)
 
@@ -1234,14 +1175,13 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
                    )
 
           operation = make_ref()
-          assert :ok = Store.export_reserve(owned, export.epoch, operation, plan)
+
+          assert :ok =
+                   Store.export_write(owned, export.epoch, operation, plan, write_credit(owned))
+
           send(parent, {:reserved_write, owned, export.epoch, operation})
 
           case ending do
-            :abandon ->
-              assert :ok = Store.export_abandon(owned, export.epoch, operation, :fixture)
-              :ok
-
             :return ->
               :ok
 
@@ -1269,7 +1209,7 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
       record = :sys.get_state(Store).exports[{opts.scope, opts.generation}]
       assert record.epoch === epoch
-      assert record.helper.session.pending[operation]
+      assert record.helper.pending[operation]
       refute File.exists?(Path.join(c.root, "archive"))
     end
   end
@@ -1280,28 +1220,12 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       assert owned.scheduler_kind == :finalize
       assert {:ok, export} = Store.export_context(owned)
       assert export.job.id == closed.target_handle
-      before = :sys.get_state(Store).resources
 
-      assert {:error, :unstaged_metadata} =
-               Store.export_prepared(
-                 owned,
-                 export.epoch,
-                 closed.close_token,
-                 make_ref(),
-                 make_ref(),
-                 []
-               )
+      assert {:error, :stale_close} =
+               Store.export_prepare(owned, export.epoch, make_ref(), nil)
 
-      assert :sys.get_state(Store).resources.used == before.used
       assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
-
-      assert {:ok, {:batch, [], cursor}, batch_receipt} =
-               Store.export_prepare_next(owned, export.epoch, closed.close_token, nil)
-
-      Store.release_resource(batch_receipt)
-
-      assert :done =
-               Store.export_prepare_next(owned, export.epoch, closed.close_token, cursor)
+      assert {:ok, :done} = Store.export_prepare(owned, export.epoch, closed.close_token, nil)
 
       assert {:ok, %{snapshot: snapshot, staged: %{}}, snapshot_receipt} =
                Store.export_seal(owned, export.epoch, closed.close_token)
@@ -1316,57 +1240,45 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       credit = %{retained: [], backing: [], overlap: overlap, unavailable: 0}
       assert {:ok, funding} = Store.resource_funding(owned, credit)
 
-      context = %Context{
-        job: export.job,
-        opts: owned,
-        executor: self(),
-        filesystem: filesystem.filesystem,
-        recovery_receipt: filesystem.receipt,
-        resource_owner: Process.whereis(Store),
-        start_io: &Store.start_export_io(owned, export.epoch, &1),
-        render_funding: &Store.export_render_funding(owned, export.epoch, &1),
-        finish_render: &Store.export_finish_render(owned, export.epoch, &1, &2),
-        reserve: &Store.export_reserve(owned, export.epoch, &1, &2),
-        written: &Store.export_written(owned, export.epoch, &1, &2),
-        custody: &Store.export_custody(owned, export.epoch, &1, &2, &3),
-        deliver: &Store.export_deliver(owned, export.epoch, &1, &2, &3),
-        settled: &Store.export_settled(owned, export.epoch, &1, &2),
-        abandon: &Store.export_abandon(owned, export.epoch, &1, &2)
-      }
+      runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
 
-      Runtime.with_io(context, fn runtime ->
-        assert {:ok, ack} =
-                 Runtime.public_manifest(
-                   runtime,
-                   snapshot,
-                   owned.max_manifest_bytes,
-                   funding
-                 )
+      assert {:ok, operation} =
+               Runtime.public_manifest(
+                 runtime,
+                 snapshot,
+                 owned.max_manifest_bytes,
+                 funding
+               )
 
-        session = :sys.get_state(Store).exports[filesystem.run].helper.session
+      assert %{path: "manifest.json"} =
+               :sys.get_state(Store).exports[filesystem.run].helper.staged[operation]
 
-        operation = staged_operation(session, ack.plan)
+      assert {:ok, prepared} = Runtime.prepare(runtime)
+      before_commit.(filesystem, owned)
+      assert Filesystem.prepared_for?(prepared, filesystem.receipt) == false
+      assert {:ok, %{state: :finalizing, ready?: false}} = Store.export_status(owned)
 
-        assert {:ok, prepared} = Runtime.prepare(runtime)
-        before_commit.(filesystem, owned)
-        assert Filesystem.prepared_for?(prepared, filesystem.receipt) == false
-        assert {:ok, %{state: :finalizing, ready?: false}} = Store.export_status(owned)
+      assert {:ok, :committed} =
+               Store.export_commit(
+                 owned,
+                 export.epoch,
+                 closed.close_token,
+                 snapshot.seal_token,
+                 prepared,
+                 operation
+               )
 
-        assert {:ok, :committed} =
-                 Store.export_commit(
-                   owned,
-                   export.epoch,
-                   closed.close_token,
-                   snapshot.seal_token,
-                   prepared,
-                   operation
-                 )
-
-        Store.release_resource(snapshot_receipt)
-        Store.release_resource(overlap)
-        {:ok, :committed}
-      end)
+      Store.release_resource(snapshot_receipt)
+      Store.release_resource(overlap)
+      {:ok, :committed}
     end)
+  end
+
+  defp write_credit(owned) do
+    {:ok, backing} = Store.reserve_resource(owned, :source, 1)
+    :ok = Store.commit_resource(backing, 1)
+    {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 0)
+    %{retained: [], backing: [backing], overlap: overlap, unavailable: 0}
   end
 
   defp preclaim_options(c, :missing_root),
@@ -1396,11 +1308,6 @@ defmodule Crawler.Phase2.ExportLifecycleTest do
       max_manifest_bytes: 262_144,
       attempt_timeout: 5000
     }
-  end
-
-  defp staged_operation(session, plan) do
-    [{operation, _}] = Enum.filter(session.staged, fn {_, candidate} -> candidate == plan end)
-    operation
   end
 
   defp assert_capacity_refusal(target, reason) do

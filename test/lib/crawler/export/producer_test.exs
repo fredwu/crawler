@@ -249,9 +249,15 @@ defmodule Crawler.Export.ProducerTest do
       state = :sys.get_state(Store)
       frontier = state.scheduler.frontier
 
-      assert Enum.any?(frontier.jobs, fn {_id, record} ->
-               record.job.kind == :css_settlement and record.outcome.status == :succeeded
-             end)
+      # Either a CSS settlement job or a later executor's bounded refresh may
+      # consume the revision, depending on which finishes first.
+      run = {owned.scope, owned.generation}
+
+      jobs =
+        Enum.filter(frontier.jobs, fn {_id, row} -> Crawler.Frontier.run_key(row.job) == run end)
+
+      assert length(jobs) >= 4
+      assert Enum.all?(jobs, fn {_id, row} -> row.outcome.status == :succeeded end)
 
       resources = manifest(c)["resources"]
       assert Enum.any?(resources, &(&1["url"] == "https://producer.test/shown.png"))

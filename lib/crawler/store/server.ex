@@ -396,11 +396,6 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:export_io_ready, lease, nonce}, {io, _}, state) do
-    {reply, state} = Crawler.Store.ExportIO.ready(state, lease, nonce, io)
-    {:reply, reply, state}
-  end
-
   def handle_call({:source_witness, opts, witness, receipt}, {worker, _}, state) do
     if current_source_execution?(state, opts, worker) do
       {reply, state} = Crawler.Store.SourceWitness.record(state, opts, witness, receipt, worker)
@@ -1870,7 +1865,7 @@ defmodule Crawler.Store.Server do
     {_, state} =
       ResourceManager.transition(state, Resources.adopt(state.resources, receipt, holder))
 
-    {:noreply, Crawler.Store.ExportIO.resource_event(state, :adopted, receipt, holder)}
+    {:noreply, state}
   end
 
   def handle_info({:crawler_resource_settled, receipt, holder, result}, state)
@@ -1880,11 +1875,6 @@ defmodule Crawler.Store.Server do
         state,
         Resources.settle(state.resources, receipt, holder, result)
       )
-
-    state =
-      if result == :released,
-        do: Crawler.Store.ExportIO.resource_event(state, :released, receipt, holder),
-        else: state
 
     {:noreply, state}
   end
@@ -1919,11 +1909,8 @@ defmodule Crawler.Store.Server do
   def handle_info({:export_source_ready, run}, state),
     do: {:noreply, Crawler.Store.ExportSource.drain(state, run)}
 
-  def handle_info({:export_io_drain, run}, state),
-    do: {:noreply, Crawler.Store.ExportIO.drain(state, run, 16)}
-
-  def handle_info({:activate_export_io, lease, nonce, io}, state),
-    do: {:noreply, Crawler.Store.ExportIO.activate(state, lease, nonce, io)}
+  def handle_info({:crawler_filesystem_staged, pid, operation, result}, state),
+    do: {:noreply, Crawler.Store.ExportRun.staged(state, pid, operation, result)}
 
   def handle_info(:source_cache_pending, state),
     do: {:noreply, Crawler.Store.SourceManager.drain(state)}
@@ -1949,14 +1936,6 @@ defmodule Crawler.Store.Server do
 
   def handle_info({:DOWN, ref, :process, pid, reason}, state) do
     state = release_export_driver(state, ref, pid, reason)
-
-    state =
-      case state.export_monitors[ref] do
-        {run, ^pid} -> Crawler.Store.ExportIO.filesystem_down(state, run, pid)
-        _ -> state
-      end
-
-    state = Crawler.Store.ExportIO.down(state, ref, pid, reason)
     state = Crawler.Store.ExportRun.down(state, ref, pid, reason)
 
     state =
@@ -3214,48 +3193,16 @@ defmodule Crawler.Store.Server do
   defp export_request(state, opts, job, {:target_reply, receipt, {:source_info, epoch}}, from),
     do: Crawler.Store.ExportSource.info(state, opts, job, receipt, epoch, from)
 
-  defp export_request(state, opts, _job, {:io_settled, epoch, operation, result}, from),
-    do: Crawler.Store.ExportIO.settled(state, opts, epoch, operation, result, from)
-
   defp export_request(state, opts, job, command, _from) do
     {reply, state} = export_transition(state, opts, job, command)
     {:reply, reply, state}
   end
 
-  defp export_transition(
-         state,
-         opts,
-         _job,
-         {:io_custody, epoch, operation, io, credit, metadata}
-       ),
-       do: Crawler.Store.ExportIO.custody(state, opts, epoch, operation, io, credit, metadata)
-
-  defp export_transition(state, opts, _job, {:io_deliver, epoch, io, credit, receipt, payload}),
-    do: Crawler.Store.ExportIO.deliver(state, opts, epoch, io, credit, receipt, payload)
-
-  defp export_transition(state, opts, _job, {:io_abandon, epoch, operation, reason}),
-    do: Crawler.Store.ExportIO.abandon(state, opts, epoch, operation, reason)
-
   defp export_transition(state, opts, job, {:target_reply, receipt, command}),
     do: Crawler.Store.ExportRun.target_reply(state, opts, job, receipt, command)
 
-  defp export_transition(
-         state,
-         opts,
-         job,
-         {:funded_reply, receipt, {:prepare_next, epoch, token, cursor, limit}}
-       ),
-       do:
-         Crawler.Store.ExportRun.prepare_next(
-           state,
-           opts,
-           job,
-           receipt,
-           epoch,
-           token,
-           cursor,
-           limit
-         )
+  defp export_transition(state, opts, job, {:prepare, epoch, token, cursor}),
+    do: Crawler.Store.ExportRun.prepare(state, opts, job, epoch, token, cursor)
 
   defp export_transition(state, opts, job, {:funded_reply, receipt, {:seal, epoch, token}}),
     do: Crawler.Store.ExportRun.seal(state, opts, job, receipt, epoch, token)
@@ -3294,9 +3241,6 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  defp export_transition(state, opts, job, {:rendered, epoch, seal, target, operation}),
-    do: Crawler.Store.ExportRun.rendered(state, opts, job, epoch, seal, target, operation)
-
   defp export_transition(state, opts, job, {:commit, epoch, token, seal, prepared, operation}) do
     case Crawler.Store.ExportRun.commit(state, opts, job, epoch, token, seal, prepared, operation) do
       {{:ok, :committed} = reply, state} ->
@@ -3318,11 +3262,11 @@ defmodule Crawler.Store.Server do
   defp export_transition(state, opts, _job, {:filesystem, epoch, reference, receipt}),
     do: Crawler.Store.ExportRun.filesystem(state, opts, epoch, reference, receipt)
 
-  defp export_transition(state, opts, _job, {:reserve, epoch, operation, plan}),
-    do: Crawler.Store.ExportRun.reserve(state, opts, epoch, operation, plan)
+  defp export_transition(state, opts, _job, {:write, epoch, operation, plan, credit}),
+    do: Crawler.Store.ExportRun.write(state, opts, epoch, operation, plan, credit)
 
-  defp export_transition(state, opts, _job, {:written, epoch, operation, ack}),
-    do: Crawler.Store.ExportRun.written(state, opts, epoch, operation, ack)
+  defp export_transition(state, opts, job, {:written, epoch, operation, ticket, rendered}),
+    do: Crawler.Store.ExportRun.written(state, opts, job, epoch, operation, ticket, rendered)
 
   defp export_transition(state, opts, _job, {:refresh_release, epoch, receipt}),
     do: Crawler.Store.ExportRun.release_refresh(state, opts, epoch, receipt)
@@ -3332,12 +3276,6 @@ defmodule Crawler.Store.Server do
 
   defp export_funded_command(state, opts, job, {:arm, epoch}),
     do: Crawler.Store.ExportRun.arm(state, opts, job, epoch)
-
-  defp export_funded_command(state, opts, _job, {:io_start, epoch, nonce, metadata}),
-    do: Crawler.Store.ExportIO.start(state, opts, epoch, nonce, metadata)
-
-  defp export_funded_command(state, opts, job, {:render_funding, epoch, funding, action}),
-    do: Crawler.Store.ExportIO.render_funding(state, opts, job, epoch, funding, action)
 
   defp export_funded_command(state, opts, _job, {:group_versions, epoch, groups, receipt}),
     do: Crawler.Store.ExportRun.group_versions(state, opts, epoch, groups, receipt)
@@ -3364,7 +3302,7 @@ defmodule Crawler.Store.Server do
          state,
          opts,
          job,
-         {:refresh_discovered, epoch, target, version, groups, bound}
+         {:refresh_discovered, epoch, target, version, groups, bound, edges}
        ),
        do:
          Crawler.Store.ExportRun.refresh_discovered(
@@ -3375,7 +3313,8 @@ defmodule Crawler.Store.Server do
            target,
            version,
            groups,
-           bound
+           bound,
+           edges
          )
 
   defp export_funded_command(state, opts, job, {:source, epoch, operation, type, final_url}),
@@ -3398,24 +3337,21 @@ defmodule Crawler.Store.Server do
            memberships
          )
 
-  defp export_funded_command(state, opts, job, {:discovered, epoch, version, groups, bound}),
-    do: Crawler.Store.ExportRun.discovered(state, opts, epoch, job.id, version, groups, bound)
-
   defp export_funded_command(
          state,
          opts,
          job,
-         {:prepared, epoch, token, target, operation, edges}
+         {:discovered, epoch, version, groups, bound, edges}
        ),
        do:
-         Crawler.Store.ExportRun.prepared(
+         Crawler.Store.ExportRun.discovered(
            state,
            opts,
-           job,
            epoch,
-           token,
-           target,
-           operation,
+           job.id,
+           version,
+           groups,
+           bound,
            edges
          )
 
@@ -3610,7 +3546,6 @@ defmodule Crawler.Store.Server do
   defp release_execution(state, lease) do
     state = Crawler.Store.CustomStorage.execution_ended(state, lease)
     state = Crawler.Store.SourceManager.execution_ended(state, lease)
-    state = Crawler.Store.ExportIO.execution_ended(state, lease)
     state = Crawler.Store.ExportRun.execution_ended(state, lease)
     state = debit_terminal_control(state, lease)
 

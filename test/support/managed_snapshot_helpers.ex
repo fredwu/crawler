@@ -7,9 +7,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.Deadline
   alias Crawler.Export.Paths
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Runtime.Context
   alias Crawler.Export.Stage
-  alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
   alias Crawler.Fetcher.HeaderPreparer
   alias Crawler.Fetcher.Recorder
@@ -188,13 +186,11 @@ defmodule Crawler.ManagedSnapshotHelpers do
 
   defp produce_copy_context(owned, prepared, credit, export, transform) do
     with {:ok, filesystem} <- Store.export_filesystem(owned, export.epoch) do
-      context = transform.(Context.new(owned, export.epoch, export.job, filesystem))
+      runtime = transform.(Runtime.new(owned, export.epoch, export.job, filesystem))
 
-      Runtime.with_io(context, fn runtime ->
-        with :ok <- Stage.source(runtime, prepared, credit, export.assignment) do
-          with_context(owned, &stage_copy_current(runtime, prepared, credit, &1))
-        end
-      end)
+      with :ok <- Stage.source(runtime, prepared, credit, export.assignment) do
+        with_context(owned, &stage_copy_current(runtime, prepared, credit, &1))
+      end
     end
   end
 
@@ -219,14 +215,13 @@ defmodule Crawler.ManagedSnapshotHelpers do
 
   defp finalize_copy_context(owned, closed, export, before_commit) do
     with {:ok, filesystem} <- Store.export_filesystem(owned, export.epoch) do
-      Runtime.with_io(Context.new(owned, export.epoch, export.job, filesystem), fn runtime ->
-        seal_copies(owned, closed, runtime, filesystem, before_commit)
-      end)
+      runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
+      seal_copies(owned, closed, runtime, filesystem, before_commit)
     end
   end
 
   defp seal_copies(owned, closed, runtime, filesystem, before_commit) do
-    with :ok <- prepare_copies(owned, closed, filesystem.receipt, nil),
+    with :ok <- prepare_copies(owned, closed, nil),
          {:ok, payload, receipt} <- Store.export_seal(owned, closed.epoch, closed.close_token) do
       try do
         commit_copies(owned, closed, runtime, filesystem, payload, before_commit)
@@ -236,58 +231,21 @@ defmodule Crawler.ManagedSnapshotHelpers do
     end
   end
 
-  defp prepare_copies(owned, closed, recovery, cursor) do
-    case Store.export_prepare_next(owned, closed.epoch, closed.close_token, cursor) do
-      {:ok, {:batch, rows, next}, receipt} ->
-        result =
-          try do
-            Enum.reduce_while(rows, :ok, fn row, :ok ->
-              result = prepare_copy_row(owned, closed, recovery, row)
-              continue_copy(result)
-            end)
-          after
-            Store.release_resource(receipt)
-          end
-
-        with :ok <- result, do: prepare_copies(owned, closed, recovery, next)
-
-      :done ->
-        :ok
-
-      error ->
-        error
+  defp prepare_copies(owned, closed, cursor) do
+    case Store.export_prepare(owned, closed.epoch, closed.close_token, cursor) do
+      {:ok, {:more, next}} -> prepare_copies(owned, closed, next)
+      {:ok, :done} -> :ok
+      error -> error
     end
-  end
-
-  defp continue_copy(:ok), do: {:cont, :ok}
-  defp continue_copy(error), do: {:halt, error}
-
-  defp prepare_copy_row(owned, closed, recovery, row) do
-    assert row.descriptor.render_mode == :copy
-
-    workspace(owned, row.plans.source.bytes + 1, fn funding ->
-      with {:ok, _} <- StagedIO.read(row.plans.source, recovery, funding) do
-        Store.export_prepared(
-          owned,
-          closed.epoch,
-          closed.close_token,
-          row.target,
-          row.descriptor.source_operation,
-          []
-        )
-      end
-    end)
   end
 
   defp commit_copies(owned, closed, runtime, filesystem, payload, before_commit) do
     snapshot = payload.snapshot
 
-    with :ok <- render_copies(owned, closed, runtime, payload),
+    with :ok <- render_copies(owned, runtime, payload),
          {:ok, manifest_operation} <-
            workspace(owned, owned.max_manifest_bytes, fn funding ->
-             with {:ok, ack} <-
-                    Runtime.public_manifest(runtime, snapshot, owned.max_manifest_bytes, funding),
-                  do: {:ok, ack.operation}
+             Runtime.public_manifest(runtime, snapshot, owned.max_manifest_bytes, funding)
            end),
          {:ok, prepared} <- Runtime.prepare(runtime) do
       before_commit.(%{
@@ -311,26 +269,22 @@ defmodule Crawler.ManagedSnapshotHelpers do
     end
   end
 
-  defp render_copies(owned, closed, runtime, payload) do
-    Enum.reduce_while(payload.snapshot.artifacts, :ok, fn {target, artifact}, :ok ->
+  defp render_copies(owned, runtime, payload) do
+    snapshot = payload.snapshot
+
+    Enum.reduce_while(snapshot.artifacts, :ok, fn {target, artifact}, :ok ->
       assert artifact.render_mode == :copy
-      source = payload.staged[artifact.source_handle]
+      bytes = payload.staged[artifact.source_handle].bytes
+      rendered = {snapshot.seal_token, target}
 
-      result =
-        workspace(owned, source.bytes + 1, fn funding ->
-          with {:ok, ack, _} <-
-                 Runtime.render(runtime, payload.snapshot, target, payload.staged, funding) do
-            Store.export_rendered(
-              owned,
-              closed.epoch,
-              payload.snapshot.seal_token,
-              target,
-              ack.operation
-            )
-          end
-        end)
-
-      if result == :ok, do: {:cont, :ok}, else: {:halt, result}
+      case workspace(
+             owned,
+             bytes,
+             &Runtime.link(runtime, snapshot, target, payload.staged, rendered, &1)
+           ) do
+        {:ok, _operation} -> {:cont, :ok}
+        error -> {:halt, error}
+      end
     end)
   end
 

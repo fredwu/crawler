@@ -6,7 +6,6 @@ defmodule Crawler.Export.Producer do
   alias Crawler.Deadline
   alias Crawler.Dispatcher
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Runtime.Context
   alias Crawler.Export.Stage
   alias Crawler.Parser
   alias Crawler.Parser.CssSheets
@@ -63,9 +62,7 @@ defmodule Crawler.Export.Producer do
   defp with_runtime(opts, consume) do
     with_context(opts, fn export ->
       with {:ok, filesystem} <- Store.export_filesystem(opts, export.epoch) do
-        Runtime.with_io(Context.new(opts, export.epoch, export.job, filesystem), fn runtime ->
-          consume.(runtime, export)
-        end)
+        consume.(Runtime.new(opts, export.epoch, export.job, filesystem), export)
       end
     end)
   end
@@ -75,8 +72,8 @@ defmodule Crawler.Export.Producer do
   defp discovery_mode(_assignment, _mode), do: {:error, :discovery_context_mismatch}
 
   defp refresh_all(runtime, epoch) do
-    with :ok <- Deadline.check(runtime.context.opts.crawler_deadline) do
-      case Store.export_refresh_batch(runtime.context.opts, epoch) do
+    with :ok <- Deadline.check(runtime.opts.crawler_deadline) do
+      case Store.export_refresh_batch(runtime.opts, epoch) do
         {:ok, batch, receipt} ->
           {result, released} =
             try do
@@ -85,10 +82,10 @@ defmodule Crawler.Export.Producer do
                   refresh_row(runtime, row, replay, credit, consume)
                 end)
 
-              {result, Store.release_export_refresh(runtime.context.opts, epoch, receipt)}
+              {result, Store.release_export_refresh(runtime.opts, epoch, receipt)}
             catch
               kind, reason ->
-                Store.release_export_refresh(runtime.context.opts, epoch, receipt)
+                Store.release_export_refresh(runtime.opts, epoch, receipt)
                 :erlang.raise(kind, reason, __STACKTRACE__)
             after
               Store.release_resource(receipt)
@@ -123,7 +120,7 @@ defmodule Crawler.Export.Producer do
       row.assignment.dispatch_context
       |> Map.merge(replay.analysis.source_options)
       |> Map.merge(
-        Map.take(runtime.context.opts, [
+        Map.take(runtime.opts, [
           :scope,
           :generation,
           :queue,

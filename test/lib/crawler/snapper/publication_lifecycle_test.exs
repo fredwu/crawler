@@ -72,10 +72,7 @@ defmodule Crawler.Snapper.PublicationLifecycleTest do
           assert {:ok, opts} = stage_copy(options(destination))
 
           before_commit = fn frame ->
-            send(
-              observer,
-              {:staging_actors, frame.filesystem.filesystem, frame.runtime.companion}
-            )
+            send(observer, {:staging_actor, frame.filesystem.filesystem})
 
             case outcome do
               :stale ->
@@ -121,12 +118,8 @@ defmodule Crawler.Snapper.PublicationLifecycleTest do
               assert catch_exit(finalize_copy(opts, before_commit)) == :callback_failed
           end
 
-          assert_receive {:staging_actors, filesystem, companion}
-
-          wait(fn ->
-            refute Process.alive?(filesystem)
-            refute Process.alive?(companion)
-          end)
+          assert_receive {:staging_actor, filesystem}
+          wait(fn -> refute Process.alive?(filesystem) end)
 
           wait(fn ->
             assert monitored_by() == publication_monitors(outcome, opts, before_monitors)
@@ -159,25 +152,7 @@ defmodule Crawler.Snapper.PublicationLifecycleTest do
       opts = options(Path.join(parent, "archive-#{index}"))
 
       assert {:error, :injected_write_ack} =
-               stage_copy(opts, fn context ->
-                 written = context.written
-
-                 %{
-                   context
-                   | written: fn operation, ack ->
-                       assert File.read!(
-                                Path.join([
-                                  context.recovery_receipt.stage,
-                                  "source",
-                                  ack.plan.path
-                                ])
-                              ) == "BODY"
-
-                       assert :ok = written.(operation, ack)
-                       {:error, :injected_write_ack}
-                     end
-                 }
-               end)
+               stage_copy(opts, fn runtime -> %{runtime | filesystem: failing_filesystem()} end)
 
       Store.drop_scope(opts.scope)
       wait(fn -> assert_no_stages(parent) end)
@@ -196,8 +171,7 @@ defmodule Crawler.Snapper.PublicationLifecycleTest do
         finalize_copy(opts, fn frame ->
           send(
             observer,
-            {:staged, self(), frame.filesystem.filesystem, frame.runtime.companion,
-             frame.filesystem.receipt.stage}
+            {:staged, self(), frame.filesystem.filesystem, frame.filesystem.receipt.stage}
           )
 
           receive do
@@ -206,17 +180,25 @@ defmodule Crawler.Snapper.PublicationLifecycleTest do
         end)
       end)
 
-    assert_receive {:staged, executor, filesystem, companion, stage}, 2_000
+    assert_receive {:staged, executor, filesystem, stage}, 2_000
     assert File.dir?(stage)
     filesystem_ref = Process.monitor(filesystem)
-    companion_ref = Process.monitor(companion)
     Process.exit(executor, :kill)
     assert_receive {:DOWN, ^caller_ref, :process, ^caller, _}, 2_000
     assert_receive {:DOWN, ^filesystem_ref, :process, ^filesystem, _}, 2_000
-    assert_receive {:DOWN, ^companion_ref, :process, ^companion, _}, 2_000
     refute File.exists?(opts.save_to)
     assert_no_stages(parent)
     Store.drop_scope(opts.scope)
+  end
+
+  # Answers one staging write with an error, as a filesystem actor that refused it.
+  defp failing_filesystem do
+    spawn(fn ->
+      receive do
+        {:"$gen_call", from, {:stage, _operation, _area, _path, _bytes}} ->
+          GenServer.reply(from, {:error, :injected_write_ack})
+      end
+    end)
   end
 
   defp options(destination) do

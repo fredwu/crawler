@@ -7,7 +7,6 @@ defmodule Crawler.Export.RunnerTest do
   alias Crawler.Analysis.Budget
   alias Crawler.Export.Runner
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Runtime.Context
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
   alias Crawler.IsolatedOwnerHelpers
@@ -112,7 +111,7 @@ defmodule Crawler.Export.RunnerTest do
 
   test "the original manifest cap refuses finalization without publishing ready", c do
     opts =
-      stage(%{c.opts | max_manifest_bytes: 131_072}, "/document", "text/html", @html, :rewrite)
+      stage(%{c.opts | max_manifest_bytes: 40_000}, "/document", "text/html", @html, :rewrite)
 
     closed = close(opts)
     assert {:error, {:limit, limit}} = Runner.finalize(opts, closed)
@@ -161,21 +160,9 @@ defmodule Crawler.Export.RunnerTest do
         owned = Map.merge(admitted, %{execution_lease: lease, crawler_deadline: deadline})
         assert {:ok, filesystem} = Store.export_filesystem(owned, closed.epoch)
 
-        assert {:ok, {:batch, [row], cursor}, batch_receipt} =
-                 Store.export_prepare_next(owned, closed.epoch, closed.close_token, nil)
+        assert {:ok, :done} =
+                 Store.export_prepare(owned, closed.epoch, closed.close_token, nil)
 
-        assert :ok =
-                 Store.export_prepared(
-                   owned,
-                   closed.epoch,
-                   closed.close_token,
-                   row.target,
-                   row.descriptor.source_operation,
-                   []
-                 )
-
-        Store.release_resource(batch_receipt)
-        assert :done = Store.export_prepare_next(owned, closed.epoch, closed.close_token, cursor)
         hold_seal(owned, closed, filesystem.filesystem, parent)
         Store.end_execution(lease)
         Process.delete(:crawler_execution_lease)
@@ -207,7 +194,7 @@ defmodule Crawler.Export.RunnerTest do
       assert recovery.phase == :cleanup_failed
       assert recovery.filesystem == nil
       refute Enum.any?(state.executions, fn {_lease, row} -> row.opts.scope == opts.scope end)
-      refute Enum.any?(state.export_io, fn {_lease, row} -> row.run == run end)
+      assert recovery.custody == %{}
     end)
 
     state = :sys.get_state(Store)
@@ -463,9 +450,8 @@ defmodule Crawler.Export.RunnerTest do
       assert {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536)
 
       try do
-        Runtime.with_io(context(owned, export, filesystem), fn runtime ->
-          produce_source(owned, export, runtime, source, mode, resolver, overlap)
-        end)
+        runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
+        produce_source(owned, export, runtime, source, mode, resolver, overlap)
       after
         Store.release_resource(overlap)
       end
@@ -505,7 +491,7 @@ defmodule Crawler.Export.RunnerTest do
 
     assert {:ok, funding} = Store.resource_funding(owned, credit)
 
-    assert {:ok, ack} =
+    assert {:ok, source_operation} =
              Runtime.stage_source(
                runtime,
                export.assignment.source_path,
@@ -515,20 +501,20 @@ defmodule Crawler.Export.RunnerTest do
                funding
              )
 
-    assert is_reference(ack.operation)
+    assert is_reference(source_operation)
 
     assert :ok =
              Store.export_source(
                owned,
                export.epoch,
-               ack.operation,
+               source_operation,
                source.opts.content_type,
                source.opts.url
              )
 
     if mode == :copy do
       descriptor = %{
-        source_operation: ack.operation,
+        source_operation: source_operation,
         source_revision: source.source_revision,
         lexical_operation: nil,
         analysis_revision: nil,
@@ -546,17 +532,17 @@ defmodule Crawler.Export.RunnerTest do
                )
 
       bound = %{
-        operation: ack.operation,
+        operation: source_operation,
         source_revision: source.source_revision,
         analysis_revision: nil,
         css_stamp: nil,
         edges_digest: StagedIO.edge_digest([])
       }
 
-      assert :ok = Store.export_discovered(owned, export.epoch, version, %{}, bound)
+      assert :ok = Store.export_discovered(owned, export.epoch, version, %{}, bound, [])
       :ok
     else
-      produce_rewrite(owned, export, runtime, source, resolver, overlap, ack.operation)
+      produce_rewrite(owned, export, runtime, source, resolver, overlap, source_operation)
     end
   end
 
@@ -615,24 +601,29 @@ defmodule Crawler.Export.RunnerTest do
 
     assert {:ok, funding} = Store.resource_funding(owned, credit)
     css = page.interpretation.css_revision
+    assert {:ok, info, info_receipt} = Store.export_source_info(owned, export.epoch)
+    Store.release_resource(info_receipt)
 
-    assert {:ok, ack} =
-             Runtime.stage_metadata(
-               runtime,
+    assert {:ok, plan} =
+             StagedIO.plan_metadata(
                export.assignment.lexical_path,
+               info.plan,
                page.analysis,
                original,
                bound,
                css,
-               page.source_revision,
-               %{unavailable: page.credit.unavailable, root: :borrowed},
-               funding
+               %{unavailable: page.credit.unavailable, root: :borrowed}
              )
+
+    assert {:ok, plan, bytes, _budget} =
+             StagedIO.encode(plan, page.analysis, original, bound, funding)
+
+    assert {:ok, metadata_operation} = Runtime.stage_metadata(runtime, plan, bytes, funding)
 
     descriptor = %{
       source_operation: source_operation,
       source_revision: page.source_revision,
-      lexical_operation: ack.operation,
+      lexical_operation: metadata_operation,
       analysis_revision: page.analysis.revision,
       public_id: export.assignment.public_id,
       render_mode: :rewrite
@@ -648,35 +639,16 @@ defmodule Crawler.Export.RunnerTest do
              )
 
     frozen = %{
-      operation: ack.operation,
+      operation: metadata_operation,
       source_revision: page.source_revision,
       analysis_revision: page.analysis.revision,
       css_stamp: css,
       edges_digest: StagedIO.edge_digest(bound.occurrences)
     }
 
-    assert :ok = Store.export_discovered(owned, export.epoch, version, %{}, frozen)
+    edges = StagedIO.compact_edges(bound.occurrences)
+    assert :ok = Store.export_discovered(owned, export.epoch, version, %{}, frozen, edges)
     :ok
-  end
-
-  defp context(owned, export, filesystem) do
-    %Context{
-      job: export.job,
-      opts: owned,
-      executor: self(),
-      filesystem: filesystem.filesystem,
-      recovery_receipt: filesystem.receipt,
-      resource_owner: Process.whereis(Store),
-      start_io: &Store.start_export_io(owned, export.epoch, &1),
-      render_funding: &Store.export_render_funding(owned, export.epoch, &1),
-      finish_render: &Store.export_finish_render(owned, export.epoch, &1, &2),
-      reserve: &Store.export_reserve(owned, export.epoch, &1, &2),
-      written: &Store.export_written(owned, export.epoch, &1, &2),
-      custody: &Store.export_custody(owned, export.epoch, &1, &2, &3),
-      deliver: &Store.export_deliver(owned, export.epoch, &1, &2, &3),
-      settled: &Store.export_settled(owned, export.epoch, &1, &2),
-      abandon: &Store.export_abandon(owned, export.epoch, &1, &2)
-    }
   end
 
   defp failed(opts) do

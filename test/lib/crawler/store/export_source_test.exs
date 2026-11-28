@@ -4,7 +4,6 @@ defmodule Crawler.Store.ExportSourceTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Runtime.Context
   alias Crawler.Export.Stage
   alias Crawler.Fetcher
   alias Crawler.Frontier.Ring
@@ -47,7 +46,7 @@ defmodule Crawler.Store.ExportSourceTest do
       before = assert_single_pending(c, first, second)
       assert before.failure == nil
       assert before.automatic == nil
-      assert before.helper.session.manifest.responses == %{}
+      assert before.helper.manifest.responses == %{}
       refute File.exists?(source_file(first))
 
       assert :ok = :sys.resume(first.filesystem)
@@ -61,10 +60,10 @@ defmodule Crawler.Store.ExportSourceTest do
       assert record.source_owners == %{}
       assert Ring.size(record.source_waiters) == 0
       assert Ring.size(record.source_ready) == 0
-      assert record.helper.session.pending == %{}
-      assert map_size(record.helper.session.staged) == 1
-      assert map_size(record.helper.session.manifest.responses) == 1
-      assert map_size(record.helper.session.manifest.targets) == 2
+      assert record.helper.pending == %{}
+      assert map_size(record.helper.staged) == 1
+      assert map_size(record.helper.manifest.responses) == 1
+      assert map_size(record.helper.manifest.targets) == 2
 
       assert Map.keys(record.helper.targets) |> MapSet.new() ==
                MapSet.new([first.target, second.target])
@@ -88,6 +87,40 @@ defmodule Crawler.Store.ExportSourceTest do
     end
   end
 
+  test "more waiters than one source owner's batch back off instead of failing the export", c do
+    small = %{max_body: 100_000, max_analysis_bytes: 1_500_000}
+    first = ready(c, :first, start_producer(c, :first, small))
+    assert :ok = :sys.suspend(first.filesystem)
+    on_exit(fn -> resume_filesystem(first.filesystem) end)
+    send(first.executor, {c.barrier, :stage})
+    wait(fn -> assert map_size(record(c, first).source_owners) == 1 end)
+
+    labels = for index <- 1..20, do: :"waiter_#{index}"
+
+    waiters =
+      for label <- labels do
+        extra = Map.put(small, :generation, first.generation)
+        waiter = ready(c, label, start_producer(c, label, extra))
+        send(waiter.executor, {c.barrier, :stage})
+        waiter
+      end
+
+    wait(fn -> assert Ring.size(record(c, first).source_waiters) == 16 end)
+    assert :ok = :sys.resume(first.filesystem)
+    barrier = c.barrier
+
+    for label <- [:first | labels] do
+      assert_receive {^barrier, :staged, ^label, :ok, source}, 10_000
+      assert is_reference(source)
+    end
+
+    assert record(c, first).failure == nil
+    for producer <- [first | waiters], do: finish(c, producer, :ok)
+
+    assert {:ok, %{state: :admitting}} =
+             Crawler.export_status(%{scope: c.scope, generation: first.generation})
+  end
+
   for cause <- [:owner_down, :retirement] do
     test "#{cause} releases the source waiter but retains blocked filesystem custody", c do
       {first, second} = blocked_pair(c)
@@ -95,13 +128,10 @@ defmodule Crawler.Store.ExportSourceTest do
 
       try do
         pending = assert_single_pending(c, first, second)
-        [operation] = Map.keys(pending.helper.session.pending)
-        state = :sys.get_state(Store)
-        custody = state.export_io[first.lease]
-        assert custody.status == :delivered
-        assert custody.operation === operation
-        assert custody.filesystem === first.filesystem
-        held = MapSet.to_list(custody.held)
+        [operation] = Map.keys(pending.helper.pending)
+        custody = pending.custody[operation]
+        assert custody.lease === first.lease
+        held = custody.created ++ custody.shared
         assert held != []
         assert_store_custody(held)
         filesystem_monitor = Process.monitor(first.filesystem)
@@ -126,8 +156,8 @@ defmodule Crawler.Store.ExportSourceTest do
           assert record.retired? or not is_nil(record.failure)
           assert Ring.size(record.source_waiters) == 0
           assert Ring.size(record.source_ready) == 0
-          assert state.export_io[first.lease].status == :poisoned
-          assert state.export_io[first.lease].ended?
+          assert Map.has_key?(record.custody, operation)
+          refute Map.has_key?(state.executions, first.lease)
         end)
 
         if cause == :retirement do
@@ -145,9 +175,9 @@ defmodule Crawler.Store.ExportSourceTest do
         refute File.exists?(source_file(first))
         assert length(queued_source_reservations(first.filesystem)) == 1
         record = record(c, first)
-        assert Map.keys(record.helper.session.pending) == [operation]
-        assert record.helper.session.staged == %{}
-        assert record.helper.session.manifest.responses == %{}
+        assert Map.keys(record.helper.pending) == [operation]
+        assert record.helper.staged == %{}
+        assert record.helper.manifest.responses == %{}
         refute File.exists?(source_file(first))
         refute File.exists?(Path.join(c.root, "archive"))
 
@@ -156,10 +186,7 @@ defmodule Crawler.Store.ExportSourceTest do
 
         wait(fn ->
           state = :sys.get_state(Store)
-          refute Map.has_key?(state.export_io, first.lease)
-          refute Map.has_key?(state.export_io, second.lease)
-
-          for receipt <- held, do: refute(Map.has_key?(state.export_io_resources, receipt))
+          for receipt <- held, do: refute(Map.has_key?(state.export_custody, receipt))
         end)
 
         refute File.exists?(first.stage)
@@ -191,9 +218,8 @@ defmodule Crawler.Store.ExportSourceTest do
     wait(fn ->
       record = record(c, first)
       assert map_size(record.source_owners) == 1
-      assert map_size(record.helper.session.pending) == 1
+      assert map_size(record.helper.pending) == 1
       assert length(queued_source_reservations(first.filesystem)) == 1
-      assert :sys.get_state(Store).export_io[first.lease].status == :delivered
     end)
 
     second_call = start_producer(c, :second, %{generation: first.generation})
@@ -242,32 +268,32 @@ defmodule Crawler.Store.ExportSourceTest do
     assert {:ok, filesystem} = Store.export_filesystem(owned, export.epoch)
 
     try do
-      Runtime.with_io(Context.new(owned, export.epoch, export.job, filesystem), fn runtime ->
-        info = %{
-          executor: self(),
-          lease: owned.execution_lease,
-          target: export.job.id,
-          representation: export.job.representation_id,
-          interpretation: export.job.interpretation_id,
-          generation: owned.generation,
-          filesystem: filesystem.filesystem,
-          stage: filesystem.receipt.stage,
-          path: export.assignment.source_path,
-          source_revision: page.source_revision
-        }
+      runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
 
-        send(observer, {barrier, :ready, label, info})
-        assert_receive {^barrier, :stage}, 10_000
-        result = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
-        stage_result(result, runtime, page, export, barrier, label, observer)
-      end)
+      info = %{
+        executor: self(),
+        lease: owned.execution_lease,
+        target: export.job.id,
+        representation: export.job.representation_id,
+        interpretation: export.job.interpretation_id,
+        generation: owned.generation,
+        filesystem: filesystem.filesystem,
+        stage: filesystem.receipt.stage,
+        path: export.assignment.source_path,
+        source_revision: page.source_revision
+      }
+
+      send(observer, {barrier, :ready, label, info})
+      assert_receive {^barrier, :stage}, 10_000
+      result = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      stage_result(result, runtime, page, export, barrier, label, observer)
     after
       Store.release_resource(export.context_receipt)
     end
   end
 
   defp stage_result(:ok, runtime, page, export, barrier, label, observer) do
-    assert {:ok, source, receipt} = Store.export_source_info(runtime.context.opts, export.epoch)
+    assert {:ok, source, receipt} = Store.export_source_info(runtime.opts, export.epoch)
 
     operation = source.response.source_handle
     Store.release_resource(receipt)
@@ -299,13 +325,12 @@ defmodule Crawler.Store.ExportSourceTest do
     assert Map.keys(owner.waiters.members) == [second.lease]
     assert Ring.size(record.source_waiters) == 1
     assert Ring.size(record.source_ready) == 0
-    assert map_size(record.helper.session.pending) == 1
-    assert record.helper.session.staged == %{}
+    assert map_size(record.helper.pending) == 1
+    assert record.helper.staged == %{}
     assert length(queued_source_reservations(first.filesystem)) == 1
-    second_io = :sys.get_state(Store).export_io[second.lease]
-    assert second_io.status == :idle
-    assert second_io.operation == nil
-    assert second_io.delivery_ref == nil
+
+    refute Enum.any?(record.custody, fn {_operation, custody} -> custody.lease == second.lease end)
+
     record
   end
 
@@ -313,7 +338,7 @@ defmodule Crawler.Store.ExportSourceTest do
     {:messages, messages} = Process.info(filesystem, :messages)
 
     Enum.filter(messages, fn
-      {:"$gen_call", _, {:reserve, :source, _, _}} -> true
+      {:"$gen_call", _, {:stage, _, :source, _, _}} -> true
       _ -> false
     end)
   end

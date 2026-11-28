@@ -189,6 +189,82 @@ defmodule Crawler.Export.FilesystemTest do
     refute File.exists?(Path.join(root, "archive"))
   end
 
+  test "a bounded stage reports its result to the owner before replying", %{root: root} do
+    {:ok, owner, receipt} = acquire(root, "archive")
+    operation = make_ref()
+    assert {:ok, ticket} = FS.stage(owner, operation, :source, "page.html", "body", 5_000)
+    assert_received {:crawler_filesystem_staged, ^owner, ^operation, {:ok, ^ticket}}
+    assert File.read!(Path.join([receipt.stage, "source", "page.html"])) == "body"
+
+    assert {:error, :eexist} = FS.stage(owner, make_ref(), :source, "page.html", "x", 5_000)
+    assert_received {:crawler_filesystem_staged, ^owner, _, {:error, :eexist}}
+
+    assert :ok = :sys.suspend(owner)
+    assert {:error, :timeout} = FS.stage(owner, make_ref(), :source, "late.html", "x", 10)
+    assert :ok = :sys.resume(owner)
+    assert_receive {:crawler_filesystem_staged, ^owner, _, {:ok, _}}
+    assert File.read!(Path.join([receipt.stage, "source", "late.html"])) == "x"
+    assert {:ok, :aborted} = FS.abort(owner)
+  end
+
+  test "an archive link shares its verified staged source and promotes once", %{root: root} do
+    {:ok, owner, receipt} = acquire(root, "archive")
+    assert {:ok, _} = FS.stage(owner, make_ref(), :source, "image.bin", "pixels", 5_000)
+
+    assert {:error, :unstaged_source} =
+             FS.link(owner, make_ref(), {:source, "other.bin"}, {:archive, "a.bin"}, 6, 5_000)
+
+    assert {:error, :unstaged_source} =
+             FS.link(owner, make_ref(), {:source, "image.bin"}, {:archive, "a.bin"}, 5, 5_000)
+
+    assert {:ok, _} =
+             FS.link(owner, make_ref(), {:source, "image.bin"}, {:archive, "a.bin"}, 6, 5_000)
+
+    source = File.stat!(Path.join([receipt.stage, "source", "image.bin"]))
+    linked = File.stat!(Path.join([receipt.stage, "archive", "a.bin"]))
+    assert linked.inode == source.inode
+    assert :ok = commit(owner)
+    assert {:ok, :promoted} = finish(owner)
+    assert File.read!(Path.join(root, "archive/a.bin")) == "pixels"
+    assert File.stat!(Path.join(root, "archive/a.bin")).links == 1
+    assert root_entries(root) == ["archive"]
+  end
+
+  test "a replaced staged source cannot be linked into the archive", %{root: root} do
+    {:ok, owner, receipt} = acquire(root, "archive")
+    assert {:ok, _} = FS.stage(owner, make_ref(), :source, "image.bin", "pixels", 5_000)
+    path = Path.join([receipt.stage, "source", "image.bin"])
+    File.rm!(path)
+    File.write!(path, "pixels")
+
+    assert {:error, :ownership_changed} =
+             FS.link(owner, make_ref(), {:source, "image.bin"}, {:archive, "a.bin"}, 6, 5_000)
+
+    refute File.exists?(Path.join([receipt.stage, "archive", "a.bin"]))
+    # Cleanup also fails closed on the substituted file.
+    assert {:error, :ownership_changed} = FS.abort(owner)
+  end
+
+  test "a discarded staged file is removed and refunds its budget", %{root: root} do
+    {:ok, owner, receipt} =
+      acquire(root, "archive",
+        max_bytes: 10,
+        max_file_bytes: 10,
+        max_metadata_bytes: 10,
+        max_files: 2,
+        max_entries: 40,
+        max_journal_bytes: 16_384
+      )
+
+    assert {:ok, _} = FS.stage(owner, make_ref(), :metadata, "one.etf", "0123456789", 5_000)
+    assert {:error, :byte_limit} = FS.stage(owner, make_ref(), :metadata, "two.etf", "x", 5_000)
+    assert :ok = FS.discard(owner, :metadata, "one.etf")
+    assert {:ok, _} = FS.stage(owner, make_ref(), :metadata, "two.etf", "0123456789", 5_000)
+    refute File.exists?(Path.join([receipt.stage, "metadata", "one.etf"]))
+    assert {:ok, :aborted} = FS.abort(owner)
+    refute File.exists?(receipt.stage)
+  end
+
   test "private stage and complete same-filesystem archive promotion", %{root: root} do
     {:ok, owner, receipt} = acquire(root, "archive")
     assert Bitwise.band(File.stat!(receipt.stage).mode, 0o777) == 0o700
@@ -1021,32 +1097,32 @@ defmodule Crawler.Export.FilesystemTest do
       end
     end
 
+    # Blocks the OTP file server on the first matching request from `pid`, so
+    # that process is held inside a real filesystem call until released.
+    gate = fn pid, match ->
+      parent = self()
+      fun = fn
+        :armed, {:in, {:"$gen_call", {^pid, _}, request}}, _ ->
+          if match.(request) do
+            send(parent, {:gate_blocked, pid})
+            receive do :gate_release -> :done end
+          else
+            :armed
+          end
+        state, _, _ -> state
+      end
+      :ok = :sys.install(:file_server_2, {fun, :armed})
+    end
+    await_gate = fn pid ->
+      receive do {:gate_blocked, ^pid} -> :ok after 3000 -> raise "filesystem call never blocked" end
+    end
+    release_gate = fn -> send(Process.whereis(:file_server_2), :gate_release) end
     if window in ["blocked_acquisition", "owner_down_acquisition"] do
-      scripts = Path.join(root, "scripts")
-      :ok = File.mkdir(scripts)
-      marker = Path.join(root, "id-blocked")
-      release = Path.join(root, "id-release")
-      helper_pid_path = Path.join(root, "id-pid")
       claim = Path.join([root, ".crawler-fs-claims", "archive"])
-      script = Path.join(scripts, "id")
-      contents = Enum.join([
-        "#!/bin/sh",
-        "if [ -d \"$CRAWLER_TEST_CLAIM\" ]; then",
-        "  /bin/echo $$ > \"$CRAWLER_TEST_ID_PID\"",
-        "  /usr/bin/touch \"$CRAWLER_TEST_ID_MARKER\"",
-        "  attempt=0",
-        "  while [ ! -f \"$CRAWLER_TEST_ID_RELEASE\" ] && [ $attempt -lt 500 ]; do /bin/sleep 0.01; attempt=$((attempt+1)); done",
-        "fi",
-        "exec /usr/bin/id \"$@\"",
-        ""
-      ], "\n")
-      :ok = File.write(script, contents)
-      :ok = File.chmod(script, 0o700)
-      System.put_env("CRAWLER_TEST_CLAIM", claim)
-      System.put_env("CRAWLER_TEST_ID_MARKER", marker)
-      System.put_env("CRAWLER_TEST_ID_RELEASE", release)
-      System.put_env("CRAWLER_TEST_ID_PID", helper_pid_path)
-      System.put_env("PATH", scripts <> ":" <> System.fetch_env!("PATH"))
+      claim_lstat = fn
+        {:read_link_info, name, _} -> IO.chardata_to_string(name) == claim
+        _ -> false
+      end
       {owner, nonce, filesystem, monitor} = if window == "owner_down_acquisition" do
         parent = self()
         owner = spawn(fn ->
@@ -1066,15 +1142,9 @@ defmodule Crawler.Export.FilesystemTest do
         {:ok, filesystem, monitor} = FS.spawn_acquisition(root, "archive", nonce)
         {self(), nonce, filesystem, monitor}
       end
+      gate.(filesystem, claim_lstat)
       send(filesystem, {:crawler_filesystem_activate, nonce, owner})
-      wait = fn wait, count ->
-        cond do
-          File.exists?(marker) -> :ok
-          count == 0 -> raise "acquisition never reached the partial claim"
-          true -> Process.sleep(1); wait.(wait, count - 1)
-        end
-      end
-      :ok = wait.(wait, 3000)
+      :ok = await_gate.(filesystem)
       if window == "owner_down_acquisition" do
         owner_monitor = Process.monitor(owner)
         Process.exit(owner, :kill)
@@ -1082,7 +1152,7 @@ defmodule Crawler.Export.FilesystemTest do
           {:DOWN, ^owner_monitor, :process, ^owner, :killed} -> :ok
           after 3000 -> raise "registered owner did not stop"
         end
-        :ok = File.write(release, "release")
+        release_gate.()
       else
         Process.exit(filesystem, :kill)
       end
@@ -1090,17 +1160,7 @@ defmodule Crawler.Export.FilesystemTest do
         {:DOWN, ^monitor, :process, ^filesystem, reason} -> reason
         after 3000 -> raise "acquisition actor did not stop"
       end
-      :ok = File.write(release, "release")
-      helper_pid = helper_pid_path |> File.read!() |> String.trim()
-      wait_helper = fn wait_helper, count ->
-        {_output, status} = System.cmd("kill", ["-0", helper_pid], stderr_to_stdout: true)
-        cond do
-          status != 0 -> :ok
-          count == 0 -> raise "test id helper did not stop"
-          true -> Process.sleep(1); wait_helper.(wait_helper, count - 1)
-        end
-      end
-      :ok = wait_helper.(wait_helper, 1000)
+      release_gate.()
       acquired = receive do
         {:crawler_filesystem_acquired, ^nonce, ^filesystem, _} -> true
         after 0 -> false
@@ -1140,33 +1200,16 @@ defmodule Crawler.Export.FilesystemTest do
         {:ok, ticket} = FS.reserve(owner, :archive, path, 3)
         :ok = FS.write(owner, ticket, "one")
         if window == "blocked_prepare_io" do
-          scripts = Path.join(root, "scripts")
-          :ok = File.mkdir(scripts)
-          marker = Path.join(root, "id-blocked")
-          release = Path.join(root, "id-release")
-          script = Path.join(scripts, "id")
-          contents = "#!/bin/sh\n/usr/bin/touch \"$CRAWLER_TEST_ID_MARKER\"\nattempt=0\nwhile [ ! -f \"$CRAWLER_TEST_ID_RELEASE\" ] && [ $attempt -lt 500 ]; do /bin/sleep 0.01; attempt=$((attempt+1)); done\nexec /usr/bin/id \"$@\"\n"
-          :ok = File.write(script, contents)
-          :ok = File.chmod(script, 0o700)
-          System.put_env("CRAWLER_TEST_ID_MARKER", marker)
-          System.put_env("CRAWLER_TEST_ID_RELEASE", release)
-          System.put_env("PATH", scripts <> ":" <> System.fetch_env!("PATH"))
           fs_ref = Process.monitor(owner)
           selected_ref = Process.monitor(selected_owner)
+          gate.(owner, fn _request -> true end)
           task = Task.async(fn -> FS.prepare(owner) end)
-          wait = fn wait, count ->
-            cond do
-              File.exists?(marker) -> :ok
-              count == 0 -> raise "id command never blocked"
-              true -> Process.sleep(1); wait.(wait, count - 1)
-            end
-          end
-          :ok = wait.(wait, 3000)
+          :ok = await_gate.(owner)
           send(selected_owner, {:ping, self()})
           pong = receive do :owner_responsive -> :owner_responsive after 1000 -> raise "owner blocked" end
           Process.exit(selected_owner, :kill)
           receive do {:DOWN, ^selected_ref, _, _, :killed} -> :ok after 1000 -> raise "owner not dead" end
-          :ok = File.write(release, "release")
+          release_gate.()
           result = Task.await(task, 5000)
           receive do {:DOWN, ^fs_ref, _, _, :normal} -> :ok after 5000 -> raise "filesystem did not stop" end
           {:blocked_prepare, result, pong, not File.exists?(receipt.stage)}
@@ -1209,9 +1252,6 @@ defmodule Crawler.Export.FilesystemTest do
     {:os_pid, pid} = Port.info(port, :os_pid)
 
     on_exit(fn ->
-      if window in [:blocked_prepare_io, :blocked_acquisition, :owner_down_acquisition],
-        do: File.write(Path.join(root, "id-release"), "release")
-
       {command, status} =
         System.cmd("ps", ["-ww", "-p", Integer.to_string(pid), "-o", "command="],
           stderr_to_stdout: true

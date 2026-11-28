@@ -1,6 +1,7 @@
 defmodule Crawler.Export.Finalizer do
   @moduledoc """
-  One-artifact funded finalization steps over the sealed Manifest eligible set.
+  One-artifact funded rendering steps over the sealed Manifest eligible set.
+  Copied artifacts are not rendered; the filesystem links them to their sources.
 
   Execute outside Store. The owner schedules the existing canonical :finalize
   Job, records exact IO acknowledgements and prepares publication after complete
@@ -41,10 +42,6 @@ defmodule Crawler.Export.Finalizer do
 
   defp render_artifact(snapshot, target, source, metadata, receipt, funding) do
     case snapshot.artifacts[target] do
-      %{render_mode: :copy} ->
-        with {:ok, bytes} <- StagedIO.read(source, receipt, funding),
-             do: {:ok, bytes, nil}
-
       %{render_mode: :rewrite, analysis_revision: revision} = artifact ->
         with %Plan{kind: :metadata, analysis_revision: ^revision} <- metadata,
              true <-
@@ -72,7 +69,7 @@ defmodule Crawler.Export.Finalizer do
           error -> error
         end
 
-      nil ->
+      _copy_or_missing ->
         {:error, :ineligible_target}
     end
   end

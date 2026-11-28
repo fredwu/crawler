@@ -13,10 +13,15 @@ defmodule Crawler.Export.Manifest do
 
   The staging envelope accounts for every reserved file, including sources,
   analysis, archive outputs, and the public manifest. The filesystem owner separately
-  enforces actual writes. Reservations stay charged for their entire export lifetime.
+  enforces actual writes. Reservations stay charged until `release/2` drops an
+  unpublished staged file that no record references, or the export ends.
+  Record charges are the structural walk of `StagedIO.measure/2`.
   """
 
   alias Crawler.Export.Paths
+  import Bitwise
+
+  alias Crawler.Export.StagedIO
   alias Crawler.Job.Outcome
 
   @limit_keys [
@@ -153,6 +158,29 @@ defmodule Crawler.Export.Manifest do
     else
       nil -> {:error, :unknown_reservation}
       %{written?: true} -> {:error, :already_written}
+      error -> error
+    end
+  end
+
+  @doc "Drop a written, unreferenced staged write while admitting, refunding its budgets."
+  def release(state, ticket) do
+    with :ok <- admitting(state),
+         %{written?: true, area: area, bytes: bytes} = record <- state.writes[ticket],
+         true <- area in [:source, :metadata] or {:error, :invalid_area} do
+      metadata = if area == :metadata, do: bytes, else: 0
+
+      {:ok,
+       %{
+         state
+         | writes: Map.delete(state.writes, ticket),
+           metadata_bytes: state.metadata_bytes - charge(ticket, record),
+           bytes: state.bytes - bytes,
+           files: state.files - 1,
+           staged_metadata_bytes: state.staged_metadata_bytes - metadata
+       }}
+    else
+      nil -> {:error, :unknown_reservation}
+      %{} -> {:error, :unknown_reservation}
       error -> error
     end
   end
@@ -473,7 +501,15 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  defp charge(key, value), do: 512 + 8 * :erlang.external_size({key, value})
+  defp charge(key, value) do
+    case StagedIO.measure({key, value}, state_limit()) do
+      {:ok, bytes} -> 64 + bytes
+      {:error, _} -> state_limit()
+    end
+  end
+
+  # Records are bounded by the manifest cap; an unmeasurable record exceeds any cap.
+  defp state_limit, do: 1 <<< 40
   defp handle?(value), do: not is_nil(value) and :erlang.external_size(value) <= 256
   defp bound(value, limit, key), do: if(value <= limit, do: :ok, else: {:error, {:limit, key}})
 

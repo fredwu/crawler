@@ -1,6 +1,11 @@
 defmodule Crawler.Store.ExportSource do
   @moduledoc false
 
+  # One execution stages each representation's source; others wait for it. An
+  # owner keeps at most @batch waiters. Excess callers get `:source_busy` and
+  # back off within their own deadline, so contention never fails the export.
+  # Each owner or waiter is charged @metadata until its role clears.
+
   alias Crawler.Deadline
   alias Crawler.Frontier.Ring
   alias Crawler.Store.Authority
@@ -34,7 +39,7 @@ defmodule Crawler.Store.ExportSource do
     owner = record.source_owners[representation]
 
     cond do
-      Map.has_key?(record.helper.session.manifest.responses, representation) ->
+      Map.has_key?(record.helper.manifest.responses, representation) ->
         immediate(state, opts, job, receipt, epoch)
 
       is_nil(owner) ->
@@ -44,7 +49,7 @@ defmodule Crawler.Store.ExportSource do
         immediate(state, opts, job, receipt, epoch)
 
       Ring.size(owner.waiters) >= @batch ->
-        {:reply, {:error, {:limit, :max_pending}}, state}
+        {:reply, {:error, :source_busy}, state}
 
       true ->
         wait(state, opts, job, receipt, epoch, from, owner)
@@ -68,7 +73,7 @@ defmodule Crawler.Store.ExportSource do
         immediate(state, opts, job, receipt, epoch)
 
       error ->
-        {:reply, error, state}
+        {:reply, error, ExportRun.export_limit(state, key, error)}
     end
   end
 
@@ -92,7 +97,7 @@ defmodule Crawler.Store.ExportSource do
         {:noreply, state}
 
       error ->
-        {:reply, error, state}
+        {:reply, error, ExportRun.export_limit(state, key, error)}
     end
   end
 
@@ -113,13 +118,8 @@ defmodule Crawler.Store.ExportSource do
   end
 
   defp charge(record) do
-    session = record.helper.session
-    session = %{session | descriptor_bytes: session.descriptor_bytes + @metadata}
-
-    case Export.put_session(record.helper, session) do
-      {status, helper} when status in [:ok, :existing] -> {:ok, %{record | helper: helper}}
-      error -> error
-    end
+    with {:ok, helper} <- Export.charge(record.helper, @metadata),
+         do: {:ok, %{record | helper: helper}}
   end
 
   def registered(state, opts, representation) do
@@ -286,14 +286,25 @@ defmodule Crawler.Store.ExportSource do
 
   defp clear(state, lease) do
     case state.executions[lease] do
-      nil ->
-        state
-
-      execution ->
-        %{
+      %{export_source: source} = execution ->
+        state = %{
           state
           | executions: Map.put(state.executions, lease, Map.delete(execution, :export_source))
         }
+
+        refund(state, source.run)
+
+      _ ->
+        state
+    end
+  end
+
+  defp refund(state, key) do
+    with %{helper: helper} = record <- state.exports[key],
+         {:ok, helper} <- Export.charge(helper, -@metadata) do
+      put(state, key, %{record | helper: helper})
+    else
+      _ -> state
     end
   end
 

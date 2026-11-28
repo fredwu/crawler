@@ -115,6 +115,28 @@ defmodule Crawler.Export.ArchiveObservablesTest do
     refute File.exists?(root)
   end
 
+  test "an archive of fifty small pages publishes under default limits", c do
+    prefix = "/many-#{System.unique_integer([:positive])}"
+    paths = for index <- 1..49, do: "#{prefix}/page-#{index}"
+    serve_page(c.site, "#{prefix}/", Enum.map_join(paths, &~s(<a href="#{&1}">#{&1}</a>)))
+    for path <- paths, do: serve_page(c.site, path, "page #{path}")
+    # No Store page bodies: only the export's own retained credit is measured.
+    opts = crawl(c, "#{prefix}/", archive_root(), store: nil)
+
+    export = ready_export(opts)
+    outcomes = Enum.frequencies(Enum.map(export.manifest["references"], & &1["outcome"]))
+    assert outcomes == %{"succeeded" => 49}, inspect({outcomes, Crawler.run_status(opts)})
+
+    assert length(export.manifest["resources"]) == 50
+    source = resource_for_url(export, c.url <> prefix <> "/")
+
+    for path <- Enum.take_random(paths, 5) do
+      target = reference_target(export, source, c.url <> path)
+      assert_link_opens(export, source, target)
+      assert read_resource(export, target) =~ "page #{path}"
+    end
+  end
+
   test "every export ending releases its retained credit", c do
     prefix = serve_site(c.site)
     small = "#{prefix}/b"

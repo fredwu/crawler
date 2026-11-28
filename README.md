@@ -168,6 +168,18 @@ destination for each export. The filesystem ownership rules exclude hostile
 concurrent local modification. There is no legacy URL-path writer or archive
 migration mode.
 
+Path policy: the parent must be owned by you, must not be group- or
+other-writable, and every ancestor must be a real directory owned by you or by
+root (shared writable ancestors need the sticky bit). A symlinked ancestor is
+refused. On macOS, `/tmp` and `/var` are symlinks to `/private/tmp` and
+`/private/var`, so pass the physical path, for example from
+`System.cmd("pwd", ["-P"], cd: System.tmp_dir!())`.
+
+Every staging directory, and every directory of the published archive, has mode
+0700, so only your user can list or enter it (files keep your umask). Change the
+modes after publication if others need access. Publication is atomic against process and VM failure (an archive is either
+absent or complete), but it is not durable against power loss: no file is fsynced.
+
 Logical URL identity, effective request representation, and interpretation identity
 are separate. Response reuse requires equivalent effective requests, including
 credentials, cookies, relevant headers, and partition context. Different script

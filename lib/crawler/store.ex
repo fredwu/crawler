@@ -546,8 +546,9 @@ defmodule Crawler.Store do
 
   def await_finalizer(target, deadline), do: call({:await_finalizer, target, deadline}, :infinity)
 
-  def export_prepare_next(opts, epoch, token, cursor, limit \\ 1),
-    do: export_reply(opts, {:prepare_next, epoch, token, cursor, limit})
+  @doc false
+  def export_prepare(opts, epoch, token, cursor),
+    do: call({:export, export_options(opts), {:prepare, epoch, token, cursor}})
 
   def export_seal(opts, epoch, token), do: export_reply(opts, {:seal, epoch, token})
 
@@ -588,12 +589,8 @@ defmodule Crawler.Store do
         {:refresh_candidate, epoch, target, version, descriptor, memberships}
       )
 
-  def export_refresh_discovered(opts, epoch, target, version, groups, bound),
-    do: export_command(opts, {:refresh_discovered, epoch, target, version, groups, bound})
-
-  def export_prepared(opts, epoch, token, target, operation, edges) do
-    export_command(opts, {:prepared, epoch, token, target, operation, edges})
-  end
+  def export_refresh_discovered(opts, epoch, target, version, groups, bound, edges),
+    do: export_command(opts, {:refresh_discovered, epoch, target, version, groups, bound, edges})
 
   defp export_command(opts, command) do
     opts = export_options(opts)
@@ -614,9 +611,6 @@ defmodule Crawler.Store do
       end
     end
   end
-
-  def export_rendered(opts, epoch, seal, target, operation),
-    do: call({:export, export_options(opts), {:rendered, epoch, seal, target, operation}})
 
   def export_commit(opts, epoch, token, seal, prepared, manifest_operation) do
     call(
@@ -673,59 +667,13 @@ defmodule Crawler.Store do
     end
   end
 
-  def export_reserve(opts, epoch, operation, plan),
-    do: call({:export, export_options(opts), {:reserve, epoch, operation, plan}})
+  @doc false
+  def export_write(opts, epoch, operation, plan, credit),
+    do: call({:export, export_options(opts), {:write, epoch, operation, plan, credit}})
 
-  def export_written(opts, epoch, operation, ack),
-    do: call({:export, export_options(opts), {:written, epoch, operation, ack}})
-
-  def start_export_io(opts, epoch, nonce) do
-    with {:ok, metadata} <- fund_export_receipt(opts, :source, 32_768, nil) do
-      try do
-        export_command(opts, {:io_start, epoch, nonce, metadata})
-      after
-        GenServer.call(__MODULE__, {:discard_export_pregrant, metadata})
-        release_resource(metadata)
-      end
-    end
-  end
-
-  def export_io_ready(owner, lease, nonce),
-    do: GenServer.call(owner, {:export_io_ready, lease, nonce})
-
-  def export_render_funding(opts, epoch, funding),
-    do: export_command(opts, {:render_funding, epoch, funding, :check})
-
-  def export_finish_render(opts, epoch, funding, bytes),
-    do: export_command(opts, {:render_funding, epoch, funding, {:commit, bytes}})
-
-  def export_custody(opts, epoch, operation, io, credit) do
-    with {:ok, metadata} <- fund_export_receipt(opts, :source, 32_768, nil) do
-      try do
-        call(
-          {:export, export_options(opts), {:io_custody, epoch, operation, io, credit, metadata}}
-        )
-      after
-        release_resource(metadata)
-      end
-    end
-  end
-
-  def export_deliver(opts, epoch, io, credit, payload) do
-    with {:ok, receipt} <- fund_payload(opts, payload) do
-      try do
-        call({:export, export_options(opts), {:io_deliver, epoch, io, credit, receipt, payload}})
-      after
-        release_resource(receipt)
-      end
-    end
-  end
-
-  def export_settled(opts, epoch, operation, result),
-    do: call({:export, export_options(opts), {:io_settled, epoch, operation, result}}, :infinity)
-
-  def export_abandon(opts, epoch, operation, reason),
-    do: call({:export, export_options(opts), {:io_abandon, epoch, operation, reason}})
+  @doc false
+  def export_written(opts, epoch, operation, ticket, rendered \\ nil),
+    do: call({:export, export_options(opts), {:written, epoch, operation, ticket, rendered}})
 
   def acquire_decoded(opts, attempt) when is_reference(attempt) do
     with_decode_context(opts, fn context ->
@@ -890,7 +838,31 @@ defmodule Crawler.Store do
     end
   end
 
-  def export_source_info(opts, epoch), do: export_target_reply(opts, {:source_info, epoch})
+  @source_backoff 5
+
+  @doc """
+  Waits for the current owner of this representation's source, if any. When that
+  owner already has its bounded set of waiters, the caller backs off and asks
+  again within its deadline instead of failing the export.
+  """
+  def export_source_info(opts, epoch), do: export_source_info(opts, epoch, @source_backoff)
+
+  defp export_source_info(opts, epoch, delay) do
+    case export_target_reply(opts, {:source_info, epoch}) do
+      {:error, :source_busy} ->
+        with :ok <- backoff(opts.crawler_deadline, delay),
+             do: export_source_info(opts, epoch, min(delay * 2, 100))
+
+      result ->
+        result
+    end
+  end
+
+  defp backoff(deadline, delay) do
+    wait = min(delay + :rand.uniform(delay), Crawler.Deadline.remaining(deadline))
+    Process.sleep(wait)
+    Crawler.Deadline.check(deadline)
+  end
 
   def export_source(opts, epoch, operation, type, final_url),
     do: export_command(opts, {:source, epoch, operation, type, final_url})
@@ -900,8 +872,8 @@ defmodule Crawler.Store do
   def export_candidate(opts, epoch, version, descriptor, memberships),
     do: export_command(opts, {:candidate, epoch, version, descriptor, memberships})
 
-  def export_discovered(opts, epoch, version, groups, bound),
-    do: export_command(opts, {:discovered, epoch, version, groups, bound})
+  def export_discovered(opts, epoch, version, groups, bound, edges),
+    do: export_command(opts, {:discovered, epoch, version, groups, bound, edges})
 
   defp export_target_reply(opts, command) do
     with {:ok, workspace} <- reserve_resource(opts, :scratch, 98_304) do

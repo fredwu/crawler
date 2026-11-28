@@ -7,7 +7,6 @@ defmodule Crawler.Export.StagedFinalizerTest do
   alias Crawler.Export.Filesystem, as: FS
   alias Crawler.Export.Finalizer
   alias Crawler.Export.Manifest
-  alias Crawler.Export.Session
   alias Crawler.Export.StagedIO
   alias Crawler.Job
   alias Crawler.Job.Outcome
@@ -54,7 +53,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       end
 
       {analysis, original, bound} = analyze("<p>credits</p>", "text/html", fn _ -> nil end)
-      {:ok, plan} = plan_metadata("credits.etf", analysis, original, bound, nil, make_ref())
+      {:ok, plan} = plan_metadata(c, "credits.etf", analysis, original, bound, nil)
 
       assert {:ok, overlap_only} =
                StagedIO.funding(
@@ -73,20 +72,6 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert {:error, {:limit, :backing_capacity}} =
                StagedIO.encode(plan, analysis, original, bound, no_backing)
 
-      root = :binary.copy("x", 1_100_000)
-      view = binary_part(root, 0, 100_000)
-      assert :binary.referenced_byte_size(view) > byte_size(view)
-      {:ok, source} = StagedIO.plan_source("borrowed.bin", view, make_ref(), :borrowed)
-
-      assert {:error, {:limit, :backing_capacity}} =
-               StagedIO.write(source, view, c.fs, overlap_only)
-
-      assert {:ok, backing_only} =
-               StagedIO.funding(c.ledger, %{c.credit | retained: []}, c.lease, self())
-
-      assert {:error, {:limit, :backing_capacity}} =
-               StagedIO.write(source, view, c.fs, backing_only)
-
       assert :ok = Store.release_resource(hd(c.credit.backing))
       assert {:error, :stale_resource} = StagedIO.authorized(c.funding, 0)
       assert {:error, :unfunded} = StagedIO.funding(c.ledger, c.credit, c.lease, self())
@@ -104,21 +89,16 @@ defmodule Crawler.Export.StagedFinalizerTest do
                StagedIO.funding(c.ledger, %{c.credit | unavailable: unavailable}, c.lease, self())
 
       assert {:ok, plan} =
-               StagedIO.plan_metadata(
-                 "seed.etf",
-                 analysis,
-                 original,
-                 bound,
-                 :css_final,
-                 make_ref(),
-                 %{unavailable: unavailable, root: :borrowed}
-               )
+               plan_metadata(c, "seed.etf", analysis, original, bound, :css_final, %{
+                 unavailable: unavailable,
+                 root: :borrowed
+               })
 
       assert {:error, :funding_lineage_mismatch} =
                StagedIO.encode(plan, analysis, original, bound, c.funding)
 
       {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, funding)
-      {:ok, _} = StagedIO.write(plan, bytes, c.fs, funding)
+      {:ok, _} = write(plan, bytes, c.fs)
       {:ok, replay} = StagedIO.replay(plan, c.receipt, funding)
       assert replay.bound.budget.retained >= unavailable
 
@@ -151,18 +131,12 @@ defmodule Crawler.Export.StagedFinalizerTest do
                StagedIO.funding(c.ledger, %{c.credit | backing: []}, c.lease, self())
 
       {:ok, plan} =
-        StagedIO.plan_metadata("converted.etf", converted, original, bound, nil, make_ref(), %{
+        plan_metadata(c, "converted.etf", converted, original, bound, nil, %{
           unavailable: 0,
           root: :retained
         })
 
       assert {:ok, _, _, _} = StagedIO.encode(plan, converted, original, bound, funding)
-      {:ok, source_plan} = StagedIO.plan_source("converted.source", source, make_ref(), :retained)
-      assert {:ok, _} = StagedIO.write(source_plan, source, c.fs, funding)
-      {:ok, borrowed_plan} = StagedIO.plan_source("unpaid.source", source, make_ref(), :borrowed)
-
-      assert {:error, {:limit, :backing_capacity}} =
-               StagedIO.write(borrowed_plan, source, c.fs, funding)
     end)
   end
 
@@ -175,11 +149,11 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert :erlang.external_size(revisions) > 256
 
       assert {:ok, plan} =
-               plan_metadata("vector.etf", analysis, original, bound, revisions, make_ref())
+               plan_metadata(c, "vector.etf", analysis, original, bound, revisions)
 
       assert plan.css_revision === revisions
       assert {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, c.funding)
-      assert {:ok, _} = StagedIO.write(plan, bytes, c.fs, c.funding)
+      assert {:ok, _} = write(plan, bytes, c.fs)
       assert {:ok, replay} = StagedIO.replay(plan, c.receipt, c.funding)
       assert replay.css_revision === revisions
       assert replay.bound.budget.counts === bound.budget.counts
@@ -189,11 +163,11 @@ defmodule Crawler.Export.StagedFinalizerTest do
       too_large = List.duplicate(:binary.copy("x", 1_000_000), 20)
 
       assert {:error, {:limit, :analysis_bytes}} =
-               plan_metadata("large.etf", analysis, original, bound, too_large, make_ref())
+               plan_metadata(c, "large.etf", analysis, original, bound, too_large)
 
       for invalid <- [self(), fn -> :not_metadata end] do
         assert {:error, :unsupported_metadata} =
-                 plan_metadata("invalid.etf", analysis, original, bound, invalid, make_ref())
+                 plan_metadata(c, "invalid.etf", analysis, original, bound, invalid)
       end
     end)
   end
@@ -213,7 +187,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                StagedIO.funding(c.ledger, %{c.credit | unavailable: unavailable}, c.lease, self())
 
       assert {:ok, plan} =
-               StagedIO.plan_metadata("later.etf", analysis, original, bound, nil, make_ref(), %{
+               plan_metadata(c, "later.etf", analysis, original, bound, nil, %{
                  unavailable: unavailable,
                  root: :borrowed
                })
@@ -240,7 +214,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       end
 
       assert {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, funding)
-      assert {:ok, _} = StagedIO.write(plan, bytes, c.fs, funding)
+      assert {:ok, _} = write(plan, bytes, c.fs)
       assert {:ok, replay} = StagedIO.replay(plan, c.receipt, funding)
       assert replay.bound.budget.retained >= unavailable
       assert replay.bound.budget.counts === bound.budget.counts
@@ -248,18 +222,10 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert replay.original_budget === original.budget
 
       assert {:error, :invalid_lineage} =
-               StagedIO.plan_metadata(
-                 "unfunded.etf",
-                 analysis,
-                 original,
-                 bound,
-                 nil,
-                 make_ref(),
-                 %{
-                   unavailable: bound.budget.retained + 1,
-                   root: :borrowed
-                 }
-               )
+               plan_metadata(c, "unfunded.etf", analysis, original, bound, nil, %{
+                 unavailable: bound.budget.retained + 1,
+                 root: :borrowed
+               })
     end)
   end
 
@@ -432,12 +398,12 @@ defmodule Crawler.Export.StagedFinalizerTest do
                   analyze(~s|<a href="/ended">end</a>|, "text/html", fn _ -> nil end)
 
                 {:ok, plan} =
-                  plan_metadata("ended.etf", analysis, original, collection, nil, make_ref())
+                  plan_metadata(c, "ended.etf", analysis, original, collection, nil)
 
                 {:ok, plan, bytes, _} =
                   StagedIO.encode(plan, analysis, original, collection, funding)
 
-                {:ok, _} = StagedIO.write(plan, bytes, c.fs, funding)
+                {:ok, _} = write(plan, bytes, c.fs)
 
                 send(
                   parent,
@@ -454,8 +420,8 @@ defmodule Crawler.Export.StagedFinalizerTest do
           send(parent, {marker, :execution_result, result})
         end)
 
-      assert_receive {^marker, plan, counts, peak, historical}, 2000
-      assert_receive {^marker, :execution_result, :ok}, 2000
+      assert_receive {^marker, plan, counts, peak, historical}, 10_000
+      assert_receive {^marker, :execution_result, :ok}, 10_000
       assert_receive {:DOWN, ^monitor, :process, ^producer, :normal}, 2000
       ledger = :sys.get_state(Store).resources
       for ref <- historical, do: assert(Resources.receipt(ledger, ref) == nil)
@@ -481,22 +447,13 @@ defmodule Crawler.Export.StagedFinalizerTest do
       {analysis, original, bound} =
         analyze(~s|<a href="/missing#frag">x</a>|, "text/html", fn _ -> nil end)
 
-      {:ok, plan} =
-        plan_metadata(
-          "analysis.etf",
-          analysis,
-          original,
-          bound,
-          :settled_css,
-          make_ref()
-        )
+      {:ok, plan} = plan_metadata(c, "analysis.etf", analysis, original, bound, :settled_css)
 
       {:ok, plan, bytes, encoded_budget} =
         StagedIO.encode(plan, analysis, original, bound, c.funding)
 
       assert encoded_budget.counts == bound.budget.counts
-      assert {:ok, ack} = StagedIO.write(plan, bytes, c.fs, c.funding)
-      assert ack.plan == plan
+      assert {:ok, _ticket} = write(plan, bytes, c.fs)
       assert {:ok, replay} = StagedIO.replay(plan, c.receipt, c.funding)
       assert :erlang.binary_to_term(bytes).original.occurrences == original.occurrences
       assert replay.bound.occurrences == bound.occurrences
@@ -528,9 +485,9 @@ defmodule Crawler.Export.StagedFinalizerTest do
       source = Enum.map_join(1..1000, fn n -> ~s|<a href="/page#{n}">link</a>| end)
       {analysis, original, bound} = analyze(source, "text/html", fn _ -> nil end)
       assert length(original.occurrences) == 1000
-      {:ok, plan} = plan_metadata("many.etf", analysis, original, bound, nil, make_ref())
+      {:ok, plan} = plan_metadata(c, "many.etf", analysis, original, bound, nil)
       {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, c.funding)
-      {:ok, _} = StagedIO.write(plan, bytes, c.fs, c.funding)
+      {:ok, _} = write(plan, bytes, c.fs)
       assert {:ok, replay} = StagedIO.replay(plan, c.receipt, c.funding)
       assert replay.bound.budget.counts.occurrences == 1000
       assert replay.bound.budget.counts == bound.budget.counts
@@ -556,17 +513,17 @@ defmodule Crawler.Export.StagedFinalizerTest do
       bound = Map.put(bound, :shared_fixture, original.shared_fixture)
 
       assert {:error, {:limit, :analysis_bytes}} =
-               plan_metadata("amplified.etf", analysis, original, bound, nil, make_ref())
+               plan_metadata(c, "amplified.etf", analysis, original, bound, nil)
 
       refute File.exists?(Path.join(c.receipt.stage, "metadata/amplified.etf"))
 
       {analysis, original, bound} = analyze(~s|<a href="/x">x</a>|, "text/html", fn _ -> nil end)
 
       {:ok, plan} =
-        plan_metadata("small.etf", analysis, original, bound, nil, make_ref())
+        plan_metadata(c, "small.etf", analysis, original, bound, nil)
 
       {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, c.funding)
-      {:ok, _} = StagedIO.write(plan, bytes, c.fs, c.funding)
+      {:ok, _} = write(plan, bytes, c.fs)
 
       assert {:ok, narrow} = Store.reserve_resource(c.opts, :snapshot, plan.read_capacity)
 
@@ -593,101 +550,24 @@ defmodule Crawler.Export.StagedFinalizerTest do
     end)
   end
 
-  test "released real receipt fences IO and delivered payloads" do
+  test "a released receipt fences reads and later funding" do
     with_context(fn c ->
       {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
-
-      message =
-        {:crawler_resource_delivery, c.resource, c.lease, self(), make_ref(),
-         {:source, plan, "one"}}
-
-      assert {:ok, {:source, ^plan, "one"}, _} = StagedIO.delivery(message, c.funding)
-
-      assert {:error, :invalid_delivery} =
-               StagedIO.delivery(put_elem(message, 1, make_ref()), c.funding)
-
+      assert {:ok, _ticket} = write(plan, "one", c.fs)
+      assert {:ok, "one"} = StagedIO.read(plan, c.receipt, c.funding)
       assert :ok = Store.release_resource(c.resource)
       assert Authority.execution_current?(c.lease, self())
-      assert {:error, :stale_resource} = StagedIO.delivery(message, c.funding)
-      assert {:error, :stale_resource} = StagedIO.write(plan, "one", c.fs, c.funding)
-      refute File.exists?(Path.join(c.receipt.stage, "source/one.bin"))
+      assert {:error, :stale_resource} = StagedIO.read(plan, c.receipt, c.funding)
 
       assert {:error, :unfunded} =
                StagedIO.funding(c.ledger, %{c.credit | overlap: make_ref()}, c.lease, self())
     end)
   end
 
-  test "IO-worker delivery adopts a real prepaid grant and returns only a staged acknowledgement" do
-    with_context(fn c ->
-      executor = self()
-      barrier = make_ref()
-      filesystem = c.fs
-      lease = c.lease
-      owner = Process.whereis(Store)
-      for receipt <- c.resources, do: assert(:ok == Store.release_resource(receipt))
-      {:ok, plan} = StagedIO.plan_source("transport.bin", "one", make_ref(), :borrowed)
-
-      {:ok, payload_bytes} =
-        Crawler.Store.Retained.bytes({:write, plan, "one"}, c.opts.max_analysis_bytes)
-
-      {:ok, backing} = Store.reserve_resource(c.opts, :response, plan.root_bytes)
-      {:ok, resource} = Store.reserve_resource(c.opts, :snapshot, payload_bytes)
-      assert :ok = Store.commit_resource(backing, plan.root_bytes)
-      assert :ok = Store.commit_resource(resource, payload_bytes)
-      credit = %{retained: [], backing: [backing], overlap: resource, unavailable: 0}
-
-      {worker, monitor} =
-        spawn_monitor(fn ->
-          receive do
-            {:funding, funding} ->
-              receive do
-                {:crawler_resource_delivery, _, _, _, _, _} = message ->
-                  StagedIO.perform_delivery(message, funding, filesystem, owner)
-                  ledger = :sys.get_state(Store).resources
-                  receipt = Resources.receipt(ledger, resource)
-
-                  send(
-                    executor,
-                    {barrier, Map.has_key?(receipt.holders, self()),
-                     Resources.holder_size(ledger, self()),
-                     Authority.resource_current?(resource, lease, self())}
-                  )
-
-                  receive do
-                    :stop -> :ok
-                  end
-
-                :stop ->
-                  :ok
-              end
-
-            :stop ->
-              :ok
-          end
-        end)
-
-      try do
-        for ref <- [backing, resource], do: assert(:ok == Store.retain_resource(ref, worker))
-        ledger = :sys.get_state(Store).resources
-        assert Resources.receipt(ledger, resource).holders[worker].status == :pending
-        assert {:ok, funding} = StagedIO.funding(ledger, credit, c.lease, worker)
-        send(worker, {:funding, funding})
-        assert {:ok, ref} = Store.deliver_resource(resource, worker, {:write, plan, "one"})
-        assert_receive {^ref, {:ok, %StagedIO.Ack{plan: ^plan}}}, 1000
-        assert_receive {^barrier, false, 0, false}, 1000
-        assert File.read!(Path.join(c.receipt.stage, "source/transport.bin")) == "one"
-      after
-        send(worker, :stop)
-        assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 1000
-        for receipt <- [backing, resource], do: Store.release_resource(receipt)
-      end
-    end)
-  end
-
   test "empty staged sources retain digest, size and existence checks" do
     with_context(fn c ->
       {:ok, plan} = StagedIO.plan_source("empty.source", "", make_ref(), :borrowed)
-      assert {:ok, _} = StagedIO.write(plan, "", c.fs, c.funding)
+      assert {:ok, _} = write(plan, "", c.fs)
       assert {:ok, ""} = StagedIO.read(plan, c.receipt, c.funding)
 
       assert {:error, :digest_mismatch} =
@@ -706,10 +586,10 @@ defmodule Crawler.Export.StagedFinalizerTest do
       {analysis, original, bound} = analyze("<p>x</p>", "text/html", fn _ -> nil end)
 
       {:ok, plan} =
-        plan_metadata("integrity.etf", analysis, original, bound, nil, make_ref())
+        plan_metadata(c, "integrity.etf", analysis, original, bound, nil)
 
       {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, c.funding)
-      {:ok, _} = StagedIO.write(plan, bytes, c.fs, c.funding)
+      {:ok, _} = write(plan, bytes, c.fs)
       path = Path.join(c.receipt.stage, "metadata/integrity.etf")
 
       assert {:error, :metadata_capsule_mismatch} =
@@ -755,29 +635,28 @@ defmodule Crawler.Export.StagedFinalizerTest do
     with_context(fn c ->
       first = job(c)
       second = job(c)
-      {:ok, session} = Session.admit(c.session, c.epoch, first)
-      {:ok, session} = Session.admit(session, c.epoch, second)
+      pipeline = c.pipeline |> admit(first) |> admit(second)
       first_source = ~s|<a href="/second#section">next</a><a href="/absent">online</a>|
       second_source = ~s|<a href="/first">back</a>|
 
-      session =
-        resource(c, session, first, first_source, "text/html", "a", fn ref ->
+      pipeline =
+        resource(c, pipeline, first, first_source, "text/html", "a", fn ref ->
           if String.starts_with?(ref.value, "/second"), do: second.id, else: nil
         end)
 
-      session =
-        resource(c, session, second, second_source, "text/html", "b", fn _ -> first.id end)
+      pipeline =
+        resource(c, pipeline, second, second_source, "text/html", "b", fn _ -> first.id end)
 
-      finalizer = Job.new(:finalize, c.authority, %{})
       seal = make_ref()
-      {:ok, snapshot, session} = Session.seal(session, c.epoch, seal, finalizer)
+      {:ok, snapshot, manifest} = Manifest.seal(pipeline.manifest, c.epoch, seal)
+      pipeline = %{pipeline | manifest: manifest}
       assert length(Manifest.artifacts(snapshot)) == 2
       refute File.exists?(Path.join(c.root, "archive"))
 
-      session =
-        Enum.reduce([second.id, first.id], session, fn target, session ->
+      pipeline =
+        Enum.reduce([second.id, first.id], pipeline, fn target, pipeline ->
           {:ok, bytes, _stats} =
-            Finalizer.render(snapshot, target, session.staged, c.receipt, c.funding)
+            Finalizer.render(snapshot, target, pipeline.staged, c.receipt, c.funding)
 
           if target == first.id do
             assert bytes =~ "./#{String.duplicate("b", 24)}.html#section"
@@ -789,26 +668,22 @@ defmodule Crawler.Export.StagedFinalizerTest do
           refute bytes =~ "secret"
           assert String.starts_with?(bytes, <<0xEF, 0xBB, 0xBF>>)
           {:ok, plan} = Finalizer.plan_output(snapshot, target, bytes)
-          {session, operation} = stage(c, session, plan, bytes)
-          {:ok, session} = Session.rendered(session, c.epoch, seal, target, operation)
-          session
+          {pipeline, operation} = stage(c, pipeline, plan, bytes)
+          {:ok, manifest} = Manifest.rendered(pipeline.manifest, seal, target, operation)
+          %{pipeline | manifest: manifest}
         end)
 
       {:ok, plan, bytes} =
         Finalizer.public_manifest(snapshot, @limits.max_manifest_bytes, c.funding)
 
       refute bytes =~ "secret"
-      {session, manifest_operation} = stage(c, session, plan, bytes)
-
-      assert :ok =
-               Session.validate_commit(session, c.epoch, seal, finalizer.id, manifest_operation)
-
+      {pipeline, manifest_operation} = stage(c, pipeline, plan, bytes)
+      assert :ok = Manifest.validate_commit(pipeline.manifest, seal, manifest_operation)
       {:ok, prepared} = FS.prepare(c.fs)
       assert :ok = FS.promote(prepared)
-      assert {:ok, ready} = Session.promoted(session, manifest_operation, Outcome.new(:succeeded))
-      assert Session.status(ready).state == :ready
-      assert ready.finalizer.outcome.status == :succeeded
-      assert {:error, _} = Session.terminate(ready, Outcome.new(:failed))
+      assert {:ok, ready} = Manifest.ready(pipeline.manifest, seal, manifest_operation)
+      assert Manifest.status(ready).state == :ready
+      assert {:error, :closed_export} = Manifest.fail(ready, :failed)
       assert {:error, :closed} = FS.promote(prepared)
       assert {:ok, :promoted} = finish(c.fs)
       assert File.exists?(Path.join(c.root, "archive/manifest.json"))
@@ -816,49 +691,50 @@ defmodule Crawler.Export.StagedFinalizerTest do
     end)
   end
 
-  test "response MIME controls copy paths and incomplete/cancelled finalization never promotes" do
+  test "response MIME controls copy paths, copies link to sources and cancelled finalization never promotes" do
     with_context(fn c ->
       target = job(c)
-      {:ok, session} = Session.admit(c.session, c.epoch, target)
+      pipeline = admit(c.pipeline, target)
       bytes = <<1, 2, 3>>
       {:ok, plan} = StagedIO.plan_source("binary.bin", bytes, make_ref(), :borrowed)
-      {session, source_operation} = stage(c, session, plan, bytes)
+      {pipeline, source_operation} = stage(c, pipeline, plan, bytes)
 
-      {:ok, session} =
-        Session.response(
-          session,
-          c.epoch,
-          target.id,
+      pipeline =
+        response(
+          pipeline,
+          target,
           source_operation,
           "text/css",
           "https://user:secret@example.test/wrong.jpg"
         )
 
-      {:ok, session} = Session.copy(session, c.epoch, target.id, String.duplicate("c", 24))
-      {:ok, session} = Session.settle(session, c.epoch, target.id, Outcome.new(:succeeded))
-      finalizer = Job.new(:finalize, c.authority, %{})
-      {:ok, snapshot, session} = Session.seal(session, c.epoch, :seal, finalizer)
-      assert snapshot.artifacts[target.id].path =~ ".css"
+      pipeline = interpretation(pipeline, target, String.duplicate("c", 24), :copy)
+      {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
+      {:ok, snapshot, manifest} = Manifest.seal(manifest, c.epoch, :seal)
+      pipeline = %{pipeline | manifest: manifest}
+      path = snapshot.artifacts[target.id].path
+      assert path =~ ".css"
 
-      assert {:ok, ^bytes, nil} =
-               Finalizer.render(snapshot, target.id, session.staged, c.receipt, c.funding)
+      assert {:error, :ineligible_target} =
+               Finalizer.render(snapshot, target.id, pipeline.staged, c.receipt, c.funding)
+
+      assert {:ok, _ticket} =
+               FS.link(c.fs, make_ref(), {:source, "binary.bin"}, {:archive, path}, 3, 5_000)
+
+      assert_receive {:crawler_filesystem_staged, _, _, {:ok, _}}
+      linked = Path.join([c.receipt.stage, "archive", path])
+      assert File.read!(linked) == bytes
+
+      assert File.stat!(linked).inode ==
+               File.stat!(Path.join(c.receipt.stage, "source/binary.bin")).inode
 
       assert {:error, :unrendered_artifact} =
-               Session.validate_commit(session, c.epoch, :seal, finalizer.id, make_ref())
-
-      assert {:error, :source_revision_mismatch} =
-               Finalizer.render(
-                 snapshot,
-                 target.id,
-                 Map.put(session.staged, source_operation, %{plan | source_revision: <<0>>}),
-                 c.receipt,
-                 c.funding
-               )
+               Manifest.validate_commit(pipeline.manifest, :seal, make_ref())
 
       {:ok, prepared} = FS.prepare(c.fs)
       assert :ok = FS.cancel(prepared)
-      {:ok, session} = Session.terminate(session, Outcome.new(:cancelled))
-      assert session.finalizer.outcome.status == :cancelled
+      {:ok, cancelled} = Manifest.cancel(pipeline.manifest)
+      assert cancelled.state == :cancelled
       assert {:error, :closed} = FS.promote(prepared)
       assert {:ok, :aborted} = finish(c.fs)
       refute File.exists?(Path.join(c.root, "archive"))
@@ -869,27 +745,28 @@ defmodule Crawler.Export.StagedFinalizerTest do
     with_context(fn c ->
       first = job(c)
       second = %{job(c) | representation_id: first.representation_id}
-      {:ok, session} = Session.admit(c.session, c.epoch, first)
-      {:ok, session} = Session.admit(session, c.epoch, second)
+      pipeline = c.pipeline |> admit(first) |> admit(second)
       source = ~s|import("./child");|
       source_revision = make_ref()
-      {:ok, plan} = StagedIO.plan_source("shared.source", source, source_revision, :borrowed)
-      {session, source_operation} = stage(c, session, plan, source)
 
-      {:ok, session} =
-        Session.response(
-          session,
-          c.epoch,
-          first.id,
+      {:ok, source_plan} =
+        StagedIO.plan_source("shared.source", source, source_revision, :borrowed)
+
+      {pipeline, source_operation} = stage(c, pipeline, source_plan, source)
+
+      pipeline =
+        response(
+          pipeline,
+          first,
           source_operation,
           "text/javascript",
           "https://user:secret@example.test/wrong.css"
         )
 
-      session =
-        Enum.reduce([{first, :script, "s"}, {second, :module, "m"}], session, fn {target, goal,
-                                                                                  letter},
-                                                                                 session ->
+      pipeline =
+        Enum.reduce([{first, :script, "s"}, {second, :module, "m"}], pipeline, fn {target, goal,
+                                                                                   letter},
+                                                                                  pipeline ->
           opts =
             Map.merge(@analysis_limits, %{
               url: "https://example.test/script",
@@ -904,47 +781,33 @@ defmodule Crawler.Export.StagedFinalizerTest do
           {:ok, bound} = Analysis.bind(original, fn _ -> nil end)
 
           {:ok, plan} =
-            plan_metadata(
+            StagedIO.plan_metadata(
               letter <> ".etf",
+              source_plan,
               analysis,
               original,
               bound,
               nil,
-              source_revision
+              %{unavailable: 0, root: :borrowed}
             )
 
           {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, c.funding)
-          {session, metadata_operation} = stage(c, session, plan, bytes)
+          {pipeline, metadata_operation} = stage(c, pipeline, plan, bytes)
 
-          assert {:error, :changed_occurrence_collection} =
-                   Session.interpretation(
-                     session,
-                     c.epoch,
-                     target.id,
-                     metadata_operation,
-                     String.duplicate(letter, 24),
-                     StagedIO.compact_edges(
-                       Enum.map(bound.occurrences, &%{&1 | target: make_ref()})
-                     )
-                   )
-
-          {:ok, session} =
-            Session.interpretation(
-              session,
-              c.epoch,
-              target.id,
-              metadata_operation,
+          pipeline =
+            interpretation(
+              pipeline,
+              target,
               String.duplicate(letter, 24),
-              StagedIO.compact_edges(bound.occurrences)
+              {:rewrite, metadata_operation, StagedIO.compact_edges(bound.occurrences)}
             )
 
-          {:ok, session} = Session.settle(session, c.epoch, target.id, Outcome.new(:succeeded))
-          session
+          {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
+          %{pipeline | manifest: manifest}
         end)
 
-      {:ok, snapshot, session} =
-        Session.seal(session, c.epoch, :seal, Job.new(:finalize, c.authority, %{}))
-
+      {:ok, snapshot, manifest} = Manifest.seal(pipeline.manifest, c.epoch, :seal)
+      pipeline = %{pipeline | manifest: manifest}
       assert snapshot.artifacts[first.id].source_revision == source_revision
       assert snapshot.artifacts[second.id].source_revision == source_revision
 
@@ -958,7 +821,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
         assert snapshot.artifacts[target].path =~ ".js"
 
         assert {:ok, output, _} =
-                 Finalizer.render(snapshot, target, session.staged, c.receipt, c.funding)
+                 Finalizer.render(snapshot, target, pipeline.staged, c.receipt, c.funding)
 
         assert output =~ "https://example.test/child"
       end
@@ -992,7 +855,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                )
 
       assert File.read!(Path.join(c.root, "solo.css")) == "body {}"
-      assert Session.status(c.session).state == :admitting
+      assert Manifest.status(c.pipeline.manifest).state == :admitting
       refute File.exists?(Path.join(c.root, "archive"))
     end)
   end
@@ -1018,15 +881,14 @@ defmodule Crawler.Export.StagedFinalizerTest do
     {analysis, original, bound}
   end
 
-  defp resource(c, session, target, source, type, letter, resolver) do
-    {:ok, plan} = StagedIO.plan_source(letter <> ".source", source, make_ref(), :borrowed)
-    {session, source_operation} = stage(c, session, plan, source)
+  defp resource(c, pipeline, target, source, type, letter, resolver) do
+    {:ok, source_plan} = StagedIO.plan_source(letter <> ".source", source, make_ref(), :borrowed)
+    {pipeline, source_operation} = stage(c, pipeline, source_plan, source)
 
-    {:ok, session} =
-      Session.response(
-        session,
-        c.epoch,
-        target.id,
+    pipeline =
+      response(
+        pipeline,
+        target,
         source_operation,
         type,
         "https://user:secret@example.test/" <> letter
@@ -1035,45 +897,109 @@ defmodule Crawler.Export.StagedFinalizerTest do
     {analysis, original, bound} = analyze(source, type, resolver)
 
     {:ok, plan} =
-      plan_metadata(
+      StagedIO.plan_metadata(
         letter <> ".etf",
+        source_plan,
         analysis,
         original,
         bound,
         :settled,
-        session.staged[source_operation].source_revision
+        %{unavailable: 0, root: :borrowed}
       )
 
     {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, c.funding)
-    {session, metadata_operation} = stage(c, session, plan, bytes)
+    {pipeline, metadata_operation} = stage(c, pipeline, plan, bytes)
 
-    {:ok, session} =
-      Session.interpretation(
-        session,
-        c.epoch,
-        target.id,
-        metadata_operation,
+    pipeline =
+      interpretation(
+        pipeline,
+        target,
         String.duplicate(letter, 24),
-        StagedIO.compact_edges(bound.occurrences)
+        {:rewrite, metadata_operation, StagedIO.compact_edges(bound.occurrences)}
       )
 
-    {:ok, session} = Session.settle(session, c.epoch, target.id, Outcome.new(:succeeded))
-    session
+    {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
+    %{pipeline | manifest: manifest}
   end
 
-  defp plan_metadata(path, analysis, original, bound, css, source) do
-    StagedIO.plan_metadata(path, analysis, original, bound, css, source, %{
-      unavailable: 0,
-      root: :borrowed
-    })
+  # Stages the analysis root source so replay can re-attach it from disk.
+  defp plan_metadata(c, path, analysis, original, bound, css, lineage \\ nil) do
+    source = analysis.regions[analysis.root].source
+    name = "sources/" <> Base.encode16(:crypto.strong_rand_bytes(9), case: :lower)
+    {:ok, source_plan} = StagedIO.plan_source(name, source, make_ref(), :borrowed)
+    {:ok, _ticket} = write(source_plan, source, c.fs)
+    lineage = lineage || %{unavailable: 0, root: :borrowed}
+    StagedIO.plan_metadata(path, source_plan, analysis, original, bound, css, lineage)
   end
 
-  defp stage(c, session, plan, bytes) do
+  defp write(plan, bytes, fs) do
+    with {:ok, ticket} <- FS.reserve(fs, plan.area, plan.path, plan.bytes),
+         :ok <- FS.write(fs, ticket, bytes),
+         do: {:ok, ticket}
+  end
+
+  defp admit(pipeline, job) do
+    {:ok, manifest} =
+      Manifest.admit(pipeline.manifest, job.id, job.representation_id, job.interpretation_id)
+
+    %{pipeline | manifest: manifest}
+  end
+
+  defp stage(c, pipeline, plan, bytes) do
     operation = make_ref()
-    {:ok, session} = Session.reserve(session, c.epoch, operation, plan)
-    {:ok, ack} = StagedIO.write(plan, bytes, c.fs, c.funding)
-    {:ok, session} = Session.written(session, c.epoch, operation, ack)
-    {session, operation}
+
+    {:ok, manifest} =
+      Manifest.reserve(pipeline.manifest, operation, plan.area, plan.path, plan.bytes)
+
+    {:ok, _ticket} = write(plan, bytes, c.fs)
+    {:ok, manifest} = Manifest.written(manifest, operation)
+
+    {%{pipeline | manifest: manifest, staged: Map.put(pipeline.staged, operation, plan)},
+     operation}
+  end
+
+  defp response(pipeline, target, operation, type, url) do
+    {:ok, manifest} =
+      Manifest.put_response(pipeline.manifest, target.representation_id, %{
+        source_handle: operation,
+        source_ticket: operation,
+        source_revision: pipeline.staged[operation].source_revision,
+        content_type: type,
+        final_url: url
+      })
+
+    %{pipeline | manifest: manifest}
+  end
+
+  defp interpretation(pipeline, target, public_id, :copy) do
+    response = pipeline.manifest.responses[target.representation_id]
+
+    {:ok, manifest} =
+      Manifest.put_interpretation(pipeline.manifest, target.id, %{
+        public_id: public_id,
+        source_revision: response.source_revision,
+        render_mode: :copy
+      })
+
+    {:ok, manifest} = Manifest.put_edges(manifest, target.id, [])
+    %{pipeline | manifest: manifest}
+  end
+
+  defp interpretation(pipeline, target, public_id, {:rewrite, operation, edges}) do
+    metadata = pipeline.staged[operation]
+
+    {:ok, manifest} =
+      Manifest.put_interpretation(pipeline.manifest, target.id, %{
+        public_id: public_id,
+        source_revision: metadata.source_revision,
+        render_mode: :rewrite,
+        analysis_revision: metadata.analysis_revision,
+        analysis_handle: operation,
+        occurrences_handle: operation
+      })
+
+    {:ok, manifest} = Manifest.put_edges(manifest, target.id, edges)
+    %{pipeline | manifest: manifest}
   end
 
   defp job(c),
@@ -1136,13 +1062,8 @@ defmodule Crawler.Export.StagedFinalizerTest do
                      try do
                        epoch = make_ref()
 
-                       {:ok, session} =
-                         Session.new(
-                           String.duplicate("e", 24),
-                           {scope, bound.generation},
-                           epoch,
-                           @limits
-                         )
+                       {:ok, manifest} =
+                         Manifest.new(String.duplicate("e", 24), epoch, @limits)
 
                        callback.(%{
                          root: root,
@@ -1157,7 +1078,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                          lease: bound.execution_lease,
                          envelope: ResourceManager.envelope(bound),
                          epoch: epoch,
-                         session: session,
+                         pipeline: %{manifest: manifest, staged: %{}},
                          authority: {scope, bound.generation, bound[:queue]}
                        })
 

@@ -42,8 +42,8 @@ defmodule Crawler.Store.ResourceManager do
           Map.get(state.source_cache_resources, receipt, 0) > 0 ->
         state
 
-      Map.get(state.export_io_resources, receipt, 0) > 0 ->
-        Crawler.Store.ExportIO.defer_owner_release(state, receipt)
+      Map.get(state.export_custody, receipt, 0) > 0 ->
+        Crawler.Store.ExportRun.defer_owner_release(state, receipt)
 
       true ->
         elem(transition(state, Resources.release(state.resources, receipt, self())), 1)

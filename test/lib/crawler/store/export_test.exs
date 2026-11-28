@@ -3,9 +3,7 @@ defmodule Crawler.Store.ExportTest do
 
   alias Crawler.Analysis
   alias Crawler.Export.Manifest
-  alias Crawler.Export.Session
   alias Crawler.Export.StagedIO
-  alias Crawler.Export.StagedIO.Ack
   alias Crawler.Job
   alias Crawler.Job.Outcome
   alias Crawler.Store.Export
@@ -37,8 +35,7 @@ defmodule Crawler.Store.ExportTest do
     generation = {make_ref(), scope, make_ref()}
     authority = {scope, generation, self()}
     epoch = make_ref()
-    {:ok, session} = Session.new(String.duplicate("e", 24), {scope, generation}, epoch, @limits)
-    {:ok, state} = Export.new(session)
+    {:ok, state} = Export.new(String.duplicate("e", 24), {scope, generation}, epoch, @limits)
 
     %{
       state: state,
@@ -62,69 +59,51 @@ defmodule Crawler.Store.ExportTest do
     assert {:error, :stale_epoch} = Export.admit(state, make_ref(), job)
   end
 
-  test "helper metadata is a reserved subset of Session's existing aggregate cap", c do
+  test "helper metadata is a reserved subset of the existing aggregate cap", c do
     assert c.state.charged_bytes > 0
-    assert c.state.session.descriptor_bytes == c.state.charged_bytes
+    assert c.state.descriptor_bytes == c.state.charged_bytes
     job = job(c)
     {:ok, wide} = Export.admit(c.state, c.epoch, job)
-    used = wide.session.descriptor_bytes + wide.session.manifest.metadata_bytes
+    used = wide.descriptor_bytes + wide.manifest.metadata_bytes
     limits = %{@limits | max_manifest_bytes: used - 1}
 
-    {:ok, session} =
-      Session.new(c.state.session.manifest.id, c.state.session.run, c.epoch, limits)
-
-    {:ok, small} = Export.new(session)
+    {:ok, small} = Export.new(c.state.manifest.id, c.state.run, c.epoch, limits)
     assert {:error, {:limit, :max_manifest_bytes}} = Export.admit(small, c.epoch, job)
     assert small.targets == %{}
-    assert small.session.manifest.targets == %{}
+    assert small.manifest.targets == %{}
     assert small.dirty_count == 0
   end
 
-  test "Session IO descriptors consume the same remaining cap without losing helper debit", c do
+  test "IO descriptors consume the same remaining cap without losing helper debit", c do
     {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
     operation = make_ref()
-    {:ok, session} = Session.reserve(c.state.session, c.epoch, operation, plan)
-    assert {:ok, state} = Export.put_session(c.state, session)
+    {:ok, state} = Export.reserve(c.state, c.epoch, operation, plan)
     assert state.charged_bytes == c.state.charged_bytes
-    assert state.session.descriptor_bytes > state.charged_bytes
-    assert {:existing, ^state} = Export.put_session(state, state.session)
+    assert state.descriptor_bytes > state.charged_bytes
+    assert {:error, :operation_exists} = Export.reserve(state, c.epoch, operation, plan)
+    assert {:error, :stale_epoch} = Export.reserve(c.state, make_ref(), make_ref(), plan)
+    assert {:ok, written} = Export.written(state, operation)
+    assert {:existing, ^written} = Export.written(written, operation)
+    assert {:error, :stale_write} = Export.written(written, make_ref())
 
-    assert {:error, :lost_helper_debit} =
-             Export.put_session(state, %{
-               state.session
-               | descriptor_bytes: state.charged_bytes - 1
-             })
-
-    used = session.descriptor_bytes + session.manifest.metadata_bytes
+    used = state.descriptor_bytes + state.manifest.metadata_bytes
     limits = %{@limits | max_manifest_bytes: used - 1}
-    {:ok, tiny_session} = Session.new(session.manifest.id, session.run, c.epoch, limits)
-    {:ok, tiny} = Export.new(tiny_session)
+    {:ok, tiny} = Export.new(state.manifest.id, state.run, c.epoch, limits)
 
     assert {:error, {:limit, :max_manifest_bytes}} =
-             Session.reserve(tiny.session, c.epoch, operation, plan)
+             Export.reserve(tiny, c.epoch, operation, plan)
   end
 
-  test "put_session rejects identity, limits, target, outcome and interpretation bypass", c do
-    {state, target, descriptor, _bound, _ack} = copy_target(c, c.state, 1)
-
-    assert {:error, :session_identity_changed} =
-             Export.put_session(state, %{state.session | run: make_ref()})
-
-    assert {:error, :session_identity_changed} =
-             Export.put_session(state, %{state.session | epoch: make_ref()})
-
-    assert {:error, :session_identity_changed} =
-             Export.put_session(state, %{
-               state.session
-               | manifest: %{state.session.manifest | limits: %{@limits | max_edges: 201}}
-             })
-
-    {:ok, admitted} = Session.admit(state.session, c.epoch, job(c))
-    assert {:error, :session_transition_bypass} = Export.put_session(state, admitted)
-    {:ok, settled} = Session.settle(state.session, c.epoch, target, Outcome.new(:succeeded))
-    assert {:error, :session_transition_bypass} = Export.put_session(state, settled)
-    {:ok, copied} = Session.copy(state.session, c.epoch, target, descriptor.public_id)
-    assert {:error, :session_transition_bypass} = Export.put_session(state, copied)
+  test "released staged writes refund their descriptor and Manifest charges", c do
+    {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
+    {state, operation, _ack} = stage(c.state, plan)
+    assert state.manifest.files == 1
+    assert {:ok, ^plan, released} = Export.release(state, operation)
+    assert released.descriptor_bytes == c.state.descriptor_bytes
+    assert released.manifest.metadata_bytes == c.state.manifest.metadata_bytes
+    assert released.manifest.files == 0
+    assert released.manifest.bytes == 0
+    assert {:error, :unstaged_write} = Export.release(released, operation)
   end
 
   test "candidate replay is exact and physical or lexical revision cannot change", c do
@@ -155,7 +134,7 @@ defmodule Crawler.Store.ExportTest do
 
   test "oversize membership metadata rejects before indexed state growth", c do
     {state, target, descriptor, _bound, _ack} = copy_target(c, c.state, 1)
-    memberships = Map.new(1..1000, fn serial -> {make_ref(), group_version(serial)} end)
+    memberships = Map.new(1..20_000, fn serial -> {make_ref(), group_version(serial)} end)
 
     assert {:error, {:limit, :max_manifest_bytes}} =
              Export.candidate(state, target, 1, descriptor, memberships)
@@ -163,7 +142,7 @@ defmodule Crawler.Store.ExportTest do
     assert state.groups == %{}
     assert state.targets[target].memberships == %{}
     assert state.targets[target].version == 1
-    assert state.session.descriptor_bytes >= state.charged_bytes
+    assert state.descriptor_bytes >= state.charged_bytes
   end
 
   test "candidate source must match its canonical target response before helper growth", c do
@@ -224,7 +203,7 @@ defmodule Crawler.Store.ExportTest do
     assert state.dirty_count == 2
     assert state.groups == %{}
     assert state.charged_bytes == original.charged_bytes
-    assert state.session.descriptor_bytes == original.session.descriptor_bytes
+    assert state.descriptor_bytes == original.descriptor_bytes
 
     assert {:ok, 1, accepted} = Export.candidate(state, left.id, 0, own_descriptor, memberships)
     assert accepted.targets[left.id].descriptor === own_descriptor
@@ -243,14 +222,14 @@ defmodule Crawler.Store.ExportTest do
 
     for operation <- [nil, {:payload, %{body: "unowned bytes"}}] do
       assert {:error, :invalid_bound} =
-               Export.discovered(state, target, 1, %{}, %{bound | operation: operation})
+               Export.discovered(state, target, 1, %{}, %{bound | operation: operation}, [])
 
       assert state === original
       assert state.targets[target].bound == nil
       assert state.dirty_count == 1
     end
 
-    assert {:ok, discovered} = Export.discovered(state, target, 1, %{}, bound)
+    assert {:ok, discovered, _released} = Export.discovered(state, target, 1, %{}, bound, [])
     assert discovered.targets[target].bound === bound
     assert discovered.dirty_count == 0
   end
@@ -261,11 +240,8 @@ defmodule Crawler.Store.ExportTest do
     cap = max(c.state.charged_bytes + 1024, handle_cost + 1024)
     limits = %{@limits | max_manifest_bytes: cap}
 
-    {:ok, session} =
-      Session.new(c.state.session.manifest.id, c.state.session.run, c.epoch, limits)
-
-    {:ok, state} = Export.new(session)
-    assert cap - state.session.descriptor_bytes < 8 * handle_cost
+    {:ok, state} = Export.new(c.state.manifest.id, c.state.run, c.epoch, limits)
+    assert cap - state.descriptor_bytes < 8 * handle_cost
     original = state
 
     assert {:error, {:limit, :max_manifest_bytes}} =
@@ -276,14 +252,14 @@ defmodule Crawler.Store.ExportTest do
     assert state.pending_fanouts == 0
     assert state.fanouts.members == %{}
     assert state.charged_bytes == original.charged_bytes
-    assert state.session.descriptor_bytes == original.session.descriptor_bytes
+    assert state.descriptor_bytes == original.descriptor_bytes
   end
 
   test "exact group versions reject lower serial and equal-serial token conflicts", c do
     group = make_ref()
     version = group_version(3)
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
-    {:ok, state} = Export.discovered(state, target, 1, %{group => version}, bound)
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, [])
     assert {:existing, ^state} = Export.invalidate(state, group, version)
     assert {:stale, ^state} = Export.invalidate(state, group, group_version(2))
 
@@ -344,9 +320,9 @@ defmodule Crawler.Store.ExportTest do
     group = make_ref()
     version = group_version(1)
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
-    {:ok, state} = Export.discovered(state, target, 1, %{group => version}, bound)
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, [])
     {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{})
-    {:ok, state} = Export.discovered(state, target, 2, %{}, bound)
+    {:ok, state, _released} = Export.discovered(state, target, 2, %{}, bound, [])
     assert :gb_trees.is_empty(state.groups[group].members)
     {:ok, state} = Export.invalidate(state, group, group_version(2))
     {state, dispatched, _visits} = drain_refresh(state, 1)
@@ -359,10 +335,10 @@ defmodule Crawler.Store.ExportTest do
     group = make_ref()
     first = group_version(1)
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => first})
-    {:ok, state} = Export.discovered(state, target, 1, %{group => first}, bound)
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => first}, bound, [])
     newest = group_version(2)
     {:ok, state} = Export.invalidate(state, group, newest)
-    {:ok, state} = Export.discovered(state, target, 1, %{group => newest}, bound)
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => newest}, bound, [])
     {state, dispatched, _visits} = drain_refresh(state, 1)
     assert dispatched == []
     assert state.dirty_count == 0
@@ -386,7 +362,7 @@ defmodule Crawler.Store.ExportTest do
     group = "https://example.test/styles/main.css"
     version = %{serial: 7, revision: {make_ref(), 42}}
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
-    {:ok, state} = Export.discovered(state, target, 1, %{group => version}, bound)
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, [])
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     owner_epoch = {make_ref(), :css_commit_epoch, 150}
     proof = %{proof(state) | owner_css_epoch: owner_epoch}
@@ -401,7 +377,7 @@ defmodule Crawler.Store.ExportTest do
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
     {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
     assert {:waiting, ^state} = Export.refresh_batch(state, 1)
-    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound)
+    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound, [])
     {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
 
     assert {:superseded, state} =
@@ -410,15 +386,16 @@ defmodule Crawler.Store.ExportTest do
                target,
                1,
                %{group => version, make_ref() => version},
-               bound
+               bound,
+               []
              )
 
     {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{})
-    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound)
+    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound, [])
     assert state.dirty_count == 1
     {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
-    assert {:ok, clean} = Export.discovered(state, target, 2, %{}, bound)
-    assert {:existing, ^clean} = Export.discovered(clean, target, 2, %{}, bound)
+    assert {:ok, clean, _released} = Export.discovered(state, target, 2, %{}, bound, [])
+    assert {:existing, ^clean} = Export.discovered(clean, target, 2, %{}, bound, [])
     assert {:done, ^clean} = Export.refresh_batch(clean, 1)
   end
 
@@ -451,7 +428,10 @@ defmodule Crawler.Store.ExportTest do
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => first})
     owner = {make_ref(), make_ref()}
     assert {:ok, [^target], 1, state} = Export.refresh_batch(state, 1, fn _ -> true end, owner)
-    assert {:ok, state} = Export.discovered(state, target, 1, %{group => first}, bound)
+
+    assert {:ok, state, _released} =
+             Export.discovered(state, target, 1, %{group => first}, bound, [])
+
     assert {:ok, ^state} = Export.release_refresh(state, owner, [{target, 1}])
     assert {:ok, state} = Export.invalidate(state, group, group_version(2))
     assert {:ok, [^target], _visits, state} = drain_owned(state, owner)
@@ -469,10 +449,9 @@ defmodule Crawler.Store.ExportTest do
     assert state.dirty_count == 0
     assert state.unsettled == 0
     assert state.unprepared == 0
-    assert {:error, :inactive_target} = Export.discovered(state, target, 1, %{}, %{})
+    assert {:error, :inactive_target} = Export.discovered(state, target, 1, %{}, %{}, [])
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    assert {:ok, [], cursor} = Export.prepare_next(state, token, nil, 1)
-    assert :done = Export.prepare_next(state, token, cursor, 1)
+    assert {:done, state} = Export.prepare(state, token, nil, 1)
     assert {:ok, snapshot, _state} = Export.seal(state, token)
     assert snapshot.artifacts == %{}
   end
@@ -491,63 +470,63 @@ defmodule Crawler.Store.ExportTest do
     assert state.dirty_count == 0
   end
 
-  test "owner terminal Session projection is monotonic and keeps helper debit", c do
+  test "owner terminal projection is monotonic and keeps helper debit", c do
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
     {:ok, _snapshot, state} = Export.seal(state, token)
     debit = state.charged_bytes
-    {:ok, cancelled} = Session.terminate(state.session, Outcome.new(:cancelled, :owner_revoked))
-    assert {:ok, ended} = Export.put_session(state, cancelled)
-    assert ended.session.manifest.state == :cancelled
+    {:ok, ended} = Export.terminate(state, Outcome.new(:cancelled, :owner_revoked))
+    assert ended.manifest.state == :cancelled
     assert ended.charged_bytes >= debit
-    assert ended.session.descriptor_bytes >= ended.charged_bytes
+    assert ended.descriptor_bytes >= ended.charged_bytes
     assert {:error, :closed_export} = Export.admit(ended, c.epoch, job(c))
-    assert {:error, :session_transition_bypass} = Export.put_session(ended, state.session)
+    assert {:error, :closed_export} = Export.terminate(ended, Outcome.new(:failed, :later))
   end
 
   test "owner rendering and readiness projections preserve sealed target bindings", c do
-    {state, target, _descriptor, bound, ack} = copy_target(c, c.state, 1)
-    {:ok, state} = Export.discovered(state, target, 1, %{}, bound)
+    {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1)
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    {:ok, state} = Export.prepared(state, token, target, ack, [])
+    {:done, state} = Export.prepare(state, token, nil, 16)
     {:ok, snapshot, state} = Export.seal(state, token)
-    edges = state.session.manifest.edges
-    interpretations = state.session.manifest.interpretations
+    edges = state.manifest.edges
+    interpretations = state.manifest.interpretations
 
     {:ok, output_plan} =
       StagedIO.plan_bytes(:archive, snapshot.artifacts[target].path, <<0, 255, 1>>)
 
     {state, output_operation, _ack} = stage(state, output_plan)
 
-    {:ok, session} =
-      Session.rendered(state.session, c.epoch, snapshot.seal_token, target, output_operation)
+    assert {:ok, state} =
+             Export.rendered(state, c.epoch, snapshot.seal_token, target, output_operation)
 
-    assert {:ok, state} = Export.put_session(state, session)
-    assert state.session.manifest.rendered[target] == output_operation
+    assert state.manifest.rendered[target] == output_operation
     {:ok, public_plan} = StagedIO.plan_bytes(:archive, "manifest.json", "{}")
     {state, manifest_operation, _ack} = stage(state, public_plan)
 
     assert :ok =
-             Session.validate_commit(
-               state.session,
+             Export.validate_commit(
+               state,
                c.epoch,
                snapshot.seal_token,
                c.finalizer.id,
                manifest_operation
              )
 
-    {:ok, session} = Session.promoted(state.session, manifest_operation, Outcome.new(:succeeded))
-    assert {:ok, state} = Export.put_session(state, session)
-    assert state.session.manifest.state == :ready
-    assert state.session.manifest.edges === edges
-    assert state.session.manifest.interpretations === interpretations
-    assert state.session.finalizer.id == c.finalizer.id
+    assert {:ok, state} = Export.promoted(state, manifest_operation, Outcome.new(:succeeded))
+    assert state.manifest.state == :ready
+    assert state.manifest.edges === edges
+    assert state.manifest.interpretations === interpretations
+    assert state.finalizer.id == c.finalizer.id
+
+    assert {:error, :closed_finalizer} =
+             Export.promoted(state, manifest_operation, Outcome.new(:succeeded))
   end
 
   test "close needs settled clean targets, explicit owner proof and the same epoch", c do
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1)
     assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    {:ok, state} = Export.discovered(state, target, 1, %{}, bound)
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{}, bound, [])
     assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
 
@@ -572,7 +551,7 @@ defmodule Crawler.Store.ExportTest do
     proof = %{proof(c.state) | owner_css_epoch: css_epoch}
     {:ok, token, state} = Export.close(c.state, c.epoch, proof, finalizer)
     assert state.phase == :preparing
-    assert state.session.manifest.state == :admitting
+    assert state.manifest.state == :admitting
     assert state.close_proof.owner_css_epoch === css_epoch
     assert state.close_proof.mutation_version == c.state.mutation_version
     refute state.close_proof.owner_css_epoch === state.close_proof.mutation_version
@@ -583,86 +562,81 @@ defmodule Crawler.Store.ExportTest do
     assert {:error, :closed_export} = Export.admit(state, c.epoch, job(c))
     assert {:error, :closed_export} = Export.invalidate(state, make_ref(), group_version(1))
     assert {:ok, _snapshot, sealed} = Export.seal(state, token)
-    assert sealed.session.finalizer.id == finalizer.id
-    assert sealed.session.manifest.seal_token == proof.seal_token
+    assert sealed.finalizer.id == finalizer.id
+    assert sealed.manifest.seal_token == proof.seal_token
     assert {:error, :stale_close} = Export.seal(sealed, token)
   end
 
-  test "preparing permits staged final metadata but blocks response or interpretation bypass",
-       c do
-    {state, target, descriptor, bound, ack} = copy_target(c, c.state, 1)
-    {:ok, state} = Export.discovered(state, target, 1, %{}, bound)
+  test "preparing registers recorded discoveries and closes admission and discovery", c do
+    {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1)
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     assert {:error, :pending_preparation} = Export.seal(state, token)
     assert {:error, :closed_export} = Export.candidate(state, target, 1, descriptor, %{})
-    assert {:error, :closed_export} = Export.discovered(state, target, 1, %{}, bound)
+    assert {:error, :closed_export} = Export.discovered(state, target, 1, %{}, bound, [])
 
     assert {:error, :closed_export} =
              Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
 
-    {:ok, copied} = Session.copy(state.session, c.epoch, target, descriptor.public_id)
-    assert {:error, :session_transition_bypass} = Export.put_session(state, copied)
-    response = Map.fetch!(state.session.manifest.responses, target_representation(state, target))
-
-    responses =
-      Map.put(
-        state.session.manifest.responses,
-        target_representation(state, target),
-        Map.put(response, :final_url, "https://example.test/changed")
-      )
-
-    assert {:error, :closed_response} =
-             Export.put_session(state, %{
-               state.session
-               | manifest: %{state.session.manifest | responses: responses}
-             })
-
-    assert {:error, :stale_close} = Export.prepared(state, make_ref(), target, ack, [])
-    assert {:ok, state} = Export.prepared(state, token, target, ack, [])
+    assert {:error, :stale_close} = Export.prepare(state, make_ref(), nil, 16)
+    assert {:done, state} = Export.prepare(state, token, nil, 16)
     assert state.unprepared == 0
-    assert {:existing, ^state} = Export.prepared(state, token, target, ack, [])
-
-    assert {:error, :invalid_copy_preparation} =
-             Export.prepared(state, token, target, ack, [%{id: :changed}])
-
-    assert {:error, :already_prepared} =
-             Export.prepared(state, token, target, put_in(ack.ack.ticket, make_ref()), [])
-
+    assert state.targets[target].edges == nil
+    assert {:done, ^state} = Export.prepare(state, token, nil, 16)
     assert {:ok, snapshot, _sealed} = Export.seal(state, token)
     assert snapshot.artifacts[target].render_mode == :copy
     assert snapshot.edges[target] == %{}
   end
 
-  test "rewrite final metadata may use a new operation only with exact revision stamp and edges",
-       c do
-    {state, target, descriptor, bound, edges, plan} = rewrite_target(c, c.state, 1, nil)
-    {:ok, state} = Export.discovered(state, target, 1, %{}, bound)
+  test "a rewrite discovery records only edges that match its revision-bound digest", c do
+    {state, target, descriptor, bound, edges, _plan} = rewrite_target(c, c.state, 1, nil)
+
+    assert {:error, :changed_occurrence_collection} =
+             Export.discovered(state, target, 1, %{}, bound, [])
+
+    assert {:error, :changed_occurrence_collection} =
+             Export.discovered(state, target, 1, %{}, bound, Enum.reverse([%{} | edges]))
+
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, edges)
+    assert state.targets[target].edges == edges
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    assert state.session.manifest.interpretations == %{}
-    {state, final_operation, final_ack} = stage(state, %{plan | path: "metadata/final.bin"})
-    refute final_operation == bound.operation
+    assert state.manifest.interpretations == %{}
+    assert {:done, state} = Export.prepare(state, token, nil, 16)
 
-    assert {:error, :changed_occurrence_collection} =
-             Export.prepared(state, token, target, final_ack, [])
-
-    {changed_state, _operation, changed_ack} =
-      stage(state, %{plan | path: "metadata/changed.bin", css_revision: make_ref()})
-
-    assert {:error, :changed_occurrence_collection} =
-             Export.prepared(changed_state, token, target, changed_ack, edges)
-
-    assert {:ok, state} = Export.prepared(state, token, target, final_ack, edges)
-
-    assert {:error, :changed_occurrence_collection} =
-             Export.prepared(state, token, target, final_ack, [])
-
-    assert state.session.manifest.interpretations[target].analysis_revision ==
+    assert state.manifest.interpretations[target].analysis_revision ==
              descriptor.analysis_revision
 
-    assert state.session.manifest.interpretations[target].occurrences_handle == final_operation
+    assert state.manifest.interpretations[target].occurrences_handle == bound.operation
     assert {:ok, _snapshot, _sealed} = Export.seal(state, token)
+  end
+
+  test "a replaced bound version releases its staged metadata but keeps the lexical one", c do
+    {state, target, descriptor, bound, edges, plan} = rewrite_target(c, c.state, 1, nil)
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, edges)
+
+    replace = fn state, path ->
+      {state, operation, _ack} = stage(state, %{plan | path: path})
+
+      {:ok, state, released} =
+        Export.discovered(state, target, 1, %{}, %{bound | operation: operation}, edges)
+
+      {state, operation, released}
+    end
+
+    {state, second, released} = replace.(state, "metadata/second.bin")
+    assert released == []
+    assert descriptor.lexical_operation == bound.operation
+    assert Map.has_key?(state.staged, bound.operation)
+    before = state.descriptor_bytes
+
+    {state, third, released} = replace.(state, "metadata/third.bin")
+    assert [%{path: "metadata/second.bin"}] = released
+    refute Map.has_key?(state.staged, second)
+    assert Map.has_key?(state.staged, third)
+    assert Map.has_key?(state.staged, bound.operation)
+    assert state.descriptor_bytes < before + 4096
   end
 
   test "cycle bindings use exact canonical targets and fixed eligible paths at seal", c do
@@ -671,59 +645,41 @@ defmodule Crawler.Store.ExportTest do
     {:ok, state} = Export.admit(c.state, c.epoch, left)
     {:ok, state} = Export.admit(state, c.epoch, right)
 
-    {state, left_id, _, left_bound, left_edges, left_plan} =
+    {state, left_id, _, left_bound, left_edges, _left_plan} =
       rewrite_target(c, state, 1, right.id, left)
 
-    {state, right_id, _, right_bound, right_edges, right_plan} =
+    {state, right_id, _, right_bound, right_edges, _right_plan} =
       rewrite_target(c, state, 2, left.id, right)
 
-    {:ok, state} = Export.discovered(state, left_id, 1, %{}, left_bound)
-    {:ok, state} = Export.discovered(state, right_id, 1, %{}, right_bound)
+    {:ok, state, _released} = Export.discovered(state, left_id, 1, %{}, left_bound, left_edges)
+    {:ok, state, _released} = Export.discovered(state, right_id, 1, %{}, right_bound, right_edges)
     {:ok, state} = Export.settle(state, c.epoch, left_id, Outcome.new(:succeeded))
     {:ok, state} = Export.settle(state, c.epoch, right_id, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    {:ok, [first], cursor} = Export.prepare_next(state, token, nil, 1)
-    assert first.target == left_id
-    {:ok, [second], next_cursor} = Export.prepare_next(state, token, cursor, 1)
-    assert second.target == right_id
-    assert :done = Export.prepare_next(state, token, next_cursor, 1)
-
-    {:ok, state} =
-      Export.prepared(
-        state,
-        token,
-        left_id,
-        staged_ack(left_bound.operation, left_plan),
-        left_edges
-      )
-
-    {:ok, state} =
-      Export.prepared(
-        state,
-        token,
-        right_id,
-        staged_ack(right_bound.operation, right_plan),
-        right_edges
-      )
-
-    assert {:ok, [], completed_cursor} = Export.prepare_next(state, token, nil, 2)
-    assert :done = Export.prepare_next(state, token, completed_cursor, 2)
+    {:more, cursor, state} = Export.prepare(state, token, nil, 1)
+    assert Map.has_key?(state.manifest.interpretations, left_id)
+    refute Map.has_key?(state.manifest.interpretations, right_id)
+    {:more, next_cursor, state} = Export.prepare(state, token, cursor, 1)
+    assert next_cursor > cursor
+    assert Map.has_key?(state.manifest.interpretations, right_id)
+    assert {:done, state} = Export.prepare(state, token, next_cursor, 1)
+    assert {:done, ^state} = Export.prepare(state, token, nil, 2)
     {:ok, snapshot, sealed} = Export.seal(state, token)
     assert {:local, "./" <> _} = Manifest.resolve(snapshot, left_id, hd(left_edges))
     assert {:local, "./" <> _} = Manifest.resolve(snapshot, right_id, hd(right_edges))
     assert snapshot.artifacts[left_id].path != snapshot.artifacts[right_id].path
-    assert sealed.session.finalizer.id == c.finalizer.id
+    assert sealed.finalizer.id == c.finalizer.id
   end
 
   test "invalid batch limits and cursors cannot persist an iterator or reopen state", c do
     assert {:error, :invalid_batch_limit} = Export.refresh_batch(c.state, 0)
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
-    assert {:error, :invalid_batch_limit} = Export.prepare_next(state, token, nil, 0)
-    assert {:error, :invalid_cursor} = Export.prepare_next(state, token, :iterator, 1)
-    assert {:error, :invalid_cursor} = Export.prepare_next(state, token, 0, 1)
-    assert {:error, :stale_close} = Export.prepare_next(state, make_ref(), nil, 1)
+    assert {:error, :invalid_batch_limit} = Export.prepare(state, token, nil, 0)
+    assert {:error, :invalid_cursor} = Export.prepare(state, token, :iterator, 1)
+    assert {:error, :invalid_cursor} = Export.prepare(state, token, 0, 1)
+    assert {:error, :stale_close} = Export.prepare(state, make_ref(), nil, 1)
     refute Map.has_key?(Map.from_struct(state), :iterator)
-    assert state.session.manifest.state == :admitting
+    assert state.manifest.state == :admitting
   end
 
   defp job(c, attrs \\ []) do
@@ -818,11 +774,11 @@ defmodule Crawler.Store.ExportTest do
     {:ok, metadata_plan} =
       StagedIO.plan_metadata(
         "metadata/#{public_id(number)}.bin",
+        source_plan,
         analysis,
         original,
         collection,
         css_stamp,
-        revision,
         %{unavailable: 0, root: :borrowed}
       )
 
@@ -864,39 +820,29 @@ defmodule Crawler.Store.ExportTest do
 
   defp stage(state, plan) do
     operation = make_ref()
-    ack = %Ack{plan: plan, ticket: make_ref()}
-    {:ok, session} = Session.reserve(state.session, state.session.epoch, operation, plan)
-    {:ok, state} = Export.put_session(state, session)
-    {:ok, session} = Session.written(state.session, state.session.epoch, operation, ack)
-    {:ok, state} = Export.put_session(state, session)
-    {state, operation, %{operation: operation, ack: ack}}
+    {:ok, state} = Export.reserve(state, state.epoch, operation, plan)
+    {:ok, state} = Export.written(state, operation)
+    {state, operation, operation}
   end
 
-  defp staged_ack(operation, plan),
-    do: %{operation: operation, ack: %Ack{plan: plan, ticket: make_ref()}}
-
   defp response(state, target, operation, type) do
-    {:ok, session} =
-      Session.response(
-        state.session,
-        state.session.epoch,
+    {:ok, state} =
+      Export.response(
+        state,
+        state.epoch,
         target,
         operation,
         type,
         "https://example.test/resource"
       )
 
-    {:ok, state} = Export.put_session(state, session)
     state
   end
-
-  defp target_representation(state, target),
-    do: state.session.manifest.targets[target].representation_id
 
   defp clean_copies(c, count, memberships) do
     Enum.reduce(1..count, {c.state, []}, fn number, {state, targets} ->
       {state, target, _descriptor, bound, _ack} = copy_target(c, state, number, memberships)
-      {:ok, state} = Export.discovered(state, target, 1, memberships, bound)
+      {:ok, state, _released} = Export.discovered(state, target, 1, memberships, bound, [])
       {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
       {state, targets ++ [target]}
     end)

@@ -23,6 +23,12 @@ defmodule Crawler.Export.Stage do
   it does not retain successive growing map copies. These are spending quotes
   against current Resources credit, not a new envelope or Analysis budget seed.
 
+  Each staging writes one metadata ETF. A target's first staging serves as both
+  its lexical and its bound version; a CSS refresh stages only a new bound
+  version, and the Store releases the version it replaces. Discovery records
+  the compact edges with the bound version, so finalization needs no replay to
+  register them.
+
   Staging acknowledges private metadata, never archive readiness or local paths.
   """
 
@@ -93,7 +99,7 @@ defmodule Crawler.Export.Stage do
   end
 
   defp with_context(runtime, consume) do
-    case Store.export_context(runtime.context.opts) do
+    case Store.export_context(runtime.opts) do
       {:ok, %{context_receipt: receipt} = export} ->
         try do
           consume.(export)
@@ -112,7 +118,7 @@ defmodule Crawler.Export.Stage do
   defp assigned(runtime, export, assignment) do
     current = export.assignment
 
-    if export.job.id === runtime.context.job.id and current.target === export.job.id and
+    if export.job.id === runtime.job.id and current.target === export.job.id and
          Map.drop(current, [:dispatch_context]) === Map.drop(assignment, [:dispatch_context]),
        do: :ok,
        else: {:error, :stale_assignment}
@@ -125,7 +131,7 @@ defmodule Crawler.Export.Stage do
   defp physical_source(_prepared), do: {:error, :source_revision_mismatch}
 
   defp with_source(runtime, epoch, consume) do
-    case Store.export_source_info(runtime.context.opts, epoch) do
+    case Store.export_source_info(runtime.opts, epoch) do
       {:ok, info, receipt} ->
         try do
           consume.(info)
@@ -141,11 +147,11 @@ defmodule Crawler.Export.Stage do
   defp register_source(runtime, export, prepared, credit, assignment) do
     with_source(runtime, export.epoch, fn
       nil ->
-        with_overlap(runtime, credit, byte_size(prepared.source), fn funding ->
+        with_overlap(runtime, credit, 0, fn funding ->
           with true <-
                  funding.backing_capacity >= :binary.referenced_byte_size(prepared.source) or
                    {:error, {:limit, :backing_capacity}},
-               {:ok, ack} <-
+               {:ok, operation} <-
                  Runtime.stage_source(
                    runtime,
                    assignment.source_path,
@@ -154,7 +160,7 @@ defmodule Crawler.Export.Stage do
                    :borrowed,
                    funding
                  ),
-               do: register(runtime, export.epoch, prepared, ack.operation)
+               do: register(runtime, export.epoch, prepared, operation)
         end)
 
       info ->
@@ -165,7 +171,7 @@ defmodule Crawler.Export.Stage do
 
   defp register(runtime, epoch, prepared, operation) do
     Store.export_source(
-      runtime.context.opts,
+      runtime.opts,
       epoch,
       operation,
       prepared.opts[:content_type],
@@ -200,7 +206,7 @@ defmodule Crawler.Export.Stage do
     with {:ok, version} <-
            candidate_result(
              Store.export_candidate(
-               runtime.context.opts,
+               runtime.opts,
                export.epoch,
                assignment.version,
                descriptor,
@@ -209,11 +215,12 @@ defmodule Crawler.Export.Stage do
            ),
          :ok <-
            Store.export_discovered(
-             runtime.context.opts,
+             runtime.opts,
              export.epoch,
              version,
              %{},
-             copy_bound(descriptor)
+             copy_bound(descriptor),
+             []
            ),
          do: {:ok, version}
   end
@@ -237,12 +244,12 @@ defmodule Crawler.Export.Stage do
 
   defp stage_collection(runtime, export, prepared, bound, credit, assignment, info) do
     with_memberships(runtime, export.epoch, prepared, true, fn memberships, current? ->
-      with {:ok, descriptor} <-
+      with {:ok, descriptor, fresh} <-
              lexical_candidate(runtime, prepared, bound, credit, assignment, info),
            {:ok, version} <-
              candidate_result(
                Store.export_candidate(
-                 runtime.context.opts,
+                 runtime.opts,
                  export.epoch,
                  assignment.version,
                  descriptor,
@@ -261,7 +268,7 @@ defmodule Crawler.Export.Stage do
               bound,
               credit,
               memberships,
-              nil
+              %{target: nil, source: info.plan, fresh: fresh}
             ),
           else: :superseded
       end
@@ -269,16 +276,16 @@ defmodule Crawler.Export.Stage do
   end
 
   defp lexical_candidate(runtime, prepared, bound, credit, %{candidate: nil} = assignment, info) do
-    with {:ok, lexical} <-
-           metadata(runtime, assignment.lexical_path, prepared, bound, credit) do
+    with {:ok, operation} <-
+           metadata(runtime, assignment.lexical_path, info.plan, prepared, bound, credit) do
       {:ok,
        descriptor(
          assignment,
          info.response.source_handle,
          prepared.source_revision,
-         lexical.operation,
+         operation,
          prepared.analysis.revision
-       )}
+       ), operation}
     end
   end
 
@@ -295,7 +302,7 @@ defmodule Crawler.Export.Stage do
       )
 
     if candidate === expected and is_reference(candidate.lexical_operation),
-      do: {:ok, candidate},
+      do: {:ok, candidate, nil},
       else: {:error, :lexical_revision_changed}
   end
 
@@ -320,7 +327,7 @@ defmodule Crawler.Export.Stage do
   defp binding_ids(_collection, _bindings), do: {:error, :invalid_bindings}
 
   defp with_projection(runtime, prepared, credit, bindings, consume) do
-    opts = runtime.context.opts
+    opts = runtime.opts
 
     with {:ok, walk} <- Store.reserve_resource(opts, :scratch, @walk_workspace) do
       try do
@@ -360,7 +367,7 @@ defmodule Crawler.Export.Stage do
   defp projection_credit(_runtime, credit, 0, consume), do: consume.(credit)
 
   defp projection_credit(runtime, credit, bytes, consume) when length(credit.retained) < 4 do
-    with {:ok, receipt} <- Store.reserve_resource(runtime.context.opts, :analysis, bytes) do
+    with {:ok, receipt} <- Store.reserve_resource(runtime.opts, :analysis, bytes) do
       try do
         consume.(%{credit | retained: credit.retained ++ [receipt]})
       after
@@ -371,8 +378,8 @@ defmodule Crawler.Export.Stage do
 
   defp projection_credit(_runtime, _credit, _bytes, _consume), do: {:error, :unfunded}
 
-  defp metadata(runtime, path, prepared, bound, credit) do
-    opts = runtime.context.opts
+  defp metadata(runtime, path, source, prepared, bound, credit) do
+    opts = runtime.opts
 
     with {:ok, walk} <- Store.reserve_resource(opts, :scratch, @walk_workspace) do
       try do
@@ -381,25 +388,17 @@ defmodule Crawler.Export.Stage do
         with {:ok, plan} <-
                StagedIO.plan_metadata(
                  path,
+                 source,
                  prepared.analysis,
                  prepared.collection,
                  bound,
                  prepared.css_revision,
-                 prepared.source_revision,
                  lineage
                ) do
           with_overlap(runtime, credit, plan.bytes, fn funding ->
-            Runtime.stage_metadata(
-              runtime,
-              path,
-              prepared.analysis,
-              prepared.collection,
-              bound,
-              prepared.css_revision,
-              prepared.source_revision,
-              lineage,
-              funding
-            )
+            with {:ok, plan, bytes, _budget} <-
+                   StagedIO.encode(plan, prepared.analysis, prepared.collection, bound, funding),
+                 do: Runtime.stage_metadata(runtime, plan, bytes, funding)
           end)
         end
       after
@@ -409,7 +408,7 @@ defmodule Crawler.Export.Stage do
   end
 
   defp with_overlap(runtime, credit, bytes, consume) do
-    opts = runtime.context.opts
+    opts = runtime.opts
 
     with {:ok, receipt} <- Store.reserve_resource(opts, :scratch, bytes) do
       try do
@@ -455,7 +454,7 @@ defmodule Crawler.Export.Stage do
     {expected, revisions} = Enum.split(revisions, length(batch))
     ids = Enum.map(batch, & &1.style_group)
 
-    case Store.export_group_versions(runtime.context.opts, epoch, ids) do
+    case Store.export_group_versions(runtime.opts, epoch, ids) do
       {:ok, versions, receipt} ->
         try do
           matches? = css_matches?(ids, expected, versions)
@@ -525,9 +524,21 @@ defmodule Crawler.Export.Stage do
          bound,
          credit,
          memberships,
-         target
+         %{target: target} = origin
        ) do
     cond do
+      is_reference(origin.fresh) ->
+        discovered(
+          runtime,
+          epoch,
+          target,
+          version,
+          memberships,
+          bound_record(origin.fresh, descriptor, prepared, bound),
+          bound
+        )
+        |> discovered_result(version)
+
       version != assignment.version or is_nil(assignment.bound) ->
         stage_bound(
           runtime,
@@ -539,7 +550,7 @@ defmodule Crawler.Export.Stage do
           bound,
           credit,
           memberships,
-          target
+          origin
         )
 
       true ->
@@ -568,18 +579,24 @@ defmodule Crawler.Export.Stage do
          memberships,
          target
        ) do
-    expected = %{
-      operation: acknowledged.operation,
+    expected = bound_record(acknowledged.operation, descriptor, prepared, bound)
+
+    with true <- acknowledged === expected or {:error, :changed_occurrence_collection},
+         :ok <- discovered(runtime, epoch, target, version, memberships, acknowledged, bound),
+         do: {:ok, version}
+  end
+
+  defp bound_record(operation, descriptor, prepared, bound),
+    do: %{
+      operation: operation,
       source_revision: descriptor.source_revision,
       analysis_revision: descriptor.analysis_revision,
       css_stamp: prepared.css_revision,
       edges_digest: StagedIO.edge_digest(bound.occurrences)
     }
 
-    with true <- acknowledged === expected or {:error, :changed_occurrence_collection},
-         :ok <- discovered(runtime, epoch, target, version, memberships, acknowledged),
-         do: {:ok, version}
-  end
+  defp discovered_result(:ok, version), do: {:ok, version}
+  defp discovered_result(other, _version), do: other
 
   defp stage_bound(
          runtime,
@@ -591,41 +608,47 @@ defmodule Crawler.Export.Stage do
          bound,
          credit,
          memberships,
-         target
+         origin
        ) do
     path = assignment.bound_prefix <> Integer.to_string(version) <> ".etf"
 
-    with {:ok, ack} <- metadata(runtime, path, prepared, bound, credit),
-         discovered = %{
-           operation: ack.operation,
-           source_revision: descriptor.source_revision,
-           analysis_revision: descriptor.analysis_revision,
-           css_stamp: prepared.css_revision,
-           edges_digest: StagedIO.edge_digest(bound.occurrences)
-         },
-         :ok <- discovered(runtime, epoch, target, version, memberships, discovered),
+    with {:ok, operation} <- metadata(runtime, path, origin.source, prepared, bound, credit),
+         record = bound_record(operation, descriptor, prepared, bound),
+         :ok <- discovered(runtime, epoch, origin.target, version, memberships, record, bound),
          do: {:ok, version}
   end
 
-  defp discovered(runtime, epoch, nil, version, memberships, bound),
-    do: Store.export_discovered(runtime.context.opts, epoch, version, memberships, bound)
+  defp discovered(runtime, epoch, nil, version, memberships, record, collection),
+    do:
+      Store.export_discovered(
+        runtime.opts,
+        epoch,
+        version,
+        memberships,
+        record,
+        edges(collection)
+      )
 
-  defp discovered(runtime, epoch, target, version, memberships, bound),
+  defp discovered(runtime, epoch, target, version, memberships, record, collection),
     do:
       Store.export_refresh_discovered(
-        runtime.context.opts,
+        runtime.opts,
         epoch,
         target,
         version,
         memberships,
-        bound
+        record,
+        edges(collection)
       )
+
+  defp edges(nil), do: []
+  defp edges(collection), do: StagedIO.compact_edges(collection.occurrences)
 
   defp refresh_row(runtime, epoch, %{descriptor: %{render_mode: :copy}} = row, _prepare) do
     with {:ok, version} <-
            candidate_result(
              Store.export_refresh_candidate(
-               runtime.context.opts,
+               runtime.opts,
                epoch,
                row.target,
                row.version,
@@ -633,7 +656,8 @@ defmodule Crawler.Export.Stage do
                %{}
              )
            ),
-         :ok <- discovered(runtime, epoch, row.target, version, %{}, copy_bound(row.descriptor)),
+         :ok <-
+           discovered(runtime, epoch, row.target, version, %{}, copy_bound(row.descriptor), nil),
          do: {:ok, version}
   end
 
@@ -663,7 +687,7 @@ defmodule Crawler.Export.Stage do
     with {:ok, version} <-
            candidate_result(
              Store.export_refresh_candidate(
-               runtime.context.opts,
+               runtime.opts,
                epoch,
                row.target,
                row.version,
@@ -681,13 +705,13 @@ defmodule Crawler.Export.Stage do
         bound,
         credit,
         memberships,
-        row.target
+        %{target: row.target, source: row.source, fresh: nil}
       )
     end
   end
 
   defp with_replay(runtime, plan, consume) do
-    opts = runtime.context.opts
+    opts = runtime.opts
 
     with {:ok, retained} <- Store.reserve_resource(opts, :analysis, plan.read_capacity) do
       try do
@@ -697,7 +721,7 @@ defmodule Crawler.Export.Stage do
 
             result =
               with_overlap(runtime, credit, plan.read_capacity + 1, fn funding ->
-                StagedIO.replay(plan, runtime.context.recovery_receipt, funding)
+                StagedIO.replay(plan, runtime.recovery_receipt, funding)
               end)
 
             with {:ok, replay} <- result,

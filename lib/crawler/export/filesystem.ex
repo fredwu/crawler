@@ -17,12 +17,21 @@ defmodule Crawler.Export.Filesystem do
   ownership records fail closed and can require manual inspection.
 
   `reserve/4` reserves bytes and a file slot before a producer materializes data.
-  `write/3` consumes that reservation exactly once. Original sources, metadata,
-  and archive files all count against the disk budget. Reservations are not
-  filesystem preallocation; IO failures (including ENOSPC) remain explicit errors.
-  Journal bytes have their own fixed bound. A failed write poisons publication until the owner aborts.
+  `write/3` consumes that reservation exactly once. `stage/6` reserves and writes
+  in one deadline-bounded call and reports the result to the acquiring owner
+  before it replies, so completion reaches the owner even if the caller is gone.
+  `link/6` stages an archive file as a hard link to an already staged file whose
+  identity is unchanged, and falls back to a copy when the filesystem refuses the
+  link. `discard/3` removes a staged, unpublished file and refunds its budget.
+  Original sources, metadata, and archive files all count against the disk budget.
+  Reservations are not filesystem preallocation; IO failures (including ENOSPC)
+  remain explicit errors. Journal bytes have their own fixed bound. A failed write
+  poisons publication until the owner aborts.
 
-  `prepare/1` seals reservations and writes, validates paths, and journals rename
+  The current user ID is read once per acquisition and recorded in the receipt;
+  writes and preparation reuse it.
+
+  `prepare/2` seals reservations and writes, validates paths, and journals rename
   intent in the filesystem worker. Run preparation outside Store. The returned
   opaque immutable handle captures the selected owner, paths, identities, and a
   single-use atomic gate. `:owner` defaults to the acquiring process. IO workers
@@ -55,7 +64,9 @@ defmodule Crawler.Export.Filesystem do
   result, never archive readiness. Caller-supplied artifact paths must already exclude credentials;
   generated staging and recovery IDs are random. This module accepts no URL identity.
 
-  The guarantees cover process/VM failure, not power-loss durability. Cleanup
+  The guarantees cover process/VM failure, not power-loss durability, so no write
+  is fsynced. Exclusive creates, journaled identities, and generated staging names
+  provide the process/VM-failure atomicity. Cleanup
   never recursively scans a root: it reads at most the bounded journal and visits
   recorded entries. A crash before an entry is journaled can leave a private
   orphan; the claim stays locked rather than deleting an unidentified file.
@@ -133,9 +144,30 @@ defmodule Crawler.Export.Filesystem do
   @doc "Writes one binary to its reserved exclusive file."
   def write(owner, ticket, bytes), do: call(owner, {:write, ticket, bytes})
 
+  @doc """
+  Reserves and writes one staged file within `timeout` milliseconds.
+
+  The actor sends `{:crawler_filesystem_staged, actor, operation, result}` to its
+  acquiring owner before it replies. A timed-out caller does not cancel queued work.
+  """
+  def stage(filesystem, operation, area, path, bytes, timeout),
+    do: bounded_call(filesystem, {:stage, operation, area, path, bytes}, timeout)
+
+  @doc """
+  Stages `to` as a hard link to the staged `from` file, or as a copy when linking fails.
+
+  `from` is `{area, path}` of a file this actor wrote; its identity must be unchanged.
+  The owner notice and timeout behave as in `stage/6`.
+  """
+  def link(filesystem, operation, from, to, bytes, timeout),
+    do: bounded_call(filesystem, {:link, operation, from, to, bytes}, timeout)
+
+  @doc "Removes one staged file that will not be published and refunds its budget."
+  def discard(filesystem, area, path), do: GenServer.cast(filesystem, {:discard, area, path})
+
   @doc "Seals and validates staging outside the commit owner. No writes are accepted afterward."
-  @spec prepare(pid()) :: {:ok, prepared()} | {:error, term()}
-  def prepare(filesystem), do: call(filesystem, :prepare)
+  @spec prepare(pid(), timeout()) :: {:ok, prepared()} | {:error, term()}
+  def prepare(filesystem, timeout \\ :infinity), do: bounded_call(filesystem, :prepare, timeout)
 
   @doc """
   Checks whether a sealed, unused handle belongs to this owner and exact recovery receipt.
@@ -192,13 +224,17 @@ defmodule Crawler.Export.Filesystem do
           limits: %{max_entries: _, max_journal_bytes: _}
         } = receipt
       ) do
-    with :ok <- validate_receipt(receipt),
+    with {:ok, uid} <- current_uid(), do: recover(receipt, uid)
+  end
+
+  def recover(_), do: {:error, :invalid_receipt}
+
+  defp recover(receipt, uid) do
+    with :ok <- validate_receipt(receipt, uid),
          {:ok, entries} <- read_journal(receipt) do
       cleanup(receipt, entries)
     end
   end
-
-  def recover(_), do: {:error, :invalid_receipt}
 
   defp start_standalone(root, destination, file_path, opts) do
     with :ok <- name(destination),
@@ -211,6 +247,16 @@ defmodule Crawler.Export.Filesystem do
   end
 
   defp call(owner, message), do: GenServer.call(owner, message, :infinity)
+
+  defp bounded_call(owner, message, timeout) do
+    GenServer.call(owner, message, timeout)
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, {reason, _} -> {:error, {:filesystem_down, down_reason(reason)}}
+  end
+
+  defp down_reason(reason) when reason in [:normal, :shutdown, :killed, :noproc], do: reason
+  defp down_reason(_reason), do: :failed
 
   @impl true
   def init({owner, root, destination, file_path, limits}) do
@@ -228,6 +274,7 @@ defmodule Crawler.Export.Filesystem do
       receipt: receipt,
       tickets: %{},
       paths: MapSet.new(),
+      staged: %{},
       bytes: 0,
       metadata_bytes: 0,
       files: 0,
@@ -284,11 +331,32 @@ defmodule Crawler.Export.Filesystem do
     {:reply, reply, state}
   end
 
+  def handle_call({:stage, operation, area, path, bytes}, _from, state) do
+    {reply, state} =
+      with {{:ok, ticket}, state} <- reservation(state, area, path, byte_size_or(bytes)),
+           {:ok, state} <- written(write_reserved(state, ticket, bytes), ticket),
+           do: {{:ok, ticket}, state}
+
+    notify(state, operation, reply)
+    {:reply, reply, state}
+  end
+
+  def handle_call({:link, operation, {from_area, from_path}, {area, path}, bytes}, _from, state) do
+    {reply, state} =
+      with {{:ok, source}, state} <- staged_file(state, from_area, from_path, bytes),
+           {{:ok, ticket}, state} <- reservation(state, area, path, bytes),
+           {:ok, state} <- written(link_reserved(state, ticket, source), ticket),
+           do: {{:ok, ticket}, state}
+
+    notify(state, operation, reply)
+    {:reply, reply, state}
+  end
+
   def handle_call(:prepare, _from, state) do
     result =
       with :ok <- writable(state),
            true <- map_size(state.tickets) == 0 or {:error, :pending_reservations},
-           :ok <- validate_receipt(state.receipt),
+           :ok <- validate_receipt(state.receipt, state.receipt.uid),
            {:ok, _entries} <- read_journal(state.receipt),
            {:ok, paths} <- prepare_destination(state.receipt),
            true <- Process.alive?(state.owner) or {:error, :owner_down} do
@@ -306,10 +374,15 @@ defmodule Crawler.Export.Filesystem do
 
   def handle_call(:abort, _from, state) do
     with :ok <- close_gate(state.gate) do
-      {:stop, :normal, recover(state.receipt), state}
+      {:stop, :normal, recover(state.receipt, state.receipt.uid), state}
     else
       error -> {:reply, error, state}
     end
+  end
+
+  @impl true
+  def handle_cast({:discard, area, path}, state) do
+    {:noreply, discard_staged(state, area, path)}
   end
 
   @impl true
@@ -327,7 +400,7 @@ defmodule Crawler.Export.Filesystem do
 
   def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = state) do
     case close_gate(state.gate) do
-      :ok -> recover(state.receipt)
+      :ok -> recover(state.receipt, state.receipt.uid)
       {:error, :promotion_in_progress} -> :ok
     end
 
@@ -347,7 +420,8 @@ defmodule Crawler.Export.Filesystem do
           )
 
     with :ok <- allowed,
-         {:ok, outcome} when outcome in [:promoted, :aborted] <- recover(state.receipt) do
+         {:ok, outcome} when outcome in [:promoted, :aborted] <-
+           recover(state.receipt, state.receipt.uid) do
       {:ok, outcome}
     else
       _ -> {:error, :cleanup_failed}
@@ -384,6 +458,7 @@ defmodule Crawler.Export.Filesystem do
 
     with :ok <- validate_area(receipt, :archive),
          :ok <- missing(target),
+         :ok <- journal_room(receipt),
          :ok <- append(receipt, {:promoting, :archive}) do
       {:ok, {source, receipt.area_ids.archive, target, :missing}}
     end
@@ -400,6 +475,7 @@ defmodule Crawler.Export.Filesystem do
          :ok <- regular_or_missing(target),
          {:ok, source_id} <- raw_identity(source),
          {:ok, target_id} <- expected_target(target),
+         :ok <- journal_room(receipt),
          :ok <- append(receipt, {:promoting, path}) do
       {:ok, {source, source_id, target, target_id}}
     end
@@ -561,13 +637,68 @@ defmodule Crawler.Export.Filesystem do
           with :ok <- writable(state),
                true <-
                  (is_binary(bytes) and byte_size(bytes) == size) or {:error, :reservation_size},
-               :ok <- validate_receipt(state.receipt),
-               :ok <- validate_area(state.receipt, area),
+               :ok <- write_boundaries(state.receipt, area),
                :ok <- parents(state.receipt, area, Enum.drop(Path.split(path), -1)) do
             create_file(state.receipt, area, path, bytes)
           end
 
-        {result, %{state | tickets: tickets, poisoned: result != :ok}}
+        record_file(%{state | tickets: tickets}, area, path, size, result)
+    end
+  end
+
+  defp link_reserved(state, ticket, {source, source_id}) do
+    {area, path, size} = Map.fetch!(state.tickets, ticket)
+    state = %{state | tickets: Map.delete(state.tickets, ticket)}
+
+    result =
+      with :ok <- writable(state),
+           :ok <- write_boundaries(state.receipt, area),
+           :ok <- parents(state.receipt, area, Enum.drop(Path.split(path), -1)) do
+        link_file(state.receipt, area, path, source, source_id, size)
+      end
+
+    record_file(state, area, path, size, result)
+  end
+
+  defp record_file(state, area, path, size, {:ok, id}),
+    do: {:ok, %{state | staged: Map.put(state.staged, {area, path}, {id, size})}}
+
+  defp record_file(state, _area, _path, _size, error), do: {error, %{state | poisoned: true}}
+
+  defp written({:ok, state}, _ticket), do: {:ok, state}
+  defp written(result, _ticket), do: result
+
+  defp notify(state, operation, reply),
+    do: send(state.owner, {:crawler_filesystem_staged, self(), operation, reply})
+
+  defp byte_size_or(bytes) when is_binary(bytes), do: byte_size(bytes)
+  defp byte_size_or(_bytes), do: -1
+
+  defp staged_file(state, area, path, bytes) do
+    with {id, ^bytes} <- state.staged[{area, path}],
+         full = Path.join(area_path(state.receipt, area), path),
+         :ok <- matches(full, id) do
+      {{:ok, {full, id}}, state}
+    else
+      {:error, _} = error -> {error, state}
+      _ -> {{:error, :unstaged_source}, state}
+    end
+  end
+
+  defp discard_staged(state, area, path) do
+    with :ok <- writable(state),
+         {id, size} <- state.staged[{area, path}],
+         :ok <- write_boundaries(state.receipt, area),
+         :ok <- remove_matching(Path.join(area_path(state.receipt, area), path), id) do
+      %{
+        state
+        | staged: Map.delete(state.staged, {area, path}),
+          files: state.files - 1,
+          bytes: state.bytes - size,
+          metadata_bytes: state.metadata_bytes - if(area == :metadata, do: size, else: 0)
+      }
+    else
+      _ -> state
     end
   end
 
@@ -581,15 +712,18 @@ defmodule Crawler.Export.Filesystem do
   defp setup_classified(root, name, mode, file_path, limits) do
     root = Path.expand(root)
 
-    with :ok <- isolated(root),
-         :ok <- unmanaged(root),
+    with {:ok, uid} <- current_uid(),
+         :ok <- isolated(root, uid),
+         :ok <- unmanaged(root, uid),
          {:ok, root_id} <- identity(root),
          :ok <- fresh_destination(root, name, mode),
-         :ok <- ensure_registry(root),
+         :ok <- ensure_registry(root, uid),
          {:ok, registry_id} <- identity(Path.join(root, @registry)),
          claim = claim_path(root, name),
          :ok <- claim(claim) do
-      case bootstrap(root, name, mode, file_path, limits, root_id, registry_id, claim) do
+      ids = {uid, root_id, registry_id}
+
+      case bootstrap(root, name, mode, file_path, limits, ids, claim) do
         {:ok, _} = result -> result
         {:error, reason} -> {:error, :partial, reason}
       end
@@ -599,12 +733,12 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  defp bootstrap(root, name, mode, file_path, limits, root_id, registry_id, claim) do
+  defp bootstrap(root, name, mode, file_path, limits, {uid, root_id, registry_id}, claim) do
     id = random()
     stage = Path.join(root, @prefix <> id)
     header = :erlang.term_to_binary({1, id, random(), mode, name, file_path, limits})
 
-    with :ok <- private(claim),
+    with :ok <- private(claim, uid),
          {:ok, claim_id} <- identity(claim),
          :ok <- File.mkdir(stage),
          :ok <- File.chmod(stage, 0o700),
@@ -619,6 +753,7 @@ defmodule Crawler.Export.Filesystem do
         root: root,
         root_id: root_id,
         registry_id: registry_id,
+        uid: uid,
         destination: name,
         mode: mode,
         file_path: file_path,
@@ -678,7 +813,7 @@ defmodule Crawler.Export.Filesystem do
       result =
         with :ok <- path_unowned(receipt, area, full) do
           case File.lstat(full) do
-            {:ok, %{type: :directory}} -> parent_policy(full, area)
+            {:ok, %{type: :directory} = stat} -> parent_policy(stat, area, receipt.uid)
             {:error, :enoent} -> make_directory(receipt, area, path)
             {:ok, _} -> {:error, :unsafe_path}
             error -> error
@@ -702,24 +837,20 @@ defmodule Crawler.Export.Filesystem do
     if claim == receipt.claim do
       :ok
     else
-      claim_available(Path.dirname(path), Path.basename(path))
+      claim_available(Path.dirname(path), Path.basename(path), receipt.uid)
     end
   end
 
   defp path_unowned(_, _, _), do: :ok
 
-  defp parent_policy(path, :root) do
-    with {uid_text, 0} <- System.cmd("id", ["-u"]),
-         do: safe_parent(path, String.to_integer(String.trim(uid_text)))
-  end
+  defp parent_policy(stat, :root, uid), do: safe_parent_stat(stat, uid)
+  defp parent_policy(stat, _area, uid), do: private_stat(stat, uid)
 
-  defp parent_policy(path, _), do: private(path)
-
+  # Callers have already checked every ancestor of `path` in this write's order.
   defp make_directory(receipt, area, path) do
     full = Path.join(area_path(receipt, area), path)
 
     with :ok <- journal_room(receipt),
-         :ok <- ancestry(Path.dirname(full)),
          :ok <- File.mkdir(full),
          :ok <- File.chmod(full, 0o700),
          {:ok, id} <- identity(full) do
@@ -731,24 +862,49 @@ defmodule Crawler.Export.Filesystem do
     full = Path.join(area_path(receipt, area), path)
 
     with :ok <- journal_room(receipt),
-         :ok <- ancestry(Path.dirname(full)),
          {:ok, file} <- File.open(full, [:write, :binary, :exclusive, :raw]) do
       try do
         with {:ok, info} <- :file.read_file_info(file),
              id = record_identity(info),
              :ok <- append(receipt, {:entry, area, path, id}),
-             :ok <- :file.write(file, bytes) do
-          :file.sync(file)
-        end
+             :ok <- :file.write(file, bytes),
+             do: {:ok, id}
       after
         File.close(file)
       end
     end
   end
 
+  defp link_file(receipt, area, path, source, source_id, size) do
+    full = Path.join(area_path(receipt, area), path)
+
+    with :ok <- journal_room(receipt),
+         :ok <- matches(source, source_id) do
+      case :file.make_link(source, full) do
+        :ok ->
+          with :ok <- matches(full, source_id),
+               :ok <- append(receipt, {:entry, area, path, source_id}),
+               do: {:ok, source_id}
+
+        {:error, reason} when reason in [:eexist, :enoent] ->
+          {:error, reason}
+
+        {:error, _unsupported} ->
+          copy_file(receipt, area, path, source, source_id, size)
+      end
+    end
+  end
+
+  defp copy_file(receipt, area, path, source, source_id, size) do
+    with {:ok, bytes} <- bounded_read(source, size),
+         true <- byte_size(bytes) == size or {:error, :size_mismatch},
+         :ok <- matches(source, source_id),
+         do: create_file(receipt, area, path, bytes)
+  end
+
   defp journal_room(receipt) do
-    with :ok <- matches(journal(receipt), receipt.journal_id),
-         {:ok, stat} <- File.lstat(journal(receipt)),
+    with {:ok, stat} <- File.lstat(journal(receipt)),
+         true <- stat_identity(stat) == receipt.journal_id or {:error, :ownership_changed},
          true <- stat.size + 4096 <= receipt.limits.max_journal_bytes or {:error, :journal_limit},
          true <-
            Process.get(@journal_count, 0) < receipt.limits.max_entries or {:error, :entry_limit} do
@@ -756,15 +912,14 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
+  # Call only after journal_room/1 in the same operation.
   defp append(receipt, entry) do
     bytes = :erlang.term_to_binary(entry)
     frame = <<byte_size(bytes)::32, bytes::binary>>
 
-    with :ok <- journal_room(receipt),
-         {:ok, file} <- File.open(journal(receipt), [:append, :binary, :raw]) do
+    with {:ok, file} <- File.open(journal(receipt), [:append, :binary, :raw]) do
       try do
-        with :ok <- :file.write(file, frame),
-             :ok <- :file.sync(file) do
+        with :ok <- :file.write(file, frame) do
           Process.put(@journal_count, Process.get(@journal_count, 0) + 1)
           :ok
         end
@@ -904,8 +1059,8 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  defp validate_receipt(receipt) do
-    with :ok <- isolated(receipt.root),
+  defp validate_receipt(receipt, uid) do
+    with :ok <- isolated(receipt.root, uid),
          :ok <- matches(receipt.root, receipt.root_id),
          :ok <- ancestry(receipt.claim),
          :ok <- matches(receipt.claim, receipt.claim_id),
@@ -914,6 +1069,32 @@ defmodule Crawler.Export.Filesystem do
          true <- header == receipt.header or {:error, :ownership_changed},
          :ok <- stage_or_missing(receipt) do
       :ok
+    end
+  end
+
+  # Per-write boundary: one ownership walk of the root's ancestors, then fixed
+  # identities below it. Identity matches use lstat, so a replaced component or a
+  # symlink fails. Preparation and recovery still run the complete receipt check.
+  defp write_boundaries(receipt, area) do
+    with :ok <- isolated(receipt.root, receipt.uid, receipt.root_id),
+         :ok <- directory_matches(Path.join(receipt.root, @registry), receipt.registry_id),
+         :ok <- directory_matches(receipt.claim, receipt.claim_id),
+         :ok <- matches(Path.join(receipt.claim, "owner"), receipt.header_id),
+         :ok <- directory_matches(receipt.stage, receipt.stage_id) do
+      directory_matches(area_path(receipt, area), Map.fetch!(receipt.area_ids, area))
+    end
+  end
+
+  defp directory_matches(path, id) do
+    case File.lstat(path) do
+      {:ok, %{type: :directory} = stat} ->
+        if stat_identity(stat) == id, do: :ok, else: {:error, :ownership_changed}
+
+      {:ok, _} ->
+        {:error, :unsafe_path}
+
+      error ->
+        error
     end
   end
 
@@ -958,7 +1139,7 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  defp ensure_registry(root) do
+  defp ensure_registry(root, uid) do
     registry = Path.join(root, @registry)
 
     case File.mkdir(registry) do
@@ -970,15 +1151,15 @@ defmodule Crawler.Export.Filesystem do
         end
 
       {:error, :eexist} ->
-        registry_owned(registry)
+        registry_owned(registry, uid)
 
       error ->
         error
     end
   end
 
-  defp registry_owned(registry) do
-    with :ok <- private(registry),
+  defp registry_owned(registry, uid) do
+    with :ok <- private(registry, uid),
          {:ok, %{type: :regular, links: 1}} <- File.lstat(Path.join(registry, @registry_marker)),
          {:ok, <<@registry_header, id::binary-size(32)>>} <-
            bounded_read(Path.join(registry, @registry_marker), 128),
@@ -989,7 +1170,7 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  defp claim_available(root, name) do
+  defp claim_available(root, name, uid) do
     registry = Path.join(root, @registry)
 
     case File.lstat(registry) do
@@ -997,7 +1178,7 @@ defmodule Crawler.Export.Filesystem do
         :ok
 
       {:ok, %{type: :directory}} ->
-        with :ok <- registry_owned(registry) do
+        with :ok <- registry_owned(registry, uid) do
           case File.lstat(claim_path(root, name)) do
             {:error, :enoent} -> :ok
             {:ok, _} -> {:error, :destination_owned}
@@ -1013,9 +1194,9 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  defp unmanaged(path) do
+  defp unmanaged(path, uid) do
     Enum.reduce_while(ancestors(path), :ok, fn part, :ok ->
-      case claim_available(Path.dirname(part), Path.basename(part)) do
+      case claim_available(Path.dirname(part), Path.basename(part), uid) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -1045,72 +1226,73 @@ defmodule Crawler.Export.Filesystem do
     end)
   end
 
-  defp isolated_ancestor(path, uid) do
-    case File.lstat(path) do
-      {:ok, %{type: :directory} = stat} ->
-        trusted_owner = stat.uid in [0, uid]
-        shared = (stat.mode &&& 0o022) != 0
-        sticky = (stat.mode &&& 0o1000) != 0
-
-        if trusted_owner and (not shared or sticky),
-          do: {:cont, :ok},
-          else: {:halt, {:error, :unsafe_root}}
-
-      {:ok, _} ->
-        {:halt, {:error, :unsafe_path}}
-
-      error ->
-        {:halt, error}
-    end
-  end
-
-  defp isolated(root) do
-    with :ok <- ancestry(root),
-         {uid_text, 0} <- System.cmd("id", ["-u"]),
-         uid = String.to_integer(String.trim(uid_text)),
-         :ok <- safe_parent(root, uid) do
-      Enum.reduce_while(ancestors(root), :ok, fn path, :ok -> isolated_ancestor(path, uid) end)
-    else
-      {:error, _} = error -> error
+  defp current_uid do
+    case System.cmd("id", ["-u"]) do
+      {text, 0} -> {:ok, String.to_integer(String.trim(text))}
       _ -> {:error, :unsafe_root}
     end
+  rescue
+    _ -> {:error, :unsafe_root}
   end
 
-  defp safe_parent(path, uid) do
+  # One lstat per ancestor: all must be real directories (checked first, as
+  # `ancestry/1` does), then trusted owners; the root itself is user-owned,
+  # private to writers and, when given, the recorded identity.
+  defp isolated(root, uid, root_id \\ nil) do
+    with {:ok, stats} <- directory_stats(ancestors(root), []),
+         :ok <-
+           Enum.reduce_while(stats, :ok, fn stat, :ok -> isolated_ancestor(stat, uid) end) do
+      isolated_root(List.last(stats), uid, root_id)
+    end
+  end
+
+  defp directory_stats([], stats), do: {:ok, Enum.reverse(stats)}
+
+  defp directory_stats([path | rest], stats) do
     case File.lstat(path) do
-      {:ok, %{type: :directory, uid: ^uid} = stat} ->
-        if (stat.mode &&& 0o022) == 0 and (stat.mode &&& 0o700) == 0o700,
-          do: :ok,
-          else: {:error, :unsafe_root}
-
-      {:ok, _} ->
-        {:error, :unsafe_root}
-
-      error ->
-        error
+      {:ok, %{type: :directory} = stat} -> directory_stats(rest, [stat | stats])
+      {:ok, _} -> {:error, :unsafe_path}
+      error -> error
     end
   end
 
-  defp private(path) do
-    with {uid_text, 0} <- System.cmd("id", ["-u"]) do
-      private(path, String.to_integer(String.trim(uid_text)))
-    else
-      _ -> {:error, :unsafe_root}
-    end
+  defp isolated_root(stat, uid, root_id) do
+    with :ok <- safe_parent_stat(stat, uid),
+         true <-
+           is_nil(root_id) or stat_identity(stat) == root_id or {:error, :ownership_changed},
+         do: :ok
   end
+
+  defp isolated_ancestor(stat, uid) do
+    trusted_owner = stat.uid in [0, uid]
+    shared = (stat.mode &&& 0o022) != 0
+    sticky = (stat.mode &&& 0o1000) != 0
+
+    if trusted_owner and (not shared or sticky),
+      do: {:cont, :ok},
+      else: {:halt, {:error, :unsafe_root}}
+  end
+
+  defp safe_parent_stat(%{type: :directory, uid: uid} = stat, uid) do
+    if (stat.mode &&& 0o022) == 0 and (stat.mode &&& 0o700) == 0o700,
+      do: :ok,
+      else: {:error, :unsafe_root}
+  end
+
+  defp safe_parent_stat(_stat, _uid), do: {:error, :unsafe_root}
 
   defp private(path, uid) do
     case File.lstat(path) do
-      {:ok, %{type: :directory, uid: ^uid} = stat} ->
-        if (stat.mode &&& 0o777) == 0o700, do: :ok, else: {:error, :unsafe_root}
-
-      {:ok, _} ->
-        {:error, :unsafe_root}
-
-      error ->
-        error
+      {:ok, stat} -> private_stat(stat, uid)
+      error -> error
     end
   end
+
+  defp private_stat(%{type: :directory, uid: uid} = stat, uid) do
+    if (stat.mode &&& 0o777) == 0o700, do: :ok, else: {:error, :unsafe_root}
+  end
+
+  defp private_stat(_stat, _uid), do: {:error, :unsafe_root}
 
   defp identity(path) do
     with {:ok, stat} <- File.lstat(path), do: {:ok, stat_identity(stat)}
