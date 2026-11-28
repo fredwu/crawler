@@ -83,16 +83,16 @@ defmodule Crawler.ReqTestSiteTest do
         req_options: ReqTestSite.req_options(site)
       )
 
-    assert_receive {:attempt_finished, worker}, 2_000
+    assert_receive {:attempt_finished, worker}, 10_000
 
     try do
       verifier = Task.async(fn -> verify_result(site) end)
       assert is_nil(Task.yield(verifier, 50))
       send(worker, :continue_retry)
-      assert_receive {:attempt_finished, ^worker}, 2_000
+      assert_receive {:attempt_finished, ^worker}, 10_000
       send(worker, :continue_retry)
 
-      assert %ExUnit.AssertionError{message: message} = Task.await(verifier)
+      assert %ExUnit.AssertionError{message: message} = Task.await(verifier, 20_000)
       assert message =~ "extra request"
     after
       send(worker, :continue_retry)
@@ -120,14 +120,14 @@ defmodule Crawler.ReqTestSiteTest do
         req_options: ReqTestSite.req_options(site)
       )
 
-    assert_receive {:parser_waiting, worker}, 2_000
+    assert_receive {:parser_waiting, worker}, 10_000
 
     try do
       verifier = Task.async(fn -> verify_result(site) end)
       assert is_nil(Task.yield(verifier, 50))
       send(worker, :continue_parse)
 
-      assert %ExUnit.AssertionError{message: message} = Task.await(verifier)
+      assert %ExUnit.AssertionError{message: message} = Task.await(verifier, 20_000)
       assert message =~ "Unexpected request"
       assert message =~ "/late"
     after
@@ -157,7 +157,7 @@ defmodule Crawler.ReqTestSiteTest do
       verifier = Task.async(fn -> ReqTestSite.verify!(site) end)
       assert is_nil(Task.yield(verifier, 50))
       Crawler.resume(crawl)
-      assert :ok = Task.await(verifier)
+      assert :ok = Task.await(verifier, 20_000)
     after
       Crawler.stop(crawl)
     end
@@ -190,7 +190,7 @@ defmodule Crawler.ReqTestSiteTest do
     try do
       assert Crawler.Store.pending_count(scope) == 1
       verifier = Task.async(fn -> ReqTestSite.verify!(site) end)
-      assert :ok = Task.await(verifier, 500)
+      assert :ok = Task.await(verifier, 5_000)
       assert Crawler.Store.pending_count(scope) == 1
     after
       Crawler.stop(paused)
@@ -215,7 +215,7 @@ defmodule Crawler.ReqTestSiteTest do
       verifier = Task.async(fn -> ReqTestSite.verify!(site) end)
       assert is_nil(Task.yield(verifier, 50))
       Crawler.stop(crawl)
-      assert :ok = Task.await(verifier)
+      assert :ok = Task.await(verifier, 20_000)
     after
       Crawler.stop(crawl)
     end
@@ -264,7 +264,7 @@ defmodule Crawler.ReqTestSiteTest do
         Req.get(site.url <> "/hold", ReqTestSite.req_options(site))
       end)
 
-    assert_receive {:holding, holder}, 2_000
+    assert_receive {:holding, holder}, 10_000
 
     late =
       Task.async(fn ->
@@ -289,7 +289,7 @@ defmodule Crawler.ReqTestSiteTest do
     assert {:ok, %Req.Response{status: 500}} = Task.await(late)
     send(holder, :release)
 
-    assert %ExUnit.AssertionError{message: message} = Task.await(verifier)
+    assert %ExUnit.AssertionError{message: message} = Task.await(verifier, 20_000)
     assert message =~ "Unexpected request"
     assert {:ok, %Req.Response{status: 200}} = Task.await(hold)
   end
@@ -351,7 +351,7 @@ defmodule Crawler.ReqTestSiteTest do
         Req.get(site.url <> "/slow", ReqTestSite.req_options(site))
       end)
 
-    assert_receive {:handler_started, handler_pid}, 2_000
+    assert_receive {:handler_started, handler_pid}, 10_000
 
     verifier =
       Task.async(fn ->
@@ -364,7 +364,7 @@ defmodule Crawler.ReqTestSiteTest do
 
     send(handler_pid, :release)
 
-    assert :ok = Task.await(verifier)
+    assert :ok = Task.await(verifier, 20_000)
     assert {:ok, %Req.Response{status: 200}} = Task.await(request)
   end
 

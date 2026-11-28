@@ -1,5 +1,5 @@
 defmodule Crawler.QueueFailureTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Store
 
@@ -53,7 +53,7 @@ defmodule Crawler.QueueFailureTest do
       Store.drop_scope(guest_scope)
     end)
 
-    assert_receive {:blocked, :owner, owner_handler}, 2_000
+    assert_receive {:blocked, :owner, owner_handler}, 5_000
     on_exit(fn -> send(owner_handler, :release) end)
 
     {:ok, guest} =
@@ -71,7 +71,7 @@ defmodule Crawler.QueueFailureTest do
     end)
 
     {:ok, guest} = start_crawl(guest_page, guest)
-    assert_receive {:blocked, :guest, guest_handler}, 2_000
+    assert_receive {:blocked, :guest, guest_handler}, 5_000
     on_exit(fn -> send(guest_handler, :release) end)
 
     assert Store.inflight_count(owner_scope) == 1

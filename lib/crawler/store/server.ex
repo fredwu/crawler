@@ -89,7 +89,11 @@ defmodule Crawler.Store.Server do
         {:noreply, state} -> {:noreply, state}
       end
 
-    state = ResourceOps.release(state, lease, worker, release)
+    # A request that waits for credit keeps `release` for the caller's retry.
+    state =
+      if reply == {:reply, {:error, :credit_busy}},
+        do: state,
+        else: ResourceOps.release(state, lease, worker, release)
 
     case reply do
       {:reply, reply} -> {:reply, reply, state}
@@ -112,7 +116,7 @@ defmodule Crawler.Store.Server do
         )
 
     {reply, state} = ResourceOps.run(state, lease, worker, ops, release, execution?, work?)
-    {:reply, ResourceManager.credit_reply(state, reply), state}
+    {:reply, ResourceManager.credit_reply(state, reply, lease), state}
   end
 
   defp route_call(request, from, state), do: dispatch(request, from, state, nil)

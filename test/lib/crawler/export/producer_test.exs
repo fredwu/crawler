@@ -225,7 +225,7 @@ defmodule Crawler.Export.ProducerTest do
              page.interpretation.collection.budget.retained
 
     assert_receive {:requested, "/root"}
-    assert_receive {:requested, "/child"}, 2_000
+    assert_receive {:requested, "/child"}, 5_000
     wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
     assert length(manifest(c)["resources"]) == 2
     assert :ok = StoreInspection.release_page(page)

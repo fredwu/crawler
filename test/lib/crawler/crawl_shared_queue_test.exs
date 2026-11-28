@@ -1,5 +1,5 @@
 defmodule Crawler.CrawlSharedQueueTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Store
 
@@ -124,8 +124,8 @@ defmodule Crawler.CrawlSharedQueueTest do
         req_options: req_options
       )
 
-    assert_receive {:started, :a, handler_a}, 1_000
-    assert_receive {:started, :b, handler_b}, 1_000
+    assert_receive {:started, :a, handler_a}, 5_000
+    assert_receive {:started, :b, handler_b}, 5_000
     on_exit(fn -> send(handler_a, :release) end)
     on_exit(fn -> send(handler_b, :release) end)
     assert first[:queue] != second[:queue]
@@ -174,7 +174,6 @@ defmodule Crawler.CrawlSharedQueueTest do
       start_crawl(page_a,
         scope: scope_a,
         workers: 2,
-        interval: 20,
         retries: 0,
         store: Store,
         req_options: req_options
@@ -192,7 +191,7 @@ defmodule Crawler.CrawlSharedQueueTest do
     assert guest[:queue_owner] == nil
     assert guest[:queue] == owner[:queue]
 
-    wait(2_000, fn ->
+    wait(fn ->
       refute Crawler.running?(owner)
       refute Crawler.running?(guest)
       assert Store.find_processed({page_a, scope_a})
@@ -261,7 +260,7 @@ defmodule Crawler.CrawlSharedQueueTest do
         req_options: req_options
       )
 
-    assert_receive {:started, handler}, 1_000
+    assert_receive {:started, handler}, 5_000
     on_exit(fn -> send(handler, :release) end)
 
     {:ok, guest} =
@@ -367,8 +366,8 @@ defmodule Crawler.CrawlSharedQueueTest do
         req_options: req_options
       )
 
-    assert_receive {:started, "/lifecycle/abandon-a", handler_a}, 1_000
-    assert_receive {:started, "/lifecycle/abandon-b", handler_b}, 1_000
+    assert_receive {:started, "/lifecycle/abandon-a", handler_a}, 5_000
+    assert_receive {:started, "/lifecycle/abandon-b", handler_b}, 5_000
     on_exit(fn -> send(handler_a, :release) end)
     on_exit(fn -> send(handler_b, :release) end)
 

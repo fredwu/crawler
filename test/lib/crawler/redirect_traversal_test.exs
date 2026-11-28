@@ -1,5 +1,5 @@
 defmodule Crawler.RedirectTraversalTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   @utf8_bom <<0xEF, 0xBB, 0xBF>>
 

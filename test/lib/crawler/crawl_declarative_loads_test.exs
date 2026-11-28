@@ -1,5 +1,5 @@
 defmodule Crawler.CrawlDeclarativeLoadsTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   import Plug.Conn
   import Crawler.ManagedSnapshotHelpers

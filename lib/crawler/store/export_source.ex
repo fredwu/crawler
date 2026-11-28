@@ -197,7 +197,8 @@ defmodule Crawler.Store.ExportSource do
     opts = Map.put(execution.opts, :execution_lease, lease)
     record = state.exports[source.run]
 
-    with true <- record.epoch === source.epoch and not record.retired?,
+    with %{} <- record,
+         true <- record.epoch === source.epoch and not record.retired?,
          true <- execution.source_revision === source.revision,
          true <- Authority.current?(scope, generation, execution.opts.queue, lease),
          true <- Authority.execution_current?(lease, execution.worker),
@@ -223,10 +224,8 @@ defmodule Crawler.Store.ExportSource do
     case state.exports[key] do
       %{source_owners: owners} ->
         case owners[source.representation] do
-          %{lease: ^lease} ->
-            record = state.exports[key]
-            record = %{record | source_owners: Map.delete(owners, source.representation)}
-            state |> put(key, record) |> ExportRun.fail(key, :source_staging_failed)
+          %{lease: ^lease} = owner ->
+            owner_ended(state, key, source.representation, owner)
 
           _ ->
             state
@@ -266,6 +265,22 @@ defmodule Crawler.Store.ExportSource do
     end
   end
 
+  # An owner that ends before it stages fails the export, and its waiters learn
+  # of that failure now, not at their call timeout.
+  defp owner_ended(state, key, representation, owner) do
+    record = state.exports[key]
+    waiters = Map.keys(owner.waiters.members)
+
+    record = %{
+      record
+      | source_owners: Map.delete(record.source_owners, representation),
+        source_waiters: Enum.reduce(waiters, record.source_waiters, &Ring.delete(&2, &1))
+    }
+
+    state = state |> put(key, record) |> ExportRun.fail(key, :source_staging_failed)
+    Enum.reduce(waiters, state, &reply(&2, &1))
+  end
+
   defp clear(state, lease) do
     case state.executions[lease] do
       %{export_source: source} = execution ->
@@ -295,5 +310,5 @@ defmodule Crawler.Store.ExportSource do
     {:reply, reply, state}
   end
 
-  defp put(state, key, record), do: %{state | exports: Map.put(state.exports, key, record)}
+  defp put(state, key, record), do: ExportRun.put(state, key, record)
 end

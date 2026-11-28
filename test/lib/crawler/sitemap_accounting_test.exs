@@ -1,5 +1,5 @@
 defmodule Crawler.SitemapAccountingTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.TestHelpers, only: [unique_scope: 1]
 

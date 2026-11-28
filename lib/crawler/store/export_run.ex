@@ -1380,30 +1380,36 @@ defmodule Crawler.Store.ExportRun do
   end
 
   def source(state, opts, epoch, job, operation, content_type, final_url) do
-    change(state, opts, epoch, fn record ->
-      with %{source_revision: revision} when is_reference(revision) <-
-             state.executions[opts.execution_lease],
-           %{source_revision: ^revision} = plan <- record.helper.staged[operation],
-           :ok <-
-             validate_source_witness(
+    change(
+      state,
+      opts,
+      epoch,
+      fn record ->
+        with %{source_revision: revision} when is_reference(revision) <-
                state.executions[opts.execution_lease],
-               record,
-               job,
-               operation,
-               plan,
-               content_type,
-               final_url
-             ),
-           {:ok, helper} <- admit(record.helper, epoch, job),
-           {:ok, helper} <-
-             register_response(helper, epoch, job, operation, content_type, final_url),
-           {:ok, record} <- remember_context(%{record | helper: helper}, job, final_url) do
-        {:reply, :ok, record}
-      else
-        {:error, _} = error -> error
-        _ -> {:error, :source_revision_mismatch}
-      end
-    end)
+             %{source_revision: ^revision} = plan <- record.helper.staged[operation],
+             :ok <-
+               validate_source_witness(
+                 state.executions[opts.execution_lease],
+                 record,
+                 job,
+                 operation,
+                 plan,
+                 content_type,
+                 final_url
+               ),
+             {:ok, helper} <- admit(record.helper, epoch, job),
+             {:ok, helper} <-
+               register_response(helper, epoch, job, operation, content_type, final_url),
+             {:ok, record} <- remember_context(%{record | helper: helper}, job, final_url) do
+          {:reply, :ok, record}
+        else
+          {:error, _} = error -> error
+          _ -> {:error, :source_revision_mismatch}
+        end
+      end,
+      true
+    )
   end
 
   defp validate_source_witness(execution, record, job, operation, plan, content_type, final_url) do
@@ -1512,23 +1518,29 @@ defmodule Crawler.Store.ExportRun do
   end
 
   defp candidate_once(state, opts, epoch, target, version, descriptor, memberships, owner) do
-    change(state, opts, epoch, fn record ->
-      with %{public_id: public} <- record.target_contexts[target],
-           true <-
-             (is_map(descriptor) and descriptor[:public_id] === public) or
-               {:error, :invalid_public_id} do
-        case Export.candidate(record.helper, target, version, descriptor, memberships, owner) do
-          {status, next_version, helper} when status in [:ok, :existing] ->
-            {:reply, {:ok, next_version}, %{record | helper: helper}}
+    change(
+      state,
+      opts,
+      epoch,
+      fn record ->
+        with %{public_id: public} <- record.target_contexts[target],
+             true <-
+               (is_map(descriptor) and descriptor[:public_id] === public) or
+                 {:error, :invalid_public_id} do
+          case Export.candidate(record.helper, target, version, descriptor, memberships, owner) do
+            {status, next_version, helper} when status in [:ok, :existing] ->
+              {:reply, {:ok, next_version}, %{record | helper: helper}}
 
-          error ->
-            error
+            error ->
+              error
+          end
+        else
+          nil -> {:error, :missing_target_source}
+          error -> error
         end
-      else
-        nil -> {:error, :missing_target_source}
-        error -> error
-      end
-    end)
+      end,
+      true
+    )
   end
 
   def refresh_batch(state, opts, job, receipt, epoch, limit, metadata)
@@ -1874,22 +1886,28 @@ defmodule Crawler.Store.ExportRun do
 
   def discovered(state, opts, epoch, target, version, groups, bound, edges) do
     result =
-      change(state, opts, epoch, fn record ->
-        case Export.discovered(record.helper, target, version, groups, bound, edges) do
-          {:ok, helper, released} ->
-            discard(record, released)
-            {:reply, :ok, %{record | helper: helper}}
+      change(
+        state,
+        opts,
+        epoch,
+        fn record ->
+          case Export.discovered(record.helper, target, version, groups, bound, edges) do
+            {:ok, helper, released} ->
+              discard(record, released)
+              {:reply, :ok, %{record | helper: helper}}
 
-          {:existing, helper} ->
-            {:reply, :ok, %{record | helper: helper}}
+            {:existing, helper} ->
+              {:reply, :ok, %{record | helper: helper}}
 
-          {:superseded, helper} ->
-            {:reply, :superseded, %{record | helper: helper}}
+            {:superseded, helper} ->
+              {:reply, :superseded, %{record | helper: helper}}
 
-          error ->
-            error
-        end
-      end)
+            error ->
+              error
+          end
+        end,
+        true
+      )
 
     result
   end
@@ -1932,7 +1950,9 @@ defmodule Crawler.Store.ExportRun do
 
   def settle(state, job, _outcome), do: {:ok, progress(state, Frontier.run_key(job))}
 
-  def change(state, opts, epoch, callback) do
+  # With `wait?`, a growth that other work's credit blocks answers
+  # `{:error, :credit_busy}` unapplied, and the client asks again.
+  def change(state, opts, epoch, callback, wait? \\ false) do
     key = {opts[:scope], opts.generation}
 
     case state.exports[key] do
@@ -1940,8 +1960,9 @@ defmodule Crawler.Store.ExportRun do
         {{:error, reason}, state}
 
       %{epoch: ^epoch} = record ->
-        case callback.(record) do
+        case callback.(record) |> funded(state, opts, record) do
           {:reply, reply, next} -> {reply, put(state, key, next)}
+          {:unfunded, error} -> unfunded(state, key, opts, error, wait?)
           {:superseded, _helper} -> {:superseded, state}
           {:error, _reason} = error -> {error, export_limit(state, key, error)}
         end
@@ -1971,18 +1992,11 @@ defmodule Crawler.Store.ExportRun do
   defp create(state, opts, key) do
     with {:ok, root, destination} <- path(opts.save_to),
          limits = Crawler.Limits.export(opts),
-         bytes = limits.max_manifest_bytes + @owner_bytes,
-         :ok <-
-           Resources.admission(
-             state.resources,
-             key,
-             bytes,
-             0,
-             ResourceManager.options(state, opts)
-           ),
          id = Base.encode16(:crypto.strong_rand_bytes(12), case: :lower),
          epoch = make_ref(),
          {:ok, helper} <- Export.new(id, key, epoch, limits),
+         bytes = charge(helper),
+         :ok <- export_admission(state, key, bytes, opts),
          {:ok, automatic} <- automatic_options(opts) do
       record = %{
         id: id,
@@ -2311,5 +2325,56 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
-  defp put(state, key, record), do: %{state | exports: Map.put(state.exports, key, record)}
+  # Like a job admission, an export that current credit blocks is admitted
+  # while other work holds credit that it will release.
+  defp export_admission(state, key, bytes, opts) do
+    case Resources.admission(state.resources, key, bytes, 0, ResourceManager.options(state, opts)) do
+      {:blocked, _} = blocked -> if ResourceManager.releasable?(state), do: :ok, else: blocked
+      result -> result
+    end
+  end
+
+  defp unfunded(state, key, opts, error, wait?) do
+    if wait? and ResourceManager.credit_waits?(state, opts[:execution_lease]),
+      do: {{:error, :credit_busy}, state},
+      else: {error, fail(state, key, elem(error, 1))}
+  end
+
+  @doc """
+  Stores an export record and charges what it holds now: the owner record plus
+  its manifest and descriptors, which grow on demand up to `:max_manifest_bytes`.
+  """
+  def put(state, key, record) do
+    charged = charge(record.helper)
+    previous = Map.get(state.exports, key, record).reserved_bytes
+
+    %{
+      state
+      | exports: Map.put(state.exports, key, %{record | reserved_bytes: charged}),
+        export_bytes: state.export_bytes + charged - previous
+    }
+  end
+
+  defp charge(helper),
+    do: @owner_bytes + helper.manifest.metadata_bytes + helper.descriptor_bytes
+
+  # A command that grows the export's charge needs that credit in both the
+  # Store-wide and the run's retained budget. Without it the command is not
+  # applied and the export ends at that limit.
+  defp funded({:reply, _reply, next} = result, state, opts, record) do
+    growth = charge(next.helper) - record.reserved_bytes
+
+    if growth <= 0 do
+      result
+    else
+      capacity =
+        Resources.capacity(state.resources, record.run, ResourceManager.options(state, opts))
+
+      if growth <= min(capacity.global, capacity.run),
+        do: result,
+        else: {:unfunded, {:error, {:limit, :max_retained_bytes}}}
+    end
+  end
+
+  defp funded(result, _state, _opts, _record), do: result
 end

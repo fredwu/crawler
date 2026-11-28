@@ -1,5 +1,8 @@
 defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   use ExUnit.Case, async: false
+
+  import Crawler.TestHelpers, only: [wait: 1]
+
   alias Crawler.Analysis
   alias Crawler.Charset
   alias Crawler.Execution
@@ -188,9 +191,9 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
         Fetcher.fetch(Map.merge(opts, %{html_tag: "img", style_group: :opaque}))
       end)
 
-    assert_receive {:held_source, owner, context}, 2_000
+    assert_receive {:held_source, owner, context}, 5_000
     second = Task.async(fn -> Fetcher.fetch(Map.put(opts, :style_group, :document)) end)
-    assert_receive {:source_waiter, waiter, waiting}, 2_000
+    assert_receive {:source_waiter, waiter, waiting}, 5_000
     refute owner == waiter
     assert context.source_revision === waiting.source_revision
     resume_gate(context)
@@ -218,9 +221,9 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
           end
         end)
 
-      assert_receive {:held_source, owner, original}, 2_000
+      assert_receive {:held_source, owner, original}, 5_000
       second = Task.async(fn -> Fetcher.fetch(Map.put(opts, :style_group, :waiter)) end)
-      assert_receive {:source_waiter, _worker, waiting}, 2_000
+      assert_receive {:source_waiter, _worker, waiting}, 5_000
       assert waiting.representation_id === original.representation_id
       Process.exit(owner, :kill)
       assert :producer_down = Task.await(first)
@@ -242,27 +245,27 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
         Fetcher.fetch(Map.merge(opts, %{html_tag: "img", style_group: :producer}))
       end)
 
-    assert_receive {:held_source, _owner, context}, 2_000
+    assert_receive {:held_source, _owner, context}, 5_000
 
     assert {:error, {:deadline, :attempt}} =
              Fetcher.fetch(Map.merge(opts, %{style_group: :waiter, attempt_timeout: 100}))
 
     resume_gate(context)
     assert %Page{analysis: nil} = Task.await(first)
-    eventually(fn -> assert :sys.get_state(Store).source_cache_leases == %{} end)
+    wait(fn -> assert :sys.get_state(Store).source_cache_leases == %{} end)
   end
 
   test "retirement after committed lexical funding prevents obsolete publication", c do
     opts = server(c, "text/html", "<p>retired</p>")
     gate_source(:publication)
     first = Task.async(fn -> Fetcher.fetch(opts) end)
-    assert_receive {:held_source, _owner, context}, 2_000
+    assert_receive {:held_source, _owner, context}, 5_000
     Store.drop_scope(c.scope)
     resume_gate(context)
     assert Task.await(first) in [{:warn, :stale}, {:error, :stale}]
     run = {context.scope, context.generation}
 
-    eventually(fn ->
+    wait(fn ->
       state = :sys.get_state(Store)
       refute Enum.any?(state.source_caches, fn {_id, record} -> record.run === run end)
       refute Map.has_key?(state.source_cache_leases, context.execution_lease)
@@ -388,23 +391,6 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
 
   # This read from the test process releases the held source owner.
   defp resume_gate(_context), do: Store.target_outcome(:resume_gate)
-
-  defp eventually(check, remaining \\ 500)
-  defp eventually(check, 0), do: check.()
-
-  defp eventually(check, remaining) do
-    try do
-      check.()
-    rescue
-      ExUnit.AssertionError ->
-        receive do
-        after
-          2 -> :ok
-        end
-
-        eventually(check, remaining - 1)
-    end
-  end
 
   defp utf16(text),
     do: <<255, 254>> <> :unicode.characters_to_binary(text, :utf8, {:utf16, :little})

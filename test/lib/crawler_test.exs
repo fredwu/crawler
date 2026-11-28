@@ -14,7 +14,15 @@ defmodule CrawlerTest do
     linked_url3 = "#{url}/link3"
     linked_url4 = "#{url}/link4"
 
+    test = self()
+
     ReqTestSite.expect_once(site, "GET", "/crawler", fn conn ->
+      send(test, {:root_held, self()})
+
+      receive do
+        :release_root -> :ok
+      end
+
       conn
       |> Plug.Conn.put_resp_header("content-type", "text/html")
       |> Plug.Conn.resp(200, """
@@ -51,11 +59,12 @@ defmodule CrawlerTest do
       start_crawl(url,
         max_depths: 3,
         workers: 3,
-        interval: 100,
         store: Store,
         req_options: req_options
       )
 
+    # The held root fetch keeps the crawl active across pause and resume.
+    assert_receive {:root_held, handler}, 5_000
     assert Crawler.running?(opts)
 
     Crawler.pause(opts)
@@ -67,6 +76,7 @@ defmodule CrawlerTest do
     Crawler.resume(opts)
 
     assert Crawler.running?(opts)
+    send(handler, :release_root)
 
     wait(fn ->
       assert Store.ops_count(opts[:scope]) == 4
@@ -107,7 +117,6 @@ defmodule CrawlerTest do
       start_crawl(url,
         max_depths: 1,
         workers: 1,
-        interval: 100,
         store: nil,
         req_options: req_options
       )
@@ -171,7 +180,6 @@ defmodule CrawlerTest do
         force: true,
         workers: 1,
         max_pages: 4,
-        interval: 20,
         req_options: req_options
       )
 
@@ -226,7 +234,7 @@ defmodule CrawlerTest do
       """)
     end)
 
-    {:ok, queue} = OPQ.init(worker: Crawler.Dispatcher.Worker, workers: 2, interval: 100)
+    {:ok, queue} = OPQ.init(worker: Crawler.Dispatcher.Worker, workers: 2)
 
     {:ok, opts1} =
       start_crawl(linked_url1,
@@ -301,15 +309,14 @@ defmodule CrawlerTest do
     end)
 
     {:ok, opts1} =
-      start_crawl(url, force: true, workers: 1, interval: 100, req_options: req_options)
+      start_crawl(url, force: true, workers: 1, req_options: req_options)
 
     {:ok, opts2} =
-      start_crawl(url, force: true, workers: 2, interval: 100, req_options: req_options)
+      start_crawl(url, force: true, workers: 2, req_options: req_options)
 
     refute opts1[:scope] == opts2[:scope]
 
-    # Two forced crawls also fetch robots.txt, and each queue spaces jobs by 100ms.
-    wait(2_000, fn ->
+    wait(fn ->
       assert Store.find_processed({url, opts1[:scope]})
       assert Store.find_processed({url, opts2[:scope]})
       assert Store.find_processed({linked_url1, opts1[:scope]})

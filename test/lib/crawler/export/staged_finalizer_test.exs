@@ -1,4 +1,6 @@
 defmodule Crawler.Export.StagedFinalizerTest do
+  # Sync because its funding fixture holds about 29 MB, close to half of the
+  # Store-wide retained budget, for the length of a test.
   use ExUnit.Case, async: false
 
   import Crawler.FilesystemHelpers
@@ -424,7 +426,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       assert_receive {^marker, plan, counts, peak, historical}, 10_000
       assert_receive {^marker, :execution_result, :ok}, 10_000
-      assert_receive {:DOWN, ^monitor, :process, ^producer, :normal}, 2000
+      assert_receive {:DOWN, ^monitor, :process, ^producer, :normal}, 10_000
       ledger = :sys.get_state(Store).resources
       for ref <- historical, do: assert(Resources.receipt(ledger, ref) == nil)
 
@@ -1092,11 +1094,9 @@ defmodule Crawler.Export.StagedFinalizerTest do
                    assert {:ok, funding} =
                             Funding.validate(ledger, credit, bound.execution_lease, self())
 
-                   {physical_tmp, 0} = System.cmd("pwd", ["-P"], cd: System.tmp_dir!())
-
                    root =
                      Path.join(
-                       String.trim(physical_tmp),
+                       Crawler.TestHelpers.physical_tmp(),
                        "crawler-export-test-" <>
                          Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
                      )

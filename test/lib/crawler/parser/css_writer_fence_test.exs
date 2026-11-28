@@ -1,6 +1,10 @@
 defmodule Crawler.Parser.CssWriterFenceTest do
   use ExUnit.Case, async: false
 
+  # Long enough for the gated setup to finish under load, short enough that
+  # waiting it out stays cheap.
+  @expiry 750
+
   import Crawler.ParseHelpers
 
   import Crawler.TestHelpers, only: [wait: 1]
@@ -15,11 +19,9 @@ defmodule Crawler.Parser.CssWriterFenceTest do
   @group {:writer_fence, :frozen}
 
   setup do
-    {tmp, 0} = System.cmd("pwd", ["-P"], cd: System.tmp_dir!())
-
     root =
       Path.join(
-        String.trim(tmp),
+        Crawler.TestHelpers.physical_tmp(),
         "crawler-css-fence-" <> Base.encode16(:crypto.strong_rand_bytes(8))
       )
 
@@ -225,7 +227,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
                  save_to: nil,
                  store: Store,
                  req_options: Crawler.ReqTestSite.req_options(site),
-                 run_timeout: 2_000
+                 run_timeout: @expiry
                })
              )
 

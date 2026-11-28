@@ -3,6 +3,10 @@ defmodule Crawler.HTTPTransportTest do
 
   alias Crawler.DirectRequest
 
+  # Upper bounds for real loopback IO; they only bound a failing run, and a
+  # loaded machine can take seconds to schedule the socket peers.
+  @io_timeout 10_000
+
   test "the Finch callback receives the correct empty query target and logical URI" do
     owner = self()
 
@@ -274,7 +278,7 @@ defmodule Crawler.HTTPTransportTest do
         {Task,
          fn ->
            for response <- responses do
-             {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+             {:ok, socket} = :gen_tcp.accept(listener, @io_timeout)
 
              try do
                bytes = request_headers(socket, "")
@@ -296,18 +300,18 @@ defmodule Crawler.HTTPTransportTest do
                url,
                [],
                Keyword.merge(
-                 [retry: false, receive_timeout: 2_000, redirect_log_level: false],
+                 [retry: false, receive_timeout: @io_timeout, redirect_log_level: false],
                  options
                )
              )
 
     lines =
       for _response <- responses do
-        assert_receive {:request_line, request_line}, 2_000
+        assert_receive {:request_line, request_line}, @io_timeout
         request_line
       end
 
-    assert_receive {:DOWN, ^monitor, :process, ^server, :normal}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^server, :normal}, @io_timeout
     :gen_tcp.close(listener)
     {url, response, lines}
   end
@@ -325,7 +329,7 @@ defmodule Crawler.HTTPTransportTest do
     if String.contains?(bytes, "\r\n\r\n") do
       bytes
     else
-      {:ok, chunk} = :gen_tcp.recv(socket, 0, 2_000)
+      {:ok, chunk} = :gen_tcp.recv(socket, 0, @io_timeout)
       request_headers(socket, bytes <> chunk)
     end
   end

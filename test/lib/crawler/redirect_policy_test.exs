@@ -1,5 +1,5 @@
 defmodule Crawler.RedirectPolicyTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.RequestLog
   alias Crawler.Store

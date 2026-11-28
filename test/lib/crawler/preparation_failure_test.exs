@@ -1,5 +1,7 @@
 defmodule Crawler.PreparationFailureTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
+
+  import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Queue
   alias Crawler.QueueTickets
@@ -101,7 +103,7 @@ defmodule Crawler.PreparationFailureTest do
       end
 
       state =
-        await(fn ->
+        wait(fn ->
           state = :sys.get_state(Store)
 
           for {_token, %{caller: ^caller, refs: [backing]}} <- state.execution_returns do
@@ -140,7 +142,7 @@ defmodule Crawler.PreparationFailureTest do
       send(caller, :finish)
       assert_receive {:DOWN, ^monitor, :process, ^caller, :normal}
 
-      await(fn ->
+      wait(fn ->
         current = :sys.get_state(Store)
         refute Map.has_key?(current.return_callers, caller)
 
@@ -264,7 +266,7 @@ defmodule Crawler.PreparationFailureTest do
       assert_receive {:child_preparation, ^executor, ^lease, ^deadline}, 5_000
     end
 
-    await(fn ->
+    wait(fn ->
       assert Store.ops_count(scope) == 9
       assert Store.pending_count(scope) == 0
       refute Crawler.running?(bound)
@@ -365,24 +367,11 @@ defmodule Crawler.PreparationFailureTest do
       refute Process.alive?(pid)
     end
 
-    await(fn ->
+    wait(fn ->
       assert QueueTickets.status(feeder) == :untracked
       assert Store.queue_record(feeder) == nil
       assert Registry.lookup(OPQ.Registry, feeder) == []
       refute Map.has_key?(:persistent_term.get({QueueTickets, :enrollments}, %{}), feeder)
     end)
-  end
-
-  defp await(check, attempts \\ 200)
-  defp await(check, 0), do: check.()
-
-  defp await(check, attempts) do
-    check.()
-  rescue
-    ExUnit.AssertionError ->
-      receive do
-      after
-        10 -> await(check, attempts - 1)
-      end
   end
 end

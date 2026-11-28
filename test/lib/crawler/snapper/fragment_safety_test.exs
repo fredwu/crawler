@@ -1,5 +1,5 @@
 defmodule Crawler.Snapper.FragmentSafetyTest do
-  use Crawler.OfflineLinkCase, async: false
+  use Crawler.OfflineLinkCase, async: true
 
   import Crawler.CssReferenceHelpers
 

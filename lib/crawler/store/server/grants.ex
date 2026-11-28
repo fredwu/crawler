@@ -32,7 +32,7 @@ defmodule Crawler.Store.Server.Grants do
           Resources.reserve(ResourceManager.ledger(state), arena, lease, kind, bytes, holder)
         )
 
-      {:reply, ResourceManager.credit_reply(state, reply), state}
+      {:reply, ResourceManager.credit_reply(state, reply, lease), state}
     else
       _ -> {:reply, {:error, :stale}, state}
     end
@@ -63,7 +63,7 @@ defmodule Crawler.Store.Server.Grants do
           )
         )
 
-      {:reply, ResourceManager.credit_reply(state, reply), state}
+      {:reply, ResourceManager.credit_reply(state, reply, lease), state}
     else
       _ -> {:reply, {:error, :stale}, state}
     end
@@ -77,7 +77,7 @@ defmodule Crawler.Store.Server.Grants do
           Resources.extend(ResourceManager.ledger(state), receipt, lease, capacity)
         )
 
-      {:reply, ResourceManager.credit_reply(state, reply), state}
+      {:reply, ResourceManager.credit_reply(state, reply, lease), state}
     else
       {:reply, {:error, :stale}, state}
     end

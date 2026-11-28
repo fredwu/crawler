@@ -1,6 +1,10 @@
 defmodule Crawler.CustomStorageOnceTest do
   use Crawler.TestCase, async: false
 
+  # Long enough for the gated setup to finish under load, short enough that
+  # waiting it out stays cheap.
+  @expiry 750
+
   alias Crawler.Store
   alias Crawler.Store.CustomStorage
   alias Crawler.StoreInspection
@@ -70,7 +74,7 @@ defmodule Crawler.CustomStorageOnceTest do
          context do
       opts =
         start_storage(context, "/marker-1", CompletedStore,
-          run_timeout: if(unquote(retirement) == :deadline, do: 2_000, else: 30_000)
+          run_timeout: if(unquote(retirement) == :deadline, do: @expiry, else: 30_000)
         )
 
       for index <- 2..3 do

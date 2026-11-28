@@ -1,6 +1,8 @@
 defmodule Crawler.Export.StageTest do
   use ExUnit.Case, async: false
 
+  import Crawler.TestHelpers, only: [wait: 1]
+
   import Crawler.ParseHelpers
 
   alias Crawler.Execution
@@ -36,12 +38,14 @@ defmodule Crawler.Export.StageTest do
     on_exit(fn ->
       Store.dispose_scope(scope)
 
-      assert eventually(fn ->
-               not Enum.any?(
-                 :sys.get_state(Store).exports,
-                 fn {{owner, _generation}, _record} -> owner === scope end
-               )
-             end)
+      wait(fn ->
+        assert(
+          not Enum.any?(
+            :sys.get_state(Store).exports,
+            fn {{owner, _generation}, _record} -> owner === scope end
+          )
+        )
+      end)
 
       Req.Test.set_req_test_to_private()
     end)
@@ -858,13 +862,15 @@ defmodule Crawler.Export.StageTest do
     assert_receive {:EXIT, task_pid, :killed} when task_pid == task.pid
     Process.flag(:trap_exit, previous)
     Store.dispose_scope(c.scope)
-    assert eventually(fn -> not Process.alive?(filesystem) and not File.exists?(stage) end)
+    wait(fn -> assert(not Process.alive?(filesystem) and not File.exists?(stage)) end)
 
-    assert eventually(fn ->
-             not Enum.any?(:sys.get_state(Store).resources.receipts, fn {_ref, record} ->
-               Enum.any?(record.holders, fn {_holder, grant} -> grant.lease === lease end)
-             end)
-           end)
+    wait(fn ->
+      assert(
+        not Enum.any?(:sys.get_state(Store).resources.receipts, fn {_ref, record} ->
+          Enum.any?(record.holders, fn {_holder, grant} -> grant.lease === lease end)
+        end)
+      )
+    end)
   end
 
   test "real sealing resolves successful cycles locally and missing targets safely online", c do
@@ -1176,11 +1182,13 @@ defmodule Crawler.Export.StageTest do
 
     assert_receive {^key, :producer, producer, lease}
 
-    assert eventually(fn ->
-             not Enum.any?(:sys.get_state(Store).resources.receipts, fn {_ref, record} ->
-               match?(%{lease: ^lease}, record.holders[producer])
-             end)
-           end)
+    wait(fn ->
+      assert(
+        not Enum.any?(:sys.get_state(Store).resources.receipts, fn {_ref, record} ->
+          match?(%{lease: ^lease}, record.holders[producer])
+        end)
+      )
+    end)
   end
 
   test "rewrite refresh replays the immutable capsule and releases grants after callback failure",
@@ -1422,18 +1430,5 @@ defmodule Crawler.Export.StageTest do
     |> Map.new(fn {ref, record} ->
       {ref, record.actual || record.capacity}
     end)
-  end
-
-  defp eventually(fun, remaining \\ 500)
-  defp eventually(fun, 0), do: fun.()
-
-  defp eventually(fun, remaining) do
-    if fun.(),
-      do: true,
-      else:
-        (
-          Process.sleep(10)
-          eventually(fun, remaining - 1)
-        )
   end
 end

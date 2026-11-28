@@ -130,7 +130,7 @@ defmodule Crawler.Store.Server.Executions do
 
     # A copy that waits for credit keeps `last` and the execution; the caller
     # asks again without `first`, which this turn released.
-    case ResourceManager.credit_reply(state, reply) do
+    case ResourceManager.credit_reply(state, reply, lease) do
       {:error, :credit_busy} = busy ->
         {:reply, busy, state}
 
@@ -404,7 +404,7 @@ defmodule Crawler.Store.Server.Executions do
 
     # A start whose first reservations wait for credit is undone, so the caller
     # starts again once credit frees.
-    case ResourceManager.credit_reply(state, reserved) do
+    case ResourceManager.credit_reply(state, reserved, lease) do
       {:error, :credit_busy} = busy ->
         arena = state.executions[lease].arena
         {_, state} = ResourceManager.transition(state, Resources.close(state.resources, arena))

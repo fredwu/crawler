@@ -1,5 +1,5 @@
 defmodule Crawler.Store.PageResourcesTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Crawler.Store
 
@@ -245,10 +245,18 @@ defmodule Crawler.Store.PageResourcesTest do
                assert :stored = Store.add_page_data(second, page.body, page.opts)
                assert :ok = Store.retain_resource(receipt, holder)
                assert {:ok, _} = Store.deliver_resource(receipt, holder, page.body)
+
+               # Adoption reaches the Store asynchronously. A grant that this
+               # execution's end abandons first is only :retained.
+               wait(fn ->
+                 holders = :sys.get_state(Store).resources.receipts[receipt].holders
+                 assert holders[holder].status == :adopted
+               end)
+
                :ok
              end)
 
-    assert_receive {:page_held, ^holder, receipt}, 2_000
+    assert_receive {:page_held, ^holder, receipt}, 5_000
     %{holder: holder, first: first, second: second, receipt: receipt}
   end
 

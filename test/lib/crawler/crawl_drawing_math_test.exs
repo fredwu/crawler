@@ -1,5 +1,5 @@
 defmodule Crawler.CrawlDrawingMathTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   import Plug.Conn
   import Crawler.ManagedSnapshotHelpers
@@ -593,7 +593,7 @@ defmodule Crawler.CrawlDrawingMathTest do
              )
 
     on_exit(fn -> Crawler.stop(opts) end)
-    assert_receive {:managed_parser_held, ^seed_key, seed, _, _, _}, 2_000
+    assert_receive {:managed_parser_held, ^seed_key, seed, _, _, _}, 5_000
     on_exit(fn -> send(seed, {:managed_parser_release, seed_key}) end)
 
     assert {:ok, picture_admission} =
@@ -606,7 +606,7 @@ defmodule Crawler.CrawlDrawingMathTest do
 
     fetch =
       if type == "image/svg+xml" do
-        assert_receive {:managed_picture_response_held, ^fetch_key, responder}, 2_000
+        assert_receive {:managed_picture_response_held, ^fetch_key, responder}, 5_000
         responder
       else
         assert_receive {:managed_parser_held, ^fetch_key, producer, ^type, _, ^picture_target},
@@ -662,9 +662,12 @@ defmodule Crawler.CrawlDrawingMathTest do
     assert is_reference(target)
   end
 
+  # Other modules crawl at the same time, so this bounds this run's share.
   defp assert_bounded_sources(opts) do
     state = :sys.get_state(Store)
-    assert state.resources.used + state.source_cache_bytes <= opts.max_retained_bytes
+    run = {opts.scope, opts.generation}
+    used = get_in(state.resources.runs, [run, :used]) || 0
+    assert used + Map.get(state.source_cache_run_bytes, run, 0) <= opts.max_retained_bytes
   end
 
   defp assert_shared_document(context, label, html, extra \\ []) do

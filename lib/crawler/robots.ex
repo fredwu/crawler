@@ -7,6 +7,8 @@ defmodule Crawler.Robots do
   alias Crawler.Sitemap
   alias Crawler.Store
 
+  @initial_body 65_536
+
   def permitted_result(opts) do
     opts = opts |> Map.new() |> Crawler.Options.assign_defaults()
 
@@ -175,14 +177,28 @@ defmodule Crawler.Robots do
       |> Map.delete(:credentials)
       |> Map.delete(:page_open)
 
+    funded = min(opts.max_body, @initial_body)
+
+    # The body funds its credit as it arrives, like a page body; only the
+    # first bytes are reserved before the request.
     with {:ok, response_receipt} <-
-           Store.reserve_resource(robots_opts, :response, opts.max_body + 16_384),
+           Store.reserve_resource(robots_opts, :response, funded + 16_384),
          :ok <- Store.account_control_document(robots_opts),
          {:ok, prepared} <- Requester.prepare(robots_opts) do
-      case Requester.send(prepared, Map.put(robots_opts, :control_accounting, true)) do
+      context =
+        Map.merge(robots_opts, %{
+          control_accounting: true,
+          body_receipt: response_receipt,
+          body_funded: funded
+        })
+
+      case Requester.send(prepared, context) do
         {:ok, %{status: status, body: body} = response} ->
+          capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
+
           with {:ok, bytes} <-
                  Crawler.Store.Retained.bytes({body, response.headers}, opts.max_body + 16_384),
+               :ok <- fit_receipt(robots_opts, response_receipt, capacity, bytes),
                :ok <- Store.commit_resource(response_receipt, bytes) do
             cond do
               status in 200..299 and is_binary(body) -> cache_rules(body, robots_opts)
@@ -202,6 +218,11 @@ defmodule Crawler.Robots do
       end
     end
   end
+
+  defp fit_receipt(_opts, _receipt, capacity, bytes) when bytes <= capacity, do: :ok
+
+  defp fit_receipt(opts, receipt, _capacity, bytes),
+    do: Store.extend_resource(opts, receipt, bytes)
 
   defp cache_rules(body, opts) do
     with {:ok, rules, receipt} <- parse_result(body, opts), do: {:cache, rules, receipt}

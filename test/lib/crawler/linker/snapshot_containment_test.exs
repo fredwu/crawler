@@ -1,5 +1,5 @@
 defmodule Crawler.Linker.SnapshotContainmentTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
   import Crawler.TestHelpers, only: [tmp: 1]

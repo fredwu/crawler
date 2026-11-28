@@ -91,9 +91,14 @@ defmodule Crawler.Export.Client do
   def refresh_discovered(opts, epoch, target, version, groups, bound, edges),
     do: command(opts, {:refresh_discovered, epoch, target, version, groups, bound, edges})
 
+  # A command whose manifest growth other work's credit blocks is not applied
+  # and is sent again within the caller's deadline.
   defp command(opts, command) do
     opts = options(opts)
+    Store.with_credit(opts, fn _retry? -> command_once(opts, command) end)
+  end
 
+  defp command_once(opts, command) do
     with {:ok, workspace} <- Store.reserve_resource(opts, :scratch, 98_304) do
       payload = {:export, opts, {:funded_command, make_ref(), workspace, command}}
 

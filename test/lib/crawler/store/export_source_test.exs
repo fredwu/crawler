@@ -1,5 +1,5 @@
 defmodule Crawler.Store.ExportSourceTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -18,7 +18,6 @@ defmodule Crawler.Store.ExportSourceTest do
 
   setup %{tmp_dir: root} do
     File.chmod!(root, 0o700)
-    Req.Test.set_req_test_to_shared()
     scope = make_ref()
     observer = self()
 
@@ -33,8 +32,6 @@ defmodule Crawler.Store.ExportSourceTest do
       wait(fn ->
         assert Enum.all?(:sys.get_state(Store).exports, fn {key, _} -> elem(key, 0) != scope end)
       end)
-
-      Req.Test.set_req_test_to_private()
     end)
 
     %{root: root, scope: scope, barrier: make_ref()}
@@ -147,8 +144,11 @@ defmodule Crawler.Store.ExportSourceTest do
         barrier = c.barrier
         assert_receive {^barrier, :returned, :first, first_result}, 5_000
         refute first_result == :ok
-        assert_receive {^barrier, :returned, :second, second_result}, 5_000
+        # The waiter is answered as soon as its owner ends, well before a
+        # Store call would time out.
+        assert_receive {^barrier, :returned, :second, second_result}, 1_000
         refute second_result == :ok
+        refute match?({:exit, _}, second_result)
 
         wait(fn ->
           state = :sys.get_state(Store)
@@ -250,6 +250,9 @@ defmodule Crawler.Store.ExportSourceTest do
 
     {caller, monitor} =
       spawn_monitor(fn ->
+        # Req.Test finds this test's stub through the caller chain.
+        Process.put(:"$callers", [observer])
+
         result =
           try do
             Execution.run_job(opts, &produce(&1, c.barrier, label, observer))

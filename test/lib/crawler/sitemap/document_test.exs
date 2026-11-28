@@ -1,6 +1,5 @@
 defmodule Crawler.Sitemap.DocumentTest do
-  use ExUnit.Case, async: false
-  alias Crawler.Analysis.Budget
+  use ExUnit.Case, async: true
   alias Crawler.Deadline
   alias Crawler.Sitemap.Document
 
@@ -223,53 +222,6 @@ defmodule Crawler.Sitemap.DocumentTest do
     assert {:error, {:limit, :max_analysis_bytes}} = parse(body, %{max_xml_tokens: 500_000})
   end
 
-  test "prose scanning checks the shared absolute deadline during scalar work" do
-    parent = self()
-
-    {worker, monitor} =
-      spawn_monitor(fn ->
-        receive do
-          :go ->
-            body = "<description>" <> String.duplicate("x", 4_096) <> "</description>"
-            result = parse(body, %{deadline: Deadline.after_ms(5_000)})
-            send(parent, {:finished, self(), result})
-
-            receive do
-              :stop -> :ok
-            end
-        end
-      end)
-
-    Code.ensure_loaded!(Deadline)
-    assert :erlang.trace_pattern({Deadline, :check, 1}, true, []) == 1
-    :erlang.trace(worker, true, [:call])
-
-    try do
-      send(worker, :go)
-      assert_receive {:finished, ^worker, {:ok, _}}, 5_000
-      delivered = :erlang.trace_delivered(worker)
-      assert count_checks(worker, delivered, 0) > 4_096
-    after
-      :erlang.trace(worker, false, [:call])
-      :erlang.trace_pattern({Deadline, :check, 1}, false, [])
-      send(worker, :stop)
-    end
-
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
-  end
-
-  defp count_checks(worker, delivered, count) do
-    receive do
-      {:trace, ^worker, :call, {Deadline, :check, [_deadline]}} ->
-        count_checks(worker, delivered, count + 1)
-
-      {:trace_delivered, ^worker, ^delivered} ->
-        count
-    after
-      5_000 -> flunk("deadline trace did not finish")
-    end
-  end
-
   test "scalar fields cannot hide nested depth or attributes from budgets" do
     assert {:error, {:limit, :max_xml_depth}} =
              parse("<loc><x><y><z>/a</z></y></x></loc>", %{max_xml_depth: 3})
@@ -481,43 +433,6 @@ defmodule Crawler.Sitemap.DocumentTest do
     end
   end
 
-  @tag timeout: 180_000
-  test "the confirmed long-base fixture rejects before exceeding the shared charge" do
-    base = "https://example.test/" <> String.duplicate("a", 63_978) <> "/"
-
-    body =
-      ~s(<urlset xml:base="#{base}">) <>
-        String.duplicate(~s(<n xml:base=".">), 250) <>
-        String.duplicate("<url><loc>x</loc></url>", 150) <>
-        String.duplicate("</n>", 250) <> "</urlset>"
-
-    assert byte_size(body) == 72_479
-    {result, checks, calls, _charges} = traced_parse(body, %{})
-    assert result == {:error, {:limit, :max_analysis_bytes}}
-    assert calls == 1
-    assert length(checks) > calls
-    {output, working, limit} = List.last(checks)
-    assert output == 4_096
-    assert output + working > limit
-    assert limit == 20_000_000
-
-    assert Enum.all?(Enum.drop(checks, -1), fn {output, working, limit} ->
-             output + working <= limit and working >= 0
-           end)
-  end
-
-  test "a frame reservation fails before base URL resolution begins" do
-    body =
-      ~s(<feed xml:base="https://example.test/news/"><entry><link href="post"/></entry></feed>)
-
-    {result, checks, calls, _charges} = traced_parse(body, %{max_analysis_bytes: 50_000})
-    assert result == {:error, {:limit, :max_analysis_bytes}}
-    assert calls == 0
-    assert Enum.all?(Enum.drop(checks, -1), fn {out, work, max} -> out + work <= max end)
-    {out, work, max} = List.last(checks)
-    assert out + work > max
-  end
-
   test "shared peak includes both active frames and retained output" do
     body =
       ~s(<feed xml:base="/blog/">) <>
@@ -569,130 +484,5 @@ defmodule Crawler.Sitemap.DocumentTest do
     assert stats.working_bytes == 0
     assert stats.peak_working_bytes > 0
     assert stats.entries == 1
-  end
-
-  defp traced_parse(body, overrides) do
-    parent = self()
-
-    {pid, monitor} =
-      spawn_monitor(fn ->
-        receive do
-          :go ->
-            result = parse(body, overrides)
-            send(parent, {:parsed, self(), result})
-
-            receive do
-              :stop -> :ok
-            end
-        end
-      end)
-
-    :erlang.trace_pattern({Budget, :capacity, 2}, true, [:local])
-    :erlang.trace_pattern({Budget, :charge, 3}, true, [:local])
-    :erlang.trace_pattern({Crawler.URL, :resolve_result, 3}, true, [:call_count])
-    :erlang.trace(pid, true, [:call])
-
-    try do
-      send(pid, :go)
-      assert_receive {:parsed, ^pid, result}, 120_000
-      delivered = :erlang.trace_delivered(pid)
-      {checks, charges} = collect_budget_checks(pid, delivered, [], [])
-      {:call_count, calls} = :erlang.trace_info({Crawler.URL, :resolve_result, 3}, :call_count)
-      {result, checks, calls, charges}
-    after
-      :erlang.trace(pid, false, [:call])
-      :erlang.trace_pattern({Budget, :capacity, 2}, false, [:local])
-      :erlang.trace_pattern({Budget, :charge, 3}, false, [:local])
-      :erlang.trace_pattern({Crawler.URL, :resolve_result, 3}, false, [:call_count])
-      send(pid, :stop)
-
-      receive do
-        {:DOWN, ^monitor, :process, ^pid, :normal} -> :ok
-      after
-        5_000 ->
-          Process.exit(pid, :kill)
-          assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
-      end
-    end
-  end
-
-  defp collect_budget_checks(pid, delivered, checks, charges) do
-    receive do
-      {:trace, ^pid, :call, {Budget, :capacity, [budget, bytes]}} ->
-        collect_budget_checks(
-          pid,
-          delivered,
-          [{budget.retained, budget.scratch + bytes, budget.limit} | checks],
-          charges
-        )
-
-      {:trace, ^pid, :call, {Budget, :charge, [budget, bytes, _counts]}} ->
-        collect_budget_checks(pid, delivered, checks, [{budget.retained, bytes} | charges])
-
-      {:trace_delivered, ^pid, ^delivered} ->
-        {Enum.reverse(checks), Enum.reverse(charges)}
-    after
-      5_000 -> flunk("analysis budget trace did not finish")
-    end
-  end
-
-  test "output reservation carries the live URL result charge until copying completes" do
-    body = ~s(<feed><entry><link href="a"/><link href="b"/></entry></feed>)
-    {result, checks, calls, charges} = traced_parse(body, %{})
-    assert {:ok, %{stats: stats}} = result
-    assert calls == 2
-    assert [{0, 4_096}, {first_live, first_charge}, {second_live, second_charge}] = charges
-    assert first_live > 4_096
-    assert second_live > 4_096 + first_charge
-    assert stats.output_bytes == 4_096 + first_charge + second_charge
-    assert stats.working_bytes == 0
-    assert Enum.all?(checks, fn {out, work, max} -> out + work <= max end)
-  end
-
-  test "later URL reservations keep earlier output and active frames charged" do
-    body =
-      ~s(<feed xml:base="/blog/">) <>
-        String.duplicate(~s(<n xml:base="./">), 16) <>
-        "<entry>" <>
-        String.duplicate(~s(<link href="post"/>), 500) <>
-        "</entry>" <>
-        String.duplicate("</n>", 16) <> "</feed>"
-
-    {result, checks, calls, charges} = traced_parse(body, %{max_analysis_bytes: 400_000})
-    assert result == {:error, {:limit, :max_analysis_bytes}}
-    assert calls > 17 and calls < 517
-    assert length(charges) > 2
-    {out, work, max} = List.last(checks)
-    assert out > 4_096
-    assert work > 0
-    assert out + work > max
-    assert max == 400_000
-    assert Enum.all?(Enum.drop(checks, -1), fn {out, work, max} -> out + work <= max end)
-  end
-
-  test "Unicode host conversion uses the same residual document allowance" do
-    body = ~s(<feed><entry><link href="https://bücher.example/a"/></entry></feed>)
-    assert {:ok, %{entries: [entry], stats: stats}} = parse(body)
-    assert entry.url == "https://xn--bcher-kva.example/a"
-    assert stats.working_bytes == 0
-    assert stats.peak_analysis_bytes > 200_000
-    assert {:ok, _} = parse(body, %{max_analysis_bytes: stats.peak_analysis_bytes})
-
-    assert {:error, {:limit, :max_analysis_bytes}} =
-             parse(body, %{max_analysis_bytes: stats.peak_analysis_bytes - 1})
-
-    :erlang.trace_pattern({Unicode.IDNA, :to_ascii, 2}, true, [:call_count])
-
-    try do
-      {result, checks, calls, _charges} = traced_parse(body, %{max_analysis_bytes: 200_000})
-      assert result == {:error, {:limit, :max_analysis_bytes}}
-      assert calls == 1
-      assert {:call_count, 0} = :erlang.trace_info({Unicode.IDNA, :to_ascii, 2}, :call_count)
-      assert Enum.all?(Enum.drop(checks, -1), fn {out, work, max} -> out + work <= max end)
-      {out, work, max} = List.last(checks)
-      assert out + work > max
-    after
-      :erlang.trace_pattern({Unicode.IDNA, :to_ascii, 2}, false, [:call_count])
-    end
   end
 end

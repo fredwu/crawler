@@ -41,6 +41,25 @@ defmodule Crawler.TestHelpers do
       end
   end
 
+  @physical_tmp {__MODULE__, :physical_tmp}
+
+  @doc """
+  The system temporary directory with symlinks resolved, read once per VM.
+  Export roots refuse symlinked ancestors, and macOS links `/tmp` and `/var`.
+  """
+  def physical_tmp do
+    case :persistent_term.get(@physical_tmp, nil) do
+      nil ->
+        {path, 0} = System.cmd("pwd", ["-P"], cd: System.tmp_dir!())
+        path = String.trim(path)
+        :persistent_term.put(@physical_tmp, path)
+        path
+
+      path ->
+        path
+    end
+  end
+
   def tmp(path \\ "", filename \\ "") do
     tmp_path = Path.join([File.cwd!(), "test", "tmp", path])
 

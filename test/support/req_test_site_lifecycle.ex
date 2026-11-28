@@ -2,7 +2,9 @@ defmodule Crawler.ReqTestSite.Lifecycle do
   alias Crawler.StoreInspection
   @moduledoc false
 
-  @settle_timeout 5_000
+  # Waits for tracked crawls; only a stuck test reaches it, and a loaded
+  # runner can take seconds to finish a retry.
+  @settle_timeout 15_000
 
   def initial_state do
     %{

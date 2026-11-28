@@ -80,7 +80,7 @@ defmodule Crawler.RunAuthorityTest do
           monitor = Process.monitor(queue)
           Process.exit(queue, :kill)
           assert_receive {:DOWN, ^monitor, :process, ^queue, :killed}
-          wait(2_000, fn -> assert StoreInspection.queue_scopes(queue) == [] end)
+          wait(fn -> assert StoreInspection.queue_scopes(queue) == [] end)
       end
 
       fresh_generation = Store.generation(scope)
@@ -111,7 +111,7 @@ defmodule Crawler.RunAuthorityTest do
     on_exit(fn -> if Process.alive?(css), do: :sys.resume(css) end)
     remembering = Task.async(fn -> resolve_stylesheet(opts, body) end)
 
-    wait(2_000, fn ->
+    wait(fn ->
       {:messages, messages} = Process.info(css, :messages)
 
       assert Enum.any?(messages, fn
@@ -127,7 +127,7 @@ defmodule Crawler.RunAuthorityTest do
     end)
 
     resetting = Task.async(fn -> Store.drop_scope(scope) end)
-    wait(2_000, fn -> refute Authority.current?(scope, generation, nil) end)
+    wait(fn -> refute Authority.current?(scope, generation, nil) end)
     :sys.resume(css)
     assert {:error, :stale} = Task.await(remembering)
     fresh_generation = Task.await(resetting)
@@ -182,7 +182,7 @@ defmodule Crawler.RunAuthorityTest do
         Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, survivor)
       end)
 
-    wait(2_000, fn ->
+    wait(fn ->
       assert {:loading, _, _, _, [_]} = get_in(:sys.get_state(Store).robots, [scope, origin])
     end)
 
@@ -194,9 +194,6 @@ defmodule Crawler.RunAuthorityTest do
   end
 
   test "stopped scopes retain no authority or empty revision records" do
-    before = :sys.get_state(Store)
-    authority_before = :ets.info(Authority, :size)
-
     disposed =
       for index <- 1..100 do
         scope = unique_scope("dispose-#{index}")
@@ -214,15 +211,16 @@ defmodule Crawler.RunAuthorityTest do
         scope
       end
 
-    assert :sys.get_state(Store).scopes == before.scopes
+    scopes = :sys.get_state(Store).scopes
+    refute Enum.any?(disposed, &Map.has_key?(scopes, &1))
 
-    wait(2_000, fn ->
+    wait(fn ->
       refute Enum.any?(:sys.get_state(CssSheets).scopes, fn {{scope, _generation}, _} ->
                scope in disposed
              end)
     end)
 
-    assert :ets.info(Authority, :size) == authority_before
+    for scope <- disposed, do: assert(:ets.lookup(Authority, scope) == [])
   end
 
   test "standalone scoped CSS parsing does not create run state" do
@@ -274,7 +272,7 @@ defmodule Crawler.RunAuthorityTest do
                interval: 1
              )
 
-    assert_receive {:before_robots, worker}, 2_000
+    assert_receive {:before_robots, worker}, 5_000
     on_exit(fn -> send(worker, :release) end)
     monitor = Process.monitor(worker)
     Store.drop_scope(scope)
@@ -289,12 +287,12 @@ defmodule Crawler.RunAuthorityTest do
                retries: 0
              )
 
-    assert_receive :fresh_robots_request, 2_000
+    assert_receive :fresh_robots_request, 5_000
     await_idle(fresh)
-    robots_before = :sys.get_state(Store).robots
+    robots_before = :sys.get_state(Store).robots[scope]
     send(worker, :release)
-    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 2_000
-    assert :sys.get_state(Store).robots == robots_before
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 5_000
+    assert :sys.get_state(Store).robots[scope] == robots_before
     refute Store.find({old_url, scope})
     assert %Store.Page{body: "FRESH"} = Store.find_processed({fresh_url, scope})
   end

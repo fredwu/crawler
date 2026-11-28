@@ -1,5 +1,5 @@
 defmodule Crawler.CrawlIsolationTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Store
 

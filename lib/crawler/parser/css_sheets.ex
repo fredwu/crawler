@@ -106,9 +106,7 @@ defmodule Crawler.Parser.CssSheets do
   end
 
   defp settle_with_output(opts, key, group, receipt, descriptor) do
-    capacity = descriptor.bytes + 128 * opts.max_css_work
-
-    with {:ok, output} <- Store.reserve_resource(opts, :scratch, capacity, descriptor.cache) do
+    with {:ok, output, capacity} <- reserve_output(opts, descriptor.bytes, descriptor.cache) do
       try do
         with {:ok, ref} <-
                Store.deliver_resource(
@@ -339,11 +337,10 @@ defmodule Crawler.Parser.CssSheets do
          key = group_key(opts, raw.style_group),
          {:ok, descriptor} <- call({:describe, authority_options(opts), key}),
          snapshot_capacity = descriptor.bytes + 2 * facts_capacity,
-         output_capacity = snapshot_capacity + 128 * opts.max_css_work,
          {:ok, facts} <- Store.reserve_resource(opts, :css_facts, facts_capacity, cache),
          {:ok, snapshot} <- Store.reserve_resource(opts, :css_snapshot, snapshot_capacity, cache) do
       try do
-        with {:ok, output} <- Store.reserve_resource(opts, :scratch, output_capacity, cache),
+        with {:ok, output, output_capacity} <- reserve_output(opts, snapshot_capacity, cache),
              {:ok, prepared} <- prepare_group(raw, opts),
              {:ok, size} <-
                paired_bytes(prepared, options_bytes, facts_capacity - @metadata_bytes),
@@ -372,6 +369,19 @@ defmodule Crawler.Parser.CssSheets do
       error -> error
     end
   end
+
+  # The resolved output holds the snapshot plus at most 128 bytes per unit of
+  # CSS work. That worst case is reserved up to what the budget can pay now; an
+  # output larger than the reserved share fails with
+  # `{:limit, :max_retained_bytes}` when it is measured, before it is kept.
+  defp reserve_output(opts, snapshot_bytes, cache),
+    do:
+      Store.reserve_resource_up_to(
+        opts,
+        :scratch,
+        snapshot_bytes + 128 * opts.max_css_work,
+        cache
+      )
 
   defp await_resolution(ref, opts, key) do
     case await(ref, opts) do

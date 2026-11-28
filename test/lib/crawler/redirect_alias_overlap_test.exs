@@ -1,5 +1,5 @@
 defmodule Crawler.RedirectAliasOverlapTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   import Crawler.ManagedSnapshotHelpers
   alias Crawler.Store
@@ -126,7 +126,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
       url = context.url <> "/overlap/more?i=#{index}"
       assert {:ok, _} = start_crawl(url, %{rig.opts | max_pages: :infinity})
       wait(fn -> assert Store.find_processed({url, rig.scope}) end)
-      assert map_size(:sys.get_state(Store).settlements.candidates) == 1
+      assert length(candidates(rig.scope)) == 1
     end
 
     send(rig.direct, :release)
@@ -259,7 +259,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
       rig = start_overlap(context, Store, :failure)
       send(rig.redirected, :release)
       wait(fn -> assert Store.find_processed({rig.old, rig.scope}) end)
-      assert map_size(:sys.get_state(Store).settlements.candidates) == 1
+      assert length(candidates(rig.scope)) == 1
 
       case unquote(event) do
         :scope_stop -> Crawler.stop(rig.opts)
@@ -277,7 +277,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
     rig = start_overlap(context, Store, :failure, source_failure: true)
     send(rig.redirected, :release)
     wait(fn -> assert Store.inflight_count(rig.scope) == 1 end)
-    assert :sys.get_state(Store).settlements.candidates == %{}
+    assert candidates(rig.scope) == []
     send(rig.direct, :release)
     await_idle(rig.opts)
     refute Store.find({rig.old, rig.scope})
@@ -390,6 +390,12 @@ defmodule Crawler.RedirectAliasOverlapTest do
   defp assert_settled(scope) do
     assert Store.pending_count(scope) == 0
     assert Store.inflight_count(scope) == 0
-    assert :sys.get_state(Store).settlements.candidates == %{}
+    assert candidates(scope) == []
+  end
+
+  defp candidates(scope) do
+    for {_ref, candidate} <- :sys.get_state(Store).settlements.candidates,
+        elem(candidate.key, 1) == scope,
+        do: candidate
   end
 end

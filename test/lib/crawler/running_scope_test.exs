@@ -1,5 +1,5 @@
 defmodule Crawler.RunningScopeTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Store
 
@@ -34,7 +34,7 @@ defmodule Crawler.RunningScopeTest do
                req_options: context.req_options
              )
 
-    assert_receive {:original, original_handler}, 2_000
+    assert_receive {:original, original_handler}, 5_000
     on_exit(fn -> send(original_handler, :release) end)
     assert Process.register(original.queue, name)
 
@@ -58,7 +58,7 @@ defmodule Crawler.RunningScopeTest do
                req_options: context.req_options
              )
 
-    assert_receive {:replacement, replacement_handler}, 2_000
+    assert_receive {:replacement, replacement_handler}, 5_000
     on_exit(fn -> send(replacement_handler, :release) end)
     assert Process.unregister(name)
     assert Process.register(replacement.queue, name)
@@ -127,7 +127,7 @@ defmodule Crawler.RunningScopeTest do
                req_options: context.req_options
              )
 
-    assert_receive {:completed_request, _handler}, 2_000
+    assert_receive {:completed_request, _handler}, 5_000
     await_idle(completed)
     refute Crawler.running?(completed)
 
@@ -139,7 +139,7 @@ defmodule Crawler.RunningScopeTest do
                req_options: context.req_options
              )
 
-    assert_receive {:held_request, held_worker}, 2_000
+    assert_receive {:held_request, held_worker}, 5_000
     on_exit(fn -> send(held_worker, :release) end)
 
     assert {:ok, queued} = start_crawl(context.url <> "/progress/queued", active)

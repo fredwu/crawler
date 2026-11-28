@@ -19,16 +19,39 @@ defmodule Crawler.Store.ResourceManager do
   Turns a reservation that current credit cannot pay into `{:error, :credit_busy}`
   while other work holds credit that it will release, so the caller can wait.
   """
-  def credit_reply(state, {:error, {:limit, :max_retained_bytes}} = reply),
-    do: if(credit_waits?(state), do: {:error, :credit_busy}, else: reply)
+  def credit_reply(state, reply, lease \\ nil)
 
-  def credit_reply(_state, reply), do: reply
+  def credit_reply(state, {:error, {:limit, :max_retained_bytes}} = reply, lease),
+    do: if(credit_waits?(state, lease), do: {:error, :credit_busy}, else: reply)
 
-  @doc "Whether other work holds credit that it will release."
-  def credit_waits?(state),
-    do:
-      state.resources.open_arenas > 1 or state.resources.pending_grants > 0 or
-        Crawler.Frontier.Ring.size(state.retiring_runs) > 0
+  def credit_reply(_state, reply, _lease), do: reply
+
+  @doc """
+  Whether other work holds credit that it will release. When the execution
+  holding `lease` is limited by its own run's cap and is that run's only open
+  arena, nothing it can wait for frees that cap.
+  """
+  def credit_waits?(state, lease \\ nil) do
+    (state.resources.open_arenas > 1 or state.resources.pending_grants > 0 or
+       Crawler.Frontier.Ring.size(state.retiring_runs) > 0) and
+      not alone_at_run_cap?(state, lease)
+  end
+
+  defp alone_at_run_cap?(state, lease) do
+    with %{arena: arena} <- state.executions[lease],
+         %{run: run} <- state.resources.arenas[arena],
+         %{arenas: 1} <- state.resources.runs[run] do
+      options = %{
+        external_frontier_bytes: external_bytes(state),
+        external_run_bytes: external_run_bytes(state, run)
+      }
+
+      capacity = Resources.capacity(state.resources, run, options)
+      capacity.run < capacity.global
+    else
+      _ -> false
+    end
+  end
 
   def releasable?(state),
     do:

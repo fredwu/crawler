@@ -1,5 +1,9 @@
 defmodule Crawler.RobotsCrawlTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
+
+  # Long enough for the gated setup to finish while other async modules
+  # compete for the schedulers; waiting it out overlaps their work.
+  @expiry 1_500
 
   import Plug.Conn
 
@@ -224,7 +228,7 @@ defmodule Crawler.RobotsCrawlTest do
         store: Store,
         max_body: 1_024,
         max_analysis_bytes: 2_097_152,
-        run_timeout: 2_000
+        run_timeout: @expiry
       )
 
     on_exit(fn -> Store.dispose_scope(opts.scope) end)
@@ -609,7 +613,7 @@ defmodule Crawler.RobotsCrawlTest do
                  max_body: 1_000,
                  max_control_bytes: 16_384,
                  max_analysis_bytes: 2_097_152,
-                 attempt_timeout: 2_000,
+                 attempt_timeout: @expiry,
                  run_timeout: 10_000,
                  req_options: context.req_options
                )

@@ -158,7 +158,7 @@ defmodule Crawler.IsolatedOwnerHelpers do
           System.cmd("kill", ["-KILL", Integer.to_string(child.pid)], stderr_to_stdout: true)
 
         assert status in [0, 1]
-        assert eventually(fn -> child_command(child.pid) == :down end, 100)
+        Crawler.TestHelpers.wait(fn -> assert child_command(child.pid) == :down end)
 
       :down ->
         :ok
@@ -168,7 +168,7 @@ defmodule Crawler.IsolatedOwnerHelpers do
       receive do
         {port, {:exit_status, _}} when port == child.port -> :ok
       after
-        1000 -> flunk("child exit status was not delivered")
+        5_000 -> flunk("child exit status was not delivered")
       end
 
       if Port.info(child.port), do: Port.close(child.port)
@@ -189,15 +189,4 @@ defmodule Crawler.IsolatedOwnerHelpers do
   end
 
   defp file_hash(path), do: :crypto.hash(:sha256, File.read!(path))
-
-  defp eventually(callback, 0), do: callback.()
-
-  defp eventually(callback, attempts) do
-    if callback.() do
-      true
-    else
-      Process.sleep(10)
-      eventually(callback, attempts - 1)
-    end
-  end
 end

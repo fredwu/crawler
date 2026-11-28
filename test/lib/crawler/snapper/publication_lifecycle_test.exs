@@ -1,5 +1,5 @@
 defmodule Crawler.Snapper.PublicationLifecycleTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.TestHelpers, only: [tmp: 1, unique_scope: 1, wait: 1]
   import Crawler.ManagedSnapshotHelpers

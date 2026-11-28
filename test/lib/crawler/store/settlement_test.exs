@@ -1,5 +1,5 @@
 defmodule Crawler.Store.SettlementTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.SettlementClaimHelpers
 
@@ -7,6 +7,10 @@ defmodule Crawler.Store.SettlementTest do
   alias Crawler.QueueTickets
   alias Crawler.Store
   alias Crawler.StoreInspection
+
+  # Long enough for the gated setup to finish while other async modules
+  # compete for the schedulers; waiting it out overlaps their work.
+  @expiry 1_500
 
   defmodule ObservedStore do
     def add_page_data({url, _scope}, body, opts) do
@@ -80,9 +84,7 @@ defmodule Crawler.Store.SettlementTest do
       refute generation == context.generation
 
       wait(fn ->
-        assert :sys.get_state(Store).settlements.candidates == %{}
-        assert :sys.get_state(Store).settlements.ready == %{}
-        assert :sys.get_state(Store).settlements.pending == %{}
+        assert_no_settlements(:sys.get_state(Store), context.scope)
         assert_released(receipts)
       end)
 
@@ -112,7 +114,7 @@ defmodule Crawler.Store.SettlementTest do
 
   test "run expiry retires queued fallbacks while their physical ticket remains charged",
        context do
-    context = Map.put(context, :run_timeout, 2_000)
+    context = Map.put(context, :run_timeout, @expiry)
     rigs = queued_fallbacks(context)
     receipts = Enum.flat_map(rigs, &candidate(&1).resources)
     ticket = assert_queued_ticket(context, rigs)
@@ -120,9 +122,7 @@ defmodule Crawler.Store.SettlementTest do
     wait(fn ->
       state = :sys.get_state(Store)
       assert state.scopes[context.scope].outcome == {:limited, {:deadline, :run}}
-      assert state.settlements.candidates == %{}
-      assert state.settlements.ready == %{}
-      assert state.settlements.pending == %{}
+      assert_no_settlements(state, context.scope)
       assert_released(receipts)
       assert_idle(context.scope)
     end)
@@ -139,7 +139,7 @@ defmodule Crawler.Store.SettlementTest do
 
   test "an issued settlement retains its custody across run expiry until its claim finishes",
        context do
-    context = Map.put(context, :run_timeout, 2_000)
+    context = Map.put(context, :run_timeout, @expiry)
     [rig] = queued_fallbacks(context, 1)
     receipts = candidate(rig).resources
     ticket = assert_queued_ticket(context, [rig])
@@ -161,8 +161,7 @@ defmodule Crawler.Store.SettlementTest do
     assert_receive {:settlement_issued, ^actor, token, bytes}, 2_000
     assert bytes > 0
     assert candidate(rig).status == {:running, token}
-    assert :sys.get_state(Store).settlements.ready == %{}
-    assert :sys.get_state(Store).settlements.pending == %{}
+    assert_no_queued_settlements(:sys.get_state(Store), context.scope)
 
     wait(fn ->
       assert :sys.get_state(Store).scopes[context.scope].outcome ==
@@ -175,8 +174,7 @@ defmodule Crawler.Store.SettlementTest do
     assert Store.generation(context.scope) == context.generation
     assert candidate(rig).status == {:running, token}
     assert Crawler.Store.Claims.owned?(state.claims, token, actor)
-    assert state.settlements.ready == %{}
-    assert state.settlements.pending == %{}
+    assert_no_queued_settlements(state, context.scope)
     assert Store.pending_count(context.scope) == 1
 
     for receipt <- receipts do
@@ -239,8 +237,7 @@ defmodule Crawler.Store.SettlementTest do
 
     wait(fn ->
       state = :sys.get_state(Store)
-      assert state.scope_disposals == %{}
-      assert Crawler.Frontier.Ring.size(state.retiring_runs) == 0
+      assert_retired(state, context.scope)
       assert Crawler.Store.Claims.owned?(state.claims, token, actor)
       assert candidate(rig).status == {:running, token}
       assert StoreInspection.persistent_counts(state)[receipt] == {0, 1}
@@ -265,7 +262,8 @@ defmodule Crawler.Store.SettlementTest do
   end
 
   for {name, options, reason} <- [
-        {:attempt_timeout, %{hold_fallback: true, attempt_timeout: 1_000}, {:deadline, :attempt}},
+        {:attempt_timeout, %{hold_fallback: true, attempt_timeout: @expiry},
+         {:deadline, :attempt}},
         {:resource_limit, %{fallback_error: {:error, {:limit, :max_retained_bytes}}},
          {:limit, :max_retained_bytes}}
       ] do
@@ -346,7 +344,7 @@ defmodule Crawler.Store.SettlementTest do
              Crawler.run_status(Map.put(rig.source_opts, :target_handle, rig.source_claim.target))
 
     wait(fn ->
-      assert :sys.get_state(Store).settlements.candidates == %{}
+      assert scope_candidates(:sys.get_state(Store), context.scope) == %{}
       refute Map.has_key?(:sys.get_state(Store).claims.active, token)
       assert_released(receipts)
     end)
@@ -703,7 +701,7 @@ defmodule Crawler.Store.SettlementTest do
     rig = retain_fallback(context, queue)
     finish_source(rig)
     Process.exit(queue, :kill)
-    wait(fn -> assert :sys.get_state(Store).settlements.candidates == %{} end)
+    wait(fn -> assert scope_candidates(:sys.get_state(Store), context.scope) == %{} end)
     assert Store.inflight_count(context.scope) == 1
     assert Store.pending_count(context.scope) == 1
     assert Store.find({rig.landing, context.scope})
@@ -790,8 +788,7 @@ defmodule Crawler.Store.SettlementTest do
 
     wait(fn ->
       state = :sys.get_state(Store)
-      assert state.scope_disposals == %{}
-      assert Crawler.Frontier.Ring.size(state.retiring_runs) == 0
+      assert_retired(state, context.scope)
       refute Map.has_key?(state.scheduler.frontier.runs, {context.scope, context.generation})
     end)
 
@@ -840,8 +837,7 @@ defmodule Crawler.Store.SettlementTest do
       state = :sys.get_state(Store)
       assert Crawler.Store.Claims.owned?(state.claims, token, actor)
       assert candidate(rig).status == {:running, token}
-      assert state.settlements.ready == %{}
-      assert state.settlements.pending == %{}
+      assert_no_queued_settlements(state, context.scope)
 
       for receipt <- receipts do
         assert StoreInspection.persistent_counts(state)[receipt] == {0, 1}
@@ -961,7 +957,7 @@ defmodule Crawler.Store.SettlementTest do
 
   defp exercise_completed_alias_retirement(context, retirement) do
     queue = if retirement == :direct_expiry, do: nil, else: context.queue
-    timeout = if retirement == :queue_retirement, do: 30_000, else: 2_000
+    timeout = if retirement == :queue_retirement, do: 30_000, else: @expiry
     options = Map.merge(context, %{queue: queue, run_timeout: timeout})
     successful = start_completed_alias(options, "accepted", nil)
     finish_completed_alias(successful)
@@ -1203,13 +1199,15 @@ defmodule Crawler.Store.SettlementTest do
   defp assert_queued_ticket(context, rigs) do
     state = :sys.get_state(Store)
     refs = MapSet.new(rigs, & &1.ref)
-    assert MapSet.new(Map.keys(state.settlements.candidates)) == refs
+    assert MapSet.new(Map.keys(scope_candidates(state, context.scope))) == refs
     assert MapSet.new(Map.keys(state.settlements.ready[context.queue])) == refs
 
     assert MapSet.new(Map.keys(state.settlements.pending[{context.scope, context.generation}])) ==
              refs
 
-    assert Enum.all?(state.settlements.candidates, fn {_ref, entry} -> entry.status == :queued end)
+    assert Enum.all?(scope_candidates(state, context.scope), fn {_ref, entry} ->
+             entry.status == :queued
+           end)
 
     assert Store.pending_count(context.scope) == length(rigs)
     assert Store.inflight_count(context.scope) == 0
@@ -1551,8 +1549,39 @@ defmodule Crawler.Store.SettlementTest do
   defp assert_idle(scope) do
     assert Store.inflight_count(scope) == 0
     assert Store.pending_count(scope) == 0
-    assert :sys.get_state(Store).settlements.candidates == %{}
-    assert :sys.get_state(Store).settlements.ready == %{}
-    assert :sys.get_state(Store).settlements.pending == %{}
+    assert_no_settlements(:sys.get_state(Store), scope)
+  end
+
+  # Other modules settle their own scopes at the same time, so these checks
+  # read only this scope's share of the Store-wide settlement maps.
+  defp scope_candidates(state, scope) do
+    for {ref, candidate} <- state.settlements.candidates,
+        elem(candidate.key, 1) == scope,
+        into: %{},
+        do: {ref, candidate}
+  end
+
+  defp assert_no_settlements(state, scope) do
+    assert scope_candidates(state, scope) == %{}
+    assert_no_queued_settlements(state, scope)
+  end
+
+  defp assert_no_queued_settlements(state, scope) do
+    candidates = state.settlements.candidates
+
+    for {_queue, refs} <- state.settlements.ready, ref <- Map.keys(refs) do
+      refute match?(%{key: {_, ^scope}}, candidates[ref])
+      assert Map.has_key?(candidates, ref)
+    end
+
+    refute Enum.any?(Map.keys(state.settlements.pending), &match?({^scope, _}, &1))
+  end
+
+  defp assert_retired(state, scope) do
+    refute Enum.any?(state.scope_disposals, fn {_ref, disposal} ->
+             Enum.any?(Crawler.Frontier.Ring.to_list(disposal.runs), &match?({^scope, _}, &1))
+           end)
+
+    refute Enum.any?(Crawler.Frontier.Ring.to_list(state.retiring_runs), &match?({^scope, _}, &1))
   end
 end

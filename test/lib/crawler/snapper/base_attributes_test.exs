@@ -1,5 +1,5 @@
 defmodule Crawler.Snapper.BaseAttributesTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Crawler.ManagedSnapshotHelpers, as: Managed
   alias Crawler.Parser

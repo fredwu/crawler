@@ -50,6 +50,20 @@ defmodule Crawler.StoreInspection do
 
   def robots_receipts(state \\ state()), do: state.robots_receipts
 
+  @doc """
+  The entries of a Store-wide map that belong to `scope`: those whose key or
+  value names it, as a run key or in options. Other modules' work shares these
+  maps while they run.
+  """
+  def owned_by(map, scope), do: Enum.filter(map, &mentions?(&1, scope))
+
+  defp mentions?(term, term), do: true
+  defp mentions?(term, scope) when is_tuple(term), do: mentions?(Tuple.to_list(term), scope)
+  defp mentions?([head | tail], scope), do: mentions?(head, scope) or mentions?(tail, scope)
+  defp mentions?(%_{} = struct, scope), do: struct |> Map.from_struct() |> mentions?(scope)
+  defp mentions?(%{} = map, scope), do: map |> Map.to_list() |> mentions?(scope)
+  defp mentions?(_term, _scope), do: false
+
   defp state, do: :sys.get_state(@store)
 
   defp holder_counts(state, kind) do

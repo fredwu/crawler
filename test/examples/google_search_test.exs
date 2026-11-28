@@ -119,10 +119,12 @@ defmodule Crawler.Example.GoogleSearchTest do
   test "a crawl that stays active times out and releases its Agent, queue and worker", context do
     gate_request()
 
+    # Long enough for this test to see the held request and its owners before
+    # the example gives up on the crawl.
     task =
       Task.async(fn ->
-        assert_raise RuntimeError, "Google search crawl did not finish within 5 seconds", fn ->
-          GoogleSearch.run()
+        assert_raise RuntimeError, "Google search crawl did not finish within 1000 ms", fn ->
+          GoogleSearch.run(timeout: 1_000)
         end
       end)
 

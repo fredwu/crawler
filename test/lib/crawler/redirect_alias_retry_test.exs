@@ -1,5 +1,5 @@
 defmodule Crawler.RedirectAliasRetryTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Store
   alias Crawler.Store.Page

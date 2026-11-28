@@ -321,8 +321,13 @@ defmodule Crawler.Store.SourceManager do
       {_, state} = ResourceManager.transition(state, {:ok, resources, effects})
       {{:decoded, %{root | credit: %{credit | backing: [receipt]}}}, state}
     else
-      {{:error, reason}, _virtual, _effects} -> {{:error, reason}, state}
-      error -> {error, state}
+      # A cached copy that current credit cannot pay is imported again once
+      # other work releases credit; the read leaves the cache unchanged.
+      {{:error, reason}, _virtual, _effects} ->
+        {ResourceManager.credit_reply(state, {:error, reason}, opts.execution_lease), state}
+
+      error ->
+        {error, state}
     end
   end
 
@@ -984,8 +989,13 @@ defmodule Crawler.Store.SourceManager do
           root_ownership: :borrowed
         }}, state}
     else
-      {{:error, reason}, _virtual, _unpublished_effects} -> {{:error, reason}, state}
-      {:error, reason} -> {{:error, reason}, state}
+      # A cached copy that current credit cannot pay is imported again once
+      # other work releases credit; the read leaves the cache unchanged.
+      {{:error, reason}, _virtual, _effects} ->
+        {ResourceManager.credit_reply(state, {:error, reason}, opts.execution_lease), state}
+
+      {:error, reason} ->
+        {{:error, reason}, state}
     end
   end
 

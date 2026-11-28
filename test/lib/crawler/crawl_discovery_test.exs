@@ -1,5 +1,5 @@
 defmodule Crawler.CrawlDiscoveryTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   import Crawler.ManagedSnapshotHelpers
 

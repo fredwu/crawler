@@ -116,7 +116,7 @@ defmodule Crawler.Store.Server.Jobs do
               candidate.resources,
               {scope, generation},
               0,
-              ResourceManager.envelope(opts),
+              Resources.initial_arena({scope, generation}),
               options
             )
 
@@ -151,17 +151,14 @@ defmodule Crawler.Store.Server.Jobs do
       when kind in [:fetch, :css_settlement] do
     bytes = 16_384
     options = ResourceManager.options(state, opts)
-
-    available =
-      min(options.max_retained_bytes, state.resources.limit) -
-        state.resources.used - options.external_frontier_bytes
+    available = direct_capacity(state, options)
 
     cond do
       map_size(state.direct_waiters) >= opts.max_pending ->
         {:reply, {:error, {:limit, :max_pending}}, state}
 
       bytes > available ->
-        {:reply, {:error, {:limit, :max_retained_bytes}}, state}
+        {:reply, direct_shortfall(state, options), state}
 
       Crawler.Deadline.check(deadline) != :ok ->
         {:reply, {:error, {:deadline, deadline.kind}}, state}
@@ -686,10 +683,7 @@ defmodule Crawler.Store.Server.Jobs do
   def direct_waiter_capacity(state, opts, deadline) do
     bytes = 16_384
     options = ResourceManager.options(state, opts)
-
-    available =
-      min(options.max_retained_bytes, state.resources.limit) -
-        state.resources.used - options.external_frontier_bytes
+    available = direct_capacity(state, options)
 
     cond do
       Crawler.Deadline.check(deadline) != :ok ->
@@ -1365,5 +1359,24 @@ defmodule Crawler.Store.Server.Jobs do
           remaining - 1
         )
     end
+  end
+
+  # Only Store-wide credit that other work holds can come back to a direct
+  # admission; a run already at its own cap gets the limit at once.
+  defp direct_shortfall(state, options) do
+    capacity =
+      Resources.capacity(state.resources, {options[:scope], options[:generation]}, options)
+
+    if capacity.run < capacity.global,
+      do: {:error, {:limit, :max_retained_bytes}},
+      else: ResourceManager.credit_reply(state, {:error, {:limit, :max_retained_bytes}})
+  end
+
+  # A direct waiter needs room in both the Store-wide and its run's retained budget.
+  defp direct_capacity(state, options) do
+    capacity =
+      Resources.capacity(state.resources, {options[:scope], options[:generation]}, options)
+
+    min(capacity.global, capacity.run)
   end
 end

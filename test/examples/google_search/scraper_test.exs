@@ -1,5 +1,5 @@
 defmodule Crawler.Example.GoogleSearch.ScraperTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Crawler.Example.GoogleSearch.Data
   alias Crawler.Example.GoogleSearch.Scraper

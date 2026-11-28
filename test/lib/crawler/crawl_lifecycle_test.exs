@@ -42,7 +42,6 @@ defmodule Crawler.CrawlLifecycleTest do
       start_crawl(page,
         scope: scope,
         workers: 1,
-        interval: 50,
         timeout: 10_000,
         retries: 0,
         store: Store,
@@ -121,7 +120,6 @@ defmodule Crawler.CrawlLifecycleTest do
       start_crawl(page,
         scope: scope,
         workers: 1,
-        interval: 50,
         retries: 0,
         store: Store,
         req_options: req_options

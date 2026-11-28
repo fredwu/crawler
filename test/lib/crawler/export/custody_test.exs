@@ -1,6 +1,8 @@
 defmodule Crawler.Export.CustodyTest do
   # Sync: the tests suspend real filesystem actors and read the global Store ledger.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
+
+  import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Execution
   alias Crawler.Export.Runtime
@@ -11,8 +13,12 @@ defmodule Crawler.Export.CustodyTest do
   @body "custody fixture body"
 
   setup do
-    {tmp, 0} = System.cmd("pwd", ["-P"], cd: System.tmp_dir!())
-    root = Path.join(String.trim(tmp), "custody-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
+    root =
+      Path.join(
+        Crawler.TestHelpers.physical_tmp(),
+        "custody-" <> Base.encode16(:crypto.strong_rand_bytes(8))
+      )
+
     File.mkdir!(root)
     File.chmod!(root, 0o700)
     scope = make_ref()
@@ -34,11 +40,11 @@ defmodule Crawler.Export.CustodyTest do
 
     try do
       send(writer.executor, {writer.barrier, :go})
-      assert eventually(fn -> stage_queued?(filesystem, writer.executor) end)
+      wait(fn -> assert(stage_queued?(filesystem, writer.executor)) end)
       assert held?(writer.payload)
 
       kill(task, writer.executor)
-      assert eventually(fn -> export_state(c, writer) == :failed end)
+      wait(fn -> assert(export_state(c, writer) == :failed) end)
       assert Process.alive?(filesystem)
       assert held?(writer.payload)
       refute File.exists?(Path.join(c.root, "archive"))
@@ -47,7 +53,7 @@ defmodule Crawler.Export.CustodyTest do
     end
 
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, _}, 5000
-    assert eventually(fn -> not held?(writer.payload) end)
+    wait(fn -> assert(not held?(writer.payload)) end)
     refute File.exists?(Path.join(c.root, "archive"))
     assert staging(c.root) == []
   end
@@ -65,14 +71,14 @@ defmodule Crawler.Export.CustodyTest do
 
     try do
       kill(task, writer.executor)
-      assert eventually(fn -> export_state(c, writer) == :failed end)
+      wait(fn -> assert(export_state(c, writer) == :failed) end)
       assert held?(writer.payload)
     after
       :erlang.resume_process(filesystem)
     end
 
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, _}, 5000
-    assert eventually(fn -> not held?(writer.payload) end)
+    wait(fn -> assert(not held?(writer.payload)) end)
     assert staging(c.root) == []
   end
 
@@ -84,12 +90,12 @@ defmodule Crawler.Export.CustodyTest do
 
     try do
       send(writer.executor, {writer.barrier, :go})
-      assert eventually(fn -> stage_queued?(filesystem, writer.executor) end)
+      wait(fn -> assert(stage_queued?(filesystem, writer.executor)) end)
       assert held?(writer.payload)
 
       # Either the bounded call times out or the Store expires the executor first.
       assert Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
-      assert eventually(fn -> export_state(c, writer) in [:failed, :limited] end)
+      wait(fn -> assert(export_state(c, writer) in [:failed, :limited]) end)
       assert Process.alive?(filesystem)
       assert held?(writer.payload)
     after
@@ -97,7 +103,7 @@ defmodule Crawler.Export.CustodyTest do
     end
 
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, _}, 5000
-    assert eventually(fn -> not held?(writer.payload) end)
+    wait(fn -> assert(not held?(writer.payload)) end)
   end
 
   test "a completed write settles custody", c do
@@ -215,15 +221,4 @@ defmodule Crawler.Export.CustodyTest do
   end
 
   defp staging(root), do: File.ls!(root) -- [".crawler-fs-claims"]
-
-  defp eventually(callback, attempts \\ 400)
-  defp eventually(callback, 0), do: callback.()
-
-  defp eventually(callback, attempts) do
-    callback.() ||
-      receive do
-      after
-        5 -> eventually(callback, attempts - 1)
-      end
-  end
 end

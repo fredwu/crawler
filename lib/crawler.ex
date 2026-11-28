@@ -23,6 +23,11 @@ defmodule Crawler do
   temporary tasks that the Store monitors.
   """
   def start(_type, _args) do
+    # OTP 26 code_server crashes the VM when a process is killed while it loads
+    # an on_load module that others wait for. Fetch deadlines kill executors
+    # during their first TLS request, which loads this module on first use.
+    Code.ensure_loaded(:pubkey_os_cacerts)
+
     children = [
       {Crawler.QueueTickets,
        Keyword.put(Crawler.QueueTickets.application_options(), :credit_target, Store)},

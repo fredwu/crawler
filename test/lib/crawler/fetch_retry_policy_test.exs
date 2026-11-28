@@ -1,5 +1,5 @@
 defmodule Crawler.FetchRetryPolicyTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.TestHelpers
 
@@ -195,6 +195,7 @@ defmodule Crawler.FetchRetryPolicyTest do
     Map.merge(
       %{
         url: @site <> path,
+        scope: unique_scope("retry-policy-fetch"),
         depth: 0,
         html_tag: "a",
         store: Store,

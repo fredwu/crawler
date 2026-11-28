@@ -1,5 +1,5 @@
 defmodule Crawler.Store.SettlementCleanupTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Queue
   alias Crawler.SettlementClaimHelpers

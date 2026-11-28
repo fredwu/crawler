@@ -434,8 +434,13 @@ defmodule Crawler.Store do
   def admit_job(opts, prepared, kind, ingress),
     do: call({:admit_job, opts, prepared, kind, ingress})
 
+  # A direct admission that current credit cannot pay waits, within its
+  # deadline, while other executions hold credit that they will release.
   def admit_direct(opts, prepared, deadline, kind \\ :fetch),
-    do: call({:admit_direct, opts, prepared, deadline, kind}, :infinity)
+    do:
+      with_credit(%{crawler_deadline: deadline}, fn _retry? ->
+        call({:admit_direct, opts, prepared, deadline, kind}, :infinity)
+      end)
 
   def checkout_job(queue), do: call({:checkout_job, queue})
 
@@ -533,19 +538,54 @@ defmodule Crawler.Store do
   end
 
   # Funds the copy of a source-cache request, then sends it. The send releases
-  # the copy and `hold`; funding releases `measure`.
+  # the copy and `hold`; funding releases `measure`. A request that waits for
+  # credit keeps `hold`, drops its copy, and is funded and sent again; `hold`
+  # is released when the wait runs out.
   defp funded_source_request(opts, context, command, measure, hold) do
+    result =
+      with_credit(opts, fn retry? ->
+        case retry_measure(opts, measure, retry?) do
+          {:ok, measure} ->
+            send_source_request(opts, context, command, measure, hold)
+
+          error ->
+            release_resources(opts, hold)
+            {:sent, error}
+        end
+      end)
+
+    case result do
+      {:sent, reply} ->
+        reply
+
+      expired ->
+        release_resources(opts, hold)
+        expired
+    end
+  end
+
+  defp send_source_request(opts, context, command, measure, hold) do
     case fund_frame(opts, {:source_cache, context, command}, [measure]) do
       {:ok, receipt} ->
-        call_releasing({:source_cache, context, with_copy_receipt(command, receipt)}, [
-          receipt | hold
-        ])
+        request = {:source_cache, context, with_copy_receipt(command, receipt)}
+
+        case call_releasing(request, [receipt | hold]) do
+          {:error, :credit_busy} = busy ->
+            release_resources(opts, [receipt])
+            busy
+
+          reply ->
+            {:sent, reply}
+        end
 
       error ->
         release_resources(opts, hold)
-        error
+        {:sent, error}
     end
   end
+
+  defp retry_measure(_opts, measure, false), do: {:ok, measure}
+  defp retry_measure(opts, _measure, true), do: reserve_resource(opts, :scratch, 98_304)
 
   defp with_copy_receipt({:acquire_decoded, attempt, _}, receipt),
     do: {:acquire_decoded, attempt, receipt}
@@ -956,9 +996,11 @@ defmodule Crawler.Store do
   @credit_backoff 2
   @credit_wait 5_000
 
+  @doc false
   # A reservation that current credit cannot pay waits, within the caller's
   # deadline, while other executions hold credit that they will release.
-  defp with_credit(opts, request) do
+  # `request.(retry?)` is asked again while it answers `{:error, :credit_busy}`.
+  def with_credit(opts, request) do
     deadline =
       case opts[:crawler_deadline] do
         %Crawler.Deadline{} = deadline -> deadline

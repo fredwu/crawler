@@ -1,5 +1,5 @@
 defmodule Crawler.Snapper.HtmlSourceTest do
-  use Crawler.OfflineLinkCase, async: false
+  use Crawler.OfflineLinkCase, async: true
 
   import Crawler.CssReferenceHelpers
 

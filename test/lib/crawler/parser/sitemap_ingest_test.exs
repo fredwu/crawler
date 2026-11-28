@@ -1,5 +1,5 @@
 defmodule Crawler.Parser.SitemapIngestTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Crawler.Limits
   alias Crawler.Parser

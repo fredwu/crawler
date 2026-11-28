@@ -207,11 +207,21 @@ defmodule Crawler.ManagedSnapshotHelpers do
   end
 
   def finalize_copy(opts, before_commit \\ fn _ -> :ok end) do
-    with {:ok, closed} <- StoreInspection.close_export(opts) do
+    with {:ok, closed} <- close_when_settled(opts) do
       Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
         with_context(owned, &finalize_copy_context(owned, closed, &1, before_commit))
       end)
     end
+  end
+
+  # An export whose discovered work has not settled answers :busy, and closes
+  # once that work settles.
+  defp close_when_settled(opts) do
+    wait(5_000, fn ->
+      result = StoreInspection.close_export(opts)
+      refute result == :busy
+      result
+    end)
   end
 
   defp finalize_copy_context(owned, closed, export, before_commit) do
@@ -245,10 +255,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
     snapshot = payload.snapshot
 
     with :ok <- render_copies(owned, runtime, payload),
-         {:ok, manifest_operation} <-
-           workspace(owned, owned.max_manifest_bytes, fn funding ->
-             Runtime.public_manifest(runtime, snapshot, owned.max_manifest_bytes, funding)
-           end),
+         {:ok, manifest_operation} <- public_manifest(owned, runtime, snapshot),
          {:ok, prepared} <- Runtime.prepare(runtime) do
       before_commit.(%{
         runtime: runtime,
@@ -288,6 +295,22 @@ defmodule Crawler.ManagedSnapshotHelpers do
         error -> {:halt, error}
       end
     end)
+  end
+
+  # Funds the manifest like `Crawler.Export.Runner`: up to its cap, as far as
+  # the Store-wide budget allows now.
+  defp public_manifest(owned, runtime, snapshot) do
+    with {:ok, receipt, capacity} <-
+           Store.reserve_resource_up_to(owned, :snapshot, owned.max_manifest_bytes) do
+      try do
+        credit = %{retained: [], backing: [], overlap: receipt, unavailable: 0}
+
+        with {:ok, funding} <- Store.resource_funding(owned, credit),
+             do: Runtime.public_manifest(runtime, snapshot, capacity, funding)
+      after
+        Store.release_resource(receipt)
+      end
+    end
   end
 
   defp workspace(owned, bytes, consume) do

@@ -67,9 +67,13 @@ defmodule Crawler.Worker do
   end
 
   defp run_admitted(:sitemap, %{prepared_request: nil} = opts) do
-    with {:ok, receipt} <- Store.reserve_resource(opts, :source, opts.max_frontier_bytes),
+    # The prepared control request is usually far below its worst case, so the
+    # worst case is reserved up to what the Store can pay now; a request that
+    # outgrows the reserved share fails with `{:limit, :max_retained_bytes}`.
+    with {:ok, receipt, available} <-
+           Store.reserve_resource_up_to(opts, :source, opts.max_frontier_bytes),
          {:ok, prepared} <- Crawler.Fetcher.Requester.prepare(opts),
-         {:ok, bytes} <- Crawler.Store.Retained.bytes({opts, prepared}, opts.max_frontier_bytes),
+         {:ok, bytes} <- Crawler.Store.Retained.bytes({opts, prepared}, available),
          :ok <- Store.commit_resource(receipt, bytes),
          :ok <- Store.retain_resource(receipt, Process.whereis(Store)),
          :ok <- Store.prepare_control(opts, prepared, receipt) do

@@ -29,9 +29,10 @@ defmodule Crawler.Store.Resources do
   run, arena}`, `{:delete_grant, ref, pid}`, `{:revoke_run, run}`,
   `{:revoke_arena, arena}`, `{:abandon, pid, ref, lease}`, and `:credit`.
   Store coalesces credit wakes and maintains its fitting pending-handle index outside
-  the executor pool. `admission/5` must also guard frontier metadata admission with a
-  minimum production envelope, including arena bookkeeping. `arena_cost/4` supplies
-  a conservative complete cost (including a new run root). Unknown external bytes
+  the executor pool. `admission/5` must also guard frontier metadata admission with
+  the bookkeeping of the empty arena an execution starts with (`initial_arena/1`);
+  arenas then grow on demand, so admission does not hold a worst-case envelope.
+  `arena_cost/4` supplies a conservative complete cost (including a new run root). Unknown external bytes
   are not assumed reclaimable. Admission options must contain normalized numeric
   limits and non-negative external byte counts. Absent run records are not a stale
   capability check: Store must reject retired leases before acquiring an arena.
@@ -93,7 +94,10 @@ defmodule Crawler.Store.Resources do
     envelope + charge({run, lease, executor}) + charge(run)
   end
 
-  @doc "Check metadata admission while preserving one minimum production arena."
+  @doc "The bookkeeping charge of an empty arena for `run`, before it grows."
+  def initial_arena(run), do: charge({run, make_ref(), self()})
+
+  @doc "Check metadata admission while preserving room for one starting arena."
   def admission(state, run, metadata, envelope, opts \\ %{})
       when is_integer(metadata) and metadata >= 0 and is_integer(envelope) and envelope >= 0 do
     opts = Map.new(opts)
@@ -222,12 +226,29 @@ defmodule Crawler.Store.Resources do
     end
   end
 
-  # Grows `arena` toward `bytes` free, as far as its cap allows. Like a
-  # reservation from a fully funded arena, only the cap limits the result.
+  # Grows `arena` toward `bytes` free, as far as its cap and the budget allow.
+  # When the budget cannot pay the whole growth but has at least an eighth of
+  # it free for large growth, the arena takes that room and the caller funds
+  # the rest as unavailable. Executions then progress on partial credit instead
+  # of all waiting for worst-case credit that only other waiters hold.
   defp grow_up_to(state, arena, bytes) do
     record = state.arenas[arena]
-    grow(state, arena, min(bytes, record.free + record.cap - record.granted))
+    target = min(bytes, record.free + record.cap - record.granted)
+
+    case grow(state, arena, target) do
+      {:error, {:limit, :max_retained_bytes}} = error ->
+        room = headroom(state, record.run, target - record.free)
+
+        if room >= partial_floor(state, record.run),
+          do: grow(state, arena, record.free + room),
+          else: error
+
+      result ->
+        result
+    end
   end
+
+  defp partial_floor(state, run), do: div(min(state.limit, state.runs[run].limit), 8)
 
   defp draw(state, arena, bytes) do
     record = state.arenas[arena]

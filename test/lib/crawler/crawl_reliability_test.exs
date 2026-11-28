@@ -1,5 +1,5 @@
 defmodule Crawler.CrawlReliabilityTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   import Plug.Conn
 

@@ -50,14 +50,28 @@ defmodule Crawler.Sitemap do
     with :ok <- check_deadline(opts),
          {:ok, response} <-
            Retryable.unwrap(retrier.perform(fn -> request(opts, prepared) end, opts)),
-         {:ok, _analysis} <- Store.reserve_resource(opts, :analysis, opts.max_analysis_bytes),
+         {:ok, _analysis, available} <-
+           Store.reserve_resource_up_to(opts, :analysis, opts.max_analysis_bytes),
          {:ok, body} <- inflate(response.body, opts),
          :ok <- Store.account_control_bytes(account_opts(opts, response), byte_size(body)),
-         {:ok, document} <- Document.parse(body, final_url(response, opts.url), opts) do
+         {:ok, document} <- parse(body, final_url(response, opts.url), opts, available) do
       admit_entries(opts, document.entries)
     else
       {:warn, reason} -> {:error, reason}
       error -> error
+    end
+  end
+
+  # The document parses within the analysis credit reserved for it. When the
+  # Store could not pay the whole `:max_analysis_bytes`, running out of the
+  # reserved share is a retained-budget limit, not the analysis limit.
+  defp parse(body, url, opts, available) do
+    case Document.parse(body, url, %{opts | max_analysis_bytes: available}) do
+      {:error, {:limit, :max_analysis_bytes}} when available < opts.max_analysis_bytes ->
+        {:error, {:limit, :max_retained_bytes}}
+
+      result ->
+        result
     end
   end
 
@@ -129,10 +143,10 @@ defmodule Crawler.Sitemap do
         else: :binary.referenced_byte_size(input) + 128
 
     with :ok <- check_deadline(opts),
-         {:ok, body_receipt} <- Store.reserve_resource(opts, :source, capacity),
-         {:ok, body} <- inflate(input, opts),
+         {:ok, body_receipt, funded} <- reserve_source(opts, input, capacity),
+         {:ok, body} <- inflate_funded(input, opts, capacity, funded),
          retained = if(:erts_debug.same(input, body), do: input, else: {input, body}),
-         {:ok, bytes} <- Crawler.Store.Retained.bytes(retained, capacity),
+         {:ok, bytes} <- Crawler.Store.Retained.bytes(retained, funded),
          :ok <- Store.commit_resource(body_receipt, bytes),
          {:ok, receipt, available} <-
            Store.reserve_resource_up_to(opts, :analysis, opts.max_analysis_bytes),
@@ -351,6 +365,37 @@ defmodule Crawler.Sitemap do
       _ -> fallback
     end
   end
+
+  # A gzip body's inflated size is unknown until it inflates, so its worst case
+  # is reserved up to what the Store can pay now. A plain body needs exactly
+  # its own bytes.
+  defp reserve_source(opts, <<31, 139, _::binary>>, capacity),
+    do: Store.reserve_resource_up_to(opts, :source, capacity)
+
+  defp reserve_source(opts, _input, capacity) do
+    with {:ok, receipt} <- Store.reserve_resource(opts, :source, capacity),
+         do: {:ok, receipt, capacity}
+  end
+
+  # A gzip body inflates within the source credit reserved for it. When the
+  # Store paid less than the worst case, a body that outgrows that share is a
+  # retained-budget limit, not the body limit.
+  defp inflate_funded(input, opts, capacity, funded) when funded < capacity do
+    max_body = min(opts.max_body, funded - :binary.referenced_byte_size(input) - 65_536)
+
+    case max_body > 0 && inflate(input, %{opts | max_body: max_body}) do
+      {:error, {:limit, :max_body}} when byte_size(input) <= opts.max_body ->
+        {:error, {:limit, :max_retained_bytes}}
+
+      false ->
+        {:error, {:limit, :max_retained_bytes}}
+
+      result ->
+        result
+    end
+  end
+
+  defp inflate_funded(input, opts, _capacity, _funded), do: inflate(input, opts)
 
   defp inflate(body, opts) when byte_size(body) > opts.max_body,
     do: {:error, {:limit, :max_body}}

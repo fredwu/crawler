@@ -147,7 +147,8 @@ defmodule Crawler.AliasSettlementPrivacyTest do
   defp assert_settled(scope) do
     assert Store.pending_count(scope) == 0
     assert Store.inflight_count(scope) == 0
-    assert :sys.get_state(Store).settlements.candidates == %{}
-    assert :sys.get_state(Store).claims.active == %{}
+    state = :sys.get_state(Store)
+    refute Enum.any?(state.settlements.candidates, fn {_ref, c} -> elem(c.key, 1) == scope end)
+    refute Enum.any?(state.claims.active, fn {_ref, claim} -> claim.scope == scope end)
   end
 end

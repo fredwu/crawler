@@ -1,5 +1,5 @@
 defmodule Crawler.StoreQueueCleanupTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Fetcher
   alias Crawler.Options
@@ -42,7 +42,7 @@ defmodule Crawler.StoreQueueCleanupTest do
       })
 
     fetch = Task.async(fn -> Fetcher.fetch(opts) end)
-    assert_receive {:direct_fetch_started, handler}, 2_000
+    assert_receive {:direct_fetch_started, handler}, 5_000
     on_exit(fn -> send(handler, :release) end)
     assert %Page{body: nil, processed: nil} = Store.find(key)
 
@@ -55,6 +55,8 @@ defmodule Crawler.StoreQueueCleanupTest do
     assert %Page{body: "DIRECT BODY"} = Task.await(fetch)
     stored = Store.find(key)
     assert %Page{body: "DIRECT BODY", processed: nil} = stored
+    # The executor's end reaches the Store after the caller has its result.
+    wait(fn -> assert Store.inflight_count(scope) == 0 end)
 
     exercise_queue_cleanup(event, scope, generation, url)
     assert Store.find(key) == stored

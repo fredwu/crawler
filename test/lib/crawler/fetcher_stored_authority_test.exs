@@ -1,5 +1,5 @@
 defmodule Crawler.FetcherStoredAuthorityTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Fetcher
   alias Crawler.Options

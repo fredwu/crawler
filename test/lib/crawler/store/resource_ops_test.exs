@@ -1,7 +1,5 @@
 defmodule Crawler.Store.ResourceOpsTest do
-  use ExUnit.Case, async: false
-
-  import Bitwise
+  use ExUnit.Case, async: true
 
   alias Crawler.Deadline
   alias Crawler.Store
@@ -70,9 +68,11 @@ defmodule Crawler.Store.ResourceOpsTest do
     assert {:error, :unknown_grant} = Store.release_resource(receipt)
   end
 
+  # What the execution's arena can still reserve: its free credit plus the
+  # growth its cap allows. Other modules' usage does not change it.
   defp free(opts) do
-    {:ok, receipt, capacity} = Store.reserve_resource_up_to(opts, :scratch, 1 <<< 40)
-    :ok = Store.release_resource(receipt)
-    capacity
+    state = :sys.get_state(Store)
+    arena = state.resources.arenas[state.executions[opts.execution_lease].arena]
+    arena.free + arena.cap - arena.granted
   end
 end

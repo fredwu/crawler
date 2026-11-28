@@ -11,7 +11,6 @@ defmodule Crawler.Export.RunnerTest do
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
-  alias Crawler.IsolatedOwnerHelpers
   alias Crawler.Options
   alias Crawler.Store
   alias Crawler.Store.Authority
@@ -132,18 +131,7 @@ defmodule Crawler.Export.RunnerTest do
     assert_no_run_grants(opts)
   end
 
-  test "a live finalizer keeps its seal structural receipt across retirement and filesystem DOWN",
-       c do
-    child =
-      IsolatedOwnerHelpers.start(c.root, __MODULE__, :seal_receipt_retirement_case, __ENV__.file)
-
-    try do
-      assert :ok = IsolatedOwnerHelpers.await(child, Crawler.Deadline.after_ms(10_000))
-    after
-      IsolatedOwnerHelpers.cleanup(child)
-    end
-  end
-
+  # Runs in a child VM from `Crawler.Export.IsolatedOwnerTest`.
   @doc false
   def seal_receipt_retirement_case(c) do
     c = Map.put(c, :opts, options(c.root, c.scope))

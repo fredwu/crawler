@@ -31,18 +31,26 @@ defmodule Crawler.Example.GoogleSearch do
 
   @site_url "https://www.google.com/search?"
   @search_term "github web scrapers in Elixir"
+  @timeout 5_000
 
-  def run do
+  @doc """
+  Runs the search and returns the scraped projects.
+
+  `:timeout` is how long, in milliseconds, the crawl may run before `run/1`
+  stops it and raises. It defaults to #{@timeout}.
+  """
+  def run(opts \\ []) do
+    timeout = Keyword.get(opts, :timeout, @timeout)
     {:ok, data} = Agent.start_link(fn -> %{} end, name: Data)
 
     try do
-      crawl(data)
+      crawl(data, timeout)
     after
       Agent.stop(data)
     end
   end
 
-  defp crawl(data) do
+  defp crawl(data, timeout) do
     {:ok, opts} =
       Crawler.crawl(
         search_url(),
@@ -56,7 +64,7 @@ defmodule Crawler.Example.GoogleSearch do
       )
 
     try do
-      wait(opts, System.monotonic_time(:millisecond) + 5_000)
+      wait(opts, timeout, System.monotonic_time(:millisecond) + timeout)
       results = Agent.get(data, & &1)
       IO.puts(inspect(results))
       results
@@ -69,16 +77,16 @@ defmodule Crawler.Example.GoogleSearch do
     @site_url <> URI.encode_query(%{"q" => @search_term})
   end
 
-  defp wait(opts, deadline) do
+  defp wait(opts, timeout, deadline) do
     if Crawler.running?(opts) do
       remaining = deadline - System.monotonic_time(:millisecond)
 
       if remaining <= 0 do
-        raise "Google search crawl did not finish within 5 seconds"
+        raise "Google search crawl did not finish within #{timeout} ms"
       end
 
       Process.sleep(min(remaining, 500))
-      wait(opts, deadline)
+      wait(opts, timeout, deadline)
     else
       :ok
     end

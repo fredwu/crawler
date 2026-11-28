@@ -1,5 +1,9 @@
 defmodule Crawler.Store.PageCandidatesTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
+
+  # Long enough for the gated setup to finish while other async modules
+  # compete for the schedulers; waiting it out overlaps their work.
+  @expiry 1_500
 
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
@@ -236,7 +240,7 @@ defmodule Crawler.Store.PageCandidatesTest do
          context do
       rig =
         accepted_page(context,
-          run_timeout: if(unquote(retirement) == :deadline, do: 2_000, else: 30_000)
+          run_timeout: if(unquote(retirement) == :deadline, do: @expiry, else: 30_000)
         )
 
       variant = start_variant(rig)
