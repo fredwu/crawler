@@ -329,22 +329,28 @@ defmodule Crawler.Parser.SourceMap do
 
       result =
         list_field(object, "sources")
-        |> Enum.reduce_while({:ok, acc, budget, 0}, fn value, {:ok, acc, budget, index} ->
-          if match?({:str, _value, _at, _len}, Enum.at(contents, index)) do
-            {:cont, {:ok, acc, budget, index + 1}}
+        |> Enum.reduce_while({:ok, acc, budget, contents}, fn value,
+                                                              {:ok, acc, budget, contents} ->
+          {content, rest} = next_content(contents)
+
+          if match?({:str, _value, _at, _len}, content) do
+            {:cont, {:ok, acc, budget, rest}}
           else
-            source_result(resolve_entry(value, prefix, base, nil, budget, acc, emit), index)
+            source_result(resolve_entry(value, prefix, base, nil, budget, acc, emit), rest)
           end
         end)
 
-      with {:ok, acc, budget, _index} <- result,
+      with {:ok, acc, budget, _contents} <- result,
            {:ok, budget} <- Budget.release(budget, scratch),
            do: {:ok, acc, budget}
     end
   end
 
-  defp source_result({:ok, acc, budget}, index), do: {:cont, {:ok, acc, budget, index + 1}}
-  defp source_result(error, _index), do: {:halt, error}
+  defp next_content([content | rest]), do: {content, rest}
+  defp next_content(_contents), do: {nil, []}
+
+  defp source_result({:ok, acc, budget}, rest), do: {:cont, {:ok, acc, budget, rest}}
+  defp source_result(error, _rest), do: {:halt, error}
 
   defp resolve_entry({:str, raw, at, len}, prefix, base, kind, budget, acc, emit) do
     scratch = byte_size(prefix) + byte_size(raw) + Budget.cost(:binary)

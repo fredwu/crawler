@@ -13,8 +13,6 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
     max_total_bytes: 2_000_000_000
   }
 
-  @moduletag :known_failure_phase4
-
   # Reductions of the calling process measure the work deterministically, so the
   # bound does not depend on machine load. A linear scan gives a ratio below 4,
   # and an n log n scan stays below 5; the quadratic scan gives about 14.

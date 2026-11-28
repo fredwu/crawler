@@ -8,6 +8,47 @@ defmodule Crawler.HTMLReferences do
   @background_tags ~w(body table thead tbody tfoot tr td th)
   @math_inert @svg_paint ++ ~w(base script style svg)
 
+  @doc """
+  Reference attribute names of an analyzed tag, from its active attributes.
+
+  This is the one policy table for reference attributes. XML keeps the SVG
+  camelCase element names that HTML lowercases; `policy_name/1` maps them.
+  """
+  def tag_attributes(tag, attrs, opts),
+    do: attributes(policy_name(tag), attrs, opts, tag.namespace)
+
+  @doc "Whether an analyzed tag is a reference element under the policy table."
+  def reference_element?(tag, attrs, opts) do
+    name = policy_name(tag)
+
+    attributes(name, attrs, opts, tag.namespace) != [] or
+      text_source?(name, attrs, opts, tag.namespace) or
+      srcdoc_frame?(name, attrs, tag.namespace)
+  end
+
+  def policy_name(%{namespace_uri: _uri, namespace: :svg, name: name}) do
+    case name do
+      "feImage" -> "feimage"
+      "linearGradient" -> "lineargradient"
+      "radialGradient" -> "radialgradient"
+      invalid when invalid in ["feimage", "lineargradient", "radialgradient"] -> "unknown"
+      other -> other
+    end
+  end
+
+  def policy_name(tag), do: tag.name
+
+  defp text_source?(name, attrs, opts, namespace) when namespace in [:html, :svg] do
+    cond do
+      name == "script" and namespace == :html and speculation_rules?(attrs) -> true
+      name == "script" -> enabled?(opts, "js")
+      name == "style" -> enabled?(opts, "css") and css_style_element?(attrs)
+      true -> false
+    end
+  end
+
+  defp text_source?(_name, _attrs, _opts, _namespace), do: false
+
   def attributes(tag, attrs, opts, namespace \\ :html) do
     names = element_attributes(tag, attrs, opts, namespace)
     names = if style_attribute?(attrs, opts), do: names ++ ["style"], else: names

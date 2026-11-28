@@ -2,6 +2,7 @@ defmodule Crawler.XMLSpans do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.HTMLSpans
   alias Crawler.MediaType
 
   @html "http://www.w3.org/1999/xhtml"
@@ -451,7 +452,7 @@ defmodule Crawler.XMLSpans do
          {:ok, namespaces} <- bindings(attrs, inherited),
          {:ok, namespace, local} <- expanded_name(qualified, namespaces, true),
          {:ok, attrs, budget} <- expand_attributes(attrs, namespaces, budget) do
-      budget = release!(budget, frame_scratch)
+      budget = budget |> release!(frame_scratch) |> charge!(HTMLSpans.projection_cost(attrs))
       {document_frame, budget} = document_frame(local, attrs, state.document_text?, budget)
       state = summarize_opening(state, attrs)
 
@@ -465,6 +466,7 @@ defmodule Crawler.XMLSpans do
         span: {offset, finish - offset},
         source: binary_part(body, offset, finish - offset),
         attributes: attrs,
+        active_attributes: HTMLSpans.attribute_projection(attrs, :xml),
         content_span: nil,
         content: "",
         content_segments: [],
@@ -552,6 +554,7 @@ defmodule Crawler.XMLSpans do
           span: {offset, finish + 1 - offset},
           source: binary_part(body, offset, finish + 1 - offset),
           attributes: [],
+          active_attributes: [],
           xml_base: nil
       }
 

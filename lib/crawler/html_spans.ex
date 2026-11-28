@@ -2,13 +2,14 @@ defmodule Crawler.HTMLSpans do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.HTMLSpans.CharacterReferences
   alias Crawler.HTMLSpans.Context
   alias Crawler.HTMLSpans.Markup
   alias Crawler.HTMLSpans.ScriptData
 
   @name ~r/^<(\/?)([A-Za-z][^\t\n\f\r \/>]*)/
   @text_elements ~w(script style textarea title xmp iframe noembed noframes plaintext)
-  @entity ~r/&#(?:[xX][0-9a-fA-F]+|[0-9]+);?|&[A-Za-z][A-Za-z0-9]*;?/
+  @end_tag_stop ~c"\t\n\f\r />"
 
   def tags(body, opts \\ []), do: collect(body, 0, [], opts, [])
 
@@ -45,8 +46,9 @@ defmodule Crawler.HTMLSpans do
 
   The callback receives a borrowed tag and returns `{:cont, acc, budget}`,
   `{:halt, acc, budget}`, or an error. It must charge any retained projections
-  separately. Tag and attribute storage is released after the callback; live
-  scanner context remains charged until it closes or the reduction ends.
+  separately. Tag and attribute storage is released after the callback. Live
+  scanner context stays charged until its element closes or the reduction ends,
+  in both modes.
   """
   def reduce_tags_result(body, opts, budget, acc, fun) do
     reduce_tags(body, 0, opts, [], budget, acc, fun, :borrow, 0)
@@ -71,27 +73,27 @@ defmodule Crawler.HTMLSpans do
 
     case next_tag(body, offset, opts, context, budget) do
       {:ok, nil, budget} ->
-        with {:ok, budget, _context_bytes} <-
-               release_tag(mode, budget.retained - before, context_bytes, [], budget),
+        with {:ok, budget} <- release_tag(mode, budget.retained - before, context_bytes, budget),
              do: {:ok, acc, budget}
 
       {:ok, {tag, next, context}, budget} ->
         allocated = budget.retained - before
+        next_context_bytes = Context.bytes(context)
 
-        case fun.(tag, acc, budget) do
-          {:cont, acc, budget} ->
-            with {:ok, budget, context_bytes} <-
-                   release_tag(mode, allocated, context_bytes, context, budget) do
-              reduce_tags(body, next, opts, context, budget, acc, fun, mode, context_bytes)
-            end
+        with {:ok, budget} <- hold_context(budget, next_context_bytes - context_bytes) do
+          case fun.(tag, acc, budget) do
+            {:cont, acc, budget} ->
+              with {:ok, budget} <- release_tag(mode, allocated, 0, budget) do
+                reduce_tags(body, next, opts, context, budget, acc, fun, mode, next_context_bytes)
+              end
 
-          {:halt, acc, budget} ->
-            with {:ok, budget, _context_bytes} <-
-                   release_tag(mode, allocated, context_bytes, [], budget),
-                 do: {:ok, acc, budget}
+            {:halt, acc, budget} ->
+              with {:ok, budget} <- release_tag(mode, allocated, next_context_bytes, budget),
+                   do: {:ok, acc, budget}
 
-          {:error, _reason} = error ->
-            error
+            {:error, _reason} = error ->
+              error
+          end
         end
 
       {:error, _reason} = error ->
@@ -99,18 +101,14 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  defp release_tag(:retain, _allocated, _context_bytes, _context, budget),
-    do: {:ok, budget, 0}
+  defp hold_context(budget, bytes) when bytes >= 0, do: Budget.charge(budget, bytes)
+  defp hold_context(budget, bytes), do: Budget.refund(budget, -bytes)
 
-  defp release_tag(:borrow, allocated, context_bytes, context, budget) do
-    next_context_bytes =
-      Enum.reduce(context, 0, fn node, bytes ->
-        bytes + Budget.cost(:context) + Budget.cost(:binary) + byte_size(node.name)
-      end)
+  defp release_tag(:retain, _allocated, context_bytes, budget),
+    do: Budget.refund(budget, context_bytes)
 
-    with {:ok, budget} <- Budget.refund(budget, allocated + context_bytes - next_context_bytes),
-         do: {:ok, budget, next_context_bytes}
-  end
+  defp release_tag(:borrow, allocated, context_bytes, budget),
+    do: Budget.refund(budget, allocated + context_bytes)
 
   defp next_tag(body, offset, opts, context, budget) do
     project = fn source, attribute, name_span, budget ->
@@ -124,17 +122,22 @@ defmodule Crawler.HTMLSpans do
 
         with {:ok, budget} <- Budget.reserve(budget, Budget.cost(:tag, 2)),
              {:ok, tag, budget} <- tag(source, start, opts, attributes, budget),
-             {:ok, budget} <- Budget.charge(budget, Budget.cost(:context)) do
+             {:ok, active, budget} <- active_projection(tag, opts, budget) do
           namespace = Context.namespace(tag, context)
           {content, skip} = content_span(remaining(body, consumed), tag, consumed, namespace)
 
+          facts = %{
+            content_span: content,
+            namespace: namespace,
+            in_template?: Context.in_template?(context),
+            in_shadow_root?: Context.in_shadow_root?(context)
+          }
+
           tag =
-            Map.merge(tag, %{
-              content_span: content,
-              namespace: namespace,
-              in_template?: Context.in_template?(context),
-              in_shadow_root?: Context.in_shadow_root?(context)
-            })
+            Map.merge(
+              tag,
+              if(active, do: Map.put(facts, :active_attributes, active), else: facts)
+            )
 
           next_context = Context.advance(tag, namespace, context)
           tag = Map.delete(tag, :context_attributes)
@@ -215,15 +218,32 @@ defmodule Crawler.HTMLSpans do
   defp raw_end(body, "script"), do: ScriptData.finish(body)
 
   defp raw_end(body, name) do
-    case Regex.run(~r/<\/#{name}(?=[\t\n\f\r \/>])/i, body, return: :index) do
-      [{start, _length}] ->
+    case end_tag_start(body, name, 0) do
+      nil ->
+        {byte_size(body), byte_size(body)}
+
+      start ->
         case Markup.finish(body, start) do
           {finish, true} -> {start, finish}
           {_finish, false} -> {byte_size(body), byte_size(body)}
         end
+    end
+  end
 
-      nil ->
-        {byte_size(body), byte_size(body)}
+  defp end_tag_start(body, name, offset) do
+    size = byte_size(body)
+
+    case :binary.match(body, "</", scope: {offset, size - offset}) do
+      {at, 2} ->
+        stop = at + 2 + byte_size(name)
+
+        if stop < size and :binary.at(body, stop) in @end_tag_stop and
+             String.downcase(binary_part(body, at + 2, byte_size(name)), :ascii) == name,
+           do: at,
+           else: end_tag_start(body, name, at + 2)
+
+      :nomatch ->
+        nil
     end
   end
 
@@ -264,12 +284,13 @@ defmodule Crawler.HTMLSpans do
             Keyword.get(opts, :decode, true)
         end
 
-      with {:ok, decoded, budget} <- attribute_decode(value, decode?, budget) do
+      with {:ok, {decoded, segments}, budget} <- attribute_decode(value, decode?, budget) do
         {:ok,
          %{
            name: name,
            value: value,
            decoded: decoded,
+           segments: segments,
            span: shift(span, offset),
            value_span: if(value_span, do: shift(value_span, offset)),
            terminal_slash?: terminal_slash?(source, value_span, value, mode)
@@ -284,7 +305,7 @@ defmodule Crawler.HTMLSpans do
   defp annotation_xml?(_source, _span), do: false
 
   defp attribute_decode(value, true, budget), do: decode_result(value, budget)
-  defp attribute_decode(value, false, budget), do: {:ok, value, budget}
+  defp attribute_decode(value, false, budget), do: {:ok, {value, nil}, budget}
 
   defp terminal_slash?(source, {start, length}, value, mode) do
     finish = start + length
@@ -311,86 +332,115 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
+  @doc """
+  Decodes the HTML character references of an attribute value.
+
+  Returns `{decoded, segments}`. Each segment is `{decoded_at, decoded_length,
+  source_at, source_length}`, relative to the value. Segments are `nil` when
+  no reference was decoded, so the decoded value is the value itself.
+  """
   def decode_result(value, budget) do
-    reservation = 2048 + byte_size(value) * 160
+    case :binary.match(value, "&") do
+      :nomatch ->
+        {:ok, {value, nil}, budget}
 
-    with {:ok, budget} <- Budget.reserve(budget, reservation) do
-      source = "<i value=\"" <> String.replace(value, "\"", "&quot;") <> "\"></i>"
-      {:ok, [{"i", [{"value", decoded}], _children}]} = Floki.parse_fragment(source)
+      {at, 1} ->
+        capacity =
+          Budget.cost(:binary) + CharacterReferences.decoded_capacity(byte_size(value))
 
-      with {:ok, budget} <-
-             Budget.settle(budget, reservation, Budget.cost(:binary) + byte_size(decoded)),
-           do: {:ok, decoded, budget}
-    end
-  end
-
-  def decode_with_spans_result(value, budget),
-    do: decode_segments(value, {[], [], 0, 0}, budget)
-
-  defp decode_segments(value, {parts, segments, source_at, decoded_at} = acc, budget) do
-    case Regex.run(@entity, value, offset: source_at, return: :index) do
-      [{start, length}] ->
-        with {:ok, {parts, segments, _source_at, decoded_at}, budget} <-
-               literal_segment_result(value, start, acc, budget),
-             {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment), facts: 1) do
-          after_entity = start + length
-          lookahead_reservation = 256 + 32 * (byte_size(value) - after_entity) + length
-
-          with {:ok, budget} <- Budget.reserve(budget, lookahead_reservation) do
-            entity = binary_part(value, start, length)
-
-            next =
-              if after_entity < byte_size(value),
-                do: String.first(remaining(value, after_entity)),
-                else: ""
-
-            with {:ok, decoded, budget} <- decode_result(entity <> next, budget),
-                 {:ok, budget} <- Budget.release(budget, lookahead_reservation) do
-              decoded = binary_part(decoded, 0, byte_size(decoded) - byte_size(next))
-              segment = {decoded_at, byte_size(decoded), start, length}
-
-              decode_segments(
-                value,
-                {[parts, decoded], [segment | segments], after_entity,
-                 decoded_at + byte_size(decoded)},
-                budget
-              )
-            end
-          end
-        end
-
-      nil ->
-        with {:ok, {parts, segments, _, _}, budget} <-
-               literal_segment_result(
-                 value,
-                 byte_size(value),
-                 {parts, segments, source_at, decoded_at},
-                 budget
-               ) do
-          reservation =
-            Budget.cost(:binary) + byte_size(value) * 3 +
-              Budget.cost(:list_cell, length(segments))
-
-          with {:ok, budget} <- Budget.reserve(budget, reservation) do
+        with {:ok, budget} <- Budget.reserve(budget, capacity),
+             {:ok, parts, segments, budget} <- decode_references(value, at, 0, 0, [], [], budget) do
+          if segments == [] do
+            with {:ok, budget} <- Budget.release(budget, capacity),
+                 do: {:ok, {value, nil}, budget}
+          else
             decoded = IO.iodata_to_binary(parts)
-            result = {decoded, Enum.reverse(segments)}
 
             with {:ok, budget} <-
-                   Budget.settle(budget, reservation, Budget.cost(:binary) + byte_size(decoded)),
-                 do: {:ok, result, budget}
+                   Budget.settle(budget, capacity, Budget.cost(:binary) + byte_size(decoded)),
+                 do: {:ok, {decoded, segments}, budget}
           end
         end
     end
   end
 
-  defp literal_segment_result(value, finish, {parts, segments, source_at, decoded_at}, budget) do
-    length = finish - source_at
+  defp decode_references(value, nil, literal_at, decoded_at, parts, segments, budget) do
+    if segments == [] do
+      {:ok, parts, [], budget}
+    else
+      length = byte_size(value) - literal_at
 
-    with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment) + min(length, 64), facts: 1) do
-      literal = binary_part(value, source_at, length)
-      segment = {decoded_at, length, source_at, length}
-      {:ok, {[parts, literal], [segment | segments], finish, decoded_at + length}, budget}
+      with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment)) do
+        segments = [{decoded_at, length, literal_at, length} | segments]
+        {:ok, [parts | binary_part(value, literal_at, length)], Enum.reverse(segments), budget}
+      end
     end
+  end
+
+  defp decode_references(value, at, literal_at, decoded_at, parts, segments, budget) do
+    case CharacterReferences.attribute_reference(value, at) do
+      nil ->
+        next = next_reference(value, at + 1)
+        decode_references(value, next, literal_at, decoded_at, parts, segments, budget)
+
+      {replacement, length} ->
+        with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment, 2)) do
+          literal = at - literal_at
+          reference_at = decoded_at + literal
+          finish = at + length
+
+          segments = [
+            {reference_at, byte_size(replacement), at, length},
+            {decoded_at, literal, literal_at, literal} | segments
+          ]
+
+          parts = [parts, binary_part(value, literal_at, literal) | replacement]
+
+          decode_references(
+            value,
+            next_reference(value, finish),
+            finish,
+            reference_at + byte_size(replacement),
+            parts,
+            segments,
+            budget
+          )
+        end
+    end
+  end
+
+  defp next_reference(value, offset) do
+    case :binary.match(value, "&", scope: {offset, byte_size(value) - offset}) do
+      {at, 1} -> at
+      :nomatch -> nil
+    end
+  end
+
+  # Analysis keeps the active `{name, decoded}` projection on each tag, so
+  # reference policy reads it without recomputing.
+  defp active_projection(tag, opts, budget) do
+    cond do
+      not Keyword.get(opts, :active_attributes, false) ->
+        {:ok, nil, budget}
+
+      tag.closing? ->
+        {:ok, [], budget}
+
+      true ->
+        with {:ok, budget} <- Budget.charge(budget, projection_cost(tag.attributes)),
+             do: {:ok, attribute_projection(tag.attributes, :html), budget}
+    end
+  end
+
+  @doc false
+  def projection_cost(attributes), do: Budget.cost(:list_cell, 3 * length(attributes))
+
+  @doc "Projects the active attributes to `{name, decoded}` pairs."
+  def attribute_projection(attributes, :html),
+    do: attributes |> Enum.uniq_by(& &1.name) |> Enum.map(&{&1.name, &1.decoded})
+
+  def attribute_projection(attributes, :xml) do
+    for attr <- attributes, name = active_attribute_name(attr, :xml), do: {name, attr.decoded}
   end
 
   @doc false

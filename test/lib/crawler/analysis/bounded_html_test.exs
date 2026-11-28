@@ -5,26 +5,29 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
   alias Crawler.Analysis.Budget
   alias Crawler.HTMLSpans
+  alias Crawler.HTMLSpans.CharacterReferences
   alias Crawler.HTMLSpans.Markup
+
+  @reference {CharacterReferences, :attribute_reference, 2}
 
   test "tag and attribute quotas stop the canonical reader before later values" do
     source = "<div " <> Enum.map_join(1..128, " ", &"data-#{&1}='&amp;'") <> "></div>"
     {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(2)) end)
     assert result == {:error, {:limit, :lexical_facts}}
     assert calls[{Markup, :read_attribute, 3}] == 1
-    assert calls[{Floki, :parse_fragment, 1}] == 1
+    assert calls[@reference] == 1
 
     {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(1)) end)
     assert result == {:error, {:limit, :lexical_facts}}
     assert calls[{Markup, :read_attribute, 3}] == 0
-    assert calls[{Floki, :parse_fragment, 1}] == 0
+    assert calls[@reference] == 0
   end
 
-  test "a byte limit rejects a large attribute before entity parser allocation" do
+  test "a byte limit rejects a large attribute before entity decoder allocation" do
     source = "<img src='" <> String.duplicate("&amp;", 1024) <> "'>"
     {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(100, 4096)) end)
     assert result == {:error, {:limit, :analysis_bytes}}
-    assert calls[{Floki, :parse_fragment, 1}] == 0
+    assert calls[@reference] == 0
     assert calls[{Markup, :read_attribute, 3}] == 1
   end
 
@@ -66,18 +69,19 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     assert Enum.map(projected, & &1.namespace) == Enum.map(tags, & &1.namespace)
   end
 
-  test "span decoding stops before decoding the next entity and uses no whole match list" do
-    {result, calls} =
-      traced(fn ->
-        HTMLSpans.decode_with_spans_result(String.duplicate("&amp;", 128), budget(2))
-      end)
+  test "span decoding stops before decoding the next reference and uses no whole match list" do
+    value = String.duplicate("&amp;", 128)
+    capacity = Budget.cost(:binary) + CharacterReferences.decoded_capacity(byte_size(value))
+    bytes = capacity + Budget.cost(:segment, 4)
 
-    assert result == {:error, {:limit, :lexical_facts}}
-    assert calls[{Floki, :parse_fragment, 1}] == 1
+    {result, calls} = traced(fn -> HTMLSpans.decode_result(value, budget(20, bytes)) end)
+
+    assert result == {:error, {:limit, :analysis_bytes}}
+    assert calls[@reference] == 3
     assert calls[{Regex, :scan, 3}] == 0
   end
 
-  test "span decoding preserves ambiguous entities and byte mappings" do
+  test "span decoding preserves ambiguous references and byte mappings" do
     expected =
       {"a&b c&copy=tail",
        [
@@ -85,25 +89,34 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
          {1, 1, 1, 5},
          {2, 1, 6, 1},
          {3, 1, 7, 6},
-         {4, 1, 13, 1},
-         {5, 5, 14, 5},
-         {10, 5, 19, 5}
+         {4, 11, 13, 11}
        ]}
 
     assert {:ok, ^expected, remaining} =
-             HTMLSpans.decode_with_spans_result("a&amp;b&#x20;c&copy=tail", budget(20))
+             HTMLSpans.decode_result("a&amp;b&#x20;c&copy=tail", budget(20))
 
-    assert remaining.counts.facts == 7
+    assert remaining.counts.facts == 0
     assert remaining.scratch == 0
+    assert remaining.retained == Budget.cost(:binary) + 15 + Budget.cost(:segment, 5)
     assert remaining.peak > remaining.retained
   end
 
-  test "decoder reserves overlapping parser work before parsing" do
-    {result, calls} =
-      traced(fn -> HTMLSpans.decode_result(String.duplicate("x", 64), budget(20, 4096)) end)
+  test "a value without a reference keeps its bytes and reserves no decoder work" do
+    value = String.duplicate("x", 64)
+    {result, calls} = traced(fn -> HTMLSpans.decode_result(value, budget(20, 1)) end)
+
+    assert {:ok, {^value, nil}, remaining} = result
+    assert remaining.peak == 0
+    assert calls[@reference] == 0
+  end
+
+  test "decoder reserves overlapping decoder work before decoding" do
+    value = String.duplicate("x", 64) <> "&amp;"
+
+    {result, calls} = traced(fn -> HTMLSpans.decode_result(value, budget(20, 128)) end)
 
     assert result == {:error, {:limit, :analysis_bytes}}
-    assert calls[{Floki, :parse_fragment, 1}] == 0
+    assert calls[@reference] == 0
   end
 
   test "global first active base and foreign raw text facts retain source order" do
@@ -229,12 +242,17 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     mfas = [
       {Markup, :read_attribute, 3},
       {Markup, :read_result, 4},
-      {Floki, :parse_fragment, 1},
+      @reference,
       {HTMLSpans, :attributes, 3},
       {Regex, :scan, 3}
     ]
 
-    for mfa <- mfas, do: :erlang.trace_pattern(mfa, true, [:local])
+    # A pattern on a module that is not loaded yet matches nothing.
+    for {module, _function, _arity} = mfa <- mfas do
+      Code.ensure_loaded!(module)
+      :erlang.trace_pattern(mfa, true, [:local])
+    end
+
     parent = self()
 
     {pid, monitor} =

@@ -121,7 +121,7 @@ defmodule Crawler.Analysis.Lexical do
 
   defp scan(source, :html, metadata, state) do
     with {:ok, headers, budget} <- header_tags(metadata, state),
-         {:ok, tags, budget} <- HTMLSpans.tags_result(source, [], budget),
+         {:ok, tags, budget} <- HTMLSpans.tags_result(source, [active_attributes: true], budget),
          {:ok, budget} <- Budget.charge(budget, Budget.cost(:list_cell, length(headers))) do
       {:ok, %{tags: headers ++ tags, instructions: []}, budget}
     end
@@ -242,7 +242,8 @@ defmodule Crawler.Analysis.Lexical do
         with {:ok, budget} <-
                Budget.charge(
                  budget,
-                 Budget.cost(:tag) + Budget.cost(:attribute, length(attrs) + 1),
+                 Budget.cost(:tag) + Budget.cost(:attribute, length(attrs) + 1) +
+                   Budget.cost(:list_cell, 3 * (length(attrs) + 1)),
                  facts: length(attrs) + 2
                ) do
           attrs =
@@ -250,6 +251,7 @@ defmodule Crawler.Analysis.Lexical do
               %{
                 name: name,
                 decoded: value,
+                segments: nil,
                 span: nil,
                 value_span: nil,
                 value: value,
@@ -260,6 +262,7 @@ defmodule Crawler.Analysis.Lexical do
           tag = %{
             name: name,
             attributes: attrs,
+            active_attributes: HTMLSpans.attribute_projection(attrs, :html),
             span: {-index - 1, 0},
             namespace: :html,
             closing?: false,
@@ -387,14 +390,8 @@ defmodule Crawler.Analysis.Lexical do
   defp tag_children(item, tag, depth, state) do
     hold = Crawler.Analysis.policy_scratch(tag)
 
-    with {:ok, budget} <- Budget.reserve(state.budget, hold),
-         {:ok, budget} <-
-           Budget.charge(
-             budget,
-             Budget.cost(:tag) + Budget.cost(:list_cell, 4 * length(tag.attributes))
-           ) do
+    with {:ok, budget} <- Budget.reserve(state.budget, hold) do
       attrs = HTMLSpans.active_attributes(tag, item.kind)
-      tag = Map.put(tag, :active_attributes, Enum.map(attrs, &{&1.name, &1.decoded}))
 
       with {:ok, attr_ids, state} <-
              attr_children(item, tag, attrs, depth, %{state | budget: budget}),
@@ -455,19 +452,18 @@ defmodule Crawler.Analysis.Lexical do
 
   defp attribute_source(_item, %{span: nil} = attr, budget), do: {:ok, attr.decoded, nil, budget}
 
-  defp attribute_source(%{kind: :html, source: source}, attr, budget) do
-    raw = HTMLSpans.slice(source, attr.value_span)
+  defp attribute_source(%{kind: :html}, attr, budget) do
+    {start, length} = attr.value_span
+    segments = attr.segments || [{0, length, 0, length}]
+    count = length(segments)
 
-    with {:ok, {decoded, segments}, budget} <- HTMLSpans.decode_with_spans_result(raw, budget),
-         {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment, length(segments))) do
-      {start, _length} = attr.value_span
-
+    with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment, count), facts: count) do
       mapping =
         Enum.map(segments, fn {at, len, source_at, source_len} ->
           %{decoded_span: {at, len}, span: {start + source_at, source_len}, kind: :attribute}
         end)
 
-      {:ok, decoded, mapping, budget}
+      {:ok, attr.decoded, mapping, budget}
     end
   end
 

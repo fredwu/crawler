@@ -43,16 +43,22 @@ defmodule Crawler.URL do
 
   @doc false
   def resolve_result(link, base, budget) when is_binary(link) do
-    bytes = byte_size(link) + binary_size(base)
-
-    # Includes simultaneous URI captures, percent buffers, path segment lists,
-    # reversals and merge buffers. A percent fold grows each input byte at most
-    # threefold; lists use at most one segment or byte entry per input byte.
-    scratch = 4_096 + 2_048 * (bytes + 1)
-    with_scratch(budget, scratch, &resolve_reserved(link, base, &1))
+    with_scratch(budget, resolution_scratch(link, base), &resolve_reserved(link, base, &1))
   end
 
   def resolve_result(_link, _base, budget), do: {:skip, budget}
+
+  # The whole resolution, including the base merge, the percent folds, and the
+  # path segment lists, is linear in the input bytes. Measured on hostile
+  # shapes (long segment lists, backslashes, dot segments, percent growth, and
+  # long bases), the process heap in use before each collection stays below
+  # 210 bytes per input byte, plus about 8 KB, and binaries below 7 bytes per
+  # input byte. A hostile length is rejected by this reservation before work.
+  @resolution_base 16_384
+  @resolution_per_byte 256
+
+  defp resolution_scratch(link, base),
+    do: @resolution_base + @resolution_per_byte * (byte_size(link) + binary_size(base) + 1)
 
   defp resolve_reserved(link, base, budget) do
     link = sanitize(link)
@@ -257,13 +263,7 @@ defmodule Crawler.URL do
     case prepare_result(base, budget) do
       {:http, uri, budget} ->
         reference = %{reference | path: canonicalize_path(reference.path)}
-        uri = fold_uri(uri)
-        bytes = binary_size(uri.path) + binary_size(reference.path)
-        scratch = Budget.cost(:binary) + 512 * (bytes + 1)
-
-        with_scratch(budget, scratch, fn budget ->
-          uri |> URI.merge(reference) |> crawlable(budget)
-        end)
+        uri |> fold_uri() |> URI.merge(reference) |> crawlable(budget)
 
       {:error, _reason} = error ->
         error

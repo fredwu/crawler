@@ -337,8 +337,15 @@ defmodule Crawler.Sitemap.DocumentTest do
     assert stats.output_binary_bytes == 1_283_328
     assert stats.output_metadata_bytes == 4_096 + 64 * 1_024
     assert stats.output_bytes == 1_352_960
-    assert {:error, {:limit, :max_analysis_bytes}} = parse(body)
+    assert {:ok, %{entries: ^entries}} = parse(body)
     assert {:error, {:limit, :max_analysis_bytes}} = parse(body, %{max_analysis_bytes: 1_000_000})
+
+    amplified =
+      ~s(<urlset xml:base="#{base}">) <>
+        String.duplicate("<url><loc>x</loc></url>", 1_024) <> "</urlset>"
+
+    assert byte_size(amplified) < 40_000
+    assert {:error, {:limit, :max_analysis_bytes}} = parse(amplified)
   end
 
   test "output charge includes every retained binary occurrence and entry metadata" do

@@ -50,7 +50,7 @@ defmodule Crawler.Parser.JsParser.Calls do
         Budget.cost(:context, 8)
 
     with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      strings = MapSet.new(strings)
+      strings = %{set: MapSet.new(strings), sorted: List.to_tuple(strings)}
       {workers, state} = workers(source, masked, strings, goal, {budget, 0})
       {scripts, state} = import_scripts(source, masked, strings, state)
       {imports, state} = dynamic_imports(source, masked, strings, goal, state)
@@ -355,7 +355,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp decoded_string(source, strings, at, len) do
     next = at + len + 1
 
-    if MapSet.member?(strings, {at, at + len}) do
+    if MapSet.member?(strings.set, {at, at + len}) do
       decode_text(source, at, len, next)
     else
       {:skip, next}
@@ -784,7 +784,7 @@ defmodule Crawler.Parser.JsParser.Calls do
     size = byte_size(name)
 
     index + size <= byte_size(source) and binary_part(source, index, size) == name and
-      (masked_key?(masked, index, size) or MapSet.member?(strings, {index, index + size}))
+      (masked_key?(masked, index, size) or MapSet.member?(strings.set, {index, index + size}))
   end
 
   defp masked_key?(masked, index, size) do
@@ -822,7 +822,7 @@ defmodule Crawler.Parser.JsParser.Calls do
 
     with true <- at < stop,
          {len, _} <- :binary.match(binary_part(masked, at, stop - at), <<mark>>),
-         true <- MapSet.member?(strings, {at, at + len}),
+         true <- MapSet.member?(strings.set, {at, at + len}),
          {:ok, text} <- StringLiteral.decode(binary_part(source, at, len)),
          true <- type_literal?(masked, at + len + 1, stop) do
       {:ok, text, at + len + 1}
@@ -856,8 +856,21 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp identifier_boundary?(_masked, 0), do: true
   defp identifier_boundary?(masked, at), do: :binary.at(masked, at - 1) != ?_
 
-  defp inside_string?(strings, at) do
-    Enum.any?(strings, fn {start, stop} -> at >= start and at < stop end)
+  # The scanner returns string spans in source order and without overlap.
+  defp inside_string?(%{sorted: sorted}, at),
+    do: inside_string?(sorted, at, 0, tuple_size(sorted) - 1)
+
+  defp inside_string?(_sorted, _at, low, high) when low > high, do: false
+
+  defp inside_string?(sorted, at, low, high) do
+    middle = div(low + high, 2)
+    {start, stop} = elem(sorted, middle)
+
+    cond do
+      at < start -> inside_string?(sorted, at, low, middle - 1)
+      at >= stop -> inside_string?(sorted, at, middle + 1, high)
+      true -> true
+    end
   end
 
   defp scan(regex, source, fun, state) do

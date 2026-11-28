@@ -6,8 +6,6 @@ defmodule Crawler.Parser.DefaultLimitDiscoveryTest do
 
   @url "https://example.test/index.html"
 
-  @moduletag :known_failure_phase4
-
   test "a page with 2,000 list links keeps its link discovery under default limits" do
     links = Enum.map_join(1..2_000, "", &~s(<li><a href="/p#{&1}">Page #{&1}</a></li>))
     body = "<html><body><ul>#{links}</ul></body></html>"
@@ -30,6 +28,24 @@ defmodule Crawler.Parser.DefaultLimitDiscoveryTest do
     assert "https://example.test/b" in hrefs
   end
 
+  test "a 200 KiB data URI link keeps the other links under default limits" do
+    data = Base.encode64(:binary.copy(<<0>>, div(200 * 1024 * 3, 4)))
+
+    body =
+      ~s(<html><body><a href="data:text/plain;base64,#{data}">data</a>) <>
+        ~s(<a href="/a">a</a></body></html>)
+
+    assert {:ok, ["https://example.test/a"]} = discover(body, [])
+  end
+
+  test "a page with a 12 KB http URL keeps all its links under default limits" do
+    long = "/search?q=" <> String.duplicate("a", 12 * 1024)
+    body = ~s(<a href="/a">a</a><a href="#{long}">long</a><a href="/b">b</a>)
+
+    assert {:ok, ["https://example.test/a", url, "https://example.test/b"]} = discover(body, [])
+    assert url == "https://example.test" <> long
+  end
+
   defp discover(body, assets) do
     opts =
       Options.assign_defaults(%{
@@ -40,6 +56,10 @@ defmodule Crawler.Parser.DefaultLimitDiscoveryTest do
         depth: 1,
         assets: assets
       })
+
+    # A crawl analyses with its own analysis limits, which are stricter than
+    # the standalone analysis defaults.
+    opts = Map.merge(opts, Crawler.Limits.analysis(opts))
 
     case Parser.parse_links(body, opts, fn element, _opts -> element end) do
       {:error, _} = error ->

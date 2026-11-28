@@ -1,6 +1,8 @@
 defmodule Crawler.HTMLSpans.Context do
   @moduledoc false
 
+  alias Crawler.Analysis.Budget
+
   @html_void ~w(area base br col embed hr img input link meta param source track wbr)
   @svg_integration ~w(foreignobject desc title)
   @math_text ~w(mi mo mn ms mtext)
@@ -74,8 +76,17 @@ defmodule Crawler.HTMLSpans.Context do
     end
   end
 
+  @doc "Budget bytes that the live stack holds."
+  def bytes([%{held: held} | _rest]), do: held
+  def bytes([]), do: 0
+
   defp stack_node(tag, namespace, stack) do
-    node = %{name: tag.name, namespace: namespace, html_children?: html_children?(tag, namespace)}
+    node = %{
+      name: tag.name,
+      namespace: namespace,
+      html_children?: html_children?(tag, namespace),
+      held: bytes(stack) + Budget.cost(:context) + Budget.cost(:binary) + byte_size(tag.name)
+    }
 
     if shadow_root?(tag, namespace, stack), do: Map.put(node, :shadow_root?, true), else: node
   end

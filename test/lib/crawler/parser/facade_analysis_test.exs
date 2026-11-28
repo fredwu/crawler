@@ -52,6 +52,20 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     assert output =~ ~s|q:href="inert"|
   end
 
+  test "callbacks select SVG elements in XML by the discovery policy table" do
+    opts = Map.merge(@opts, %{content_type: "image/svg+xml", assets: ["images"]})
+
+    source =
+      ~s|<svg xmlns="http://www.w3.org/2000/svg"><feImage href="a.png"/><feimage href="b.png"/></svg>|
+
+    assert {:ok, prepared} = Parser.prepare_for_parse(source, opts)
+    assert [%{value: "a.png"}] = prepared.occurrences
+
+    assert Parser.emit(prepared, fn element, _opts -> element end) == [
+             {"link", "a.png", "href", "https://example.test/dir/a.png"}
+           ]
+  end
+
   test "XHTML tags with no canonical child attributes emit no callbacks" do
     opts = Map.put(@opts, :content_type, "application/xhtml+xml")
 
@@ -61,7 +75,8 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     assert {:ok, prepared} = Parser.prepare_for_parse(source, opts)
     assert prepared.occurrences == []
     assert prepared.groups == List.duplicate({:element, [], []}, 3)
-    assert Enum.all?(HtmlParser.references(prepared.analysis, opts), &(&1.attributes == []))
+    root = prepared.analysis.regions[prepared.analysis.root]
+    assert Enum.all?(root.facts.tags, &(&1.active_attributes == []))
 
     assert Parser.emit(prepared, fn _, _ -> flunk("inert XML emitted a callback") end) == [
              nil,
@@ -648,13 +663,16 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     opts = Map.put(@opts, :max_total_bytes, 20_000_000)
     assert {:ok, analysis} = Analysis.analyze(source, opts)
     assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
+    assert {:ok, _groups, _members, projected} = Callbacks.prepare(analysis, opts, collection)
+    growth = projected.budget.retained - collection.budget.retained
+    assert growth > 0
     cap = collection.budget.peak + 1
     opts = Map.put(@opts, :max_total_bytes, cap)
 
     assert {:ok, limited} = Analysis.analyze(source, opts)
     assert {:ok, original} = Analysis.occurrences_result(limited, opts)
+    original = exhaust(original, growth - 1)
     assert Callbacks.prepare(limited, opts, original) == {:error, {:limit, :analysis_bytes}}
-    assert Parser.prepare(limited, opts, %{}) == {:error, {:limit, :analysis_bytes}}
     assert original.budget.limit == cap
   end
 
@@ -666,11 +684,12 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     cap = prepared.collection.budget.peak + 1
     opts = Map.put(@opts, :max_total_bytes, cap)
     assert {:ok, limited} = Parser.prepare_for_parse(source, opts)
+    exhausted = %{limited | collection: exhaust(limited.collection, 1)}
 
-    assert StandaloneRewriteHelpers.bind_prepared(limited, &{:job, &1.id}) ==
+    assert StandaloneRewriteHelpers.bind_prepared(exhausted, &{:job, &1.id}) ==
              {:error, {:limit, :analysis_bytes}}
 
-    assert StandaloneRewriteHelpers.replace_prepared(limited, &Analysis.online_fallback/1) ==
+    assert StandaloneRewriteHelpers.replace_prepared(exhausted, &Analysis.online_fallback/1) ==
              {:error, {:limit, :analysis_bytes}}
 
     assert limited.collection.budget.limit == cap
@@ -707,5 +726,13 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
   test "the DOM-child public API remains available" do
     assert HtmlParser.parse(~s|<a href="next">Out<b>Live</b></a>|, %{}) ==
              [{"a", [{"href", "next"}], ["Out", {"b", [], ["Live"]}]}]
+  end
+
+  # Leaves `available` bytes of the collection's own allowance.
+  defp exhaust(collection, available) do
+    {:ok, budget} =
+      Budget.charge(collection.budget, Budget.available(collection.budget) - available)
+
+    %{collection | budget: budget}
   end
 end

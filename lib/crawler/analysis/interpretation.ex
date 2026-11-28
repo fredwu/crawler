@@ -6,7 +6,6 @@ defmodule Crawler.Analysis.Interpretation do
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Occurrence
   alias Crawler.HTMLReferences
-  alias Crawler.HTMLSpans
   alias Crawler.ImportMap
   alias Crawler.Parser.ScriptReferences
   alias Crawler.Parser.SourceMap
@@ -107,10 +106,13 @@ defmodule Crawler.Analysis.Interpretation do
                add_css_group(prepared.sheets, prepared.options, analysis, %{
                  state
                  | budget: budget
-               }) do
-          Enum.reduce_while(prepared.entries, {:ok, state}, fn entry, {:ok, state} ->
-            collect_entry_css_groups(entry, prepared.options, analysis, state)
-          end)
+               }),
+             {:ok, state} <-
+               Enum.reduce_while(prepared.entries, {:ok, state}, fn entry, {:ok, state} ->
+                 collect_entry_css_groups(entry, prepared.options, analysis, state)
+               end),
+             {:ok, budget} <- Budget.release(state.budget, prepared.scratch) do
+          {:ok, %{state | budget: budget}}
         end
 
       :css ->
@@ -184,12 +186,8 @@ defmodule Crawler.Analysis.Interpretation do
              do: XMLSpans.resolve_bases_result(region.facts.tags, base, budget),
              else: {:ok, region.facts.tags, budget}
            ),
-         {:ok, budget} <-
-           Budget.charge(
-             budget,
-             Budget.cost(:token, length(tags)) + Budget.cost(:context) +
-               Budget.cost(:list_cell, length(region.children) * 5)
-           ) do
+         scratch = document_scratch(tags, region),
+         {:ok, budget} <- Budget.reserve(budget, scratch) do
       opts =
         opts
         |> Map.put(:document_base, base)
@@ -215,25 +213,34 @@ defmodule Crawler.Analysis.Interpretation do
         end)
 
       with {:ok, sheets, budget} <-
-             CSS.sheets_result(analysis, ids, bases, budget, &css_region_enabled?(&1, opts)),
-           do: {:ok, %{options: opts, tags: tags, entries: entries, sheets: sheets}, budget}
+             CSS.sheets_result(analysis, ids, bases, budget, &css_region_enabled?(&1, opts)) do
+        {:ok, %{options: opts, tags: tags, entries: entries, sheets: sheets, scratch: scratch},
+         budget}
+      end
     end
   end
+
+  # The walk entries and child indexes live only while one document is
+  # interpreted: one entry per tag, and the tag, base, and id cells per child.
+  defp document_scratch(tags, region),
+    do:
+      Budget.cost(:context) +
+        Budget.cost(:map_entry, length(tags) + 3 * length(region.children))
 
   defp html_document_base(region, opts, base, budget) do
     tag =
       if region.kind == :html or Crawler.MediaType.xhtml?(opts[:content_type]) do
-        Enum.find(region.facts.tags, fn tag ->
+        Enum.find_value(region.facts.tags, fn tag ->
           tag.name == "base" and not tag.closing? and tag.namespace == :html and
             not tag.in_template? and not tag.in_shadow_root? and
-            HTMLSpans.active_attribute(tag, "href", region.kind) != nil
+            List.keyfind(tag.active_attributes, "href", 0)
         end)
       end
 
-    if tag,
-      do:
-        resolve_base(HTMLSpans.active_attribute(tag, "href", region.kind).decoded, base, budget),
-      else: {:ok, base, budget}
+    case tag do
+      {"href", href} -> resolve_base(href, base, budget)
+      _none -> {:ok, base, budget}
+    end
   end
 
   defp entry_options(opts, entry),
@@ -279,7 +286,7 @@ defmodule Crawler.Analysis.Interpretation do
       Enum.reduce_while(prepared.entries, {:ok, state, initial}, fn entry, {:ok, state, walk} ->
         current = entry_options(walk.opts, entry)
 
-        with {:ok, candidate, budget} <- manifest_result(entry.tag, region.kind, state.budget) do
+        with {:ok, candidate, budget} <- manifest_result(entry.tag, state.budget) do
           ids = if candidate and walk.manifest, do: [], else: entry.children
 
           case document_children(ids, current, %{state | budget: budget}) do
@@ -300,8 +307,12 @@ defmodule Crawler.Analysis.Interpretation do
         end
       end)
       |> case do
-        {:ok, state, _walk} -> {:ok, state}
-        error -> error
+        {:ok, state, _walk} ->
+          with {:ok, budget} <- Budget.release(state.budget, prepared.scratch),
+               do: {:ok, %{state | budget: budget}}
+
+        error ->
+          error
       end
     end
   end
@@ -421,17 +432,18 @@ defmodule Crawler.Analysis.Interpretation do
     if String.ends_with?(path, "/"), do: url, else: URI.to_string(%{uri | path: path <> "/"})
   end
 
-  defp manifest_result(%{name: "link", namespace: :html} = tag, kind, budget) do
+  defp manifest_result(%{name: "link", namespace: :html} = tag, budget) do
     hold = Crawler.Analysis.policy_scratch(tag)
 
     with {:ok, budget} <- Budget.reserve(budget, hold) do
-      attrs = tag |> HTMLSpans.active_attributes(kind) |> Enum.map(&{&1.name, &1.decoded})
-      manifest = match?(%{fetch_kind: :manifest}, HTMLReferences.link_choice(attrs))
+      manifest =
+        match?(%{fetch_kind: :manifest}, HTMLReferences.link_choice(tag.active_attributes))
+
       with {:ok, budget} <- Budget.release(budget, hold), do: {:ok, manifest, budget}
     end
   end
 
-  defp manifest_result(_tag, _kind, budget), do: {:ok, false, budget}
+  defp manifest_result(_tag, budget), do: {:ok, false, budget}
 
   defp attribute(region, opts, state) do
     hold = Crawler.Analysis.policy_scratch(region.metadata.tag)
@@ -447,7 +459,7 @@ defmodule Crawler.Analysis.Interpretation do
     attrs = tag.active_attributes
     name = region.metadata.name
 
-    if name in eligible_attributes(tag, attrs, opts) do
+    if name in HTMLReferences.tag_attributes(tag, attrs, opts) do
       {role, reference_tag, fetch_kind} = reference_identity(tag, name, attrs)
       goal = reference_goal(tag, name, attrs, role, fetch_kind)
       credentials = HTMLReferences.credentials(tag.name, name, attrs, tag.namespace)
@@ -516,25 +528,10 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp eligible_attributes(tag, attrs, opts),
-    do: HTMLReferences.attributes(policy_name(tag), attrs, opts, tag.namespace)
-
-  defp policy_name(%{namespace_uri: _uri, namespace: :svg, name: name}) do
-    case name do
-      "feImage" -> "feimage"
-      "linearGradient" -> "lineargradient"
-      "radialGradient" -> "radialgradient"
-      invalid when invalid in ["feimage", "lineargradient", "radialgradient"] -> "unknown"
-      other -> other
-    end
-  end
-
-  defp policy_name(tag), do: tag.name
-
   defp same_drawing?(%{namespace: :svg} = tag, name, value) do
     HTMLReferences.local_reference?(value) and
       (name == "style" or HTMLReferences.presentation_attribute?(name) or
-         HTMLReferences.role(policy_name(tag), name, []) == "img")
+         HTMLReferences.role(HTMLReferences.policy_name(tag), name, []) == "img")
   end
 
   defp same_drawing?(_tag, _name, _value), do: false
@@ -556,7 +553,7 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   defp reference_identity(tag, name, attrs),
-    do: {HTMLReferences.role(policy_name(tag), name, attrs), tag.name, nil}
+    do: {HTMLReferences.role(HTMLReferences.policy_name(tag), name, attrs), tag.name, nil}
 
   defp reference_goal(_tag, _name, _attrs, _role, kind) when kind != nil, do: nil
 
@@ -880,7 +877,7 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   defp css_attribute_enabled?(%{metadata: %{name: name, tag: tag}}, opts),
-    do: name in eligible_attributes(tag, tag.active_attributes, opts)
+    do: name in HTMLReferences.tag_attributes(tag, tag.active_attributes, opts)
 
   defp css_attribute_enabled?(_region, _opts), do: true
   defp css_credentials(:font, _opts), do: :same_origin
@@ -1107,14 +1104,43 @@ defmodule Crawler.Analysis.Interpretation do
   defp carry(context, key, value), do: Map.put(context, key, value)
 
   defp resolved(value, opts, budget) do
-    with {:ok, _hypothetical} <- Budget.count(budget, :occurrences),
-         do:
-           URL.resolve_result(
-             value,
-             opts[:referrer_url] || opts[:document_base] || opts[:url],
-             budget
-           )
+    if foreign_scheme?(value, <<>>) do
+      {:skip, budget}
+    else
+      with {:ok, _hypothetical} <- Budget.count(budget, :occurrences),
+           do:
+             URL.resolve_result(
+               value,
+               opts[:referrer_url] || opts[:document_base] || opts[:url],
+               budget
+             )
+    end
   end
+
+  # A reference with its own non-HTTP scheme, such as an inline `data:` image,
+  # never resolves to a crawlable URL. Find the scheme as URL parsing does:
+  # leading C0 controls and spaces are trimmed, and tabs and newlines are
+  # dropped. Only the scheme prefix is read, so large values cost no scratch.
+  @scheme_limit 32
+
+  defp foreign_scheme?(<<byte, rest::binary>>, <<>>) when byte <= 0x20,
+    do: foreign_scheme?(rest, <<>>)
+
+  defp foreign_scheme?(<<byte, rest::binary>>, scheme) when byte in [?\t, ?\n, ?\r],
+    do: foreign_scheme?(rest, scheme)
+
+  defp foreign_scheme?(<<?:, _rest::binary>>, scheme) when scheme != <<>>,
+    do: scheme not in ["http", "https"]
+
+  defp foreign_scheme?(<<byte, rest::binary>>, scheme)
+       when byte_size(scheme) < @scheme_limit and
+              (byte in ?a..?z or byte in ?A..?Z or
+                 (scheme != <<>> and (byte in ?0..?9 or byte in [?+, ?-, ?.]))) do
+    lower = if byte in ?A..?Z, do: byte + 32, else: byte
+    foreign_scheme?(rest, <<scheme::binary, lower>>)
+  end
+
+  defp foreign_scheme?(_value, _scheme), do: false
 
   defp snapshot_facts(context, budget) do
     count =

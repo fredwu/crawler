@@ -5,56 +5,48 @@ defmodule Crawler.Parser.Callbacks do
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.Occurrence
   alias Crawler.HTMLReferences
-  alias Crawler.HTMLSpans
   alias Crawler.MediaType
-  alias Crawler.Parser.HtmlParser
   alias Crawler.Robots
 
   def prepare(analysis, opts, %{occurrences: occurrences, budget: budget} = collection) do
-    bytes = projection_bytes(analysis, occurrences, opts)
+    {scratch, retained} = projection_bytes(analysis, occurrences, opts)
 
-    with {:ok, budget} <- Budget.charge(budget, bytes),
+    with {:ok, budget} <- Budget.reserve(budget, scratch),
+         {:ok, budget} <- Budget.charge(budget, retained),
          {:ok, policies, budget} <- document_policies(analysis, opts, budget) do
       {groups, members} = groups(analysis, opts, occurrences, policies)
-      {:ok, groups, members, %{collection | budget: budget}}
+
+      with {:ok, budget} <- Budget.release(budget, scratch),
+           do: {:ok, groups, members, %{collection | budget: budget}}
     end
   end
 
+  # Calibrated against `:erts_debug.size/1` of the groups, members, and the
+  # indexes built while grouping. Groups keep one element entry per document
+  # tag and one id cell per occurrence; members keep one entry per duplicate.
+  # Each nested document builds its own options map. Emission builds one
+  # handler options map at a time.
   defp projection_bytes(analysis, occurrences, opts) do
-    fixed = Budget.cost(:map_entry, 64 + 2 * map_size(opts))
+    {tags, entries} =
+      Enum.reduce(analysis.regions, {0, 0}, fn {_id, region}, {tags, entries} ->
+        case region.facts do
+          %{tags: list} ->
+            {tags + length(list), entries + map_size(opts) + length(region.children)}
 
-    regions =
-      Enum.reduce(analysis.regions, fixed, fn {_id, region}, bytes ->
-        tags =
-          case region.facts do
-            %{tags: tags} -> tags
-            _other -> []
-          end
-
-        document_options = if region.kind in [:html, :xml], do: map_size(opts), else: 0
-
-        Enum.reduce(tags, bytes + Budget.cost(:map_entry, 8 + document_options), fn tag, bytes ->
-          bytes + Budget.cost(:map_entry, 16) +
-            Budget.cost(:list_cell, 24 + 8 * length(tag.attributes))
-        end)
+          _other ->
+            {tags, entries}
+        end
       end)
 
     count = length(occurrences)
-    membership_bytes = Budget.cost(:map_entry, 4 * count) + Budget.cost(:list_cell, 8 * count)
+    handler = Budget.cost(:map_entry, 8 + map_size(opts))
+    scratch = Budget.cost(:map_entry, entries + 3 * count) + Budget.cost(:list_cell, tags)
 
-    Enum.reduce(occurrences, regions + membership_bytes, fn occurrence, bytes ->
-      depth = region_depth(occurrence.region, analysis.regions)
+    retained =
+      handler + Budget.cost(:list_cell, 3 * tags) +
+        Budget.cost(:list_cell, 4 * count) + Budget.cost(:map_entry, count)
 
-      bytes + Budget.cost(:map_entry, 8 + map_size(opts) + map_size(occurrence.context)) +
-        Budget.cost(:list_cell, 32 + 8 * depth)
-    end)
-  end
-
-  defp region_depth(id, regions) do
-    case regions[id].parent do
-      nil -> 1
-      parent -> 1 + region_depth(parent, regions)
-    end
+    {scratch, retained}
   end
 
   defp groups(analysis, opts, occurrences, policies) do
@@ -130,7 +122,6 @@ defmodule Crawler.Parser.Callbacks do
   defp document(analysis, region, opts, occurrences, policies, members) do
     tags = region.facts.tags
     opts = Map.put(opts, :robots_nofollow, Map.fetch!(policies, region.id))
-    selected = analysis |> HtmlParser.references(opts, region.id) |> MapSet.new(& &1.span)
     direct = Enum.group_by(region.children, &analysis.regions[&1].metadata.tag.span)
     indexed = Enum.group_by(occurrences, &direct_child(&1.region, region.id, analysis.regions))
     instructions = indexed |> Map.get(region.id, []) |> entries()
@@ -141,7 +132,6 @@ defmodule Crawler.Parser.Callbacks do
       |> Enum.map_reduce(members, fn tag, members ->
         ids = Map.get(direct, tag.span, [])
         children = Enum.map(ids, &analysis.regions[&1])
-        tag = normalized_tag(tag, children)
         own = Enum.reject(children, &srcdoc?/1)
         found = Enum.flat_map(own, &Map.get(indexed, &1.id, []))
 
@@ -166,7 +156,8 @@ defmodule Crawler.Parser.Callbacks do
 
         nested = Enum.concat(nested)
 
-        if MapSet.member?(selected, tag.span) or found != [] or nested != [] do
+        if found != [] or nested != [] or
+             HTMLReferences.reference_element?(tag, tag.active_attributes, opts) do
           {plain, refs} = Enum.split_with(found, &plain?(&1, analysis))
 
           {plain, members} =
@@ -181,15 +172,6 @@ defmodule Crawler.Parser.Callbacks do
       end)
 
     {instructions ++ Enum.concat(groups), members}
-  end
-
-  defp normalized_tag(tag, [first | _rest]) do
-    Map.put(tag, :callback_attributes, first.metadata.tag.active_attributes)
-  end
-
-  defp normalized_tag(tag, []) do
-    attrs = tag |> HTMLSpans.active_attributes() |> Enum.map(&{&1.name, &1.decoded})
-    Map.put(tag, :callback_attributes, attrs)
   end
 
   defp document_policies(analysis, opts, budget) do
@@ -250,7 +232,7 @@ defmodule Crawler.Parser.Callbacks do
   end
 
   defp ordered_plain(occurrences, tag, opts, analysis) do
-    names = HTMLReferences.attributes(tag.name, tag.callback_attributes, opts, tag.namespace)
+    names = HTMLReferences.tag_attributes(tag, tag.active_attributes, opts)
     positions = names |> Enum.with_index() |> Map.new()
 
     Enum.sort_by(occurrences, fn occurrence ->

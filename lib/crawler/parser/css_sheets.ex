@@ -333,7 +333,8 @@ defmodule Crawler.Parser.CssSheets do
     cache = Process.whereis(__MODULE__)
 
     with true <- is_pid(cache),
-         {:ok, raw_bytes} <- Retained.bytes({raw, opts}, opts.max_analysis_bytes),
+         {:ok, options_bytes} <- Retained.bytes(opts, opts.max_analysis_bytes),
+         {:ok, raw_bytes} <- paired_bytes(raw, options_bytes, opts.max_analysis_bytes),
          facts_capacity = 2 * raw_bytes + @metadata_bytes,
          key = group_key(opts, raw.style_group),
          {:ok, descriptor} <- call({:describe, authority_options(opts), key}),
@@ -344,7 +345,8 @@ defmodule Crawler.Parser.CssSheets do
       try do
         with {:ok, output} <- Store.reserve_resource(opts, :scratch, output_capacity, cache),
              {:ok, prepared} <- prepare_group(raw, opts),
-             {:ok, size} <- Retained.bytes({prepared, opts}, facts_capacity - @metadata_bytes),
+             {:ok, size} <-
+               paired_bytes(prepared, options_bytes, facts_capacity - @metadata_bytes),
              actual = size + @metadata_bytes,
              :ok <- Store.commit_resource(facts, actual),
              :ok <- Store.retain_resource(facts, Process.whereis(Store)),
@@ -445,10 +447,12 @@ defmodule Crawler.Parser.CssSheets do
              actual = size + @metadata_bytes,
              :ok <- Store.commit_resource(snapshot.output_receipt, actual),
              {:ok, ref} <-
-               Store.deliver_resource(
+               deliver(
                  snapshot.output_receipt,
+                 Process.get(:crawler_execution_lease),
                  snapshot.cache,
-                 {:commit, opts, key, snapshot.revision, Map.put(result, :bytes, actual)}
+                 {:commit, opts, key, snapshot.revision, Map.put(result, :bytes, actual)},
+                 self()
                ),
              :ok <- await(ref, opts) do
           context = result.context
@@ -497,17 +501,22 @@ defmodule Crawler.Parser.CssSheets do
         )
       end)
 
-    prepared = %{
-      style_group: raw.style_group,
-      source_revision: source,
-      sheets: sheets,
-      failed: Map.get(raw, :failed, []),
-      joined: Enum.filter([opts[:url], opts[:referrer_url]], &is_binary/1)
-    }
+    {:ok,
+     %{
+       style_group: raw.style_group,
+       source_revision: source,
+       sheets: sheets,
+       failed: Map.get(raw, :failed, []),
+       joined: Enum.filter([opts[:url], opts[:referrer_url]], &is_binary/1)
+     }}
+  end
 
-    with {:ok, bytes} <- Retained.bytes(prepared, opts.max_analysis_bytes) do
-      {:ok, Map.put(prepared, :bytes, bytes + @metadata_bytes)}
-    end
+  # `Retained.bytes({term, opts})`, with the options measured once per call.
+  @pair_bytes 24
+
+  defp paired_bytes(term, options_bytes, limit) do
+    with {:ok, bytes} <- Retained.bytes(term, max(limit - options_bytes - @pair_bytes, 0)),
+         do: {:ok, bytes + options_bytes + @pair_bytes}
   end
 
   defp compute(snapshot, opts) do
@@ -890,14 +899,10 @@ defmodule Crawler.Parser.CssSheets do
 
       adopted(receipt)
 
-      Store.deliver_resource_async(
-        receipt,
-        opts[:execution_lease],
-        origin,
-        {:snapshot, payload},
-        origin,
-        ref
-      )
+      case deliver(receipt, opts[:execution_lease], origin, {:snapshot, payload}, origin, ref) do
+        {:ok, ^ref} -> :ok
+        error -> send(origin, {ref, error})
+      end
 
       release(receipt)
     else
@@ -1080,6 +1085,19 @@ defmodule Crawler.Parser.CssSheets do
     do:
       lease == opts[:execution_lease] and Authority.resource_current?(receipt, lease, self()) and
         current?(opts)
+
+  # Snapshots and commits go straight to their holder. The Store holds no grant
+  # on these receipts, so a Store relay would only copy the payload once more;
+  # both holders keep the credit until each settles its grant.
+  defp deliver(receipt, lease, holder, payload, reply_to, ref \\ make_ref()) do
+    if Authority.resource_current?(receipt, lease, self()) and
+         Authority.resource_current?(receipt, lease, holder) do
+      send(holder, {:crawler_resource_delivery, receipt, lease, reply_to, ref, payload})
+      {:ok, ref}
+    else
+      {:error, :stale}
+    end
+  end
 
   defp adopted(receipt), do: send(Store, {:crawler_resource_adopted, receipt, self()})
   defp release(nil), do: :ok
