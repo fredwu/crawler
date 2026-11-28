@@ -15,6 +15,7 @@ defmodule Crawler.Options do
   @max_pages :infinity
   @timeout 5_000
   @retries 2
+  @retry_base_delay 1_000
   @store nil
   @force false
   @scope nil
@@ -64,6 +65,7 @@ defmodule Crawler.Options do
         max_pages: max_pages(),
         timeout: timeout(),
         retries: retries(),
+        retry_base_delay: retry_base_delay(),
         store: store(),
         force: force(),
         scope: scope(opts),
@@ -138,6 +140,10 @@ defmodule Crawler.Options do
   defp max_pages, do: Application.get_env(:crawler, :max_pages, @max_pages)
   defp timeout, do: Application.get_env(:crawler, :timeout, @timeout)
   defp retries, do: Application.get_env(:crawler, :retries, @retries)
+
+  defp retry_base_delay,
+    do: Application.get_env(:crawler, :retry_base_delay, @retry_base_delay)
+
   defp store, do: Application.get_env(:crawler, :store, @store)
   defp force, do: Application.get_env(:crawler, :force, @force)
   defp scope, do: Application.get_env(:crawler, :scope, @scope)

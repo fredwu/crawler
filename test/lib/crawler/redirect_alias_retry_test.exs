@@ -21,6 +21,17 @@ defmodule Crawler.RedirectAliasRetryTest do
     end
   end
 
+  defmodule RetryErrorOnce do
+    @behaviour Crawler.Fetcher.Retrier.Spec
+
+    def perform(fetch_url, _opts) do
+      case fetch_url.() do
+        {:error, _reason} -> fetch_url.()
+        result -> result
+      end
+    end
+  end
+
   test "a same-canonical redirect keeps its requested key protected through a storage retry",
        context do
     scope = unique_scope("redirect-alias-retry")
@@ -33,7 +44,7 @@ defmodule Crawler.RedirectAliasRetryTest do
     {:ok, opts} =
       start_crawl(requested,
         workers: 1,
-        retries: 1,
+        retrier: RetryErrorOnce,
         scope: scope,
         store: TransientStore,
         storage_owner: self(),

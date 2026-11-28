@@ -160,7 +160,7 @@ defmodule Crawler.CrawlHTTPTest do
              authorization: nil
            }
 
-    refute Enum.any?(requested(hits), fn {host, _path, _cookie, _secret, _authorization} ->
+    refute Enum.any?(requested(hits), fn {_origin, host, _path, _cookie, _secret, _authorization} ->
              host == "other.test"
            end)
   end
@@ -217,9 +217,9 @@ defmodule Crawler.CrawlHTTPTest do
     crawl("https://example.com/secure", adapter_context(adapter), modifier: SecretModifier)
 
     assert hop(hits, "example.com", "/secure-land") == %{
-             cookie: %{"user" => "from-user"},
-             secret: "top-secret",
-             authorization: "Bearer from-auth"
+             cookie: %{},
+             secret: nil,
+             authorization: nil
            }
   end
 
@@ -253,9 +253,9 @@ defmodule Crawler.CrawlHTTPTest do
            }
 
     assert hop(hits, "example.com", "/secure-land") == %{
-             cookie: %{"user" => "from-user"},
-             secret: "top-secret",
-             authorization: "Bearer from-auth"
+             cookie: %{},
+             secret: nil,
+             authorization: nil
            }
   end
 
@@ -793,7 +793,7 @@ defmodule Crawler.CrawlHTTPTest do
     refute Store.find({"#{context.url}/scripts/nope.js", opts.scope})
   end
 
-  test "a direct fetch keeps caller credentials only on the seed host" do
+  test "a direct fetch keeps caller credentials only on the seed origin" do
     hits = hits()
 
     adapter = fn request ->
@@ -851,14 +851,23 @@ defmodule Crawler.CrawlHTTPTest do
              authorization: "Bearer from-auth"
            }
 
-    assert hop(hits, "example.com", "/robots.txt").secret == "top-secret"
-    assert hop(hits, "example.com", "/robots.txt").authorization == "Bearer from-auth"
+    assert hop(hits, "http", "example.com", 80, "/robots.txt") == %{
+             cookie: %{"user" => "from-user"},
+             secret: "top-secret",
+             authorization: "Bearer from-auth"
+           }
+
+    assert hop(hits, "https", "example.com", 443, "/robots.txt") == %{
+             cookie: %{"shared" => "yes"},
+             secret: nil,
+             authorization: nil
+           }
 
     for path <- ["/secure.js", "/port", "/from-sitemap"] do
       assert hop(hits, "example.com", path) == %{
-               cookie: %{"user" => "from-user", "shared" => "yes"},
-               secret: "top-secret",
-               authorization: "Bearer from-auth"
+               cookie: %{"shared" => "yes"},
+               secret: nil,
+               authorization: nil
              }
     end
 
@@ -1359,17 +1368,26 @@ defmodule Crawler.CrawlHTTPTest do
 
     Agent.update(
       hits,
-      &[{request.url.host, request.url.path, cookie, secret, authorization} | &1]
+      &[
+        {{request.url.scheme, request.url.port}, request.url.host, request.url.path, cookie,
+         secret, authorization}
+        | &1
+      ]
     )
   end
 
   defp requested(hits), do: Agent.get(hits, & &1)
 
-  defp hop(hits, host, path) do
-    {_host, _path, cookie, secret, authorization} =
+  defp hop(hits, host, path), do: hop(hits, :_, host, :_, path)
+
+  defp hop(hits, scheme, host, port, path) do
+    {_origin, _host, _path, cookie, secret, authorization} =
       Enum.find(requested(hits), fn
-        {^host, ^path, _cookie, _secret, _authorization} -> true
-        _other -> false
+        {{hop_scheme, hop_port}, ^host, ^path, _cookie, _secret, _authorization} ->
+          scheme in [:_, hop_scheme] and port in [:_, hop_port]
+
+        _other ->
+          false
       end)
 
     %{

@@ -205,7 +205,7 @@ defmodule Crawler.CrawlRequestCredentialsTest do
     assert_cookie(home, "https://shop.example.com/back.js", @none)
   end
 
-  test "caller cookies follow the credential mode and authorization follows the host" do
+  test "caller cookies follow the credential mode and caller credentials follow the origin" do
     hits =
       crawl_routes(
         "https://www.example.com/start",
@@ -227,19 +227,20 @@ defmodule Crawler.CrawlRequestCredentialsTest do
     assert_blank(hits, "https://other.test/anon.png")
     assert_cookie(hits, "https://other.test/next", @open)
     assert_blank(hits, "https://other.test/next")
-    assert_caller(hits, "https://www.example.com:8443/next", @both, "extra", "Bearer secret")
+    assert_cookie(hits, "https://www.example.com:8443/next", @both)
+    assert_blank(hits, "https://www.example.com:8443/next")
     assert_cookie(hits, "https://www.example.com:8443/app.js", @none)
-    assert hop(hits, "https://www.example.com:8443/app.js").authorization == "Bearer secret"
-    refute hop(hits, "https://www.example.com:8443/app.js").cookie["extra"]
+    assert_blank(hits, "https://www.example.com:8443/app.js")
     assert_blank(hits, "https://other.test/land")
     assert_cookie(hits, "https://other.test/land", @both)
 
     assert_caller(hits, "https://www.example.com/mod.js", @both, "extra", "Bearer secret")
     assert_cookie(hits, "http://www.example.com/mod.js", @none)
-    assert hop(hits, "http://www.example.com/mod.js").authorization == "Bearer secret"
+    assert_blank(hits, "http://www.example.com/mod.js")
 
     assert_caller(hits, "https://www.example.com/jump", @both, "extra", "Bearer secret")
-    assert_caller(hits, "https://www.example.com:8443/landed", @both, "extra", "Bearer secret")
+    assert_cookie(hits, "https://www.example.com:8443/landed", @both)
+    assert_blank(hits, "https://www.example.com:8443/landed")
   end
 
   test "existing same-site, partition, and prefix rules still apply" do

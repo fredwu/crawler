@@ -1,7 +1,4 @@
 defmodule Crawler.RedirectCredentialsDowngradeTest do
-  # These tests pin the current same-hostname credential policy. A scheme or port
-  # change keeps caller credentials today; the planned policy drops them, and
-  # that change flips these assertions.
   use ExUnit.Case, async: false
 
   import Crawler.TestHelpers
@@ -21,7 +18,9 @@ defmodule Crawler.RedirectCredentialsDowngradeTest do
     authorization: "Bearer from-auth"
   }
 
-  test "current behavior: an https to http same-host redirect forwards caller credentials" do
+  @dropped %{cookie: nil, secret: nil, authorization: nil}
+
+  test "an https to http same-host redirect drops caller credentials" do
     hits =
       crawl("https://example.test/secure", fn
         %{scheme: "https", path: "/secure"} -> redirect_to("http://example.test/land")
@@ -29,10 +28,10 @@ defmodule Crawler.RedirectCredentialsDowngradeTest do
       end)
 
     assert hop(hits, "https", 443, "/secure") == @forwarded
-    assert hop(hits, "http", 80, "/land") == @forwarded
+    assert hop(hits, "http", 80, "/land") == @dropped
   end
 
-  test "current behavior: a same-host redirect to another port forwards caller credentials" do
+  test "a same-host redirect to another port drops caller credentials" do
     hits =
       crawl("http://example.test/start", fn
         %{port: 80, path: "/start"} -> redirect_to("http://example.test:8080/land")
@@ -40,7 +39,30 @@ defmodule Crawler.RedirectCredentialsDowngradeTest do
       end)
 
     assert hop(hits, "http", 80, "/start") == @forwarded
-    assert hop(hits, "http", 8080, "/land") == @forwarded
+    assert hop(hits, "http", 8080, "/land") == @dropped
+  end
+
+  test "a same-origin redirect keeps caller credentials" do
+    hits =
+      crawl("https://example.test/start", fn
+        %{path: "/start"} -> redirect_to("https://EXAMPLE.test:443/land")
+        %{path: "/land"} -> page()
+      end)
+
+    assert hop(hits, "https", 443, "/start") == @forwarded
+    assert hop(hits, "https", 443, "/land") == @forwarded
+  end
+
+  test "a later hop back to the seed origin does not regain caller credentials" do
+    hits =
+      crawl("https://example.test/start", fn
+        %{scheme: "https", path: "/start"} -> redirect_to("http://example.test/away")
+        %{scheme: "http", path: "/away"} -> redirect_to("https://example.test/land")
+        %{scheme: "https", path: "/land"} -> page()
+      end)
+
+    assert hop(hits, "http", 80, "/away") == @dropped
+    assert hop(hits, "https", 443, "/land") == @dropped
   end
 
   defp crawl(url, respond) do

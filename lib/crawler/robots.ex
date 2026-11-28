@@ -38,11 +38,22 @@ defmodule Crawler.Robots do
 
   def parse(_body), do: allow_all()
 
-  def allowed?(rules, url, user_agent) do
-    rules = rules || allow_all()
-    groups = matching_groups(Map.get(rules, :groups, []), user_agent)
-    decide(Enum.flat_map(groups, & &1.rules), url)
+  def allowed?(rules, url, user_agent), do: decide(agent_rules(rules, user_agent), url)
+
+  @doc false
+  def agent_rules(rules, _user_agent) when is_list(rules), do: rules
+  def agent_rules(nil, _user_agent), do: []
+
+  def agent_rules(rules, user_agent) do
+    case rules do
+      %{agents: %{^user_agent => matched}} -> matched
+      %{groups: groups} -> groups |> matching_groups(user_agent) |> Enum.flat_map(& &1.rules)
+      _ -> []
+    end
   end
+
+  defp compile_agent(rules, user_agent),
+    do: Map.put(rules, :agents, %{user_agent => agent_rules(rules, user_agent)})
 
   def permitted?(opts), do: permitted_result(opts) == {:ok, true}
 
@@ -79,7 +90,7 @@ defmodule Crawler.Robots do
          cost = 4096 + 32 * byte_size(body) + 8192 * lines,
          true <- cost <= opts.max_analysis_bytes || {:error, {:limit, :max_analysis_bytes}},
          {:ok, receipt} <- Store.reserve_resource(opts, :analysis, cost, Process.whereis(Store)),
-         rules = body |> parse() |> detach_rules(),
+         rules = body |> parse() |> detach_rules() |> compile_agent(opts[:user_agent]),
          {:ok, bytes} <- Crawler.Store.Retained.bytes(rules, cost),
          :ok <- Store.commit_resource(receipt, bytes) do
       {:ok, rules, receipt}
@@ -169,7 +180,13 @@ defmodule Crawler.Robots do
   end
 
   defp load_origin(opts, origin) do
-    case Store.claim_robots(opts[:scope], origin, opts[:generation], opts[:queue]) do
+    case Store.claim_robots(
+           opts[:scope],
+           origin,
+           opts[:generation],
+           opts[:queue],
+           opts[:user_agent]
+         ) do
       {:ready, rules} -> rules
       :owner -> store_fetch(opts, origin)
       :retry -> load_origin(opts, origin)
@@ -204,7 +221,15 @@ defmodule Crawler.Robots do
         error
 
       {:temporary, rules} ->
-        Store.forget_robots(opts[:scope], origin, rules, opts[:generation], opts[:queue])
+        Store.cache_robots_failure(
+          opts[:scope],
+          origin,
+          rules,
+          opts[:generation],
+          opts[:queue],
+          opts.robots_failure_ttl
+        )
+
         rules
     end
   end
@@ -248,6 +273,9 @@ defmodule Crawler.Robots do
           error
 
         {:error, {:limit, _}} = error ->
+          error
+
+        {:error, reason} = error when reason in [:stale, :cancelled] ->
           error
 
         _ ->

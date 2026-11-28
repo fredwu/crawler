@@ -18,6 +18,7 @@ defmodule Crawler.Fetcher do
   alias Crawler.Fetcher.Policer
   alias Crawler.Fetcher.Recorder
   alias Crawler.Fetcher.Requester
+  alias Crawler.Fetcher.Retryable
   alias Crawler.HTTP
   alias Crawler.Parser
   alias Crawler.Parser.CssSheets
@@ -35,7 +36,9 @@ defmodule Crawler.Fetcher do
   - honouring `robots.txt` when `:respect_robots` is enabled
   - recording data for internal use through `Crawler.Fetcher.Recorder.record/1`
   - fetching the URL
-  - performing retries upon failed fetches through `Crawler.Fetcher.Retrier.perform/2`
+  - performing retries upon transient failures through the `:retrier`
+    (`Crawler.Fetcher.Retrier` by default), which receives
+    `Crawler.Fetcher.Retryable` evidence
 
   A direct call acquires one generation when none is supplied and preserves
   the caller's scope, including `nil`. A supplied stale generation is rejected.
@@ -49,7 +52,7 @@ defmodule Crawler.Fetcher do
     with {:ok, opts} <- Policer.admitted(opts),
          :ok <- permit_robots(opts),
          {:ok, opts} <- Recorder.admitted(opts) do
-      result = opts.retrier.perform(fn -> fetch_url(opts) end, opts)
+      result = Retryable.unwrap(opts.retrier.perform(fn -> fetch_url(opts) end, opts))
       with :ok <- dispatch_deferred(opts, result), do: result
     end
   end
@@ -95,7 +98,8 @@ defmodule Crawler.Fetcher do
   defp fetch_url(opts) do
     with :ok <- Store.note_response(opts, nil) do
       result = if stale?(opts), do: {:warn, :stale}, else: request(opts)
-      Store.note_request_result(opts, Crawler.Store.Execution.request_outcome(result))
+      outcome = result |> Retryable.unwrap() |> Crawler.Store.Execution.request_outcome()
+      Store.note_request_result(opts, outcome)
       result
     end
   end
@@ -120,9 +124,9 @@ defmodule Crawler.Fetcher do
       {:error, %HTTP.UnsupportedEncoding{} = exception} ->
         fetch_url_warn(exception, opts)
 
-      {:ok, %Req.Response{status: status_code}}
+      {:ok, %Req.Response{status: status_code} = response}
       when status_code in [408, 429] or status_code >= 500 ->
-        fetch_url_retryable(status_code, opts)
+        fetch_url_retryable(response, opts)
 
       {:ok, %Req.Response{status: status_code}} ->
         fetch_url_non_200(status_code, opts)
@@ -130,8 +134,12 @@ defmodule Crawler.Fetcher do
       {:error, %HTTP.RedirectRejected{} = rejected} ->
         fetch_url_rejected(rejected, opts)
 
-      {:error, %Req.TransportError{reason: reason}} ->
-        fetch_url_failed(transport_reason(reason), opts)
+      {:error, %Req.TransportError{reason: reason} = error} ->
+        failed = fetch_url_failed(transport_reason(reason), opts)
+
+        if Retryable.transient?(error),
+          do: {:error, Retryable.new(elem(failed, 1), error)},
+          else: failed
 
       {:error, %Req.TooManyRedirectsError{} = exception} ->
         fetch_url_failed(Exception.message(exception), opts)
@@ -202,11 +210,11 @@ defmodule Crawler.Fetcher do
             {:ok, source}
           end
 
-        {:status, status, reuse} ->
+        {:status, status, reuse, headers} ->
           release_response(receipt)
 
           with :ok <- Store.note_response(opts, reuse),
-               do: {:ok, Req.Response.new(status: status)}
+               do: {:ok, Req.Response.new(status: status, headers: headers)}
 
         error ->
           release_response(receipt)
@@ -222,7 +230,8 @@ defmodule Crawler.Fetcher do
       when status not in [200, 203] and
              not (status in 200..299 and is_map_key(context, :control_accounting) and
                       :erlang.map_get(:control_accounting, context)) ->
-        {:status, status, Requester.reuse_disposition(response)}
+        {:status, status, Requester.reuse_disposition(response),
+         Retryable.evidence_headers(response)}
 
       result ->
         result
@@ -654,12 +663,12 @@ defmodule Crawler.Fetcher do
 
   defp retain_page_metadata(_body, _response, opts), do: {:ok, opts}
 
-  defp fetch_url_retryable(status_code, opts) do
-    msg = "Failed to fetch #{Diagnostics.url(opts[:url])}, status code: #{status_code}"
+  defp fetch_url_retryable(response, opts) do
+    msg = "Failed to fetch #{Diagnostics.url(opts[:url])}, status code: #{response.status}"
 
     Logger.debug(msg)
 
-    {:error, msg}
+    {:error, Retryable.new(msg, response)}
   end
 
   defp fetch_url_non_200(status_code, opts) do

@@ -7,3 +7,6 @@ config :logger,
   backends: [],
   default_handler: false,
   compile_time_purge_matching: [[level_lower_than: :debug]]
+
+# Fetch retries keep their policy with millisecond backoff in tests.
+config :crawler, retry_base_delay: 10

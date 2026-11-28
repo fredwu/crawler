@@ -1,5 +1,5 @@
 defmodule Crawler.Parser.JsBudgetTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser

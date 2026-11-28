@@ -258,19 +258,28 @@ defmodule Crawler.Store.State do
     end
   end
 
-  def claim_robots(state, scope, origin, from, pid, queue) do
+  def claim_robots(state, scope, origin, from, pid, queue, user_agent) do
     case robot(state, scope, origin) do
       {:ready, rules} ->
         {{:reply, {:ready, rules}}, state}
 
+      {:ready, rules, expires_at} ->
+        if Crawler.Deadline.now() < expires_at,
+          do: {{:reply, {:ready, rules}}, state},
+          else: own_robots(state, scope, origin, pid, queue)
+
       {:loading, ref, owner, owner_queue, waiters} ->
-        entry = {:loading, ref, owner, owner_queue, [{from, queue} | waiters]}
+        entry = {:loading, ref, owner, owner_queue, [{from, queue, user_agent} | waiters]}
         {{:noreply, :wait}, put_robot(state, scope, origin, entry)}
 
       nil ->
-        ref = Process.monitor(pid)
-        {{:reply, :owner}, put_robot(state, scope, origin, {:loading, ref, pid, queue, []})}
+        own_robots(state, scope, origin, pid, queue)
     end
+  end
+
+  defp own_robots(state, scope, origin, pid, queue) do
+    ref = Process.monitor(pid)
+    {{:reply, :owner}, put_robot(state, scope, origin, {:loading, ref, pid, queue, []})}
   end
 
   def finish_robots(state, scope, origin, rules, pid, queue) do
@@ -278,6 +287,18 @@ defmodule Crawler.Store.State do
       {:loading, ref, ^pid, ^queue, waiters} ->
         Process.demonitor(ref, [:flush])
         {waiters, put_robot(state, scope, origin, {:ready, rules})}
+
+      _ ->
+        {[], state}
+    end
+  end
+
+  def cache_robots_failure(state, scope, origin, rules, pid, queue, ttl) do
+    case robot(state, scope, origin) do
+      {:loading, ref, ^pid, ^queue, waiters} ->
+        Process.demonitor(ref, [:flush])
+        entry = {:ready, rules, Crawler.Deadline.now() + ttl}
+        {waiters, put_robot(state, scope, origin, entry)}
 
       _ ->
         {[], state}
@@ -342,7 +363,7 @@ defmodule Crawler.Store.State do
          queue
        ) do
     {retired, kept} =
-      Enum.split_with(waiters, fn {_from, waiting_queue} -> waiting_queue == queue end)
+      Enum.split_with(waiters, fn {_from, waiting_queue, _agent} -> waiting_queue == queue end)
 
     {retired ++ replies, put_robot(state, scope, origin, {:loading, ref, pid, owner_queue, kept})}
   end

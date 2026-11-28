@@ -15,6 +15,13 @@ defmodule Crawler.LimitsTest do
     assert Enum.all?(Limits.defaults(), fn {_key, value} -> is_integer(value) and value > 0 end)
   end
 
+  test "the filesystem metadata cap comes from the staged metadata limit" do
+    opts = Limits.validate!(%{max_file_bytes: 11, max_staged_metadata_bytes: 23})
+    filesystem = Limits.filesystem(opts)
+    assert filesystem[:max_file_bytes] == 11
+    assert filesystem[:max_metadata_bytes] == 23
+  end
+
   test "resource bounds reject nonfinite, negative, nil and fractional values" do
     for key <- Map.keys(Limits.defaults()), invalid <- [:infinity, -1, nil, 1.5] do
       assert_raise ArgumentError, fn -> Limits.validate!(%{key => invalid}) end

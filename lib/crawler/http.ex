@@ -5,10 +5,13 @@ defmodule Crawler.HTTP do
   Project-owned HTTP boundary.
 
   The effective initial request is prepared once. Redirects keep its transport
-  settings and rebuild only hop credentials and cookies. The same hostname keeps
-  caller headers and authentication across scheme and port changes, including
-  HTTPS downgrades. Cookie credential modes still check scheme and port.
-  Leaving that hostname permanently removes caller credentials for this chain.
+  settings and rebuild only hop credentials and cookies. Caller headers,
+  authentication, and the caller `Cookie` stay only while the scheme, host, and
+  effective port match the credential origin. Leaving that origin permanently
+  removes caller credentials for this chain, including on an HTTPS downgrade.
+
+  Req's retry step is removed from every prepared request. Retries belong to
+  the fetch layer (`:retries` and `:retrier`).
   """
 
   defmodule RedirectRejected do
@@ -81,7 +84,8 @@ defmodule Crawler.HTTP do
     execution_lease: :crawler_execution_lease
   ]
   @request_steps ~w(put_user_agent compressed encode_body put_base_url auth put_params put_path_params put_range cache put_plug compress_body checksum put_aws_sigv4)a
-  @response_steps ~w(retry handle_http_errors redirect http_digest decompress_body verify_checksum decode_body output)a
+  @response_steps ~w(handle_http_errors redirect http_digest decompress_body verify_checksum decode_body output)a
+  @req_retry_options [:retry, :retry_delay, :retry_log_level, :max_retries]
   @control_sequence {__MODULE__, :control_sequence}
 
   @doc false
@@ -105,23 +109,26 @@ defmodule Crawler.HTTP do
     if Map.has_key?(request.options, :follow_redirects) do
       {:error, {:request_preparation, :unsupported_follow_redirects}}
     else
+      request = without_req_retry(request)
       opaque? = opaque?(request)
 
       request =
         request
         |> Req.Request.merge_options(decode_body: false)
         |> Req.Request.put_new_option(:redirect_log_level, false)
-        |> Req.Request.put_new_option(:redirect_trusted, true)
         |> Req.Request.put_private(:crawler_into, request.into)
         |> Map.put(:into, &stream/2)
         |> Req.Request.put_new_header("accept-encoding", "gzip, deflate")
 
       with {:ok, request} <- prepare_steps(request),
+           request = without_req_retry(request),
            {:ok, url} <- resolve(request.url) do
         opaque? = opaque? or opaque?(request)
         request = freeze_steps(request, url)
         request = Req.Request.put_private(request, :crawler_cookie_limits, context.cookie_limits)
-        request = if same_host?(credential_site, url), do: request, else: keep_headers(request)
+
+        request =
+          if Cookies.same_origin?(credential_site, url), do: request, else: keep_headers(request)
 
         request =
           if request.options[:crawler_cookie_site],
@@ -331,15 +338,14 @@ defmodule Crawler.HTTP do
       Enum.any?(request.response_steps, fn {name, step} ->
         not builtin?(step, name, @response_steps)
       end) or
-      Enum.any?(request.error_steps, fn {name, step} -> not builtin?(step, name, [:retry]) end)
+      request.error_steps != []
   end
 
   defp deferred_behavior?(request) do
     not builtin_adapter?(request.adapter) or
       request.options[:finch_request] not in [nil, &Crawler.HTTP.Stream.stream/4] or
       request.into not in [nil, &stream/2, &Body.stream/2] or
-      not (is_nil(request.body) or is_binary(request.body) or is_list(request.body)) or
-      is_function(request.options[:retry]) or is_function(request.options[:retry_delay])
+      not (is_nil(request.body) or is_binary(request.body) or is_list(request.body))
   end
 
   defp builtin_adapter?(adapter) when is_function(adapter, 1) do
@@ -364,13 +370,11 @@ defmodule Crawler.HTTP do
     response_steps =
       request.response_steps
       |> Keyword.drop([:decompress_body, :decode_body])
-      |> Keyword.replace(:retry, &retry/1)
       |> Keyword.replace(:redirect, &follow_redirect/1)
 
     request =
       request
       |> Map.put(:response_steps, response_steps)
-      |> Map.update!(:error_steps, &Keyword.replace(&1, :retry, fn result -> retry(result) end))
       |> Req.Request.prepend_response_steps(
         crawler_body: &finish_body/1,
         crawler_cookies: fn result -> capture_cookies(result, cookie_limits) end,
@@ -748,7 +752,7 @@ defmodule Crawler.HTTP do
          true <- allow.(next, context),
          :ok <- check_execution(request) do
       request =
-        if same_host?(request.url, next) do
+        if Cookies.same_origin?(request.url, next) do
           request
         else
           request |> keep_headers() |> Req.Request.merge_options(crawler_user_cookie: nil)
@@ -895,18 +899,6 @@ defmodule Crawler.HTTP do
     })
   end
 
-  @doc false
-  def same_host?(left, right) do
-    case {hostname(left), hostname(right)} do
-      {host, host} when is_binary(host) -> true
-      _ -> false
-    end
-  end
-
-  defp hostname(%URI{host: host}) when is_binary(host) and host != "", do: String.downcase(host)
-  defp hostname(url) when is_binary(url), do: hostname(URI.parse(url))
-  defp hostname(_url), do: nil
-
   defp keep_headers(request) do
     request = Req.Request.delete_option(request, :auth)
 
@@ -921,112 +913,14 @@ defmodule Crawler.HTTP do
     end)
   end
 
-  defp retry({request, outcome} = result) do
-    cond do
-      terminal_error?(outcome) -> result
-      is_nil(request.options[:crawler_deadline]) -> Req.Steps.retry(result)
-      true -> retry_with_deadline(result)
-    end
-  end
-
-  defp retry_with_deadline({request, outcome} = result) do
-    with :ok <- check_execution(request),
-         decision when decision not in [false, nil] <- retry?(request, outcome),
-         count = Req.Request.get_private(request, :req_retry_count, 0),
-         true <- count < Req.Request.get_option(request, :max_retries, 3),
-         delay = retry_delay(request, outcome, decision, count),
-         :ok <- pause(request, delay) do
-      request = Req.Request.put_private(request, :req_retry_count, count + 1)
-      {request, outcome} = Req.Request.run_request(%{request | halted: false})
-      Req.Request.halt(request, outcome)
-    else
-      {:error, {:deadline, _} = reason} -> Req.Request.halt(request, deadline_error(reason))
-      {:error, :stale} -> Req.Request.halt(request, %StaleExecution{})
-      _ -> result
-    end
-  end
-
-  defp terminal_error?(%{__struct__: module}) do
-    module in [
-      Crawler.HTTP.BodyTooLarge,
-      Crawler.HTTP.BodyLimitExceeded,
-      Crawler.HTTP.UnsupportedEncoding,
-      Crawler.HTTP.DeadlineExceeded,
-      ControlAccountingRejected,
-      CookieStorageRejected,
-      StaleExecution,
-      RedirectRejected
-    ]
-  end
-
-  defp terminal_error?(_outcome), do: false
-
-  defp retry?(request, outcome) do
-    case Req.Request.get_option(request, :retry, :safe_transient) do
-      false ->
-        false
-
-      :never ->
-        false
-
-      mode when mode in [:safe_transient, :safe] ->
-        request.method in [:get, :head] and transient?(outcome)
-
-      :transient ->
-        transient?(outcome)
-
-      fun when is_function(fun, 2) ->
-        fun.(request, outcome)
-
-      fun when is_function(fun, 1) ->
-        fun.(outcome)
-
-      _ ->
-        raise ArgumentError, "invalid retry option"
-    end
-  end
-
-  defp transient?(%Req.Response{status: status}), do: status in [408, 429, 500, 502, 503, 504]
-
-  defp transient?(%Req.TransportError{reason: reason}),
-    do: reason in [:timeout, :econnrefused, :closed]
-
-  defp transient?(%Req.HTTPError{protocol: :http2, reason: reason}),
-    do: reason in [:unprocessed, :pool_not_available]
-
-  defp transient?(_outcome), do: false
-
-  defp retry_delay(request, outcome, decision, count) do
-    case decision do
-      {:delay, delay} ->
-        if request.options[:retry_delay],
-          do: raise(ArgumentError, "retry_delay cannot accompany a retry delay result")
-
-        delay
-
-      true ->
-        retry_after(outcome) || configured_delay(request, count)
-    end
-  end
-
-  defp retry_after(%Req.Response{status: status} = response) when status in [429, 503],
-    do: Req.Response.get_retry_after(response)
-
-  defp retry_after(_outcome), do: nil
-
-  defp configured_delay(request, count) do
-    case Req.Request.get_option(request, :retry_delay, fn n -> Integer.pow(2, n) * 1000 end) do
-      delay when is_integer(delay) and delay >= 0 -> delay
-      fun when is_function(fun, 1) -> fun.(count)
-    end
-  end
-
-  defp pause(request, delay) when is_integer(delay) and delay >= 0 do
-    case request.options[:crawler_deadline] do
-      nil -> Process.sleep(delay)
-      deadline -> Process.sleep(min(delay, Deadline.remaining(deadline)))
-    end
-
-    check_execution(request)
+  # Retry options from any source (Req defaults, a modifier, or `:req_options`)
+  # never add a second retry layer below the fetch retrier.
+  defp without_req_retry(request) do
+    %{
+      request
+      | options: Map.drop(request.options, @req_retry_options),
+        response_steps: Keyword.delete(request.response_steps, :retry),
+        error_steps: Keyword.delete(request.error_steps, :retry)
+    }
   end
 end

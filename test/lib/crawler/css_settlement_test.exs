@@ -208,11 +208,19 @@ defmodule Crawler.CssSettlementTest do
     key = {{opts.scope, opts.generation}, opts.style_group}
     assert Map.has_key?(:sys.get_state(Store).css_jobs, key)
     assert Enum.count(:sys.get_state(Store).css_jobs, fn {entry, _} -> entry == key end) == 1
-    send(executor, :release)
-    assert {:superseded, latest} = Task.await(task, 2_000)
-    refute latest == first_revision
-    cache_key = {opts.scope, opts.generation, opts.style_group}
-    wait(2_000, fn -> refute Map.has_key?(:sys.get_state(CssSheets).jobs, cache_key) end)
+    runners = Process.whereis(Crawler.CssRunners)
+    :erlang.trace(runners, true, [:procs, {:tracer, self()}])
+
+    try do
+      send(executor, :release)
+      assert {:superseded, latest} = Task.await(task, 2_000)
+      refute latest == first_revision
+      cache_key = {opts.scope, opts.generation, opts.style_group}
+      wait(2_000, fn -> refute Map.has_key?(:sys.get_state(CssSheets).jobs, cache_key) end)
+      assert_receive {:trace, ^runners, :spawn, _runner, _}, 2_000
+    after
+      :erlang.trace(runners, false, [:all])
+    end
 
     group =
       :sys.get_state(CssSheets).scopes[{opts.scope, opts.generation}].groups[opts.style_group]

@@ -207,12 +207,13 @@ defmodule Crawler.CookiesTest do
   end
 
   test "a huge max-age is capped instead of walking the calendar" do
-    started = System.monotonic_time(:millisecond)
+    {:reductions, before} = Process.info(self(), :reductions)
 
     jar =
       Cookies.store([], "http://example.com/a", ["id=1; Max-Age=100000000000000000000"])
 
-    assert System.monotonic_time(:millisecond) - started < 1_000
+    {:reductions, later} = Process.info(self(), :reductions)
+    assert later - before < 100_000
     assert [%{expires_at: %DateTime{year: 9999}}] = Cookies.entries(jar)
     assert Cookies.header(jar, "http://example.com/b") == "id=1"
   end

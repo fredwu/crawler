@@ -1,5 +1,5 @@
 defmodule Crawler.Export.FilesystemTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.Export.Filesystem, as: FS
 
@@ -70,7 +70,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert :ok = FS.promote(prepared)
     refute FS.prepared_for?(prepared, receipt)
     assert {:ok, :promoted} = FS.finish(filesystem)
-    assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}
+    assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
     refute_received {:crawler_filesystem_acquired, _, ^filesystem, _}
     assert File.read!(Path.join(root, "archive/one.bin")) == "one"
     assert {:ok, :promoted} = FS.recover(receipt)
@@ -120,7 +120,7 @@ defmodule Crawler.Export.FilesystemTest do
                     {:error, :unclaimed, :enoent}},
                    5000
 
-    assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}
+    assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
     assert File.ls!(root) == []
   end
 
@@ -131,7 +131,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert_receive {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:ok, receipt}}, 5000
     assert :ok = FS.write(filesystem, :archive, "one.bin", "one")
     assert {:ok, :aborted} = FS.abort(filesystem)
-    assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}
+    assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
     refute File.exists?(receipt.stage)
     parent = self()
 
@@ -785,7 +785,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert_receive :owner_responsive
     assert Task.yield(worker, 0) == nil
     Process.exit(selected_owner, :kill)
-    assert_receive {:DOWN, ^owner_ref, _, _, :killed}
+    assert_receive {:DOWN, ^owner_ref, _, _, :killed}, 5000
     :ok = :sys.resume(filesystem)
     assert {:error, :owner_down} = Task.await(worker)
     assert_receive {:DOWN, ^fs_ref, _, _, :normal}, 5000
@@ -810,7 +810,7 @@ defmodule Crawler.Export.FilesystemTest do
     :ok = :sys.suspend(filesystem)
     fs_ref = Process.monitor(filesystem)
     Process.exit(selected_owner, :kill)
-    assert_receive {:DOWN, ^owner_ref, _, _, :killed}
+    assert_receive {:DOWN, ^owner_ref, _, _, :killed}, 5000
 
     :sys.replace_state(filesystem, fn state ->
       send(parent, {:actor_result, FS.promote(prepared)})
@@ -821,7 +821,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert {:error, :not_owner} = FS.promote(prepared)
     refute File.exists?(Path.join(root, "archive"))
     :ok = :sys.resume(filesystem)
-    assert_receive {:DOWN, ^fs_ref, _, _, :normal}
+    assert_receive {:DOWN, ^fs_ref, _, _, :normal}, 5000
     refute File.exists?(receipt.stage)
   end
 

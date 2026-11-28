@@ -1,5 +1,5 @@
 defmodule Crawler.HTTP.DocumentHeadersBudgetTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.Analysis.Budget
   alias Crawler.HTTP.DocumentHeaders

@@ -347,8 +347,8 @@ defmodule Crawler.Store do
   def dispose_scope(scope, generation), do: call({:dispose_scope, scope, generation})
 
   @doc false
-  def claim_robots(scope, origin, generation, queue \\ nil) do
-    call({:claim_robots, scope, origin, generation, queue}, :infinity)
+  def claim_robots(scope, origin, generation, queue \\ nil, user_agent \\ nil) do
+    call({:claim_robots, scope, origin, generation, queue, user_agent}, :infinity)
   end
 
   @doc false
@@ -359,6 +359,12 @@ defmodule Crawler.Store do
   @doc false
   def forget_robots(scope, origin, rules, generation, queue \\ nil) do
     call({:forget_robots, scope, origin, rules, generation, queue})
+  end
+
+  @doc false
+  def cache_robots_failure(scope, origin, rules, generation, queue, ttl)
+      when is_integer(ttl) and ttl > 0 do
+    call({:cache_robots_failure, scope, origin, rules, generation, queue, ttl})
   end
 
   @doc false

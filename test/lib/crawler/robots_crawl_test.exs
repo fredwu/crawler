@@ -131,6 +131,34 @@ defmodule Crawler.RobotsCrawlTest do
     end
   end
 
+  test "stored robots rules carry the list matched for the fetching user agent", context do
+    url = context.url <> "/agent-page"
+
+    ReqTestSite.expect_once(context.site, "GET", "/robots.txt", fn conn ->
+      resp(conn, 200, "User-agent: *\nDisallow: /private\n\nUser-agent: Other\nDisallow: /\n")
+    end)
+
+    ReqTestSite.expect_once(context.site, "GET", "/agent-page", &html(&1, "page"))
+
+    opts = crawl(url, context)
+    origin = Crawler.Site.origin(url)
+    agent = opts.user_agent
+
+    assert {:ready, %{agents: %{^agent => matched}}} =
+             get_in(:sys.get_state(Store).robots, [opts.scope, origin])
+
+    assert [disallow: %{pieces: ["/private"]}] = matched
+
+    assert {:ready, ^matched} =
+             Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, agent)
+
+    assert {:ready, other} =
+             Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, "Other/1")
+
+    assert Robots.allowed?(matched, url, agent)
+    refute Robots.allowed?(other, url, "Other/1")
+  end
+
   test "a run deadline releases robots custody without removing completed pages", context do
     url = context.url <> "/robots-deadline-page"
     body = "completed page survives its run deadline"
@@ -552,7 +580,7 @@ defmodule Crawler.RobotsCrawlTest do
         wait(fn ->
           state = :sys.get_state(Store)
 
-          assert {:loading, _, ^owner, ^queue, [{{waiter, _}, ^queue}]} =
+          assert {:loading, _, ^owner, ^queue, [{{waiter, _}, ^queue, _agent}]} =
                    get_in(state.robots, [scope, origin])
 
           owner_lease = Map.fetch!(state.execution_workers, owner)

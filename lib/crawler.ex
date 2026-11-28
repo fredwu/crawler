@@ -17,12 +17,15 @@ defmodule Crawler do
 
   - a `Crawler.Store` that owns a `Registry` for keeping internal data
   - a supervisor for queues started by the crawler
+  - a task supervisor for the Store's CSS settlement runners
 
-  Queues started by Crawler stop when the Store restarts.
+  Queues started by Crawler stop when the Store restarts. CSS runners are
+  temporary tasks that the Store monitors.
   """
   def start(_type, _args) do
     children = [
       {Crawler.QueueTickets, Crawler.QueueTickets.application_options()},
+      {Task.Supervisor, name: Crawler.CssRunners},
       Store,
       {DynamicSupervisor, name: Crawler.QueueSupervisor, strategy: :one_for_one},
       CssSheets

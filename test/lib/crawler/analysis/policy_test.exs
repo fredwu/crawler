@@ -1,5 +1,5 @@
 defmodule Crawler.Analysis.PolicyTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence

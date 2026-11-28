@@ -15,8 +15,6 @@ defmodule Crawler.Fetcher.Requester do
   @fetch_opts [
     redirect: true,
     max_redirects: 5,
-    redirect_trusted: true,
-    retry: false,
     decode_body: false
   ]
   @execution_fields [:scope, :generation, :queue, :execution_lease, :deadline, :crawler_deadline]
@@ -27,12 +25,13 @@ defmodule Crawler.Fetcher.Requester do
   Header names are case-insensitive. Default headers are overridden by
   modifier headers, modifier options, and `:req_options` headers, in that order.
   Use `:redirect` to control redirects; `:follow_redirects` is not supported.
-  Caller `Authorization` and other custom headers stay on the seed hostname
-  when the scheme or port changes. The caller `Cookie` also stays when the
-  credential mode allows that origin. A same-origin request drops it when the
-  scheme or port changes. Another hostname receives the safe headers and its
-  own jar cookies. Jar cookies use the page that caused the request. A
-  redirect keeps that page and applies the same credential mode on every hop.
+  Caller `Authorization`, other custom headers, and the caller `Cookie` stay
+  only while the scheme, host, and effective port match the seed origin. The
+  caller `Cookie` also needs a credential mode that allows the request. Another
+  origin receives the safe headers and its own jar cookies. Jar cookies use the
+  page that caused the request. A redirect keeps that page and applies the same
+  credential mode on every hop. Req retry options are ignored; use `:retries`
+  and `:retrier`.
 
   ## Examples
 

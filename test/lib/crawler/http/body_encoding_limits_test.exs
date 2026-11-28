@@ -1,5 +1,5 @@
 defmodule Crawler.HTTP.BodyEncodingLimitsTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.BodyLimitExceeded

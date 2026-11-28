@@ -7,6 +7,7 @@ defmodule Crawler.Sitemap do
   alias Crawler.Deadline
   alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Retrier
+  alias Crawler.Fetcher.Retryable
   alias Crawler.HTMLReferences
   alias Crawler.HTTP
   alias Crawler.Limits
@@ -47,7 +48,8 @@ defmodule Crawler.Sitemap do
     retrier = opts[:retrier] || Retrier
 
     with :ok <- check_deadline(opts),
-         {:ok, response} <- retrier.perform(fn -> request(opts, prepared) end, opts),
+         {:ok, response} <-
+           Retryable.unwrap(retrier.perform(fn -> request(opts, prepared) end, opts)),
          {:ok, _analysis} <- Store.reserve_resource(opts, :analysis, opts.max_analysis_bytes),
          {:ok, body} <- inflate(response.body, opts),
          :ok <- Store.account_control_bytes(account_opts(opts, response), byte_size(body)),
@@ -192,8 +194,8 @@ defmodule Crawler.Sitemap do
         when status in 200..299 and is_binary(body) ->
           {:ok, response}
 
-        {:ok, %{status: status}} when status in [408, 429] or status >= 500 ->
-          {:error, {:http_status, status}}
+        {:ok, %{status: status} = response} when status in [408, 429] or status >= 500 ->
+          {:error, Retryable.new({:http_status, status}, response)}
 
         {:ok, %{status: status}} ->
           {:warn, {:http_status, status}}
@@ -221,6 +223,11 @@ defmodule Crawler.Sitemap do
 
         {:error, reason} when reason in [:stale, :cancelled] ->
           {:warn, reason}
+
+        {:error, %Req.TransportError{} = error} = result ->
+          if Retryable.transient?(error),
+            do: {:error, Retryable.new(error, error)},
+            else: result
 
         error ->
           error

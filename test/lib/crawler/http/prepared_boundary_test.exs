@@ -227,19 +227,11 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end
   end
 
-  test "retry backoff and parsing after a closed transport incur no unknown-body expiry cost" do
-    for phase <- [:backoff, :parsing] do
+  test "parsing after a closed transport incurs no unknown-body expiry cost" do
+    for status <- [200, 503] do
       assert_control_expiry_cost(1, fn context, owner ->
-        status = if phase == :backoff, do: 503, else: 200
         adapter = fn request -> {request, Req.Response.new(status: status, body: "a")} end
-
-        req_options =
-          if phase == :backoff do
-            [retry: fn _, _ -> true end, retry_delay: fn _ -> hold_control_interval(owner) end]
-          else
-            []
-          end
-
+        req_options = [retry: fn _, _ -> true end, retry_delay: 0]
         assert {:ok, prepared} = control_prepare(context, adapter, req_options)
         assert {:ok, _response} = Requester.send(prepared, context)
         hold_control_interval(owner)
@@ -564,38 +556,35 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
              )
   end
 
-  test "retry backoff respects one absolute deadline and does not make another transport" do
+  test "Req retry options return a transient response after one transport" do
     owner = self()
-    deadline = Deadline.after_ms(30)
+    deadline = Deadline.after_ms(30_000)
 
     adapter = fn request ->
       send(owner, {:transport, request.options[:crawler_deadline]})
-      {request, Req.Response.new(status: 503, body: "retry", headers: [{"retry-after", "9999"}])}
+      {request, Req.Response.new(status: 503, body: "retry", headers: [{"retry-after", "0"}])}
     end
 
-    started = Deadline.now()
-
-    assert {:error, {:deadline, :attempt}} =
+    assert {:ok, %Req.Response{status: 503}} =
              HTTP.get("https://seed.test/a", [],
                adapter: adapter,
                crawler_deadline: deadline,
                retry: :transient,
                max_retries: 4,
+               retry_delay: 0,
                retry_log_level: false
              )
 
-    assert Deadline.now() - started < 500
     assert_receive {:transport, ^deadline}
     refute_received {:transport, _}
   end
 
-  test "retries keep the frozen request and unchanged deadline" do
+  test "a prepared request with Req retry options keeps one transport per send" do
     owner = self()
 
     adapter = fn request ->
-      count = Req.Request.get_private(request, :req_retry_count, 0)
       send(owner, {:transport, request.headers, request.options[:crawler_deadline]})
-      {request, Req.Response.new(status: if(count == 0, do: 503, else: 200), body: "OK")}
+      {request, Req.Response.new(status: 503, body: "busy")}
     end
 
     deadline = Deadline.after_ms(1000, :run)
@@ -611,9 +600,8 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
                ]
              })
 
-    assert {:ok, %Req.Response{status: 200}} = Requester.send(prepared, deadline: deadline)
+    assert {:ok, %Req.Response{status: 503}} = Requester.send(prepared, deadline: deadline)
     headers = prepared.request.headers
-    assert_receive {:transport, ^headers, ^deadline}
     assert_receive {:transport, ^headers, ^deadline}
     refute_received {:transport, _, _}
   end
@@ -1263,7 +1251,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     refute_received :transport
   end
 
-  test "direct HTTP retains documented same-host headers through scheme and port changes" do
+  test "direct HTTP drops caller headers on a scheme and port change" do
     owner = self()
 
     adapter = fn request ->
@@ -1287,11 +1275,14 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
                retry: false
              )
 
-    assert_receive {:headers, "https", _}
+    assert_receive {:headers, "https", first}
     assert_receive {:headers, "http", last}
-    assert last["authorization"] == ["Bearer retained"]
-    assert last["cookie"] == ["caller=one"]
-    assert last["x-secret"] == ["retained"]
+    assert first["authorization"] == ["Bearer retained"]
+    assert first["cookie"] == ["caller=one"]
+    assert first["x-secret"] == ["retained"]
+    assert last["authorization"] == nil
+    assert last["cookie"] == nil
+    assert last["x-secret"] == nil
   end
 
   test "an opaque request step cannot disable the bounded stream callback" do

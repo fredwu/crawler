@@ -1,5 +1,5 @@
 defmodule Crawler.ImportMap.JSONBudgetTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.Analysis.Budget
   alias Crawler.ImportMap.JSON

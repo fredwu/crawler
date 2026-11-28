@@ -1270,13 +1270,13 @@ defmodule Crawler.Store.Server do
     end
   end
 
-  def handle_call({:claim_robots, scope, origin, generation, queue}, from, state) do
+  def handle_call({:claim_robots, scope, origin, generation, queue, user_agent}, from, state) do
     {pid, _tag} = from
 
     if current_work?(state, scope, generation, queue) and not is_nil(generation) do
-      case State.claim_robots(state, scope, origin, from, pid, queue) do
+      case State.claim_robots(state, scope, origin, from, pid, queue, user_agent) do
         {{:reply, {:ready, rules}}, state} ->
-          reply_robots_reader(state, scope, origin, pid, rules)
+          reply_robots_reader(state, scope, origin, pid, Robots.agent_rules(rules, user_agent))
 
         {{:reply, reply}, state} ->
           {:reply, reply, state}
@@ -1310,6 +1310,22 @@ defmodule Crawler.Store.Server do
       else
         {:reply, {:error, :stale}, state}
       end
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  def handle_call(
+        {:cache_robots_failure, scope, origin, rules, generation, queue, ttl},
+        {pid, _tag},
+        state
+      ) do
+    if current_work?(state, scope, generation, queue) and not is_nil(generation) do
+      {waiters, state} =
+        State.cache_robots_failure(state, scope, origin, rules, pid, queue, ttl)
+
+      reply_robots(waiters, {:ready, rules})
+      {:reply, :ok, state}
     else
       {:reply, {:error, :stale}, state}
     end
@@ -3644,8 +3660,15 @@ defmodule Crawler.Store.Server do
   end
 
   defp reply_robots(waiters, reply) do
-    Enum.each(waiters, fn {from, _queue} -> GenServer.reply(from, reply) end)
+    Enum.each(waiters, fn {from, _queue, user_agent} ->
+      GenServer.reply(from, agent_reply(reply, user_agent))
+    end)
   end
+
+  defp agent_reply({:ready, rules}, user_agent),
+    do: {:ready, Robots.agent_rules(rules, user_agent)}
+
+  defp agent_reply(reply, _user_agent), do: reply
 
   defp retire_scope(state, scope) do
     case state.scopes[scope] do
@@ -4618,10 +4641,11 @@ defmodule Crawler.Store.Server do
       end
 
     state =
-      Enum.reduce(waiters, state, fn {from, _}, state ->
+      Enum.reduce(waiters, state, fn {from, _queue, user_agent}, state ->
         {worker, _} = from
         {reply, state} = fund_robots_reader(state, scope, origin, worker)
-        GenServer.reply(from, if(reply == :ok, do: {:ready, rules}, else: reply))
+        ready = {:ready, Robots.agent_rules(rules, user_agent)}
+        GenServer.reply(from, if(reply == :ok, do: ready, else: reply))
         state
       end)
 
@@ -4822,7 +4846,7 @@ defmodule Crawler.Store.Server do
   end
 
   defp start_css_runner(opts, group, revision, owner, key) do
-    Task.start(fn ->
+    Task.Supervisor.start_child(Crawler.CssRunners, fn ->
       result =
         Crawler.Store.Execution.run_css(opts, fn owned ->
           with {:ok, _} = result <-

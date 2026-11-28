@@ -123,7 +123,7 @@ defmodule Crawler.CrawlReliabilityTest do
     refute Store.find({secret, opts.scope})
   end
 
-  test "a robots server error blocks the page and is requested again", context do
+  test "a robots server error blocks the page and is cached for its origin", context do
     calls = :counters.new(1, [:atomics])
 
     ReqTestSite.expect(context.site, "GET", "/robots.txt", fn conn ->
@@ -138,7 +138,45 @@ defmodule Crawler.CrawlReliabilityTest do
 
     crawl(page, context, scope: opts.scope)
     refute Store.find({page, opts.scope})
+    assert :counters.get(calls, 1) == 1
+  end
+
+  test "a robots server error is requested again after its TTL expires", context do
+    calls = :counters.new(1, [:atomics])
+
+    ReqTestSite.expect(context.site, "GET", "/robots.txt", fn conn ->
+      :counters.add(calls, 1, 1)
+      resp(conn, 503, "")
+    end)
+
+    page = "#{context.url}/blocked"
+    opts = crawl(page, context, robots_failure_ttl: 1)
+    assert :counters.get(calls, 1) == 1
+    expired = Crawler.Deadline.now() + 2
+    wait(fn -> assert Crawler.Deadline.now() >= expired end)
+
+    crawl(page, context, scope: opts.scope)
+    refute Store.find({page, opts.scope})
     assert :counters.get(calls, 1) == 2
+  end
+
+  test "a failing robots file is fetched once for every page on its origin", context do
+    calls = :counters.new(1, [:atomics])
+    targets = ["/a", "/b", "/c", "/d"]
+    links = Enum.map_join(targets, &~s|<a href="#{context.url2}#{&1}">x</a>|)
+
+    ReqTestSite.expect_once(context.site, "GET", "/hub", &html(&1, links))
+
+    ReqTestSite.expect(context.site2, "GET", "/robots.txt", fn conn ->
+      :counters.add(calls, 1, 1)
+      Req.Test.transport_error(conn, :econnrefused)
+    end)
+
+    opts = crawl("#{context.url}/hub", context, url_filter: AllowAll)
+
+    assert Store.find_processed({"#{context.url}/hub", opts.scope})
+    assert :counters.get(calls, 1) == 1
+    for target <- targets, do: refute(Store.find({context.url2 <> target, opts.scope}))
   end
 
   test "a missing robots file still crawls the site", context do

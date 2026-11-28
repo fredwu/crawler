@@ -305,7 +305,7 @@ defmodule Crawler.Phase2.DeadlineIntegrationTest do
     end
   end
 
-  test "retry backoff shares the attempt deadline and leaves no claim" do
+  test "retry backoff that cannot fit the attempt deadline fails and leaves no claim" do
     scope = make_ref()
     parent = self()
     on_exit(fn -> Store.dispose_scope(scope) end)
@@ -328,9 +328,7 @@ defmodule Crawler.Phase2.DeadlineIntegrationTest do
     assert_receive :retry_attempt
 
     await(fn ->
-      assert %{status: :limited, reason: {:deadline, :attempt}} =
-               Store.target_outcome(opts.target_handle)
-
+      assert %{status: :failed} = Store.target_outcome(opts.target_handle)
       assert Store.pending_count(scope) == 0
       assert :sys.get_state(Store).scheduler.claims == %{}
     end)

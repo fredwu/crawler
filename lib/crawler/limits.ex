@@ -37,7 +37,8 @@ defmodule Crawler.Limits do
     max_fs_entries: 40_000,
     max_fs_journal_bytes: 8_388_608,
     attempt_timeout: 30_000,
-    run_timeout: 600_000
+    run_timeout: 600_000,
+    robots_failure_ttl: 60_000
   }
 
   @cookie_keys [
@@ -116,7 +117,7 @@ defmodule Crawler.Limits do
     [
       max_bytes: Map.fetch!(opts, :max_staged_bytes),
       max_file_bytes: Map.fetch!(opts, :max_file_bytes),
-      max_metadata_bytes: Map.fetch!(opts, :max_file_bytes),
+      max_metadata_bytes: Map.fetch!(opts, :max_staged_metadata_bytes),
       max_files: Map.fetch!(opts, :max_files),
       max_entries: Map.fetch!(opts, :max_fs_entries),
       max_journal_bytes: Map.fetch!(opts, :max_fs_journal_bytes)
@@ -143,7 +144,7 @@ defmodule Crawler.Limits do
   def cookies(opts), do: Map.take(opts, @cookie_keys)
 
   defp validate_existing_options!(opts) do
-    Enum.each([:max_depths, :interval, :retries], fn key ->
+    Enum.each([:max_depths, :interval, :retries, :retry_base_delay], fn key ->
       if Map.has_key?(opts, key) and (not is_integer(opts[key]) or opts[key] < 0) do
         raise ArgumentError, "#{key} must be a non-negative integer"
       end

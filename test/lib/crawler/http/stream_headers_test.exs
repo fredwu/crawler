@@ -1,5 +1,5 @@
 defmodule Crawler.HTTP.StreamHeadersTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.HTTP
   alias Crawler.HTTP.Body

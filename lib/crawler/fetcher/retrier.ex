@@ -1,11 +1,25 @@
 defmodule Crawler.Fetcher.Retrier do
   @moduledoc """
-  Retries failed fetch results. Callback exceptions propagate to the worker.
+  Retries transient fetch failures. Callback exceptions propagate to the worker.
+
+  The fetch callback returns `{:error, %Crawler.Fetcher.Retryable{}}` for a
+  transport error or a 408, 429, or 5xx response. The default retrier retries
+  only that result, up to `:retries` extra attempts. Every other result,
+  including a limit, deadline, stale, or cancelled result, is returned at once.
+
+  The delay before attempt `n` (from 0) is the response `Retry-After` when it
+  is present. Otherwise it is `:retry_base_delay * 2^n` milliseconds, capped at
+  30 seconds, with jitter over its upper half. The delay must end before the
+  attempt and run deadlines. When it cannot, the fetch fails without a retry.
   """
 
   defmodule Spec do
     @moduledoc """
     Spec for defining a fetch retrier.
+
+    `fetch_url` returns `{:error, %Crawler.Fetcher.Retryable{}}` for a
+    transient failure. The retrier may return that result; the fetcher unwraps
+    it to `{:error, reason}`.
     """
 
     @type fetch_url :: fun
@@ -14,38 +28,56 @@ defmodule Crawler.Fetcher.Retrier do
     @callback perform(fetch_url, opts) :: term
   end
 
-  use Retry
+  alias Crawler.Deadline
+  alias Crawler.Fetcher.Retryable
 
   @behaviour __MODULE__.Spec
 
-  @doc """
-  More information: [https://github.com/safwank/ElixirRetry](https://github.com/safwank/ElixirRetry)
-  """
-  def perform(fetch_url, opts) do
-    retry with: exponential_backoff() |> cap(1_000) |> Stream.take(retry_count(opts)),
-          atoms: &retryable?/1,
-          rescue_only: [] do
-      fetch_url.()
+  @base_delay 1_000
+  @max_backoff 30_000
+
+  @impl true
+  def perform(fetch_url, opts), do: attempt(fetch_url, opts, 0)
+
+  defp attempt(fetch_url, opts, count) do
+    case fetch_url.() do
+      {:error, %Retryable{} = failure} = result ->
+        with true <- count < retry_count(opts),
+             {:ok, delay} <- fitting_delay(failure, opts, count) do
+          Process.sleep(delay)
+          attempt(fetch_url, opts, count + 1)
+        else
+          _no_retry -> result
+        end
+
+      result ->
+        result
     end
   end
 
-  defp retryable?({:error, reason}), do: not terminal?(reason)
-  defp retryable?(_result), do: false
+  defp fitting_delay(failure, opts, count) do
+    delay = failure.retry_after || backoff(opts, count)
 
-  defp terminal?({kind, _detail}) when kind in [:limit, :deadline], do: true
+    if Enum.all?(deadlines(opts), &(delay < Deadline.remaining(&1))),
+      do: {:ok, delay},
+      else: :no_time
+  end
 
-  defp terminal?(reason)
-       when reason in [
-              :stale,
-              :cancelled,
-              :closed_export,
-              :representation_deferred,
-              :control_prepared
-            ],
-       do: true
+  defp backoff(opts, count) do
+    ceiling = min(base_delay(opts) * Integer.pow(2, min(count, 30)), @max_backoff)
+    floor = div(ceiling, 2)
+    floor + :rand.uniform(ceiling - floor + 1) - 1
+  end
 
-  defp terminal?(%{reason: reason}), do: terminal?(reason)
-  defp terminal?(_reason), do: false
+  defp deadlines(opts) do
+    Enum.filter(
+      [opts[:deadline], opts[:crawler_deadline], opts[:run_deadline]],
+      &is_struct(&1, Deadline)
+    )
+  end
+
+  defp base_delay(%{retry_base_delay: delay}) when is_integer(delay) and delay >= 0, do: delay
+  defp base_delay(_opts), do: @base_delay
 
   defp retry_count(%{retries: retries}) when is_integer(retries) and retries > 0, do: retries
   defp retry_count(_opts), do: 0

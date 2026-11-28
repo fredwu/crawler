@@ -1,9 +1,9 @@
 defmodule Crawler.Fetcher.RequesterTest do
   use Crawler.TestCase, async: true
 
+  alias Crawler.Cookies
   alias Crawler.Fetcher.Modifier
   alias Crawler.Fetcher.Requester
-  alias Crawler.HTTP
 
   doctest Requester
 
@@ -68,7 +68,10 @@ defmodule Crawler.Fetcher.RequesterTest do
     assert Req.Request.get_header(request, "x-crawler-test") == ["modifier"]
     assert request.options[:redirect] == true
     assert request.options[:max_redirects] == 5
-    assert request.options[:retry] == false
+    refute Map.has_key?(request.options, :retry)
+    refute Map.has_key?(request.options, :redirect_trusted)
+    refute Keyword.has_key?(request.response_steps, :retry)
+    refute Keyword.has_key?(request.error_steps, :retry)
     assert request.options[:decode_body] == false
     assert request.options[:receive_timeout] == 123
   end
@@ -278,13 +281,14 @@ defmodule Crawler.Fetcher.RequesterTest do
     def opts(_opts), do: [auth: {:bearer, "from-modifier"}]
   end
 
-  test "caller credentials stay on the seed host when the scheme or port changes" do
-    assert HTTP.same_host?("https://Example.com:8443/a", "http://example.com/b")
-    refute HTTP.same_host?("http://example.com/a", "http://www.example.com/a")
-    refute HTTP.same_host?("http://example.com/a", "http://example.com./a")
-    refute HTTP.same_host?("http://example.com/a", "https://cdn.test/a")
+  test "caller credentials stay only on the seed origin" do
+    assert Cookies.same_origin?("https://Example.com/a", "https://example.com:443/b")
+    refute Cookies.same_origin?("https://example.com:8443/a", "https://example.com/b")
+    refute Cookies.same_origin?("https://example.com/a", "http://example.com/a")
+    refute Cookies.same_origin?("http://example.com/a", "http://www.example.com/a")
+    refute Cookies.same_origin?("http://example.com/a", "http://example.com./a")
 
-    kept = credential_request("https://example.com:8443/port", "http://example.com/start")
+    kept = credential_request("https://example.com:8443/port", "https://example.com:8443/start")
     assert Req.Request.get_header(kept, "cookie") == ["user=from-user"]
     assert Req.Request.get_header(kept, "x-secret") == ["top-secret"]
     assert Req.Request.get_header(kept, "authorization") == ["Bearer from-req"]
@@ -294,8 +298,13 @@ defmodule Crawler.Fetcher.RequesterTest do
     assert Req.Request.get_header(kept, "accept-encoding") == ["gzip, deflate"]
     assert kept.options[:auth] == {:bearer, "from-req"}
 
-    for url <- ["https://cdn.test/app.js", "https://www.example.com/page"] do
-      dropped = credential_request(url, "http://example.com/start")
+    for url <- [
+          "https://cdn.test/app.js",
+          "https://www.example.com/page",
+          "https://example.com/port",
+          "http://example.com:8443/port"
+        ] do
+      dropped = credential_request(url, "https://example.com:8443/start")
       assert Req.Request.get_header(dropped, "cookie") == []
       assert Req.Request.get_header(dropped, "x-secret") == []
       assert Req.Request.get_header(dropped, "authorization") == []
@@ -311,7 +320,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     assert Req.Request.get_header(untouched, "cookie") == ["user=from-user"]
   end
 
-  test "a foreign host does not regain caller credentials on a later same-host redirect" do
+  test "a foreign host does not regain caller credentials on a later same-origin redirect" do
     owner = self()
 
     adapter = fn request ->
@@ -353,9 +362,9 @@ defmodule Crawler.Fetcher.RequesterTest do
         Req.Request.get_header(request, "x-secret")
       })
 
-      if request.url.port == 8443 do
+      if request.url.path == "/port" do
         {request,
-         Req.Response.new(status: 302, headers: [{"location", "https://example.com/land"}])}
+         Req.Response.new(status: 302, headers: [{"location", "https://example.com:8443/land"}])}
       else
         {request, Req.Response.new(status: 200, body: "ok")}
       end
@@ -364,7 +373,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     assert {:ok, %Req.Response{status: 200}} =
              Requester.make(%{
                url: "https://example.com:8443/port",
-               site: "http://example.com/start",
+               site: "https://example.com:8443/start",
                user_agent: "Crawler Test",
                modifier: CredentialModifier,
                req_options: [adapter: same_host, auth: {:bearer, "from-req"}]
@@ -373,11 +382,11 @@ defmodule Crawler.Fetcher.RequesterTest do
     assert_received {:hop, "https://example.com:8443/port", ["user=from-user"],
                      ["Bearer from-req"], ["top-secret"]}
 
-    assert_received {:hop, "https://example.com/land", ["user=from-user"], ["Bearer from-req"],
-                     ["top-secret"]}
+    assert_received {:hop, "https://example.com:8443/land", ["user=from-user"],
+                     ["Bearer from-req"], ["top-secret"]}
   end
 
-  test "leaving the seed host does not restore caller credentials on the next foreign hop" do
+  test "leaving the seed origin does not restore caller credentials on the next foreign hop" do
     owner = self()
 
     adapter = fn request ->

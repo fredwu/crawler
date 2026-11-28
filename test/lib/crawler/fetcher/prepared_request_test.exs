@@ -233,9 +233,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     for options <- [
           [adapter: adapter],
           [plug: {Req.Test, name}, body: Stream.map(["payload"], & &1)],
-          [plug: {Req.Test, name}, into: into],
-          [plug: {Req.Test, name}, retry: fn _, _ -> false end],
-          [plug: {Req.Test, name}, retry_delay: fn _ -> 0 end]
+          [plug: {Req.Test, name}, into: into]
         ] do
       opts = %{url: "https://seed.test/", req_options: options}
       assert {:ok, first} = Requester.prepare(opts)
@@ -252,6 +250,26 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
 
         assert first.request === frozen
       end
+    end
+  end
+
+  test "Req retry options are removed and do not make a request opaque" do
+    name = {__MODULE__, make_ref()}
+    Req.Test.stub(name, fn conn -> Plug.Conn.send_resp(conn, 503, "busy") end)
+
+    for options <- [
+          [retry: fn _, _ -> true end],
+          [retry_delay: fn _ -> 0 end],
+          [retry: :transient, max_retries: 3, retry_log_level: :info]
+        ] do
+      opts = %{url: "https://seed.test/", req_options: [plug: {Req.Test, name}] ++ options}
+      plain = %{url: "https://seed.test/", req_options: [plug: {Req.Test, name}]}
+      assert {:ok, prepared} = Requester.prepare(opts)
+      assert {:ok, baseline} = Requester.prepare(plain)
+      refute prepared.context.opaque?
+      assert prepared.equivalence == baseline.equivalence
+      assert Map.take(prepared.request.options, [:retry, :retry_delay, :max_retries]) == %{}
+      assert {:ok, %Req.Response{status: 503}} = Requester.send(prepared)
     end
   end
 
@@ -507,7 +525,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     end
   end
 
-  test "same-host scheme and port changes retain auth and custom headers while same-origin narrows cookies" do
+  test "a scheme and port change drops auth, custom headers and the caller cookie in every mode" do
     owner = self()
 
     adapter = fn request ->
@@ -537,9 +555,10 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       assert_receive {:hop, "https://seed.test/first", first}
       assert_receive {:hop, "http://seed.test:8080/last", last}
       assert first["cookie"] == ["caller=one"]
-      assert last["authorization"] == ["Bearer retained"]
-      assert last["x-secret"] == ["retained"]
-      assert last["cookie"] == if(credentials == :include, do: ["caller=one"], else: nil)
+      assert first["authorization"] == ["Bearer retained"]
+      assert last["authorization"] == nil
+      assert last["x-secret"] == nil
+      assert last["cookie"] == nil
     end
   end
 

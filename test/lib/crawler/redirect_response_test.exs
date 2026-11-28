@@ -78,8 +78,8 @@ defmodule Crawler.RedirectResponseTest do
     end)
 
     assert RequestLog.frequencies(seen) == %{
-             {"ex.com", "/id/cap-js"} => 2,
-             {"ex.com", "/id/cap-evil"} => 2
+             {"ex.com", "/id/cap-js"} => 1,
+             {"ex.com", "/id/cap-evil"} => 1
            }
   end
 
