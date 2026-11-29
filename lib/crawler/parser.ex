@@ -112,7 +112,11 @@ defmodule Crawler.Parser do
     with {:ok, prepared} <- page_preparation(page),
          {:ok, prepared, credit, control?} <- ingest_page(prepared, Map.get(page, :credit)),
          :ok <- Producer.discover(prepared, credit, control?) do
-      opts = if control?, do: Map.put(opts, :count_page, false), else: opts
+      opts =
+        if control?,
+          do: Map.merge(opts, %{count_page: false, control_document: true}),
+          else: opts
+
       previous = page
       page = %{page | opts: opts}
 

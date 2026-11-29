@@ -71,6 +71,9 @@ defmodule Crawler.Store.InvalidSizeTest do
         unfunded: {:funding, :improper},
         unfunded: {:funding, :long},
         unfunded: {:funding, :later},
+        unfunded: {:funding, :no_receipt},
+        unfunded: {:funding, :no_capacity},
+        stale: {:commit, {:op, 0}, 8},
         stale: {:commit, {:op, 1}, 8},
         stale: {:commit, "ref", 8},
         stale: {:commit_response, {:op, :first}, 8, 8},
@@ -108,6 +111,8 @@ defmodule Crawler.Store.InvalidSizeTest do
       :improper -> %{credit | retained: [receipt | receipt]}
       :long -> %{credit | backing: List.duplicate(receipt, 5)}
       :later -> %{credit | retained: [{:op, 2}]}
+      :no_receipt -> %{credit | retained: [{:op, 0}]}
+      :no_capacity -> %{credit | unavailable: {:shortfall, 0, 1, 0}}
     end
   end
 

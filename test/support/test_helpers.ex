@@ -1,5 +1,5 @@
 defmodule Crawler.TestHelpers do
-  import ExUnit.Assertions, only: [refute: 1]
+  import ExUnit.Assertions, only: [assert: 1, refute: 1]
 
   def start_crawl(url, opts \\ []) do
     result = Crawler.crawl(url, opts)
@@ -16,6 +16,18 @@ defmodule Crawler.TestHelpers do
       _ ->
         result
     end
+  end
+
+  @doc """
+  Drops what other tests left in the Store and waits until it is gone. Their idle
+  source caches give way when memory is short, which changes what a test of the
+  shared budget measures. Only a sync test may call it.
+  """
+  def empty_store do
+    for {{scope, _generation}, _run} <- :sys.get_state(Crawler.Store).resources.runs,
+        do: Crawler.Store.dispose_scope(scope)
+
+    wait(fn -> assert :sys.get_state(Crawler.Store).resources.runs == %{} end)
   end
 
   # Retry sleeps can run late when the suite is loaded.

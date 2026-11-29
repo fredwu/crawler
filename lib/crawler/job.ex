@@ -78,14 +78,22 @@ defmodule Crawler.Job do
     def from_result({:error, reason}), do: new(:failed, reason)
     def from_result({:warn, reason}), do: new(:rejected, reason)
 
-    def from_result(%Crawler.Store.Page{opts: %{count_page: false}}),
+    # The parser found a sitemap or a feed.
+    def from_result(%Crawler.Store.Page{opts: %{control_document: true}}),
       do: new(:succeeded, :control_document)
+
+    def from_result(%Crawler.Store.Page{opts: %{count_page: false}}),
+      do: new(:succeeded, :uncounted_page)
 
     def from_result(%Crawler.Store.Page{}), do: new(:succeeded)
     def from_result({:ok, %Crawler.Store.Page{} = page}), do: from_result(page)
     def from_result({:ok, _}), do: new(:succeeded)
     def from_result(:ok), do: new(:succeeded)
     def from_result(other), do: new(:failed, other)
+
+    @doc "Whether the outcome is of a document that is no page of the page count."
+    def uncounted?(%__MODULE__{reason: reason}),
+      do: reason in [:control_document, :uncounted_page]
 
     def limited(key) when is_atom(key), do: new(:limited, {:limit, key})
 

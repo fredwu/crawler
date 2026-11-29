@@ -1018,7 +1018,7 @@ defmodule Crawler.Frontier do
 
     succeeded? =
       group.succeeded? or
-        (outcome.status == :succeeded and outcome.reason != :control_document)
+        (outcome.status == :succeeded and not Outcome.uncounted?(outcome))
 
     extra = if not group.succeeded? and succeeded?, do: 1, else: 0
     group = %{group | active: MapSet.delete(group.active, claim), succeeded?: succeeded?}

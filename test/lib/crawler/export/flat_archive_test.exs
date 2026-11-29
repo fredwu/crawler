@@ -132,10 +132,12 @@ defmodule Crawler.Export.FlatArchiveTest do
     assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
   end
 
-  test "a sitemap that the crawl starts with is no page", c do
-    extra = [attempt_timeout: 1_000, timeout: :infinity]
-    opts = crawl(c, 1, extra, "/slow-map.xml")
-    assert_limited(c, opts, {:deadline, :attempt})
+  for extra <- [[], [count_page: false]] do
+    test "a sitemap that the crawl starts with is no page #{inspect(extra)}", c do
+      extra = [attempt_timeout: 1_000, timeout: :infinity] ++ unquote(extra)
+      opts = crawl(c, 1, extra, "/slow-map.xml")
+      assert_limited(c, opts, {:deadline, :attempt})
+    end
   end
 
   test "a page that is not counted is a page of the archive", c do

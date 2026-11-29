@@ -114,19 +114,25 @@ defmodule Crawler.Store.ResourceOps do
     end
   end
 
-  # An operation names a receipt, or the result of an operation before it.
   defp invalid_batch(ops) do
-    if proper?(ops),
-      do: ops |> Enum.with_index() |> Enum.find_value(fn {op, index} -> invalid(op, index) end),
-      else: :stale
+    if proper?(ops), do: ops |> List.to_tuple() |> invalid_from(0), else: :stale
   end
+
+  defp invalid_from(ops, index) when index == tuple_size(ops), do: nil
+
+  defp invalid_from(ops, index),
+    do: invalid(elem(ops, index), {ops, index}) || invalid_from(ops, index + 1)
 
   defp proper?(list), do: is_list(list) and not List.improper?(list)
 
-  defp ref?({:op, of}, index), do: is_size(of) and of < index
-  defp ref?(ref, _index), do: is_reference(ref)
+  # An operation names a receipt, or an operation before it that reserves one.
+  defp ref?({:op, of}, at), do: result?(of, at, [:reserve, :reserve_up_to])
+  defp ref?(ref, _at), do: is_reference(ref)
 
-  defp invalid({op, kind, bytes, holder}, _index) when op in [:reserve, :reserve_up_to] do
+  defp result?(of, {ops, index}, names),
+    do: is_size(of) and of < index and elem(elem(ops, of), 0) in names
+
+  defp invalid({op, kind, bytes, holder}, _at) when op in [:reserve, :reserve_up_to] do
     cond do
       not is_size(bytes) -> :invalid_size
       not Resources.kind?(kind) -> :invalid_kind
@@ -135,38 +141,38 @@ defmodule Crawler.Store.ResourceOps do
     end
   end
 
-  defp invalid({:commit, ref, bytes}, index) do
+  defp invalid({:commit, ref, bytes}, at) do
     cond do
       not is_size(bytes) -> :invalid_size
-      not ref?(ref, index) -> :stale
+      not ref?(ref, at) -> :stale
       true -> nil
     end
   end
 
-  defp invalid({:commit_response, ref, bytes, copy}, index) do
+  defp invalid({:commit_response, ref, bytes, copy}, at) do
     cond do
       not is_size(bytes) or not is_size(copy) -> :invalid_size
       copy > bytes -> :invalid_response_charge
-      not ref?(ref, index) -> :stale
+      not ref?(ref, at) -> :stale
       true -> nil
     end
   end
 
-  defp invalid({:funding, credit}, index), do: invalid({:funding, credit, self()}, index)
+  defp invalid({:funding, credit}, at), do: invalid({:funding, credit, self()}, at)
 
-  defp invalid({:funding, credit, holder}, index) do
-    if is_pid(holder) and Funding.capsule?(credit, &ref?(&1, index)) and
-         unavailable?(credit.unavailable, index),
+  defp invalid({:funding, credit, holder}, at) do
+    if is_pid(holder) and Funding.capsule?(credit, &ref?(&1, at)) and
+         unavailable?(credit.unavailable, at),
        do: nil,
        else: :unfunded
   end
 
-  defp invalid(_op, _index), do: :stale
+  defp invalid(_op, _at), do: :stale
 
-  defp unavailable?({:shortfall, base, maximum, of}, index),
-    do: is_size(base) and is_size(maximum) and is_size(of) and of < index
+  defp unavailable?({:shortfall, base, maximum, of}, at),
+    do: is_size(base) and is_size(maximum) and result?(of, at, [:reserve_up_to])
 
-  defp unavailable?(value, _index), do: is_size(value)
+  defp unavailable?(value, _at), do: is_size(value)
 
   defp step(state, _context, [], results, _reserved), do: {{:ok, Enum.reverse(results)}, state}
 
@@ -284,10 +290,8 @@ defmodule Crawler.Store.ResourceOps do
 
   # `Funding.validate/4` rejects what is not a size.
   defp unavailable({:shortfall, base, maximum, index}, results) do
-    case Enum.at(results, index) do
-      {_receipt, capacity} -> base + maximum - capacity
-      _ -> nil
-    end
+    {_receipt, capacity} = Enum.at(results, index)
+    base + maximum - capacity
   end
 
   defp unavailable(value, _results), do: value

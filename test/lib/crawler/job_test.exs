@@ -41,4 +41,16 @@ defmodule Crawler.JobTest do
       assert Job.Outcome.from_result({:warn, {:limit, key}}) === expected
     end
   end
+
+  test "a sitemap and a page that is not counted are no pages of the page count" do
+    for {opts, reason, uncounted?} <- [
+          {%{count_page: false, control_document: true}, :control_document, true},
+          {%{count_page: false}, :uncounted_page, true},
+          {%{}, nil, false}
+        ] do
+      outcome = Job.Outcome.from_result(%Crawler.Store.Page{opts: opts})
+      assert %Job.Outcome{status: :succeeded, reason: ^reason} = outcome
+      assert Job.Outcome.uncounted?(outcome) == uncounted?
+    end
+  end
 end

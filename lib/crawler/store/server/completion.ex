@@ -90,11 +90,11 @@ defmodule Crawler.Store.Server.Completion do
         else: state
 
     state =
-      if outcome.status == :succeeded and page?(outcome, job),
+      if outcome.status == :succeeded and outcome.reason != :control_document,
         do: ExportRun.document(state, {scope, generation}, job),
         else: state
 
-    if outcome.reason == :control_document and
+    if Crawler.Job.Outcome.uncounted?(outcome) and
          Shared.current_work?(state, nil, scope, generation, queue) do
       DB.update({job.logical_key, scope}, fn page ->
         %{page | opts: Map.put(page.opts || %{}, :count_page, false)}
@@ -109,11 +109,6 @@ defmodule Crawler.Store.Server.Completion do
 
     if Map.has_key?(state.scopes, scope), do: Pages.settle_scope_work(state, scope), else: state
   end
-
-  # The parser finds that a page is a sitemap or a feed. A job that counts no page
-  # has that outcome whatever it is.
-  defp page?(%{reason: :control_document}, job), do: job.opts[:count_page] == false
-  defp page?(_outcome, _job), do: true
 
   def reattempt_representation(state, job, id) do
     opts = job.opts

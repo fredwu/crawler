@@ -17,6 +17,8 @@ defmodule Crawler.Store.ExportFundingTest do
   @body "export funding fixture"
 
   setup do
+    Crawler.TestHelpers.empty_store()
+
     root =
       Path.join(
         Crawler.TestHelpers.physical_tmp(),

@@ -320,8 +320,11 @@ defmodule Crawler.HTTP.Body do
          do: {:ok, copied(data), state}
   end
 
-  defp copied(data) when is_binary(data), do: :binary.copy(data)
-  defp copied(data), do: IO.iodata_to_binary(data)
+  # A list of one binary is that binary.
+  defp copied(data) do
+    binary = IO.iodata_to_binary(data)
+    if shared?(binary), do: :binary.copy(binary), else: binary
+  end
 
   defp shared?(body), do: :binary.referenced_byte_size(body) != byte_size(body)
 

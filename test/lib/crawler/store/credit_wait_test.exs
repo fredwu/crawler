@@ -10,13 +10,9 @@ defmodule Crawler.Store.CreditWaitTest do
   # Small enough that an execution which holds it and retains it is not large.
   @copy 262_144
 
-  # The tests fill what is free, so nothing that other tests left may be released
-  # later, such as their idle source caches.
+  # The tests fill what is free.
   setup do
-    for {{scope, _generation}, _run} <- :sys.get_state(Store).resources.runs,
-        do: Store.dispose_scope(scope)
-
-    Crawler.TestHelpers.wait(fn -> assert :sys.get_state(Store).resources.runs == %{} end)
+    Crawler.TestHelpers.empty_store()
     :ok
   end
 

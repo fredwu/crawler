@@ -391,6 +391,7 @@ defmodule Crawler.Fetcher.BodyFundingTest do
 
   for {name, data} <- [
         part: quote(do: &binary_part(&1, 1_000, 80_000)),
+        part_in_list: quote(do: &[binary_part(&1, 1_000, 80_000)]),
         list: quote(do: &[binary_part(&1, 1_000, 40_000), binary_part(&1, 41_000, 40_000)])
       ] do
     test "a chunk does not keep the buffer of its transport (#{name})" do
