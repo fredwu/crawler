@@ -20,8 +20,10 @@ defmodule Crawler.Store.Server.Robots do
         {{:reply, {:ready, rules}}, state} ->
           reply_robots_reader(state, scope, origin, pid, Rules.agent_rules(rules, user_agent))
 
-        {{:reply, reply}, state} ->
-          {:reply, reply, state}
+        # The owner replaces whatever was kept for the origin, such as an
+        # expired failure.
+        {{:reply, :owner}, state} ->
+          {:reply, :owner, drop_receipt(state, {scope, generation}, origin)}
 
         {{:noreply, :wait}, state} ->
           {:noreply, state}
@@ -59,15 +61,19 @@ defmodule Crawler.Store.Server.Robots do
   end
 
   def handle(
-        {:cache_robots_failure, scope, origin, rules, generation, queue, ttl},
+        {:cache_robots_failure, scope, origin, rules, generation, queue,
+         %{ttl: ttl, receipt: receipt}},
         {pid, _tag},
         state,
         lease
       ) do
-    if Shared.current_work?(state, lease, scope, generation, queue) and not is_nil(generation) do
+    if Shared.current_work?(state, lease, scope, generation, queue) and not is_nil(generation) and
+         Authority.resource_current?(receipt, lease, self()) and
+         match?({:loading, _, ^pid, ^queue, _}, get_in(state.robots, [scope, origin])) do
       {waiters, state} =
         State.cache_robots_failure(state, scope, origin, rules, pid, queue, ttl)
 
+      state = keep_receipt(state, scope, origin, receipt)
       reply_robots(waiters, {:ready, rules})
       {:reply, :ok, state}
     else
@@ -185,25 +191,7 @@ defmodule Crawler.Store.Server.Robots do
 
   defp finish_owned_robots(state, scope, origin, rules, pid, queue, receipt) do
     {waiters, state} = State.finish_robots(state, scope, origin, rules, pid, queue)
-    run = {scope, State.generation(state, scope)}
-
-    state =
-      if receipt do
-        {_, state} =
-          ResourceManager.transition(state, Resources.adopt(state.resources, receipt, self()))
-
-        robots =
-          Map.update(
-            state.robots_receipts,
-            run,
-            %{origin => receipt},
-            &Map.put(&1, origin, receipt)
-          )
-
-        ResourceManager.hold(%{state | robots_receipts: robots}, receipt, :robots, scope)
-      else
-        state
-      end
+    state = if receipt, do: keep_receipt(state, scope, origin, receipt), else: state
 
     state =
       Enum.reduce(waiters, state, fn {from, _queue, user_agent}, state ->
@@ -215,6 +203,33 @@ defmodule Crawler.Store.Server.Robots do
       end)
 
     {:reply, :ok, state}
+  end
+
+  defp keep_receipt(state, scope, origin, receipt) do
+    run = {scope, State.generation(state, scope)}
+
+    {_, state} =
+      ResourceManager.transition(state, Resources.adopt(state.resources, receipt, self()))
+
+    robots =
+      Map.update(state.robots_receipts, run, %{origin => receipt}, &Map.put(&1, origin, receipt))
+
+    ResourceManager.hold(%{state | robots_receipts: robots}, receipt, :robots, scope)
+  end
+
+  defp drop_receipt(state, run, origin) do
+    case state.robots_receipts do
+      %{^run => %{^origin => receipt} = origins} ->
+        index =
+          if map_size(origins) == 1,
+            do: Map.delete(state.robots_receipts, run),
+            else: Map.put(state.robots_receipts, run, Map.delete(origins, origin))
+
+        ResourceManager.unhold(%{state | robots_receipts: index}, receipt, :robots)
+
+      _ ->
+        state
+    end
   end
 
   defp retain_robots_reader(state, receipt, arena, lease, worker) do

@@ -29,6 +29,15 @@ defmodule Crawler.Snapper.SrcsetSourceTest do
     assert body == ~s|<img srcset="#{comma}&#32;1x&#44; #{next}&#32;2x">|
   end
 
+  test "an encoded comma that ends a candidate URL stays outside the replaced span" do
+    source = ~s|<img srcset="a&#44;b.png&#32;1x&#44; next.png&#44;">|
+    assert discovered(source) == ["http://example.com/a,b.png", "http://example.com/next.png"]
+    comma = "http://example.com/a,b.png"
+    next = "http://example.com/next.png"
+    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, @opts)
+    assert body == ~s|<img srcset="#{comma}&#32;1x&#44; #{next}&#44;">|
+  end
+
   test "inactive duplicate attributes and data candidates preserve exact source bytes" do
     source =
       ~s|<img srcset="data:image/png;base64,AAAA&#32;1x&#44; a.png&#32;2x" srcset="a.png&#32;1x">|

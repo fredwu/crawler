@@ -5,6 +5,8 @@ defmodule Crawler.Parser.CssCommentsTest do
 
   import Crawler.ParseHelpers
 
+  alias Crawler.StandaloneRewriteHelpers
+
   test "ignores URL, import, and image-set syntax in comments" do
     source = """
     /* url("hidden.png"); @import "hidden.css"; image-set("hidden-set.png" 1x); */
@@ -81,6 +83,36 @@ defmodule Crawler.Parser.CssCommentsTest do
     source = ~S|url(&quot;foo&#92;)bar.png&quot;),url(&quot;\26 amp;.png&quot;)|
 
     assert css_values(source, mode: :attribute) == ["foo)bar.png", "&amp;.png"]
+  end
+
+  test "the source span of a URL covers an HTML entity that forms a CSS escape" do
+    source =
+      ~s|<p style="background:url(&quot;foo&#92;)bar.png&quot;),| <>
+        ~S|url(&quot;\26 amp;.png&quot;)">text</p>|
+
+    opts = %{
+      url: "http://example.com/",
+      content_type: "text/html",
+      html_tag: "a",
+      assets: ["css", "images"]
+    }
+
+    assert {:ok, body} =
+             StandaloneRewriteHelpers.replace_bound(
+               source,
+               opts,
+               fn
+                 %{value: "foo)bar.png"} -> :first
+                 %{value: "&amp;.png"} -> :second
+               end,
+               %{first: {:ok, "first.png"}, second: {:ok, "second.png"}}
+             )
+
+    # Each whole URL is replaced, and nothing beside it.
+    assert Regex.match?(
+             ~r/\A<p style="background:url\((&quot;)?first\.png(&quot;)?\),url\((&quot;)?second\.png(&quot;)?\)">text<\/p>\z/,
+             body
+           )
   end
 
   test "string continuations and nested image sets preserve resource boundaries" do

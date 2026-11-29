@@ -64,6 +64,9 @@ defmodule Crawler.Store.Resources do
             receipts: %{},
             holders: %{},
             budget: nil,
+            large: %{},
+            large_next: 0,
+            arena_next: 0,
             stats: %{visited: 0, released: 0}
 
   def new(opts \\ %{}) do
@@ -160,7 +163,12 @@ defmodule Crawler.Store.Resources do
       metadata: metadata,
       count: 0,
       open?: true,
-      pressed?: false
+      pressed?: false,
+      waiting?: false,
+      order: state.arena_next,
+      body: nil,
+      partial?: false,
+      body_cap: Map.get(Map.new(opts), :body_cap, 0)
     }
 
     run_record =
@@ -178,6 +186,7 @@ defmodule Crawler.Store.Resources do
     state = %{
       state
       | open_arenas: state.open_arenas + 1,
+        arena_next: state.arena_next + 1,
         runs: Map.put(state.runs, run, run_record),
         arenas: Map.put(state.arenas, arena, record)
     }
@@ -222,7 +231,7 @@ defmodule Crawler.Store.Resources do
     cond do
       needed <= 0 -> {:ok, state}
       record.granted + needed > record.cap -> {:error, {:limit, :arena_capacity}}
-      needed > headroom(state, record, needed) -> {:error, {:limit, :max_retained_bytes}}
+      needed > headroom(state, arena, needed) -> {:error, {:limit, :max_retained_bytes}}
       true -> {:ok, draw(state, arena, needed)}
     end
   end
@@ -238,7 +247,7 @@ defmodule Crawler.Store.Resources do
 
     case grow(state, arena, target) do
       {:error, {:limit, :max_retained_bytes}} = error ->
-        room = headroom(state, record, target - record.free)
+        room = headroom(state, arena, target - record.free)
 
         if room >= partial_floor(state, record.run),
           do: grow(state, arena, record.free + room),
@@ -251,11 +260,49 @@ defmodule Crawler.Store.Resources do
 
   defp partial_floor(state, run), do: div(min(state.limit, state.runs[run].limit), 8)
 
-  defp draw(state, arena, bytes) do
-    record = state.arenas[arena]
-    record = %{record | free: record.free + bytes, granted: record.granted + bytes}
-    account(%{state | arenas: Map.put(state.arenas, arena, record)}, record.run, bytes)
+  @doc "Ends the wait that `press/2` started."
+  def granted(state, arena) do
+    case state.arenas[arena] do
+      %{waiting?: true} = record ->
+        %{state | arenas: Map.put(state.arenas, arena, %{record | waiting?: false})}
+
+      _ ->
+        state
+    end
   end
+
+  defp draw(state, arena, bytes) do
+    record = %{state.arenas[arena] | waiting?: false}
+    record = %{record | free: record.free + bytes, granted: record.granted + bytes}
+    state = track_large(%{state | arenas: Map.put(state.arenas, arena, record)}, arena, record)
+    account(state, record.run, bytes)
+  end
+
+  # Open arenas that hold more than a small share, in the order in which they
+  # became large.
+  defp track_large(state, arena, record) do
+    large? = record.open? and record.elastic? and record.granted > small(state)
+
+    case {large?, state.large} do
+      {true, %{^arena => _}} ->
+        state
+
+      {true, large} ->
+        %{
+          state
+          | large: Map.put(large, arena, state.large_next),
+            large_next: state.large_next + 1
+        }
+
+      {false, %{^arena => _} = large} ->
+        %{state | large: Map.delete(large, arena)}
+
+      {false, _large} ->
+        state
+    end
+  end
+
+  defp small(state), do: div(state.limit, 256)
 
   @doc """
   Lets an arena that has waited for credit draw into the margin that large
@@ -265,7 +312,10 @@ defmodule Crawler.Store.Resources do
   def press(state, arena) do
     case state.arenas[arena] do
       %{open?: true} = record ->
-        %{state | arenas: Map.put(state.arenas, arena, %{record | pressed?: true})}
+        %{
+          state
+          | arenas: Map.put(state.arenas, arena, %{record | pressed?: true, waiting?: true})
+        }
 
       _ ->
         state
@@ -277,14 +327,64 @@ defmodule Crawler.Store.Resources do
   # A large growth leaves an eighth of each budget for small reservations, so
   # a few large transient reservations cannot starve the small steps that
   # other executions need to finish and release credit.
-  defp headroom(%{budget: budget} = state, %{run: run, pressed?: pressed?}, needed) do
+  #
+  # Large arenas could each hold part of what they need and wait for the others.
+  # Growth beyond a small share therefore leaves, in the Store and in the run,
+  # what the oldest large arena can still need for its body, or for the partial
+  # credit that it works in after its body. Arenas that became large before it
+  # are exempt: they need no more, and they release what they take. Small growth
+  # is not refused for it, so its whole room is left too.
+  defp headroom(%{budget: budget} = state, arena, needed) do
+    %{run: run, pressed?: pressed?, granted: granted} = state.arenas[arena]
     record = state.runs[run]
     global = state.limit - state.used - budget.global
     run_room = record.limit - record.used - budget.run.(run)
     margin = div(min(state.limit, record.limit), 8)
-    room = min(global, run_room)
-    reserve = if pressed?, do: div(margin, 4), else: margin
-    if needed > margin, do: room - reserve, else: room
+
+    reserve =
+      cond do
+        needed <= margin -> 0
+        pressed? -> div(margin, 4)
+        true -> margin
+      end
+
+    if granted + needed <= small(state) do
+      min(global, run_room) - reserve
+    else
+      min(
+        global - max(reserve, owed(state, arena, Map.keys(state.large))),
+        run_room - max(reserve, owed(state, arena, in_run(state, run)))
+      )
+    end
+  end
+
+  defp in_run(state, run),
+    do: for({arena, _order} <- state.large, state.arenas[arena].run == run, do: arena)
+
+  # What `arena` leaves for the oldest of `large` that can still need credit.
+  defp owed(state, arena, large) do
+    case for(other <- large, need = need(state, other), do: {state.large[other], need}) do
+      [] ->
+        0
+
+      needs ->
+        {order, need} = Enum.min(needs)
+        # An arena that is not large yet comes after every large one.
+        if Map.get(state.large, arena, state.large_next) <= order,
+          do: 0,
+          else: need + small(state) * (state.open_arenas - map_size(state.large))
+    end
+  end
+
+  defp need(state, arena) do
+    %{body: body, body_cap: cap, partial?: partial?, run: run} = state.arenas[arena]
+    margin = partial_floor(state, run)
+
+    case state.receipts[body] do
+      %{actual: nil, capacity: capacity} -> max(cap - capacity, 0)
+      %{actual: _} when not partial? -> margin + div(margin, 4)
+      _ -> nil
+    end
   end
 
   def reserve(state, arena, lease, kind, capacity, holder \\ nil)
@@ -312,6 +412,7 @@ defmodule Crawler.Store.Resources do
              record = grown.arenas[arena],
              true <- record.free >= overhead or {:error, {:limit, :arena_capacity}} do
           capacity = min(maximum, record.free - overhead)
+          grown = %{grown | arenas: Map.put(grown.arenas, arena, %{record | partial?: true})}
 
           case reserve_in(grown, arena, record, kind, capacity, holder) do
             {{:ok, receipt}, state, effects} -> {{:ok, receipt, capacity}, state, effects}
@@ -585,6 +686,7 @@ defmodule Crawler.Store.Resources do
         state = %{
           state
           | arenas: Map.put(state.arenas, arena, record),
+            large: Map.delete(state.large, arena),
             open_arenas: state.open_arenas - 1
         }
 
@@ -679,6 +781,7 @@ defmodule Crawler.Store.Resources do
 
         state = spend(state, arena, cost)
         record = state.arenas[arena]
+        record = if kind == :response, do: %{record | body: ref}, else: record
 
         state = %{
           state
@@ -856,7 +959,11 @@ defmodule Crawler.Store.Resources do
     case state.arenas[arena] do
       %{open?: true, elastic?: true} = record ->
         record = %{record | granted: record.granted - bytes}
-        account(%{state | arenas: Map.put(state.arenas, arena, record)}, record.run, -bytes)
+
+        state =
+          track_large(%{state | arenas: Map.put(state.arenas, arena, record)}, arena, record)
+
+        account(state, record.run, -bytes)
 
       %{open?: true} ->
         spend(state, arena, -bytes)

@@ -173,6 +173,85 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     send(holder, :done)
   end
 
+  # Either request fits alone. If both held their bound, neither could decode.
+  test "whole-body requests that fit only one at a time both finish" do
+    test = self()
+    limit = :sys.get_state(Store).resources.limit
+    on_exit(fn -> :sys.replace_state(Store, &put_in(&1.resources.limit, limit)) end)
+    size = 3_600_000
+
+    adapter = fn request ->
+      send(test, {:adapter, self()})
+
+      receive do
+        :respond -> :ok
+      end
+
+      gzip = size |> :crypto.strong_rand_bytes() |> :zlib.gzip()
+      {request, gzip |> response() |> Req.Response.put_header("content-encoding", "gzip")}
+    end
+
+    tasks =
+      for index <- 1..2 do
+        scope = make_ref()
+        on_exit(fn -> Store.dispose_scope(scope) end)
+
+        opts =
+          Map.merge(options(%{scope: scope, observer: test}, "https://funding.test/#{index}"), %{
+            max_body: 4_000_000,
+            attempt_timeout: 10_000,
+            req_options: [adapter: adapter]
+          })
+
+        Task.async(fn ->
+          opts
+          |> Crawler.Options.assign_defaults()
+          |> Execution.run_job(fn owned ->
+            send(test, {:started, self()})
+
+            receive do
+              :fetch -> :ok
+            end
+
+            case Fetcher.fetch(owned) do
+              %Store.Page{body: body} -> byte_size(body)
+              other -> other
+            end
+          end)
+        end)
+      end
+
+    executors =
+      for _ <- tasks do
+        assert_receive {:started, executor}
+        executor
+      end
+
+    :sys.replace_state(Store, fn state ->
+      ledger = ResourceManager.ledger(state)
+      put_in(state.resources.limit, ledger.used + ledger.budget.global + 10_500_000)
+    end)
+
+    Enum.each(executors, &send(&1, :fetch))
+    assert_receive {:adapter, first}
+
+    both =
+      receive do
+        {:adapter, second} -> [first, second]
+      after
+        1_000 -> [first]
+      end
+
+    Enum.each(both, &send(&1, :respond))
+
+    if length(both) == 1 do
+      assert_receive {:adapter, second}, 8_000
+      send(second, :respond)
+    end
+
+    assert Enum.map(tasks, &Task.await(&1, 15_000)) == [size, size]
+  end
+
   test "a streaming adapter keeps the small first reservation until chunks arrive", c do
     test = self()
 
@@ -291,7 +370,12 @@ defmodule Crawler.Fetcher.BodyFundingTest do
   end
 
   defp run(c, url \\ "https://funding.test/page", req_options, callback) do
-    opts = %{
+    opts = Map.put(options(c, url), :req_options, req_options)
+    assert :ok = opts |> Crawler.Options.assign_defaults() |> Execution.run_job(callback)
+  end
+
+  defp options(c, url) do
+    %{
       url: url,
       scope: c.scope,
       observer: c.observer,
@@ -300,11 +384,8 @@ defmodule Crawler.Fetcher.BodyFundingTest do
       respect_robots: false,
       max_body: @max_body,
       retries: 0,
-      interval: 0,
-      req_options: req_options
+      interval: 0
     }
-
-    assert :ok = opts |> Crawler.Options.assign_defaults() |> Execution.run_job(callback)
   end
 
   defp response(body),

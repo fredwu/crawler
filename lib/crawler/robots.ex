@@ -6,8 +6,11 @@ defmodule Crawler.Robots do
   alias Crawler.Site
   alias Crawler.Sitemap
   alias Crawler.Store
+  alias Crawler.Store.Retained
 
   @initial_body 65_536
+  # A cached failure's map entry, expiry, and receipt records.
+  @failure_overhead 1_024
 
   def permitted_result(opts) do
     opts = opts |> Map.new() |> Crawler.Options.assign_defaults()
@@ -149,17 +152,39 @@ defmodule Crawler.Robots do
         error
 
       {:temporary, rules} ->
-        Store.cache_robots_failure(
-          opts[:scope],
-          origin,
-          rules,
-          opts[:generation],
-          opts[:queue],
-          opts.robots_failure_ttl
-        )
+        cache_failure(opts, origin, rules)
 
-        rules
+      # A local failure says nothing about the origin, so the next page asks again.
+      {:local, rules} ->
+        forget(opts, origin, rules)
     end
+  end
+
+  # A failure that the Store cannot pay to keep is not kept.
+  defp cache_failure(opts, origin, rules) do
+    with {:ok, bytes} <- Retained.bytes({origin, rules}, opts.max_analysis_bytes),
+         bytes = bytes + @failure_overhead,
+         {:ok, receipt} <-
+           Store.reserve_resource(opts, :analysis, bytes, Process.whereis(Store)),
+         :ok <- Store.commit_resource(receipt, bytes),
+         :ok <-
+           Store.cache_robots_failure(
+             opts[:scope],
+             origin,
+             rules,
+             opts[:generation],
+             opts[:queue],
+             %{ttl: opts.robots_failure_ttl, receipt: receipt}
+           ) do
+      rules
+    else
+      _ -> forget(opts, origin, rules)
+    end
+  end
+
+  defp forget(opts, origin, rules) do
+    Store.forget_robots(opts[:scope], origin, rules, opts[:generation], opts[:queue])
+    rules
   end
 
   defp follow_site_sitemaps(opts, origin, rules) do
@@ -214,11 +239,20 @@ defmodule Crawler.Robots do
         {:error, :stale} = error ->
           error
 
-        _ ->
-          {:temporary, Rules.disallow_all()}
+        {:error, reason} ->
+          {if(remote?(reason), do: :temporary, else: :local), Rules.disallow_all()}
       end
     end
   end
+
+  # Failures that the origin or the path to it caused.
+  defp remote?({:encoding, _name}), do: true
+  defp remote?({:redirect_rejected, _url}), do: true
+
+  defp remote?({:transport, %module{}}),
+    do: module in [Req.TransportError, Req.HTTPError, Req.TooManyRedirectsError]
+
+  defp remote?(_reason), do: false
 
   defp fit_receipt(_opts, _receipt, capacity, bytes) when bytes <= capacity, do: :ok
 

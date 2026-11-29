@@ -179,7 +179,8 @@ defmodule Crawler.HTTP.Body do
   defp finish_response(request, response, state) do
     case check_deadline(request, response) do
       :ok when is_nil(state) -> finish_unstreamed(request, response)
-      :ok -> finish_stream(request, response, state)
+      # An adapter can also return the encoded body that it streamed.
+      :ok -> finish_stream(request, %{response | body: ""}, state)
       {:error, error} -> Req.Request.halt(request, error)
     end
   end

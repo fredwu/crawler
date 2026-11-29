@@ -202,7 +202,11 @@ defmodule Crawler.Fetcher.RetrierTest do
     assert %Retryable{retry_after: 0} = evidence.("Wed, 21 Oct 2015 07:28:00 GMT")
     assert %Retryable{retry_after: nil} = evidence.("-1")
     assert %Retryable{retry_after: nil} = evidence.("soon")
-    assert %Retryable{retry_after: nil} = evidence.(String.duplicate("1", 65))
+    assert %Retryable{retry_after: nil} = evidence.(String.duplicate("x", 65))
+    assert %Retryable{retry_after: 5_000} = evidence.(String.duplicate("0", 64) <> "5")
+    assert %Retryable{retry_after: 0} = evidence.(String.duplicate("0", 65))
+    assert %Retryable{retry_after: delay} = evidence.(String.duplicate("1", 65))
+    assert delay > 4_294_967_295
     assert %Retryable{status: nil, retry_after: nil} = Retryable.new(:down, :timeout)
   end
 end

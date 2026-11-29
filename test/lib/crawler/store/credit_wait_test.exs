@@ -7,7 +7,8 @@ defmodule Crawler.Store.CreditWaitTest do
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
 
-  @copy 1_048_576
+  # Small enough that an execution which holds it and retains it is not large.
+  @copy 262_144
 
   test "a retain that other runs' credit blocks waits and succeeds once they release" do
     holder = spawn_holder()
@@ -67,7 +68,7 @@ defmodule Crawler.Store.CreditWaitTest do
   # before it gets that growth, and no other work holds credit.
   test "executions that only wait for each other's small charges all progress" do
     test = self()
-    count = 8
+    count = 56
     hold = div(free_credit() - 14_000_000, count)
 
     executions =
@@ -108,6 +109,129 @@ defmodule Crawler.Store.CreditWaitTest do
       assert capacity >= 8_000_000
     end
   end
+
+  test "when every execution waits, the last to become large fails at once and the rest go on" do
+    share = div(free_credit(), 2) - 4_000_000
+
+    first = start_filler(share)
+    second = start_filler(share)
+    send(first, {:grow, 12_000_000})
+    send(second, {:grow, 12_000_000})
+
+    assert_receive {:grown, ^second, {:error, {:limit, :max_retained_bytes}}}, 3_000
+    refute_received {:grown, ^first, _}
+    send(second, :done)
+    assert_receive {:grown, ^first, {:ok, _receipt}}, 3_000
+    send(first, :done)
+  end
+
+  test "a lone execution that the budget cannot pay fails before its deadline" do
+    filler = start_filler(free_credit() - 4_000_000, Process.whereis(Store))
+    send(filler, {:grow, 8_000_000})
+    assert_receive {:grown, ^filler, {:error, {:limit, :max_retained_bytes}}}, 3_000
+    send(filler, :done)
+  end
+
+  test "an execution that still works is waited for", _c do
+    share = div(free_credit(), 2) - 4_000_000
+    working = start_filler(share)
+    waiting = start_filler(share)
+    send(waiting, {:grow, 12_000_000})
+    refute_receive {:grown, ^waiting, _}, 1_000
+    send(working, :done)
+    assert_receive {:grown, ^waiting, {:ok, _receipt}}, 3_000
+    send(waiting, :done)
+  end
+
+  # An execution in its own run that holds `bytes` and grows when told to. A
+  # `holder` other than itself leaves its grants undelivered.
+  defp start_filler(bytes, holder \\ nil) do
+    test = self()
+
+    spawn_link(fn ->
+      opts = %{scope: make_ref(), max_analysis_bytes: 67_108_864, attempt_timeout: 30_000}
+
+      Crawler.Execution.run(opts, fn owned ->
+        for _ <- 1..16 do
+          {:ok, receipt} =
+            Store.reserve_resource(owned, :scratch, div(bytes, 16), holder || self())
+
+          :ok = Store.commit_resource(receipt, div(bytes, 16))
+        end
+
+        send(test, {:filled, self()})
+
+        receive do
+          {:grow, more} ->
+            send(test, {:grown, self(), Store.reserve_resource(owned, :scratch, more)})
+
+            receive do
+              :done -> :ok
+            end
+
+          :done ->
+            :ok
+        end
+      end)
+    end)
+
+    assert_receive {:filled, filler}
+    on_exit(fn -> send(filler, :done) end)
+    filler
+  end
+
+  test "bodies that grow in steps never hold what the oldest needs to finish" do
+    cap = 21_000_000
+    ledger = %{Resources.new(%{max_retained_bytes: 64_000_000}) | budget: free_budget()}
+
+    {bodies, ledger} =
+      Enum.map_reduce(1..8, ledger, fn _, ledger ->
+        lease = make_ref()
+
+        {{:ok, arena}, ledger, _} =
+          Resources.acquire(ledger, {make_ref(), make_ref()}, lease, self(), 0, %{
+            arena_cap: 30_000_000,
+            body_cap: cap
+          })
+
+        {{:ok, receipt}, ledger, _} =
+          Resources.reserve(with_budget(ledger), arena, lease, :response, 65_536)
+
+        {{{arena, lease, receipt}, 65_536}, ledger}
+      end)
+
+    grow_in_turn(with_budget(ledger), Map.new(bodies), cap)
+  end
+
+  # Grows every body by one step per round, and closes one that reaches its cap.
+  defp grow_in_turn(_ledger, held, _cap) when held == %{}, do: :ok
+
+  defp grow_in_turn(ledger, held, cap) do
+    {next, left} =
+      Enum.reduce(held, {ledger, held}, fn {{arena, lease, receipt} = key, bytes},
+                                           {ledger, held} ->
+        want = min(bytes + 1_000_000, cap)
+
+        case Resources.extend(with_budget(ledger), receipt, lease, want) do
+          {:ok, ledger, _} when want == cap ->
+            {:ok, ledger, _} = Resources.close(ledger, arena)
+            {_, ledger, _} = Resources.release(ledger, receipt, self())
+            {ledger, Map.delete(held, key)}
+
+          {:ok, ledger, _} ->
+            {ledger, Map.put(held, key, want)}
+
+          {{:error, {:limit, :max_retained_bytes}}, ledger, _} ->
+            {ledger, held}
+        end
+      end)
+
+    if left == held, do: flunk("every body waits for the others: #{inspect(Map.values(held))}")
+    grow_in_turn(next, left, cap)
+  end
+
+  defp with_budget(ledger), do: %{ledger | budget: free_budget()}
+  defp free_budget, do: %{global: 0, run: fn _ -> 0 end}
 
   # Growth that has not waited still leaves the margin for small reservations.
   test "a pressed arena draws into the margin and keeps a quarter of it" do

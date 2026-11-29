@@ -274,6 +274,69 @@ defmodule Crawler.HTTP.BodyTest do
     assert funded >= 2 * byte_size(body)
   end
 
+  # An adapter can stream a body and also return it in the response. Flattening
+  # must not keep that copy alive beside the chunks and the flattened body.
+  for streamed? <- [true, false] do
+    test "the encoded body is dead when the copy is funded (streamed: #{streamed?})" do
+      test = self()
+
+      spawn_link(fn ->
+        acc = encoded(test, unquote(streamed?))
+        result = Body.finish(acc)
+        send(test, {:finished, match?({_, %Req.Response{}}, result)})
+      end)
+
+      assert_receive {:finished, true}
+      assert_received {:encoded, size}
+      live = received(:live)
+      assert live != []
+      refute Enum.any?(List.last(live), &(&1 == size))
+    end
+  end
+
+  defmodule LivePort do
+    def fund_body(%{test: test}, _capacity) do
+      :erlang.garbage_collect()
+      {:binary, binaries} = Process.info(self(), :binary)
+      send(test, {:live, Enum.map(binaries, &elem(&1, 1))})
+      :ok
+    end
+  end
+
+  defp encoded(test, streamed?) do
+    # Compressible, so that flattening needs more credit than decoding did.
+    gzip = :zlib.gzip([random(400_000), :binary.copy(<<0>>, 400_000)])
+    send(test, {:encoded, byte_size(gzip)})
+
+    request =
+      900_000
+      |> request()
+      |> Req.Request.put_private(:crawler_execution_context, %{
+        body_receipt: make_ref(),
+        body_funded: 1_000,
+        port: LivePort,
+        streams?: streamed?,
+        test: test
+      })
+
+    response = response("gzip")
+
+    if streamed? do
+      {:cont, {request, response}} = Body.stream({:data, gzip}, {request, response})
+      {request, %{response | body: gzip}}
+    else
+      {request, %{response | body: gzip}}
+    end
+  end
+
+  defp received(tag) do
+    receive do
+      {^tag, value} -> [value | received(tag)]
+    after
+      0 -> []
+    end
+  end
+
   test "a gzip payload is funded for its input, its output, and its flattened copy" do
     body = random(200_000)
     gzip = :zlib.gzip(body)

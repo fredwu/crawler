@@ -356,9 +356,9 @@ defmodule Crawler.Store do
   end
 
   @doc false
-  def cache_robots_failure(scope, origin, rules, generation, queue, ttl)
+  def cache_robots_failure(scope, origin, rules, generation, queue, %{ttl: ttl} = kept)
       when is_integer(ttl) and ttl > 0 do
-    call({:cache_robots_failure, scope, origin, rules, generation, queue, ttl})
+    call({:cache_robots_failure, scope, origin, rules, generation, queue, kept})
   end
 
   @doc false
@@ -1057,7 +1057,7 @@ defmodule Crawler.Store do
         _ -> Crawler.Deadline.after_ms(@credit_wait, :attempt)
       end
 
-    press = {System.monotonic_time(:millisecond) + @credit_press, credit_lease(opts)}
+    press = {System.monotonic_time(:millisecond) + @credit_press, credit_lease(opts), false}
     with_credit(request, deadline, false, @credit_backoff, press)
   end
 
@@ -1066,29 +1066,37 @@ defmodule Crawler.Store do
       {:error, :credit_busy} ->
         Process.sleep(min(delay + :rand.uniform(delay), Crawler.Deadline.remaining(deadline)))
 
-        case Crawler.Deadline.check(deadline) do
-          :ok -> with_credit(request, deadline, true, min(delay * 2, 50), press(press))
+        with :ok <- Crawler.Deadline.check(deadline),
+             {:ok, press} <- press(press) do
+          with_credit(request, deadline, true, min(delay * 2, 50), press)
+        else
           _ -> {:error, {:limit, :max_retained_bytes}}
         end
 
       reply ->
+        with {_at, lease, true} <- press,
+             do: GenServer.call(__MODULE__, {:credit_granted, lease})
+
         reply
     end
   end
 
-  # Executions that each hold small charges can all wait for growth that only
-  # the others' release would allow. One that has waited this long may draw into
-  # the margin that large growth otherwise leaves.
-  defp press({at, lease}) when is_reference(lease) do
+  # Executions that each hold charges can all wait for growth that only the
+  # others' release would allow. One that has waited this long may draw into the
+  # margin that large growth otherwise leaves, and learns when nothing that it
+  # can wait for will be released.
+  defp press({at, lease, _pressed?} = press) when is_reference(lease) do
     if System.monotonic_time(:millisecond) >= at do
-      GenServer.call(__MODULE__, {:press_credit, lease})
-      nil
+      case GenServer.call(__MODULE__, {:press_credit, lease}) do
+        {:error, {:limit, _}} = limited -> limited
+        _ -> {:ok, {at, lease, true}}
+      end
     else
-      {at, lease}
+      {:ok, press}
     end
   end
 
-  defp press(_press), do: nil
+  defp press(press), do: {:ok, press}
 
   defp credit_lease(opts), do: opts[:execution_lease] || resource_lease()
 

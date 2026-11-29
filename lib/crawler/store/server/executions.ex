@@ -289,7 +289,10 @@ defmodule Crawler.Store.Server.Executions do
            lease,
            worker,
            0,
-           Map.put(options, :arena_cap, ResourceManager.envelope(opts))
+           Map.merge(options, %{
+             arena_cap: ResourceManager.envelope(opts),
+             body_cap: ResourceManager.body_envelope(opts)
+           })
          ) do
       {{:ok, arena}, resources, effects} ->
         monitor = Process.monitor(worker)

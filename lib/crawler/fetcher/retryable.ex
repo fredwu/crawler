@@ -42,15 +42,34 @@ defmodule Crawler.Fetcher.Retryable do
 
   @doc false
   def evidence_headers(%Req.Response{} = response) do
-    case Req.Response.get_header(response, "retry-after") do
-      [value | _] when byte_size(value) <= @max_header_bytes -> [{"retry-after", value}]
+    with [value | _] <- Req.Response.get_header(response, "retry-after"),
+         value = value |> String.trim() |> bounded(),
+         true <- byte_size(value) <= @max_header_bytes do
+      [{"retry-after", value}]
+    else
       _ -> []
+    end
+  end
+
+  # A longer number of seconds is valid. Without its leading zeros it either
+  # fits, or is replaced by the largest delay that does: no timer can wait for it.
+  defp bounded(value) when byte_size(value) <= @max_header_bytes, do: value
+
+  defp bounded(value) do
+    if value =~ ~r/\A[0-9]+\z/ do
+      digits = String.trim_leading(value, "0")
+
+      if byte_size(digits) <= @max_header_bytes,
+        do: String.pad_leading(digits, 1, "0"),
+        else: String.duplicate("9", @max_header_bytes)
+    else
+      value
     end
   end
 
   defp retry_after(response) do
     case evidence_headers(response) do
-      [{_name, value}] -> parse(String.trim(value))
+      [{_name, value}] -> parse(value)
       [] -> nil
     end
   end

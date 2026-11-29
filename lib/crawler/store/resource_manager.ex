@@ -15,6 +15,9 @@ defmodule Crawler.Store.ResourceManager do
   """
   def envelope(opts), do: max(2 * opts.max_body, opts.max_body + opts.max_analysis_bytes) + 65_536
 
+  @doc "The most that funding one body, with the copy that flattens it, may take."
+  def body_envelope(opts), do: 2 * opts.max_body + 65_536
+
   @doc """
   Turns a reservation that current credit cannot pay into `{:error, :credit_busy}`
   while other work holds credit that it will release, so the caller can wait.
@@ -62,6 +65,57 @@ defmodule Crawler.Store.ResourceManager do
        Crawler.Frontier.Ring.size(state.retiring_runs) > 0) and
       not alone_at_run_cap?(state, lease)
   end
+
+  @doc """
+  Answers an execution that keeps waiting for credit. When every execution that
+  could release the credit waits too, none of them can progress, so the last
+  of them to become large fails with the limit, and its release lets the others
+  go on. It must see the
+  same ledger twice: a wait can have ended without its arena having grown.
+  """
+  def credit_stall(state, lease) do
+    %{arena: arena} = state.executions[lease]
+    %{run: run} = state.resources.arenas[arena]
+    peers = credit_peers(state, run)
+    mark = {lease, state.resources.used, external_bytes(state)}
+
+    cond do
+      Crawler.Frontier.Ring.size(state.retiring_runs) > 0 or
+        not Enum.all?(peers, & &1.waiting?) or
+          List.last(peers).arena != arena ->
+        {:ok, state}
+
+      state.credit_stall == mark ->
+        {{:error, {:limit, :max_retained_bytes}}, %{state | credit_stall: nil}}
+
+      true ->
+        {:ok, %{state | credit_stall: mark}}
+    end
+  end
+
+  # The open arenas whose release can help `run`: its own when its cap is what
+  # limits it, and every one otherwise.
+  defp credit_peers(state, run) do
+    options = %{
+      external_frontier_bytes: external_bytes(state),
+      external_run_bytes: external_run_bytes(state, run)
+    }
+
+    capacity = Resources.capacity(state.resources, run, options)
+    run_limited? = capacity.run < capacity.global
+
+    peers =
+      for {_lease, %{arena: arena}} <- state.executions,
+          %{open?: true} = record <- [state.resources.arenas[arena]],
+          not run_limited? or record.run == run,
+          do: %{arena: arena, waiting?: record.waiting?, order: order(state, arena, record)}
+
+    Enum.sort_by(peers, & &1.order)
+  end
+
+  # Arenas that hold little come first: their failure would release little.
+  defp order(state, arena, record),
+    do: {Map.get(state.resources.large, arena, -1), record.order}
 
   defp alone_at_run_cap?(state, lease) do
     with %{arena: arena} <- state.executions[lease],
