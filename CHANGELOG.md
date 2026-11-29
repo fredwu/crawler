@@ -45,6 +45,12 @@
 
 ### Fixed
 
+- Publish an archive only when no limit or deadline stopped part of the crawl. Otherwise `Crawler.export_status/1` reports `:limited` with that reason. `:max_pages`, `:max_body`, and the attempt deadline of one page do not refuse an archive.
+- Archive flat sites of about 600 pages under the default limits. Memory charges follow the size of the data, and idle source caches give way when memory is short. Exports of more than about 500 targets can seal.
+- Keep a `robots.txt` failure only when the request's adapter or the origin caused it, not when a Req step did.
+- Treat scopes as the running OTP version compares them, such as `0.0` and `-0.0`.
+- Answer an invalid size in a Store request with an error.
+- Reserve memory for an internationalized host by its real size, so a long one no longer exceeds the analysis budget.
 - Cache a temporary `robots.txt` failure as a disallow for its origin for `:robots_failure_ttl` milliseconds, so one failure is fetched once per origin.
 - Refuse a redirect to a URL that its `robots.txt` disallows, and do not download a disallowed sitemap.
 - Run up to `:workers` fetches at once under the default limits; an execution now draws memory credit as it needs it instead of reserving its worst case first.

@@ -561,15 +561,27 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
-  # Limits that refuse one page by the caller's own choice. The archive is
-  # complete without that page, like without one that its server refused.
+  # Limits that refuse one page, by the caller's own choice or because its server
+  # is too slow. The archive is complete without that page, like without one that
+  # its server refused.
   @page_limits [{:limit, :max_body}, {:limit, :max_pages}]
+  @page_deadline {:deadline, :attempt}
 
   @doc """
   Records a limit that stopped part of the run. The run continues, but its
   export, which lacks that part, closes with the limit instead of an archive.
   """
   def limit(state, _key, reason) when reason in @page_limits, do: state
+
+  def limit(state, key, @page_deadline) do
+    case state.exports[key] do
+      %{failure: nil, helper: %{phase: :admitting}} = record ->
+        put(state, key, %{record | page_deadline?: true})
+
+      _ ->
+        state
+    end
+  end
 
   def limit(state, key, {kind, _} = reason) when kind in [:limit, :deadline] do
     case state.exports[key] do
@@ -1241,6 +1253,7 @@ defmodule Crawler.Store.ExportRun do
   def seal(state, opts, job, receipt, epoch, token) do
     with {:ok, %{limit: nil} = record, capacity} <-
            finalizer_receipt(state, opts, job, receipt, epoch),
+         :ok <- reached(record),
          {:ok, bytes, reserved} <- reserve_seal(state, opts, receipt, record, capacity, token),
          {:ok, payload, record} <- sealed(record, token),
          {:ok, reserved} <- grow_owner(reserved, opts, record),
@@ -1259,6 +1272,15 @@ defmodule Crawler.Store.ExportRun do
       {:error, _reason} = error ->
         {error, state}
     end
+  end
+
+  # A run that a page deadline stopped before any page has nothing to archive.
+  defp reached(%{page_deadline?: false}), do: :ok
+
+  defp reached(%{helper: %{manifest: %{targets: targets}}}) do
+    if Enum.any?(targets, fn {_id, target} -> match?(%{outcome: :succeeded}, target) end),
+      do: :ok,
+      else: {:error, @page_deadline}
   end
 
   # Charges the owner's snapshot and raises the reply receipt, both to what the
@@ -2277,6 +2299,7 @@ defmodule Crawler.Store.ExportRun do
         failure: nil,
         cleanup_failure: nil,
         limit: nil,
+        page_deadline?: false,
         waiters: %{},
         css_epoch: 0,
         settling: %{},

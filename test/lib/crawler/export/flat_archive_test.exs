@@ -24,6 +24,9 @@ defmodule Crawler.Export.FlatArchiveTest do
       conn
     end
 
+    def call(%{request_path: "/with-slow"} = conn, _links),
+      do: html(conn, ~s(<html><body><a href="/slow">slow</a></body></html>))
+
     def call(%{path_info: ["leaf", _]} = conn, _links), do: html(conn, "<html><p>leaf</p></html>")
     def call(conn, _links), do: send_resp(conn, 404, "")
 
@@ -79,10 +82,17 @@ defmodule Crawler.Export.FlatArchiveTest do
       end
     end
 
-    test "{:deadline, :attempt}", c do
+    test "{:deadline, :attempt} before any page", c do
       opts = crawl(c, 1, [attempt_timeout: 300, timeout: :infinity], "/slow")
       assert_limited(c, opts, {:deadline, :attempt})
     end
+  end
+
+  test "one page whose server is too slow does not refuse the archive", c do
+    opts = crawl(c, 2, [attempt_timeout: 1_000, timeout: :infinity], "/with-slow")
+    export = ready_export(opts)
+    assert length(export.manifest["resources"]) == 1
+    assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
   end
 
   test "a page budget that the caller chose does not refuse the archive", c do
