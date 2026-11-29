@@ -42,8 +42,8 @@ defmodule Crawler.Parser.ScriptReferences do
             descriptors
           end
 
-        descriptors =
-          descriptors |> Enum.uniq_by(&elem(&1, 0)) |> Enum.sort_by(&elem(&1, 0))
+        # The sort is stable, so the first descriptor of a span stays.
+        descriptors = descriptors |> List.keysort(0) |> Enum.dedup_by(&elem(&1, 0))
 
         result =
           Enum.reduce_while(descriptors, {:ok, acc, budget}, fn {_at, descriptor},

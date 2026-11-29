@@ -3,7 +3,12 @@ defmodule Crawler.Parser.JsParser.StringLiteral do
 
   @escapes %{?b => "\b", ?f => "\f", ?n => "\n", ?r => "\r", ?t => "\t", ?v => <<11>>}
 
-  def decode(source), do: decode(source, [])
+  def decode(source) do
+    case :binary.match(source, "\\") do
+      :nomatch -> {:ok, :binary.copy(source)}
+      _escape -> decode(source, [])
+    end
+  end
 
   defp decode(<<>>, acc), do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
 

@@ -19,14 +19,13 @@ defmodule Crawler.Analysis.Interpretation do
     document_base document_url import_map worker_base style_group css_revision css_base url referrer_url)a
 
   def context_key(context) do
-    context
-    |> Map.take(@context_keys)
-    |> Enum.reject(fn {_key, value} -> value == nil end)
-    |> Map.new()
+    for {key, value} <- context, value != nil and key in @context_keys, into: %{} do
+      {key, value}
+    end
   end
 
   def run(analysis, context, budget) do
-    state = %{analysis: analysis, occurrences: [], count: 0, budget: budget}
+    state = %{analysis: analysis, occurrences: [], count: 0, budget: budget, context: {%{}, %{}}}
     context = Map.new(context)
     context = Map.put(context, :managed_css_snapshot, Map.has_key?(context, :css_tokens))
 
@@ -1224,11 +1223,14 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp occurrence(region, span, value, url, context, encoding, element, opts, fragment) do
+  defp occurrence(region, span, value, url, encoding, element, opts, fragment, state) do
+    {context, context_key} = state.context
     source_role = if region.kind == :json, do: opts[:fetch_kind], else: region.kind
 
     %Occurrence{
-      id: {region.id, span, url, source_role, context_key(context)},
+      id:
+        {state.analysis.revision, state.analysis.mode,
+         {region.id, span, url, source_role, context_key}},
       region: region.id,
       source_role: source_role,
       span: span,
@@ -1242,7 +1244,9 @@ defmodule Crawler.Analysis.Interpretation do
       source_base: opts[:referrer_url] || opts[:document_base] || opts[:url],
       document_base: opts[:document_base],
       srcdoc: opts[:srcdoc] == true,
-      robots_nofollow: opts[:robots_nofollow] == true
+      robots_nofollow: opts[:robots_nofollow] == true,
+      source_revision: state.analysis.revision,
+      source_mode: state.analysis.mode
     }
   end
 
@@ -1263,17 +1267,9 @@ defmodule Crawler.Analysis.Interpretation do
              occurrences: 1
            ),
          {:ok, fragment, budget} <- fragment_result(value, budget) do
-      occurrence =
-        occurrence(region, span, value, url, context, encoding, element, opts, fragment)
-
-      occurrence = struct(occurrence, extras)
-
-      occurrence = %{
-        occurrence
-        | source_revision: state.analysis.revision,
-          source_mode: state.analysis.mode,
-          id: {state.analysis.revision, state.analysis.mode, occurrence.id}
-      }
+      state = share_context(state, context)
+      occurrence = occurrence(region, span, value, url, encoding, element, opts, fragment, state)
+      occurrence = Map.merge(occurrence, extras)
 
       {:ok,
        %{
@@ -1284,6 +1280,10 @@ defmodule Crawler.Analysis.Interpretation do
        }}
     end
   end
+
+  # Consecutive references often have equal contexts. They share one copy.
+  defp share_context(%{context: {context, _key}} = state, context), do: state
+  defp share_context(state, context), do: %{state | context: {context, context_key(context)}}
 
   defp reduce_result({:ok, state}), do: {:cont, {:ok, state}}
   defp reduce_result(error), do: {:halt, error}
