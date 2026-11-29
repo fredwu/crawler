@@ -433,7 +433,7 @@ defmodule Crawler.Store.Server.Jobs do
           state = Shared.remember_physical_source(state, opts.execution_lease, source.value)
           {:reply, {:ok, source.value}, state}
         else
-          {:reply, reply, state}
+          {:reply, ResourceManager.credit_reply(state, reply, opts.execution_lease), state}
         end
       end
     else
@@ -525,7 +525,7 @@ defmodule Crawler.Store.Server.Jobs do
 
         {:reply, :ok, Shared.schedule_frontier(candidate)}
       else
-        {:reply, {:error, {:limit, :max_retained_bytes}}, state}
+        {:reply, ResourceManager.shortfall_reply(state, funded, lease), state}
       end
     else
       {:error, _} = error -> {:reply, error, state}
@@ -693,7 +693,7 @@ defmodule Crawler.Store.Server.Jobs do
         {:error, {:limit, :max_pending}}
 
       bytes > available ->
-        {:error, {:limit, :max_retained_bytes}}
+        direct_shortfall(state, options)
 
       true ->
         {:ok, bytes}

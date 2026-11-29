@@ -217,10 +217,12 @@ defmodule Crawler.Store do
         call({:add_page_data, identity(url, scope), body, opts, generation, queue, role})
 
       lease ->
+        credit = Map.take(Map.new(opts), [:crawler_deadline])
         opts = page_metadata(opts)
 
         with {:ok, opts} <- fund_page_data(body, opts, lease) do
-          call({:add_page_data, identity(url, scope), body, opts, generation, queue, role})
+          request = {:add_page_data, identity(url, scope), body, opts, generation, queue, role}
+          with_credit(credit, fn _retry? -> call(request) end)
         end
     end
   end
@@ -318,8 +320,12 @@ defmodule Crawler.Store do
   def dispose_scope(scope, generation), do: call({:dispose_scope, scope, generation})
 
   @doc false
-  def claim_robots(scope, origin, generation, queue \\ nil, user_agent \\ nil) do
-    call({:claim_robots, scope, origin, generation, queue, user_agent}, :infinity)
+  # A reader whose copy of cached rules other executions' credit blocks asks
+  # again within the deadline in `opts`.
+  def claim_robots(scope, origin, generation, queue \\ nil, user_agent \\ nil, opts \\ %{}) do
+    with_credit(opts, fn _retry? ->
+      call({:claim_robots, scope, origin, generation, queue, user_agent}, :infinity)
+    end)
   end
 
   @doc false
@@ -343,8 +349,11 @@ defmodule Crawler.Store do
 
   def save_cookies(nil, _url, _headers, _generation, _context), do: :ok
 
+  # A write that other executions' credit blocks is sent again within the
+  # deadline in `context`.
   def save_cookies(scope, url, headers, generation, context) do
-    call({:save_cookies, scope, url, List.wrap(headers), generation, context})
+    request = {:save_cookies, scope, url, List.wrap(headers), generation, context}
+    with_credit(context, fn _retry? -> call(request) end)
   end
 
   @doc false
@@ -449,7 +458,11 @@ defmodule Crawler.Store do
 
   def run_deadline(scope, generation), do: call({:run_deadline, scope, generation})
 
-  def await_finalizer(target, deadline), do: call({:await_finalizer, target, deadline}, :infinity)
+  def await_finalizer(target, deadline),
+    do:
+      with_credit(%{crawler_deadline: deadline}, fn _retry? ->
+        call({:await_finalizer, target, deadline}, :infinity)
+      end)
 
   @doc """
   Acquires the decoded source for this execution's representation.
@@ -733,10 +746,14 @@ defmodule Crawler.Store do
 
   def response_source(opts) do
     authority = claim_authority(opts)
-    call_as(authority, {:response_source, authority})
+    with_credit(opts, fn _retry? -> call_as(authority, {:response_source, authority}) end)
   end
 
-  def retry_direct(claim, deadline), do: call({:retry_direct, claim, deadline}, :infinity)
+  def retry_direct(claim, deadline),
+    do:
+      with_credit(%{crawler_deadline: deadline}, fn _retry? ->
+        call({:retry_direct, claim, deadline}, :infinity)
+      end)
 
   def note_response(opts, reuse, release \\ []) do
     authority = claim_authority(opts)
@@ -763,17 +780,18 @@ defmodule Crawler.Store do
   defp claim_authority(opts), do: Map.new(@claim_authority, &{&1, opts[&1]})
 
   def prepare_control(opts, prepared, receipt),
-    do: call({:prepare_control, opts, prepared, receipt})
+    do: with_credit(opts, fn _retry? -> call({:prepare_control, opts, prepared, receipt}) end)
 
   @doc false
   def cookie_snapshot(scope, url, generation, context, expected),
     do: call({:cookie_snapshot, scope, url, generation, context, expected})
 
-  def save_cookies_with_proof(scope, url, headers, generation, context, expected),
-    do:
-      call(
-        {:save_cookies_with_proof, scope, url, List.wrap(headers), generation, context, expected}
-      )
+  def save_cookies_with_proof(scope, url, headers, generation, context, expected) do
+    request =
+      {:save_cookies_with_proof, scope, url, List.wrap(headers), generation, context, expected}
+
+    with_credit(context, fn _retry? -> call(request) end)
+  end
 
   def validate_cookie_proof(scope, generation, context, expected),
     do: call({:validate_cookie_proof, scope, generation, context, expected})
@@ -782,7 +800,9 @@ defmodule Crawler.Store do
     do: GenServer.call(__MODULE__, {:cookie_outcome, scope, generation, queue})
 
   @doc false
-  def account_control_document(opts), do: call({:control_document, opts})
+  def account_control_document(opts),
+    do: with_credit(opts, fn _retry? -> call({:control_document, opts}) end)
+
   def account_control_bytes(opts, bytes), do: call({:control_bytes, opts, bytes})
 
   def control_transport_started(context), do: call({:control_transport_started, context})
@@ -838,12 +858,12 @@ defmodule Crawler.Store do
         {:commit_response_resource, resource_lease(), receipt, bytes, copy_bytes}
       )
 
-  def retain_resource(receipt, holder),
-    do:
-      GenServer.call(
-        __MODULE__,
-        {:retain_resource, resource_lease(), receipt, holder}
-      )
+  # Adds `holder` to `receipt`, waiting within the deadline in `opts` while
+  # other executions hold the credit that its copy needs.
+  def retain_resource(receipt, holder, opts \\ %{}) do
+    request = {:retain_resource, resource_lease(), receipt, holder}
+    with_credit(opts, fn _retry? -> GenServer.call(__MODULE__, request) end)
+  end
 
   def release_resource(receipt, holder \\ self()),
     do:
@@ -920,13 +940,18 @@ defmodule Crawler.Store do
         :max_retained_bytes
       ])
 
-    GenServer.call(__MODULE__, {:begin_preparation, limits, deadline, observer}, :infinity)
+    with_credit(%{crawler_deadline: deadline}, fn _retry? ->
+      GenServer.call(__MODULE__, {:begin_preparation, limits, deadline, observer}, :infinity)
+    end)
   end
 
   def end_preparation(lease), do: GenServer.call(__MODULE__, {:end_preparation, lease})
 
   def prepare_execution_return(opts, caller, credit),
-    do: GenServer.call(__MODULE__, {:prepare_execution_return, opts, caller, credit})
+    do:
+      with_credit(opts, fn _retry? ->
+        GenServer.call(__MODULE__, {:prepare_execution_return, opts, caller, credit})
+      end)
 
   def accept_execution_return(token),
     do: GenServer.call(__MODULE__, {:accept_execution_return, token})

@@ -135,7 +135,7 @@ defmodule Crawler.Store.Server.Grants do
           )
         )
 
-      {:reply, reply, state}
+      {:reply, ResourceManager.credit_reply(state, reply, lease), state}
     else
       _ -> {:reply, {:error, :stale}, state}
     end

@@ -94,8 +94,13 @@ defmodule Crawler.Store.Server.Cookies do
             {:ok, Map.put(record, :control_documents, MapSet.put(documents, id)),
              %{scope | control_documents: scope.control_documents + 1}, {resources, effects}}
           else
-            {{:error, reason}, _, _} -> {{:error, reason}, record, scope}
-            error -> {error, record, scope}
+            # A document that other work's credit blocks is not counted, and
+            # its run records no limit; the client asks again.
+            {{:error, _} = error, _, _} ->
+              {ResourceManager.credit_reply(state, error, opts.execution_lease), record, scope}
+
+            error ->
+              {error, record, scope}
           end
       end
     end)
@@ -203,7 +208,8 @@ defmodule Crawler.Store.Server.Cookies do
 
     case reply do
       {:ok, arena} -> {{:ok, arena, token, true}, state}
-      _ -> {reply, state}
+      {:blocked, _} -> {{:error, {:limit, :max_retained_bytes}}, state}
+      _ -> {{:error, :unfunded_cookie_write}, state}
     end
   end
 
@@ -337,10 +343,21 @@ defmodule Crawler.Store.Server.Cookies do
           temporary?
         )
 
-      {_error, state} ->
-        {{:error, {:limit, :max_retained_bytes}}, state}
+      {error, state} ->
+        {cookie_shortfall(state, error, nil), state}
     end
   end
+
+  # A cookie write that other work's credit blocks leaves the jar unchanged,
+  # and the client sends it again. Every other failure to fund it is the limit.
+  # A write without an execution has no arena of its own once it fails.
+  defp cookie_shortfall(state, {:error, {:limit, :max_retained_bytes}} = error, nil),
+    do: ResourceManager.unheld_credit_reply(state, error)
+
+  defp cookie_shortfall(state, {:error, {:limit, :max_retained_bytes}} = error, lease),
+    do: ResourceManager.credit_reply(state, error, lease)
+
+  defp cookie_shortfall(_state, _error, _lease), do: {:error, {:limit, :max_retained_bytes}}
 
   defp reserve_cookie_write(
          state,
@@ -376,7 +393,7 @@ defmodule Crawler.Store.Server.Cookies do
           temporary?
         )
 
-      {_error, state} ->
+      {error, state} ->
         state =
           if temporary?,
             do:
@@ -386,7 +403,7 @@ defmodule Crawler.Store.Server.Cookies do
               ),
             else: state
 
-        {{:error, {:limit, :max_retained_bytes}}, state}
+        {cookie_shortfall(state, error, if(temporary?, do: nil, else: token)), state}
     end
   end
 
@@ -474,7 +491,10 @@ defmodule Crawler.Store.Server.Cookies do
           ),
         else: state
 
-    {if(funded == :ok, do: reply, else: {:error, {:limit, :max_retained_bytes}}), state}
+    {if(funded == :ok,
+       do: reply,
+       else: cookie_shortfall(state, funded, if(temporary?, do: nil, else: token))
+     ), state}
   end
 
   defp apply_control_transition(state, scope, lease, record, transition) do

@@ -112,7 +112,8 @@ defmodule Crawler.Robots do
            origin,
            opts[:generation],
            opts[:queue],
-           opts[:user_agent]
+           opts[:user_agent],
+           opts
          ) do
       {:ready, rules} -> rules
       :owner -> store_fetch(opts, origin)

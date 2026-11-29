@@ -75,7 +75,7 @@ defmodule Crawler.Worker do
          {:ok, prepared} <- Crawler.Fetcher.Requester.prepare(opts),
          {:ok, bytes} <- Crawler.Store.Retained.bytes({opts, prepared}, available),
          :ok <- Store.commit_resource(receipt, bytes),
-         :ok <- Store.retain_resource(receipt, Process.whereis(Store)),
+         :ok <- Store.retain_resource(receipt, Process.whereis(Store), opts),
          :ok <- Store.prepare_control(opts, prepared, receipt) do
       {:error, :control_prepared}
     end

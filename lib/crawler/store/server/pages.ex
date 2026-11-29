@@ -188,67 +188,24 @@ defmodule Crawler.Store.Server.Pages do
   end
 
   def handle(
-        {:add_page_data, {_url, scope} = key, body, opts, generation, queue, role},
+        {:add_page_data, {_url, _scope} = key, body, opts, generation, queue, role},
         {worker, _},
         state,
         lease
       ) do
-    receipt = opts[:page_resource]
-    backing = opts[:body_resource]
-    refs = ResourceManager.page_receipts(opts)
-
-    old_refs =
-      case DB.lookup(key) do
-        [{_, %{opts: stored}}] when is_map(stored) -> ResourceManager.page_receipts(stored)
-        _ -> MapSet.new()
-      end
-
-    state =
+    granted =
       if lease,
         do: ensure_page_grants(state, ResourceManager.page_receipts(opts), lease, worker),
-        else: state
+        else: {:ok, state}
 
-    backing? =
-      is_nil(backing) or
-        (Authority.resource_current?(backing, lease, worker) and
-           match?(
-             %{holders: holders} when is_map_key(holders, self()),
-             Resources.receipt(state.resources, backing)
-           ))
+    # A grant that other work's credit blocks leaves no grant, and the client
+    # sends the page again.
+    case granted do
+      {:ok, state} ->
+        store_page_data(state, key, body, {opts, generation, queue, role}, worker, lease)
 
-    resources_current? =
-      if is_nil(lease),
-        do: MapSet.subset?(refs, old_refs),
-        else: Authority.resource_current?(receipt, lease, self()) and backing?
-
-    allowed? = Shared.current_work?(state, lease, scope, generation, queue) and resources_current?
-
-    if allowed? do
-      staged =
-        if role == :recording,
-          do: PageCandidates.stage(state, key, body, opts, worker, lease),
-          else: :immediate
-
-      case staged do
-        {:staged, state} ->
-          {:reply, :stored, state}
-
-        :immediate ->
-          result =
-            DB.update(key, fn page ->
-              %{
-                page
-                | body: body,
-                  opts: opts,
-                  target_handle: opts[:target_handle] || page.target_handle,
-                  storage_revision: make_ref()
-              }
-            end)
-
-          finish_page_replacement(state, result, lease, {scope, receipt, refs, old_refs})
-      end
-    else
-      {:reply, {:error, :stale}, state}
+      {error, state} ->
+        {:reply, ResourceManager.shortfall_reply(state, error, lease), state}
     end
   end
 
@@ -301,11 +258,83 @@ defmodule Crawler.Store.Server.Pages do
     end
   end
 
-  defp ensure_page_grants(state, refs, lease, worker) do
-    Enum.reduce(refs, state, fn ref, state ->
-      ensure_page_grant(state, ref, lease, worker)
-    end)
+  defp store_page_data(state, {_url, scope} = key, body, request, worker, lease) do
+    {opts, generation, queue, role} = request
+    receipt = opts[:page_resource]
+    backing = opts[:body_resource]
+    refs = ResourceManager.page_receipts(opts)
+
+    old_refs =
+      case DB.lookup(key) do
+        [{_, %{opts: stored}}] when is_map(stored) -> ResourceManager.page_receipts(stored)
+        _ -> MapSet.new()
+      end
+
+    backing? =
+      is_nil(backing) or
+        (Authority.resource_current?(backing, lease, worker) and
+           match?(
+             %{holders: holders} when is_map_key(holders, self()),
+             Resources.receipt(state.resources, backing)
+           ))
+
+    resources_current? =
+      if is_nil(lease),
+        do: MapSet.subset?(refs, old_refs),
+        else: Authority.resource_current?(receipt, lease, self()) and backing?
+
+    allowed? = Shared.current_work?(state, lease, scope, generation, queue) and resources_current?
+
+    if allowed? do
+      staged =
+        if role == :recording,
+          do: PageCandidates.stage(state, key, body, opts, worker, lease),
+          else: :immediate
+
+      case staged do
+        {:staged, state} ->
+          {:reply, :stored, state}
+
+        :immediate ->
+          result =
+            DB.update(key, fn page ->
+              %{
+                page
+                | body: body,
+                  opts: opts,
+                  target_handle: opts[:target_handle] || page.target_handle,
+                  storage_revision: make_ref()
+              }
+            end)
+
+          finish_page_replacement(state, result, lease, {scope, receipt, refs, old_refs})
+      end
+    else
+      {:reply, {:error, :stale}, state}
+    end
   end
+
+  # Grants the Store its hold on each page receipt, all or none: a grant that
+  # fails releases the grants made before it.
+  defp ensure_page_grants(state, refs, lease, worker) do
+    result =
+      Enum.reduce_while(refs, {:ok, state, []}, fn ref, {:ok, state, granted} ->
+        case ensure_page_grant(state, ref, lease, worker) do
+          {:ok, state} -> {:cont, {:ok, state, granted}}
+          {:granted, state} -> {:cont, {:ok, state, [ref | granted]}}
+          error -> {:halt, {error, Enum.reduce(granted, state, &release_page_grant(&2, &1))}}
+        end
+      end)
+
+    case result do
+      {:ok, state, _granted} -> {:ok, state}
+      failed -> failed
+    end
+  end
+
+  defp release_page_grant(state, ref),
+    do:
+      elem(ResourceManager.transition(state, Resources.release(state.resources, ref, self())), 1)
 
   def release_claim(state, token, worker) do
     case Claims.take(state.claims, token, worker) do
@@ -698,26 +727,26 @@ defmodule Crawler.Store.Server.Pages do
     case {Resources.receipt(state.resources, ref), state.executions[lease]} do
       {%{holders: holders}, %{arena: arena}} ->
         if Map.has_key?(holders, self()) or not Authority.resource_current?(ref, lease, worker) do
-          state
+          {:ok, state}
         else
-          elem(
-            ResourceManager.transition(
-              state,
-              Resources.retain_from(
-                ResourceManager.ledger(state),
-                ref,
-                arena,
-                lease,
-                worker,
-                self()
-              )
-            ),
-            1
-          )
+          grant_page(state, ref, arena, lease, worker)
         end
 
       _ ->
-        state
+        {:ok, state}
+    end
+  end
+
+  # A grant that the budget cannot pay leaves no charge; any other refusal
+  # leaves the page without the Store's hold, and storing it answers `:stale`.
+  defp grant_page(state, ref, arena, lease, worker) do
+    retained =
+      Resources.retain_from(ResourceManager.ledger(state), ref, arena, lease, worker, self())
+
+    case ResourceManager.transition(state, retained) do
+      {:ok, state} -> {:granted, state}
+      {{:error, {:limit, _}} = error, _state} -> error
+      {_error, state} -> {:ok, state}
     end
   end
 end

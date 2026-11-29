@@ -234,7 +234,7 @@ defmodule Crawler.Store.Server.Robots do
     if reply == :ok do
       ResourceManager.transition(state, Resources.adopt(state.resources, receipt, worker))
     else
-      {reply, state}
+      {ResourceManager.credit_reply(state, reply, lease), state}
     end
   end
 end

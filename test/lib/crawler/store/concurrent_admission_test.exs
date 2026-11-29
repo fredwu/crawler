@@ -56,30 +56,30 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
     end
   end
 
-  # Holds retained credit the way pages that earlier crawls stored do.
+  # Holds retained credit the way pages that earlier crawls stored do, in the
+  # execution's own process, which `:drop` ends.
   defp hold_retained(bytes) do
     test = self()
 
-    holder =
-      spawn(fn ->
-        opts = %{
-          scope: make_ref(),
-          max_body: 1_024,
-          max_analysis_bytes: bytes + 1_048_576
-        }
+    spawn(fn ->
+      opts = %{
+        scope: make_ref(),
+        max_body: 1_024,
+        max_analysis_bytes: bytes + 1_048_576
+      }
 
-        Crawler.Execution.run(opts, fn owned ->
-          {:ok, receipt} = Store.reserve_resource(owned, :source, bytes)
-          :ok = Store.commit_resource(receipt, bytes)
-          send(test, :held)
+      Crawler.Execution.run(opts, fn owned ->
+        {:ok, receipt} = Store.reserve_resource(owned, :source, bytes)
+        :ok = Store.commit_resource(receipt, bytes)
+        send(test, {:held, self()})
 
-          receive do
-            :drop -> :ok
-          end
-        end)
+        receive do
+          :drop -> :ok
+        end
       end)
+    end)
 
-    assert_receive :held
+    assert_receive {:held, holder}
     holder
   end
 end

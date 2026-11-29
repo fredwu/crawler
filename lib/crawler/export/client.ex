@@ -46,11 +46,15 @@ defmodule Crawler.Export.Client do
 
   @doc false
   def prepare(opts, epoch, token, cursor),
-    do: Store.request({:export, options(opts), {:prepare, epoch, token, cursor}})
+    do: request(opts, {:prepare, epoch, token, cursor})
 
-  def seal(opts, epoch, token), do: reply(opts, {:seal, epoch, token})
+  def seal(opts, epoch, token),
+    do: Store.with_credit(opts, fn _retry? -> reply(opts, {:seal, epoch, token}) end)
 
-  def refresh_batch(opts, epoch, limit \\ 16) do
+  def refresh_batch(opts, epoch, limit \\ 16),
+    do: Store.with_credit(opts, fn _retry? -> refresh_batch_once(opts, epoch, limit) end)
+
+  defp refresh_batch_once(opts, epoch, limit) do
     owner = Process.whereis(Store)
 
     with {:ok, metadata} <-
@@ -122,11 +126,16 @@ defmodule Crawler.Export.Client do
     )
   end
 
+  @reply_bytes 65_536
+
+  # The reply receipt starts small; the Store raises it to the measured reply,
+  # up to `:max_manifest_bytes`, before it replies. A raise that other work's
+  # credit blocks answers `{:error, :credit_busy}` and the caller asks again.
   defp reply(opts, command) do
     with {:ok, workspace} <- Store.reserve_resource(opts, :scratch, 98_304) do
       try do
-        with {:ok, receipt, _capacity} <-
-               Store.reserve_resource_up_to(opts, :snapshot, opts.max_manifest_bytes) do
+        with {:ok, receipt} <-
+               Store.reserve_resource(opts, :snapshot, min(@reply_bytes, opts.max_manifest_bytes)) do
           case Store.request({:export, options(opts), {:funded_reply, receipt, command}}) do
             {:ok, result} ->
               {:ok, result, receipt}
@@ -173,11 +182,18 @@ defmodule Crawler.Export.Client do
 
   @doc false
   def write(opts, epoch, operation, plan, credit),
-    do: Store.request({:export, options(opts), {:write, epoch, operation, plan, credit}})
+    do: request(opts, {:write, epoch, operation, plan, credit})
 
   @doc false
   def written(opts, epoch, operation, ticket, rendered \\ nil),
-    do: Store.request({:export, options(opts), {:written, epoch, operation, ticket, rendered}})
+    do: request(opts, {:written, epoch, operation, ticket, rendered})
+
+  # A request that other work's credit blocks is not applied, or is applied
+  # so that sending it again is safe, and is sent again within the deadline.
+  defp request(opts, command) do
+    opts = options(opts)
+    Store.with_credit(opts, fn _retry? -> Store.request({:export, opts, command}) end)
+  end
 
   @source_backoff 5
 

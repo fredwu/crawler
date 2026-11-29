@@ -346,7 +346,7 @@ defmodule Crawler.Parser.CssSheets do
                paired_bytes(prepared, options_bytes, facts_capacity - @metadata_bytes),
              actual = size + @metadata_bytes,
              :ok <- Store.commit_resource(facts, actual),
-             :ok <- Store.retain_resource(facts, Process.whereis(Store)),
+             :ok <- Store.retain_resource(facts, Process.whereis(Store), opts),
              opts = Map.put(opts, :css_obligation_receipt, facts),
              prepared =
                Map.merge(prepared, %{

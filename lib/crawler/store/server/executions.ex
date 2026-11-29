@@ -70,7 +70,7 @@ defmodule Crawler.Store.Server.Executions do
   def handle({:prepare_execution_return, opts, caller, credit}, {worker, _}, state, _lease) do
     if Shared.resource_execution_current?(state, opts[:execution_lease], worker) do
       {reply, state} = Crawler.Store.Returns.prepare(state, opts, caller, credit, worker)
-      {:reply, reply, state}
+      {:reply, ResourceManager.shortfall_reply(state, reply, opts[:execution_lease]), state}
     else
       {:reply, {:error, :stale}, state}
     end
@@ -130,7 +130,7 @@ defmodule Crawler.Store.Server.Executions do
 
     # A copy that waits for credit keeps `last` and the execution; the caller
     # asks again without `first`, which this turn released.
-    case ResourceManager.credit_reply(state, reply, lease) do
+    case ResourceManager.shortfall_reply(state, reply, lease) do
       {:error, :credit_busy} = busy ->
         {:reply, busy, state}
 
@@ -344,8 +344,8 @@ defmodule Crawler.Store.Server.Executions do
 
       {{:blocked, _key}, _resources, _effects} ->
         cond do
+          ResourceManager.releasable?(state) -> {:reply, {:error, :credit_busy}, state}
           preparation? -> {:reply, {:error, {:limit, :max_retained_bytes}}, state}
-          ResourceManager.credit_waits?(state) -> {:reply, {:error, :credit_busy}, state}
           true -> {:reply, {:error, {:limit, :production_headroom}}, state}
         end
 

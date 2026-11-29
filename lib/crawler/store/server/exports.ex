@@ -86,6 +86,9 @@ defmodule Crawler.Store.Server.Exports do
   def cast({:export_waiter_done, reference, worker}, state),
     do: {:noreply, Crawler.Store.ExportRun.cancel_waiter(state, reference, worker)}
 
+  def info({:export_close_retry, key}, state),
+    do: {:noreply, Crawler.Store.ExportRun.progress(state, key)}
+
   def info(:export_pending, state) do
     state = drive_exports(%{state | export_scheduled?: false}, 16)
     {:noreply, Crawler.Store.ExportRun.schedule_pending(state)}

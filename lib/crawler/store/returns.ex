@@ -48,9 +48,6 @@ defmodule Crawler.Store.Returns do
       {_, state} = ResourceManager.transition(state, {:ok, resources, effects})
       {{:ok, token}, state}
     else
-      {:error, {:limit, key}} when key in [:arena_capacity, :receipt_capacity] ->
-        {{:error, {:limit, :max_retained_bytes}}, state}
-
       {:error, _} = error ->
         {error, state}
 

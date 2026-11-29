@@ -726,7 +726,8 @@ defmodule Crawler.Store.SourceManager do
 
           {:ok, receipt, state}
         else
-          {error, _virtual, _effects} -> {error, state}
+          {error, _virtual, _effects} ->
+            {ResourceManager.credit_reply(state, error, opts.execution_lease), state}
         end
 
       _ ->
@@ -803,8 +804,11 @@ defmodule Crawler.Store.SourceManager do
                  bytes
                )
              ) do
-          {:ok, state} -> {:ok, %{state | source_cache_bytes: state.source_cache_bytes + bytes}}
-          {error, state} -> {error, state}
+          {:ok, state} ->
+            {:ok, %{state | source_cache_bytes: state.source_cache_bytes + bytes}}
+
+          {error, state} ->
+            {ResourceManager.credit_reply(state, error, opts.execution_lease), state}
         end
 
       _ ->

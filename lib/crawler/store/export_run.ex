@@ -16,6 +16,7 @@ defmodule Crawler.Store.ExportRun do
 
   @owner_bytes 131_072
   @driver_bytes 16_384
+  @close_retry 10
   @refresh_bytes 8_192
 
   def refresh_bytes, do: @refresh_bytes
@@ -140,10 +141,17 @@ defmodule Crawler.Store.ExportRun do
            0,
            ResourceManager.options(candidate, opts)
          ) do
-      :ok -> :ok
-      {:limited, key} -> {:error, {:limit, key}}
-      {:blocked, _} -> {:error, {:limit, :max_retained_bytes}}
-      error -> error
+      :ok ->
+        :ok
+
+      {:limited, key} ->
+        {:error, {:limit, key}}
+
+      {:blocked, _} ->
+        ResourceManager.unheld_credit_reply(state, {:error, {:limit, :max_retained_bytes}})
+
+      error ->
+        error
     end
   end
 
@@ -784,7 +792,7 @@ defmodule Crawler.Store.ExportRun do
          execution = Map.put(execution, :lease, opts.execution_lease),
          {:ok, receipts} <- payload_receipts(state, opts, execution, plan, credit),
          {:ok, helper} <- Export.reserve(record.helper, epoch, operation, plan),
-         {:ok, custody, state} <- take_custody(state, execution, receipts) do
+         {:ok, custody, state} <- take_custody(state, execution, receipts, opts) do
       custody = Map.put(custody, :lease, opts.execution_lease)
 
       record = %{
@@ -905,7 +913,9 @@ defmodule Crawler.Store.ExportRun do
       else: {:error, {:limit, :receipt_capacity}}
   end
 
-  defp take_custody(state, execution, receipts) do
+  # Custody that other work's credit blocks is settled again and answers
+  # `{:error, :credit_busy}`, so the client sends the write again.
+  defp take_custody(state, execution, receipts, opts) do
     Enum.reduce_while(receipts, {:ok, %{created: [], shared: []}, state}, fn receipt,
                                                                              {:ok, custody, state} ->
       case hold(state, execution, receipt) do
@@ -918,7 +928,8 @@ defmodule Crawler.Store.ExportRun do
            {:ok, %{custody | shared: [receipt | custody.shared]}, count(state, receipt, 1)}}
 
         {error, state} ->
-          {:halt, {error, settle_custody(state, custody)}}
+          state = settle_custody(state, custody)
+          {:halt, {ResourceManager.credit_reply(state, error, opts.execution_lease), state}}
       end
     end)
   end
@@ -1052,26 +1063,41 @@ defmodule Crawler.Store.ExportRun do
     %{state | executions: Map.put(state.executions, opts.execution_lease, execution)}
   end
 
-  def finalizer(state, opts, job, epoch, callback) do
-    change(state, opts, epoch, fn record ->
-      if job.kind == :finalize and record.helper.finalizer &&
-           record.helper.finalizer.id === job.id,
-         do: callback.(record),
-         else: {:error, :stale_finalizer}
-    end)
+  # With `wait?`, a command whose manifest growth other work's credit blocks
+  # is not applied and the finalizer sends it again.
+  def finalizer(state, opts, job, epoch, callback, wait? \\ false) do
+    change(
+      state,
+      opts,
+      epoch,
+      fn record ->
+        if job.kind == :finalize and record.helper.finalizer &&
+             record.helper.finalizer.id === job.id,
+           do: callback.(record),
+           else: {:error, :stale_finalizer}
+      end,
+      wait?
+    )
   end
 
   @prepare_batch 16
 
   @doc "Register up to one bounded batch of prepared targets from their discovery records."
   def prepare(state, opts, job, epoch, token, cursor) do
-    finalizer(state, opts, job, epoch, fn record ->
-      case Export.prepare(record.helper, token, cursor, @prepare_batch) do
-        {:more, cursor, helper} -> {:reply, {:ok, {:more, cursor}}, %{record | helper: helper}}
-        {:done, helper} -> {:reply, {:ok, :done}, %{record | helper: helper}}
-        error -> error
-      end
-    end)
+    finalizer(
+      state,
+      opts,
+      job,
+      epoch,
+      fn record ->
+        case Export.prepare(record.helper, token, cursor, @prepare_batch) do
+          {:more, cursor, helper} -> {:reply, {:ok, {:more, cursor}}, %{record | helper: helper}}
+          {:done, helper} -> {:reply, {:ok, :done}, %{record | helper: helper}}
+          error -> error
+        end
+      end,
+      true
+    )
   end
 
   def seal(state, opts, job, receipt, epoch, token) do
@@ -1090,11 +1116,20 @@ defmodule Crawler.Store.ExportRun do
     end)
   end
 
+  # `written/7` confirms the write before this growth, so a confirmation sent
+  # again after `:credit_busy` finds the write done and renders again.
   defp rendered(state, opts, job, epoch, seal, target, operation) do
-    finalizer(state, opts, job, epoch, fn record ->
-      with {:ok, helper} <- Export.rendered(record.helper, epoch, seal, target, operation),
-           do: {:reply, :ok, %{record | helper: helper}}
-    end)
+    finalizer(
+      state,
+      opts,
+      job,
+      epoch,
+      fn record ->
+        with {:ok, helper} <- Export.rendered(record.helper, epoch, seal, target, operation),
+             do: {:reply, :ok, %{record | helper: helper}}
+      end,
+      true
+    )
   end
 
   def commit(state, opts, job, epoch, token, seal, prepared, operation) do
@@ -1168,13 +1203,12 @@ defmodule Crawler.Store.ExportRun do
          %{epoch: ^epoch, failure: nil, helper: %{finalizer: %{id: target}}} = record <-
            state.exports[key],
          true <- job.kind == :finalize and job.id === target do
-      case callback.(record, capacity) do
+      ceiling = reply_ceiling(opts, capacity)
+
+      case callback.(record, ceiling) do
         {:payload, payload, record} ->
-          with {:ok, bytes} <- Retained.copy_bytes(payload, capacity) do
-            case ResourceManager.transition(
-                   state,
-                   Resources.commit(state.resources, receipt, opts.execution_lease, bytes)
-                 ) do
+          with {:ok, bytes} <- Retained.copy_bytes(payload, ceiling) do
+            case commit_reply(state, opts, receipt, capacity, bytes) do
               {:ok, state} -> {{:ok, payload}, put(state, key, record)}
               {error, state} -> {error, state}
             end
@@ -1488,8 +1522,8 @@ defmodule Crawler.Store.ExportRun do
               {error, state}
           end
 
-        result ->
-          result
+        {error, state} ->
+          {ResourceManager.credit_reply(state, error, opts.execution_lease), state}
       end
     else
       error -> {error, state}
@@ -1675,13 +1709,12 @@ defmodule Crawler.Store.ExportRun do
 
     case Export.refresh_batch(record.helper, limit, eligible, owner) do
       {:ok, ids, visited, helper} ->
-        with {:ok, rows} <- refresh_rows(record, helper, ids, capacity),
+        ceiling = reply_ceiling(opts, capacity)
+
+        with {:ok, rows} <- refresh_rows(record, helper, ids, ceiling),
              payload = {:batch, rows, visited},
-             {:ok, bytes} <- Retained.copy_bytes(payload, capacity) do
-          case ResourceManager.transition(
-                 state,
-                 Resources.commit(state.resources, receipt, opts.execution_lease, bytes)
-               ) do
+             {:ok, bytes} <- Retained.copy_bytes(payload, ceiling) do
+          case commit_reply(state, opts, receipt, capacity, bytes) do
             {:ok, state} ->
               state = put(state, key, %{record | helper: helper})
               remember_refresh(state, opts, receipt, metadata, owner, ids, helper, payload)
@@ -1698,6 +1731,36 @@ defmodule Crawler.Store.ExportRun do
 
       error ->
         {error, state}
+    end
+  end
+
+  # A funded reply is measured against `:max_manifest_bytes`, not against the
+  # small receipt that the client reserves for it.
+  defp reply_ceiling(opts, capacity), do: max(capacity, opts[:max_manifest_bytes] || capacity)
+
+  # Raises the reply receipt to the measured copy before the Store replies, so
+  # credit is reserved before the client allocates the copy, then commits it.
+  # A raise that other work's credit blocks leaves the reply unapplied.
+  defp commit_reply(state, opts, receipt, capacity, bytes) do
+    lease = opts.execution_lease
+
+    with {:ok, state} <- extend_reply(state, receipt, lease, capacity, bytes),
+         do:
+           ResourceManager.transition(
+             state,
+             Resources.commit(state.resources, receipt, lease, bytes)
+           )
+  end
+
+  defp extend_reply(state, _receipt, _lease, capacity, bytes) when bytes <= capacity,
+    do: {:ok, state}
+
+  defp extend_reply(state, receipt, lease, _capacity, bytes) do
+    extended = Resources.extend(ResourceManager.ledger(state), receipt, lease, bytes)
+
+    case ResourceManager.transition(state, extended) do
+      {:ok, state} -> {:ok, state}
+      {error, state} -> {ResourceManager.shortfall_reply(state, error, lease), state}
     end
   end
 
@@ -2207,6 +2270,12 @@ defmodule Crawler.Store.ExportRun do
             {{:launch, key, nonce, options, closed}, put(state, key, record)}
 
           {:busy, state} ->
+            {:skip, state}
+
+          # Other work holds the credit that closing needs; ask again shortly,
+          # until the run deadline fails the close.
+          {{:error, :credit_busy}, state} ->
+            Process.send_after(self(), {:export_close_retry, key}, @close_retry)
             {:skip, state}
 
           {{:error, reason}, state} ->

@@ -27,6 +27,32 @@ defmodule Crawler.Store.ResourceManager do
   def credit_reply(_state, reply, _lease), do: reply
 
   @doc """
+  Like `credit_reply/3`, for a requester that holds no arena: every open arena
+  holds credit that it will release.
+  """
+  def unheld_credit_reply(state, {:error, {:limit, :max_retained_bytes}} = reply),
+    do: if(releasable?(state), do: {:error, :credit_busy}, else: reply)
+
+  def unheld_credit_reply(_state, reply), do: reply
+
+  @doc """
+  Answers a growth that the ledger refused, as a request that reports every
+  shortfall as the retained limit: `{:error, :credit_busy}` while other work
+  holds the credit that it needs, and `{:error, {:limit, :max_retained_bytes}}`
+  when the budget or the requester's own cap cannot pay it.
+  """
+  def shortfall_reply(state, error, lease \\ nil)
+
+  def shortfall_reply(state, {:error, {:limit, :max_retained_bytes}} = error, lease),
+    do: credit_reply(state, error, lease)
+
+  def shortfall_reply(_state, {:error, {:limit, key}}, _lease)
+      when key in [:arena_capacity, :receipt_capacity],
+      do: {:error, {:limit, :max_retained_bytes}}
+
+  def shortfall_reply(_state, error, _lease), do: error
+
+  @doc """
   Whether other work holds credit that it will release. When the execution
   holding `lease` is limited by its own run's cap and is that run's only open
   arena, nothing it can wait for frees that cap.

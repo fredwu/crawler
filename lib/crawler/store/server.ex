@@ -319,6 +319,7 @@ defmodule Crawler.Store.Server do
     css_runner_finished: Css,
     expire_execution: Jobs,
     expire_run: Jobs,
+    export_close_retry: Exports,
     export_pending: Exports,
     export_source_ready: Exports,
     frontier_transition: Jobs,
