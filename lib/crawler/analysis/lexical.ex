@@ -406,7 +406,7 @@ defmodule Crawler.Analysis.Lexical do
     Enum.reduce_while(attrs, {:ok, [], state}, fn attr, {:ok, ids, state} ->
       kind = attribute_kind(tag, attr)
 
-      if kind == nil or (not is_tuple(attr.value_span) and not tag[:header?]) do
+      if kind == nil or (not is_tuple(attr.value_span) and tag[:header?] != true) do
         {:cont, {:ok, ids, state}}
       else
         attribute_region(item, tag, attr, kind, depth, ids, state)

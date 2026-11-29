@@ -435,4 +435,18 @@ defmodule Crawler.Analysis.FoundationTest do
       |> String.replace("\"", "&quot;")
       |> String.replace("<", "&lt;")
       |> String.replace(">", "&gt;")
+
+  test "a reference attribute without a value is no reference and does not fail" do
+    opts = %{url: "https://example.test/page", assets: ["css", "images"]}
+    svg = ~s|<svg xmlns="http://www.w3.org/2000/svg"><a href=""/></svg>|
+
+    for {source, type} <- [
+          {"<a href>x</a><img src><p style></p>", "text/html"},
+          {svg, "image/svg+xml"}
+        ] do
+      opts = Map.put(opts, :content_type, type)
+      assert {:ok, analysis} = Crawler.Analysis.analyze(source, opts)
+      assert {:ok, []} = Crawler.Analysis.occurrences(analysis, opts)
+    end
+  end
 end
