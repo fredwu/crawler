@@ -322,6 +322,19 @@ defmodule Crawler.Store.Resources do
     end
   end
 
+  @doc """
+  Whether the run's cap, rather than the Store's budget, is what limits large
+  growth of `arena`, counting what each must leave for older large arenas. Only
+  a release in the same run then helps.
+  """
+  def run_bound?(%{budget: budget} = state, arena) do
+    run = state.arenas[arena].run
+    record = state.runs[run]
+
+    record.limit - record.used - budget.run.(run) - owed(state, arena, in_run(state, run)) <
+      state.limit - state.used - budget.global - owed(state, arena, Map.keys(state.large))
+  end
+
   defp headroom(%{budget: nil}, _arena, _needed), do: 0
 
   # A large growth leaves an eighth of each budget for small reservations, so

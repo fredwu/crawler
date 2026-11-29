@@ -10,6 +10,12 @@ defmodule Crawler.Store.CreditWaitTest do
   # Small enough that an execution which holds it and retains it is not large.
   @copy 262_144
 
+  # The tests fill what is free, so the previous one's executions must be gone.
+  setup do
+    Crawler.TestHelpers.wait(fn -> assert :sys.get_state(Store).resources.open_arenas == 0 end)
+    :ok
+  end
+
   test "a retain that other runs' credit blocks waits and succeeds once they release" do
     holder = spawn_holder()
     execution = start_execution(%{max_analysis_bytes: 4 * @copy})
@@ -143,15 +149,46 @@ defmodule Crawler.Store.CreditWaitTest do
     send(waiting, :done)
   end
 
+  # The run's own cap has room; the Store's reserve for the other run's unfinished
+  # body is what refuses the growth, and that body is still arriving.
+  test "a run that another run's body blocks waits for it, although its own cap is tighter" do
+    test = self()
+
+    body =
+      spawn_link(fn ->
+        opts = %{scope: make_ref(), max_body: 21_000_000, attempt_timeout: 30_000}
+
+        Crawler.Execution.run(opts, fn owned ->
+          {:ok, receipt} = Store.reserve_resource(owned, :response, 65_536)
+          :ok = Store.extend_resource(owned, receipt, 30_000_000)
+          send(test, {:body, self()})
+
+          receive do
+            :done -> :ok
+          end
+        end)
+      end)
+
+    on_exit(fn -> send(body, :done) end)
+    assert_receive {:body, executor}
+
+    capped = start_filler(20_000_000, nil, %{max_retained_bytes: 30_500_000})
+    send(capped, {:grow, 8_500_000})
+    refute_receive {:grown, ^capped, _}, 1_500
+    send(executor, :done)
+    assert_receive {:grown, ^capped, {:ok, _receipt}}, 3_000
+    send(capped, :done)
+  end
+
   # An execution in its own run that holds `bytes` and grows when told to. A
   # `holder` other than itself leaves its grants undelivered.
-  defp start_filler(bytes, holder \\ nil) do
+  defp start_filler(bytes, holder \\ nil, limits \\ %{}) do
     test = self()
 
     spawn_link(fn ->
       opts = %{scope: make_ref(), max_analysis_bytes: 67_108_864, attempt_timeout: 30_000}
 
-      Crawler.Execution.run(opts, fn owned ->
+      Crawler.Execution.run(Map.merge(opts, limits), fn owned ->
         for _ <- 1..16 do
           {:ok, receipt} =
             Store.reserve_resource(owned, :scratch, div(bytes, 16), holder || self())

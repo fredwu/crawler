@@ -76,7 +76,7 @@ defmodule Crawler.Store.ResourceManager do
   def credit_stall(state, lease) do
     %{arena: arena} = state.executions[lease]
     %{run: run} = state.resources.arenas[arena]
-    peers = credit_peers(state, run)
+    peers = credit_peers(state, arena, run)
     mark = {lease, state.resources.used, external_bytes(state)}
 
     cond do
@@ -95,20 +95,14 @@ defmodule Crawler.Store.ResourceManager do
 
   # The open arenas whose release can help `run`: its own when its cap is what
   # limits it, and every one otherwise.
-  defp credit_peers(state, run) do
-    options = %{
-      external_frontier_bytes: external_bytes(state),
-      external_run_bytes: external_run_bytes(state, run)
-    }
-
-    capacity = Resources.capacity(state.resources, run, options)
-    run_limited? = capacity.run < capacity.global
+  defp credit_peers(state, arena, run) do
+    run_bound? = Resources.run_bound?(ledger(state), arena)
 
     peers =
-      for {_lease, %{arena: arena}} <- state.executions,
-          %{open?: true} = record <- [state.resources.arenas[arena]],
-          not run_limited? or record.run == run,
-          do: %{arena: arena, waiting?: record.waiting?, order: order(state, arena, record)}
+      for {_lease, %{arena: peer}} <- state.executions,
+          %{open?: true} = record <- [state.resources.arenas[peer]],
+          not run_bound? or record.run == run,
+          do: %{arena: peer, waiting?: record.waiting?, order: order(state, peer, record)}
 
     Enum.sort_by(peers, & &1.order)
   end
@@ -121,13 +115,7 @@ defmodule Crawler.Store.ResourceManager do
     with %{arena: arena} <- state.executions[lease],
          %{run: run} <- state.resources.arenas[arena],
          %{arenas: 1} <- state.resources.runs[run] do
-      options = %{
-        external_frontier_bytes: external_bytes(state),
-        external_run_bytes: external_run_bytes(state, run)
-      }
-
-      capacity = Resources.capacity(state.resources, run, options)
-      capacity.run < capacity.global
+      Resources.run_bound?(ledger(state), arena)
     else
       _ -> false
     end
