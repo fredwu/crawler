@@ -311,7 +311,7 @@ defmodule Crawler.Store.Server.Jobs do
          true <- claimant === worker or claimant === observer,
          true <- job.authority === {opts[:scope], opts[:generation], opts[:queue]},
          reason when not is_nil(reason) <- Crawler.Store.RunStatus.limit_reason(reason) do
-      {:reply, :ok, Shared.stop_at_limit(state, opts[:scope], opts[:generation], reason)}
+      {:reply, :ok, Shared.stop_at_job_limit(state, job, reason)}
     else
       _ -> {:reply, {:error, :stale}, state}
     end
@@ -865,11 +865,9 @@ defmodule Crawler.Store.Server.Jobs do
   defp project_terminal_outcome(state, target) do
     case state.scheduler.frontier.jobs[target] do
       %{job: %Crawler.Job{} = job, outcome: %Crawler.Job.Outcome{} = outcome} ->
-        {scope, generation, _queue} = job.authority
-
         state =
           if outcome.status == :limited,
-            do: Shared.stop_at_limit(state, scope, generation, outcome.reason),
+            do: Shared.stop_at_job_limit(state, job, outcome.reason),
             else: state
 
         case Crawler.Store.ExportRun.settle(state, job, outcome) do

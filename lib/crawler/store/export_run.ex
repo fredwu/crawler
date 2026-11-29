@@ -567,21 +567,25 @@ defmodule Crawler.Store.ExportRun do
   @page_limits [{:limit, :max_body}, {:limit, :max_pages}]
   @page_deadline {:deadline, :attempt}
 
+  # What one document can exceed by its own content.
+  @document_limits [
+    :analysis_bytes,
+    :max_analysis_bytes,
+    :source_bytes,
+    :source_regions,
+    :occurrences,
+    :lexical_facts,
+    :edits
+  ]
+  @document_tags [nil, "a", "area", "iframe", "frame", "object", "embed", "meta", "form"]
+
   @doc """
   Records a limit that stopped part of the run. The run continues, but its
   export, which lacks that part, closes with the limit instead of an archive.
   """
   def limit(state, _key, reason) when reason in @page_limits, do: state
 
-  def limit(state, key, @page_deadline) do
-    case state.exports[key] do
-      %{failure: nil, helper: %{phase: :admitting}} = record ->
-        put(state, key, %{record | page_deadline?: true})
-
-      _ ->
-        state
-    end
-  end
+  def limit(state, key, @page_deadline), do: document_limit(state, key, @page_deadline)
 
   def limit(state, key, {kind, _} = reason) when kind in [:limit, :deadline] do
     case state.exports[key] do
@@ -594,6 +598,29 @@ defmodule Crawler.Store.ExportRun do
   end
 
   def limit(state, _key, _reason), do: state
+
+  @doc """
+  Like `limit/3` for the limit that ended `job`. A script, stylesheet, or picture
+  that is too large to analyze leads to no page, so its archive is complete
+  without it. A document's links are missing with it.
+  """
+  def job_limit(state, key, job, {:limit, limit} = reason) when limit in @document_limits do
+    if job.opts[:html_tag] in @document_tags,
+      do: limit(state, key, reason),
+      else: document_limit(state, key, reason)
+  end
+
+  def job_limit(state, key, _job, reason), do: limit(state, key, reason)
+
+  defp document_limit(state, key, reason) do
+    case state.exports[key] do
+      %{failure: nil, document_limit: nil, helper: %{phase: :admitting}} = record ->
+        put(state, key, %{record | document_limit: reason})
+
+      _ ->
+        state
+    end
+  end
 
   def retire(state, key, dispose? \\ true) do
     case state.exports[key] do
@@ -1274,13 +1301,13 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
-  # A run that a page deadline stopped before any page has nothing to archive.
-  defp reached(%{page_deadline?: false}), do: :ok
+  # A run whose documents were all refused has nothing to archive.
+  defp reached(%{document_limit: nil}), do: :ok
 
-  defp reached(%{helper: %{manifest: %{targets: targets}}}) do
+  defp reached(%{document_limit: limit, helper: %{manifest: %{targets: targets}}}) do
     if Enum.any?(targets, fn {_id, target} -> match?(%{outcome: :succeeded}, target) end),
       do: :ok,
-      else: {:error, @page_deadline}
+      else: {:error, limit}
   end
 
   # Charges the owner's snapshot and raises the reply receipt, both to what the
@@ -2299,7 +2326,7 @@ defmodule Crawler.Store.ExportRun do
         failure: nil,
         cleanup_failure: nil,
         limit: nil,
-        page_deadline?: false,
+        document_limit: nil,
         waiters: %{},
         css_epoch: 0,
         settling: %{},

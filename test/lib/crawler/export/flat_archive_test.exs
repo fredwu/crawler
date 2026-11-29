@@ -27,6 +27,15 @@ defmodule Crawler.Export.FlatArchiveTest do
     def call(%{request_path: "/with-slow"} = conn, _links),
       do: html(conn, ~s(<html><body><a href="/slow">slow</a></body></html>))
 
+    def call(%{request_path: "/with-script"} = conn, _links),
+      do: html(conn, ~s(<html><body><script src="/large.js"></script></body></html>))
+
+    def call(%{request_path: "/large.js"} = conn, links) do
+      conn
+      |> put_resp_content_type("text/javascript")
+      |> send_resp(200, String.duplicate("a;", links))
+    end
+
     def call(%{path_info: ["leaf", _]} = conn, _links), do: html(conn, "<html><p>leaf</p></html>")
     def call(conn, _links), do: send_resp(conn, 404, "")
 
@@ -93,6 +102,14 @@ defmodule Crawler.Export.FlatArchiveTest do
     export = ready_export(opts)
     assert length(export.manifest["resources"]) == 1
     assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
+  end
+
+  test "a script that is too large to analyze does not refuse the archive", c do
+    extra = [assets: ["js"], max_analysis_bytes: 2_000_000, max_body: 1_000_000]
+    opts = crawl(c, 100_000, extra, "/with-script")
+    export = ready_export(opts)
+    assert Enum.any?(export.manifest["resources"], &String.ends_with?(&1["url"], "/with-script"))
+    assert {:ok, %{reported_limit: {:limit, _key}}} = Crawler.run_status(opts)
   end
 
   test "a page budget that the caller chose does not refuse the archive", c do

@@ -85,7 +85,7 @@ defmodule Crawler.Store.Server.Completion do
 
     state =
       if outcome.status == :limited,
-        do: Shared.stop_at_limit(state, scope, generation, outcome.reason),
+        do: Shared.stop_at_job_limit(state, job, outcome.reason),
         else: state
 
     if outcome.reason == :control_document and

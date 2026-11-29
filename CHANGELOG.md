@@ -45,7 +45,7 @@
 
 ### Fixed
 
-- Publish an archive only when no limit or deadline stopped part of the crawl. Otherwise `Crawler.export_status/1` reports `:limited` with that reason. `:max_pages`, `:max_body`, and the attempt deadline of one page do not refuse an archive.
+- Publish an archive only when no limit or deadline stopped part of the crawl. Otherwise `Crawler.export_status/1` reports `:limited` with that reason. `:max_pages`, `:max_body`, the attempt deadline of one page, and a script, stylesheet, or picture that is too large to analyze do not refuse an archive that has at least one page.
 - Archive flat sites of about 600 pages under the default limits. Memory charges follow the size of the data, and idle source caches give way when memory is short. Exports of more than about 500 targets can seal.
 - Keep a `robots.txt` failure only when the request's adapter or the origin caused it, not when a Req step did.
 - Treat scopes as the running OTP version compares them, such as `0.0` and `-0.0`.

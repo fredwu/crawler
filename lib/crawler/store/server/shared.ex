@@ -218,6 +218,13 @@ defmodule Crawler.Store.Server.Shared do
     |> Crawler.Store.ExportRun.limit({scope, generation}, reason)
   end
 
+  @doc "Like `stop_at_limit/4` for the limit that ended `job`."
+  def stop_at_job_limit(state, %{authority: {scope, generation, _queue}} = job, reason) do
+    state
+    |> note_limit(scope, generation, reason)
+    |> Crawler.Store.ExportRun.job_limit({scope, generation}, job, reason)
+  end
+
   def existing_claim_scope?(state, claim) do
     Map.has_key?(state.scopes, claim.scope) and
       State.generation(state, claim.scope) === claim.generation and
