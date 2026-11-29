@@ -9,6 +9,7 @@ defmodule Crawler.Store.ExportFundingTest do
   alias Crawler.Export.Client
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
+  alias Crawler.Frontier
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
   alias Crawler.StoreInspection
@@ -439,15 +440,11 @@ defmodule Crawler.Store.ExportFundingTest do
   end
 
   # The run's own part: other runs can retire at any time.
-  defp run_frontier(state, {scope, generation} = run) do
+  defp run_frontier(state, run) do
     frontier = state.scheduler.frontier
-
-    jobs =
-      for {id, %{job: %{scope: ^scope, generation: ^generation}} = record} <- frontier.jobs,
-          into: %{},
-          do: {id, record}
-
-    {frontier.runs[run], jobs}
+    jobs = Map.filter(frontier.jobs, fn {_id, %{job: job}} -> Frontier.run_key(job) == run end)
+    assert map_size(jobs) > 0
+    {Map.fetch!(frontier.runs, run), jobs}
   end
 
   # An execution whose write is in custody and whose target is not settled.
