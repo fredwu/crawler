@@ -1324,7 +1324,7 @@ defmodule Crawler.Frontier do
 
   # What the frontier and the scheduler keep for a job beside its payload: its
   # records and index entries, which the constant covers, and its identity.
-  @record_bytes 8_192
+  @record_bytes 4_096
 
   defp bookkeeping_charge(state, job, identity, shared?) do
     identity = if shared?, do: %{identity | interpretation: nil}, else: identity

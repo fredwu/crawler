@@ -89,9 +89,17 @@ defmodule Crawler.Store.ReturnsTest do
       end)
 
       assert_receive {:held_errors, ^caller, [65_536, 65_536, 65_536]}, 5_000
-      state = :sys.get_state(Store)
-      records = for {_token, %{caller: ^caller} = record} <- state.execution_returns, do: record
-      assert length(records) == 3
+
+      # The grants of the last call settle after it returns.
+      {state, records} =
+        Crawler.TestHelpers.wait(fn ->
+          state = :sys.get_state(Store)
+          records = for {_token, %{caller: ^caller} = r} <- state.execution_returns, do: r
+          assert length(records) == 3
+          backings = for %{refs: refs} <- records, ref <- refs, do: state.resources.receipts[ref]
+          assert Enum.all?(backings, &(&1.holders[caller].status == :retained))
+          {state, records}
+        end)
 
       for record <- records do
         assert record.state == :accepted

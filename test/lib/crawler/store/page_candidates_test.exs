@@ -72,12 +72,12 @@ defmodule Crawler.Store.PageCandidatesTest do
     assert {:ok, fixed_bytes} =
              Crawler.Store.Retained.bytes(
                %{source_page: fixed_candidate, alias_page: fixed_candidate},
-               8_192
+               4_096
              )
 
-    assert fixed_bytes <= 8_192
+    assert fixed_bytes <= 4_096
     state = :sys.get_state(Store)
-    assert state.scheduler.frontier.jobs[variant.opts.target_handle].charge.metadata >= 8_192
+    assert state.scheduler.frontier.jobs[variant.opts.target_handle].charge.metadata >= 4_096
     finish_variant(variant, :failure)
     await_idle(rig.opts)
     assert_accepted(rig)

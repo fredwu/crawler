@@ -584,7 +584,7 @@ defmodule Crawler.FrontierTest do
     assert state.runs == %{}
     assert state.jobs == %{}
     {job, state} = admit(Frontier.new(), context, :metadata, :anonymous, :module)
-    assert state.jobs[job.id].charge.metadata > 8_192
+    assert state.jobs[job.id].charge.metadata > 4_096
     {:ok, claim, _, state} = Frontier.checkout(state, context.queue)
     metadata = Frontier.bytes(state).metadata
     {:ok, state} = Frontier.complete(state, claim, Outcome.new(:failed))

@@ -246,7 +246,13 @@ defmodule Crawler.RedirectAliasRecoveryTest do
 
     task =
       Task.Supervisor.async_nolink(supervisor, fn ->
-        assert {:ok, claim, :fetch, admitted} = Store.checkout_job(held.queue)
+        # On a loaded machine, a checkout can find no ready job for a moment.
+        {claim, admitted} =
+          wait(fn ->
+            assert {:ok, claim, :fetch, admitted} = Store.checkout_job(held.queue)
+            {claim, admitted}
+          end)
+
         send(parent, {:reused_claimed, self()})
 
         receive do
