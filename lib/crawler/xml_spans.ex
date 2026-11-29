@@ -456,15 +456,21 @@ defmodule Crawler.XMLSpans do
         in_shadow_root?: false
       }
 
-      {declared, budget} = declare(attrs, state.keep, budget)
       {kept, budget} = keep(tag, document, state.keep, budget)
       kept_before = state.tag_count
       state = add_tag(state, kept)
 
+      # What the read charged is paid on for what stays.
+      budget = shrink!(budget, read)
+
       if self_closing? do
-        budget = release_declared(declared, kept_before, state.tag_count, budget)
-        {:ok, finish, %{state | budget: shrink!(budget, read)}}
+        {_declared, budget} =
+          if kept, do: declare(tag, kept, state.keep, budget), else: {nil, budget}
+
+        {:ok, finish, %{state | budget: budget}}
       else
+        {declared, budget} = declare(tag, kept, state.keep, budget)
+
         frame = %{
           qualified_name: qualified,
           namespaces: namespaces,
@@ -486,7 +492,7 @@ defmodule Crawler.XMLSpans do
         }
 
         # The name and the spaces of names live until the closing tag.
-        budget = budget |> shrink!(read) |> grow!(words)
+        budget = grow!(budget, words)
         {:ok, finish, %{state | stack: [frame | state.stack], budget: budget}}
       end
     end
@@ -652,12 +658,17 @@ defmodule Crawler.XMLSpans do
   defp declaration?(%{qualified_name: "xmlns:" <> _prefix}), do: true
   defp declaration?(_attr), do: false
 
-  # The frame has the values of its declarations, and so do the tags that are kept
-  # from it on. `:all` keeps and charges them with their attributes.
-  defp declare(_attrs, :all, budget), do: {{0, 0}, budget}
+  # The frame has the values of its declarations and its base, and so do the tags
+  # that are kept from it on. A kept tag pays for those of its attributes.
+  defp declare(_tag, _kept, :all, budget), do: {{0, 0}, budget}
 
-  defp declare(attrs, _mode, budget) do
-    declared = Enum.filter(attrs, &declaration?/1)
+  defp declare(tag, kept, mode, budget) do
+    declared =
+      Enum.filter(tag.attributes, fn attr ->
+        (declaration?(attr) or xml_base?(attr)) and
+          (kept == nil or not keep_attribute?(attr, tag, mode))
+      end)
+
     charged = keep!(budget, @declaration_words * length(declared), declared)
     {Budget.growth(charged, budget), charged}
   end

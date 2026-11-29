@@ -185,6 +185,20 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
     end
   end
 
+  test "a value with the text of its name does not take over the charge of it" do
+    escaped = "\\61 " <> String.duplicate("a", 60_000)
+    raw = String.duplicate("a", 60_001)
+
+    peaks =
+      for value <- [raw, "b" <> raw] do
+        source = "c{#{escaped}:#{value} ##{escaped}}"
+        assert {:ok, _facts, budget} = Scanner.analyze_result(source, [], budget())
+        budget.peak
+      end
+
+    assert [peak, peak] = peaks
+  end
+
   test "a name that a field has twice is charged once" do
     name = "--\\61 " <> String.duplicate("a", 10_000)
 

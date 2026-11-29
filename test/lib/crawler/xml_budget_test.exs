@@ -77,6 +77,23 @@ defmodule Crawler.XMLBudgetTest do
       assert ledger.retained == one.retained
     end
 
+    # What nothing keeps is only charged while it is read.
+    declarations = Enum.map_join(1..6, " ", &~s(xmlns:p#{&1}="#{uri}&amp;"))
+    discarded = "<html><template><b #{declarations}/></template></html>"
+    assert {:ok, %{tags: []}, _} = XMLSpans.analyze_result(discarded, opts, budget(700_000))
+
+    # A `<base>` keeps the declaration as an attribute, and pays for it once.
+    based = "<html><base #{declaration.(1)}/></html>"
+    assert {:ok, %{tags: [_]}, paid} = XMLSpans.analyze_result(based, opts, budget())
+    assert paid.retained in 60_000..110_000
+
+    # The base of a frame in a template is charged while the frame is open.
+    nested = fn i, inner -> "<b xml:base='#{i}#{uri}&amp;'>#{inner}</b>" end
+    template = "<html><template>" <> Enum.reduce(1..12, "", nested) <> "</template></html>"
+
+    assert XMLSpans.analyze_result(template, opts, budget(350_000)) ==
+             {:error, {:limit, :analysis_bytes}}
+
     # A kept tag has the value of the frame around it.
     source = "<html><b #{declaration.(1)}><p:a href='x'/></b></html>"
     assert {:ok, %{tags: [_]}, kept} = XMLSpans.analyze_result(source, opts, budget())

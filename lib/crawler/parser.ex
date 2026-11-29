@@ -112,11 +112,7 @@ defmodule Crawler.Parser do
     with {:ok, prepared} <- page_preparation(page),
          {:ok, prepared, credit, control?} <- ingest_page(prepared, Map.get(page, :credit)),
          :ok <- Producer.discover(prepared, credit, control?) do
-      opts =
-        if control?,
-          do: Map.merge(opts, %{count_page: false, control_document: true}),
-          else: opts
-
+      opts = if control?, do: control_options(opts), else: opts
       previous = page
       page = %{page | opts: opts}
 
@@ -134,9 +130,20 @@ defmodule Crawler.Parser do
           page
         end
 
-      opts[:scraper].scrape(page)
+      scraped = opts[:scraper].scrape(page)
+      if control?, do: control_page(scraped), else: scraped
     end
   end
+
+  # A scraper can return other options, but not change what the document is.
+  defp control_page({:ok, %Crawler.Store.Page{} = page}), do: {:ok, control_page(page)}
+
+  defp control_page(%Crawler.Store.Page{opts: opts} = page),
+    do: %{page | opts: control_options(opts || %{})}
+
+  defp control_page(other), do: other
+
+  defp control_options(opts), do: Map.merge(opts, %{count_page: false, control_document: true})
 
   defp ingest_page(prepared, %{} = credit), do: Sitemap.ingest_prepared(prepared, credit)
 

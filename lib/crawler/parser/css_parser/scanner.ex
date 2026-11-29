@@ -173,7 +173,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
         function(fold(word), inner, finish + 1, drop_name(state, bytes))
 
       _other ->
-        atom(body, tail, offset, finish, state |> note_word(word) |> own_name(word, bytes))
+        atom(body, tail, offset, finish, state |> note_word(word, bytes) |> drop_name(bytes))
     end
   end
 
@@ -623,11 +623,11 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp font_face?(_state), do: false
 
-  defp note_word(state, word) do
+  defp note_word(state, word, bytes) do
     state
     |> put_src(word)
-    |> put_decl(word)
-    |> put_property_name(word)
+    |> put_decl(word, bytes)
+    |> put_property_name(word, bytes)
     |> feed_var_name(word)
     |> feed_import_ident(word)
   end
@@ -635,19 +635,22 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp put_src(state, word),
     do: %{state | src_pending?: font_face?(state) and fold(word) == "src"}
 
-  defp put_decl(state, "--" <> _ = word) do
-    if declaration_ready?(state), do: %{drop_decl(state) | decl_name: word}, else: state
+  defp put_decl(state, "--" <> _ = word, bytes) do
+    if declaration_ready?(state), do: own_decl(state, word, bytes), else: state
   end
 
-  defp put_decl(state, word) do
-    if declaration_ready?(state), do: %{drop_decl(state) | decl_name: fold(word)}, else: state
+  defp put_decl(state, word, bytes) do
+    if declaration_ready?(state), do: own_decl(state, fold(word), bytes), else: state
   end
 
-  defp put_property_name(%{rule: :property, depth: 0, property: nil} = state, "--" <> _ = word) do
-    %{state | property_name: word}
-  end
+  defp put_property_name(
+         %{rule: :property, depth: 0, property: nil} = state,
+         "--" <> _ = word,
+         bytes
+       ),
+       do: own_property(state, word, bytes)
 
-  defp put_property_name(state, _word), do: state
+  defp put_property_name(state, _word, _bytes), do: state
 
   defp declaration_ready?(state) do
     state.stack == [] and not state.value? and not import?(state) and declaration_context?(state) and
@@ -920,29 +923,28 @@ defmodule Crawler.Parser.CssParser.Scanner do
     {:binary.copy(name), state}
   end
 
-  # The bytes of a name that the reader made stay charged for the fields that have
-  # it, until another name takes their place.
-  defp own_name(state, word, bytes) do
-    state = if state.decl_name === word, do: own_field(state, :decl_bytes, bytes), else: state
-
-    state =
-      if state.property_name === word,
-        do: own_field(state, :property_bytes, bytes),
-        else: state
-
-    drop_name(state, bytes)
-  end
-
   defp drop_decl(state), do: %{drop_name(state, state.decl_bytes) | decl_bytes: 0, decl_name: nil}
 
   defp drop_property(state),
     do: %{drop_name(state, state.property_bytes) | property_bytes: 0, property_name: nil}
 
-  # The field can have the same name from before.
-  defp own_field(state, field, bytes) do
-    held = Map.fetch!(state, field)
+  # The bytes of a name that the reader made stay charged for each field that has
+  # it, until another name takes its place.
+  defp own_decl(state, name, bytes) do
+    state = drop_decl(state)
+
+    %{
+      state
+      | budget: take!(Budget.charge(state.budget, bytes)),
+        decl_bytes: bytes,
+        decl_name: name
+    }
+  end
+
+  defp own_property(state, name, bytes) do
+    state = drop_property(state)
     budget = take!(Budget.charge(state.budget, bytes))
-    Map.put(drop_name(%{state | budget: budget}, held), field, bytes)
+    %{state | budget: budget, property_bytes: bytes, property_name: name}
   end
 
   defp drop_name(state, 0), do: state

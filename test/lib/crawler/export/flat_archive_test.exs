@@ -132,7 +132,11 @@ defmodule Crawler.Export.FlatArchiveTest do
     assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
   end
 
-  for extra <- [[], [count_page: false]] do
+  defmodule FewOptions do
+    def scrape(page), do: {:ok, %{page | opts: Map.take(page.opts, [:count_page])}}
+  end
+
+  for extra <- [[], [count_page: false], [scraper: FewOptions, count_page: false]] do
     test "a sitemap that the crawl starts with is no page #{inspect(extra)}", c do
       extra = [attempt_timeout: 1_000, timeout: :infinity] ++ unquote(extra)
       opts = crawl(c, 1, extra, "/slow-map.xml")
