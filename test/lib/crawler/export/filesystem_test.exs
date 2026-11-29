@@ -171,8 +171,11 @@ defmodule Crawler.Export.FilesystemTest do
     {:ok, owner, receipt} = acquire(root, "archive")
     assert {:ok, _} = FS.stage(owner, make_ref(), :source, "image.bin", "pixels", 5_000)
     path = Path.join([receipt.stage, "source", "image.bin"])
-    File.rm!(path)
-    File.write!(path, "pixels")
+    # Linux can give a new file the inode of one just removed, so both must exist
+    # at once for the replacement to be another file.
+    replacement = Path.join(root, "replacement")
+    File.write!(replacement, "pixels")
+    File.rename!(replacement, path)
 
     assert {:error, :ownership_changed} =
              FS.link(owner, make_ref(), {:source, "image.bin"}, {:archive, "a.bin"}, 6, 5_000)
