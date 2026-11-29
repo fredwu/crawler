@@ -20,6 +20,14 @@ defmodule Crawler.Export.FlatArchiveTest do
       html(conn, "<html><body>#{body}</body></html>")
     end
 
+    def call(%{host: "sitemap.test", request_path: "/robots.txt"} = conn, _links),
+      do: send_resp(conn, 200, "Sitemap: http://sitemap.test/sitemap.xml")
+
+    def call(%{request_path: "/sitemap.xml"} = conn, _links) do
+      urlset = ~s(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>)
+      conn |> put_resp_content_type("application/xml") |> send_resp(200, urlset)
+    end
+
     def call(%{request_path: "/slow"} = conn, _links) do
       Process.sleep(:infinity)
       conn
@@ -96,6 +104,11 @@ defmodule Crawler.Export.FlatArchiveTest do
       opts = crawl(c, 1, [attempt_timeout: 300, timeout: :infinity], "/slow")
       assert_limited(c, opts, {:deadline, :attempt})
     end
+
+    test "{:deadline, :attempt} when only a sitemap succeeded", c do
+      opts = crawl(c, 1, [attempt_timeout: 300, timeout: :infinity], "/slow", "sitemap.test")
+      assert_limited(c, opts, {:deadline, :attempt})
+    end
   end
 
   test "one page whose server is too slow does not refuse the archive", c do
@@ -112,10 +125,12 @@ defmodule Crawler.Export.FlatArchiveTest do
     key = {opts.scope, opts.generation}
     ready_export(opts)
     state = :sys.get_state(Store)
-    job = %{opts: %{}}
     reason = {:limit, :lexical_facts}
     open = put_in(state.exports[key].helper.phase, :admitting)
-    assert ExportRun.job_limit(open, key, job, reason).exports[key].limit == nil
+    judged = &ExportRun.job_limit(open, key, %{opts: &1}, reason).exports[key]
+
+    assert judged.(%{html_tag: "script"}).document_limit == reason
+    assert judged.(%{}) == open.exports[key]
   end
 
   test "an asset that succeeds is no page", c do
@@ -144,7 +159,7 @@ defmodule Crawler.Export.FlatArchiveTest do
     assert length(export.manifest["resources"]) == 3
   end
 
-  defp crawl(c, links, extra \\ [], path \\ "/") do
+  defp crawl(c, links, extra \\ [], path \\ "/", host \\ "flat.test") do
     options =
       [
         scope: make_ref(),
@@ -153,7 +168,7 @@ defmodule Crawler.Export.FlatArchiveTest do
         req_options: [plug: {Site, links}, retry: false]
       ]
 
-    {:ok, opts} = Crawler.crawl("http://flat.test" <> path, Keyword.merge(options, extra))
+    {:ok, opts} = Crawler.crawl("http://#{host}#{path}", Keyword.merge(options, extra))
     on_exit(fn -> Crawler.stop(opts) end)
     opts
   end

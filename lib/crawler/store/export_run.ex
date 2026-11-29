@@ -618,7 +618,9 @@ defmodule Crawler.Store.ExportRun do
   defp role(%{opts: opts}) when map_size(opts) == 0, do: :settled
   defp role(%{opts: opts}), do: if(opts[:html_tag] in @document_tags, do: :document, else: :asset)
 
-  @doc "Records that a document of the run succeeded."
+  @doc "Records that a document of the run succeeded. A control job has no page."
+  def document(state, _key, %{kind: kind}) when kind in [:robots, :sitemap], do: state
+
   def document(state, key, job) do
     with %{document?: false} = record <- state.exports[key],
          :document <- role(job) do

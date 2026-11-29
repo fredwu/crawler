@@ -507,6 +507,39 @@ defmodule Crawler.Store.CreditWaitTest do
     assert Resources.gives_way?(ledger, elem(younger, 0))
   end
 
+  # The Store has room, but the run has 8 MB. The oldest can still need 26 MB, and
+  # each younger one releases 14 MB.
+  test "waits that their run limits give way until the run has room for the oldest" do
+    run = 64_000_000
+    ledger = Resources.new(%{max_retained_bytes: 10 * run})
+    key = {make_ref(), make_ref()}
+
+    {[oldest | younger], ledger} =
+      Enum.map_reduce(1..4, ledger, fn _, ledger ->
+        {{arena, lease, receipt}, ledger} = open_body(ledger, 40_000_000, 70_000_000, key)
+        wide = %{with_budget(ledger) | runs: limit_run(ledger, key, 10 * run)}
+        {:ok, ledger, _} = Resources.extend(wide, receipt, lease, 14_000_000)
+        ledger = %{ledger | runs: limit_run(ledger, key, run)}
+        {{arena, lease, receipt}, Resources.press(ledger, arena)}
+      end)
+
+    {arena, lease, receipt} = oldest
+    marked = Resources.give_way(with_budget(ledger), arena)
+    given = for {other, _, _} <- younger, Resources.gives_way?(marked, other), do: other
+    refute Resources.gives_way?(marked, arena)
+    assert [_, _] = given
+
+    released =
+      for {other, _, body} <- younger, other in given, reduce: marked do
+        ledger ->
+          {:ok, ledger, _} = Resources.close(ledger, other)
+          {_, ledger, _} = Resources.release(ledger, body, self())
+          ledger
+      end
+
+    assert {:ok, _, _} = Resources.extend(with_budget(released), receipt, lease, 40_000_000)
+  end
+
   test "a wait for work does not keep the mark of an earlier wait for credit" do
     ledger = Resources.new(%{max_retained_bytes: 64_000_000})
     {{arena, _, _}, ledger} = open_body(ledger, 21_000_000)
@@ -521,28 +554,36 @@ defmodule Crawler.Store.CreditWaitTest do
     assert ledger.tally.waiting == 0
   end
 
-  for deadline <- [300, 600] do
-    test "an execution whose wait ended at its deadline of #{deadline} ms waits no more" do
-      test = self()
-      holder = start_filler(div(free_credit(), 2))
+  # The deadline leaves time to see the wait that it ends.
+  test "an execution whose wait ended at its deadline waits no more" do
+    test = self()
+    holder = start_filler(div(free_credit(), 2))
+    scope = make_ref()
+    on_exit(fn -> Store.dispose_scope(scope) end)
 
-      spawn_link(fn ->
-        opts = %{scope: make_ref(), max_analysis_bytes: 67_108_864, attempt_timeout: 30_000}
+    spawn_link(fn ->
+      opts = %{scope: scope, max_analysis_bytes: 67_108_864, attempt_timeout: 30_000}
 
-        Crawler.Execution.run(opts, fn owned ->
-          limited = %{owned | crawler_deadline: Deadline.after_ms(unquote(deadline))}
-          send(test, {:ended, Store.reserve_resource(limited, :scratch, 50_000_000)})
+      Crawler.Execution.run(opts, fn owned ->
+        limited = %{owned | crawler_deadline: Deadline.after_ms(2_000)}
+        result = Store.reserve_resource(limited, :scratch, 50_000_000)
+        send(test, {:ended, self(), result})
 
-          receive do
-            :done -> :ok
-          end
-        end)
+        receive do
+          :done -> :ok
+        end
       end)
+    end)
 
-      assert_receive {:ended, {:error, {:limit, :max_retained_bytes}}}, 3_000
-      assert :sys.get_state(Store).resources.tally.waiting == 0
-      send(holder, :done)
-    end
+    Crawler.TestHelpers.wait(fn ->
+      assert :sys.get_state(Store).resources.tally.waiting == 1
+    end)
+
+    assert_receive {:ended, waiting, {:error, {:limit, :max_retained_bytes}}}, 4_000
+    assert :sys.get_state(Store).resources.tally.waiting == 0
+    monitors = for pid <- [holder, waiting], do: {pid, Process.monitor(pid)}
+    for {pid, _monitor} <- monitors, do: send(pid, :done)
+    for {pid, monitor} <- monitors, do: assert_receive({:DOWN, ^monitor, :process, ^pid, _})
   end
 
   test "a lone large wait gives way even when its need would fit" do
@@ -719,11 +760,14 @@ defmodule Crawler.Store.CreditWaitTest do
     {count.(ledger.arenas), runs}
   end
 
-  defp open_body(ledger, cap, arena_cap \\ 30_000_000) do
+  defp limit_run(ledger, key, bytes),
+    do: Map.update!(ledger.runs, key, &%{&1 | limit: bytes})
+
+  defp open_body(ledger, cap, arena_cap \\ 30_000_000, run \\ {make_ref(), make_ref()}) do
     lease = make_ref()
 
     {{:ok, arena}, ledger, _} =
-      Resources.acquire(ledger, {make_ref(), make_ref()}, lease, self(), 0, %{
+      Resources.acquire(ledger, run, lease, self(), 0, %{
         arena_cap: arena_cap,
         body_cap: cap
       })

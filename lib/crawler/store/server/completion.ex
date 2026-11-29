@@ -90,7 +90,7 @@ defmodule Crawler.Store.Server.Completion do
         else: state
 
     state =
-      if outcome.status == :succeeded,
+      if outcome.status == :succeeded and outcome.reason != :control_document,
         do: ExportRun.document(state, {scope, generation}, job),
         else: state
 

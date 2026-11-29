@@ -361,6 +361,34 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     refute_received {:fund, _}
   end
 
+  test "a body that arrives whole is funded exactly" do
+    request = LengthPort.request(self())
+    body = :crypto.strong_rand_bytes(80_000)
+    response = Req.Response.new(headers: [{"content-length", "80000"}])
+    assert {:cont, acc} = Crawler.HTTP.Body.stream({:data, body}, {request, response})
+    assert_received {:fund, capacity}
+    assert capacity == 80_000 + @overhead
+    assert {_request, %Req.Response{body: ^body}} = Crawler.HTTP.Body.finish(acc)
+    refute_received {:fund, _}
+  end
+
+  for {name, data} <- [
+        list: quote(do: &[&1, ""]),
+        part: quote(do: &binary_part(&1 <> "rest", 0, 80_000))
+      ] do
+    test "a body that arrives whole and needs a copy is funded with it (#{name})" do
+      request = LengthPort.request(self())
+      body = :crypto.strong_rand_bytes(80_000)
+      response = Req.Response.new(headers: [{"content-length", "80000"}])
+      data = unquote(data).(body)
+      assert {:cont, acc} = Crawler.HTTP.Body.stream({:data, data}, {request, response})
+      assert_received {:fund, capacity}
+      assert capacity == 2 * 80_000 + @overhead
+      assert {_request, %Req.Response{body: ^body}} = Crawler.HTTP.Body.finish(acc)
+      refute_received {:fund, _}
+    end
+  end
+
   test "a length reserves exactly the body and its copy" do
     request = LengthPort.request(self())
     response = Req.Response.new(headers: [{"content-length", "49152"}])

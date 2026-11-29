@@ -58,7 +58,7 @@ defmodule Crawler.Frontier.ChargeTest do
     held = three.runs[key].contexts
     assert map_size(held) == 2
     {_key, _representation, {_url, shared}, _kind} = three.jobs[second.id].identity_key
-    assert :erts_debug.same(shared, held[context])
+    assert :erts_debug.same(shared, elem(held[context], 0))
   end
 
   test "a context stays charged until its run forgets it", c do
@@ -72,6 +72,76 @@ defmodule Crawler.Frontier.ChargeTest do
     {:retired, state} = Frontier.retire_run(state, key)
     state = settle_all(state, key)
     assert forget_all(state, key, held) == 0
+  end
+
+  test "a context counts as active only while a job that uses it is", c do
+    key = {c.scope, c.generation}
+    context = Map.new(1..60, &{&1, "value #{&1}"})
+    active = &{&1.active_metadata_bytes, &1.runs[key].active_metadata_bytes}
+
+    {first, one} = admit_job(Frontier.new(), c, 1, context)
+    {one_active, _} = active.(one)
+    {second, two} = admit_job(one, c, 2, context)
+    held = two.runs[key].context_bytes
+
+    half = two |> settle_job(first) |> settle_job(second)
+    assert active.(half) == {0, 0}
+    assert half.runs[key].context_bytes == held
+    assert held > 4_000
+
+    # The run still keeps the context, so the job that uses it again adds no bytes.
+    {third, again} = admit_job(half, c, 3, context)
+    charge = again.jobs[third.id].charge.metadata
+    assert active.(again) == {one_active, one_active}
+    assert Frontier.bytes(again).metadata == Frontier.bytes(half).metadata + charge
+  end
+
+  test "one of two jobs that end leaves their context active", c do
+    context = Map.new(1..60, &{&1, "value #{&1}"})
+    {_first, one} = admit_job(Frontier.new(), c, 1, context)
+    {second, two} = admit_job(one, c, 2, context)
+    assert settle_job(two, second).active_metadata_bytes == one.active_metadata_bytes
+  end
+
+  test "a settled context leaves the frontier budget to the next job", c do
+    key = {c.scope, c.generation}
+    state = Frontier.new(%{max_frontier_bytes: 24_000})
+
+    final =
+      Enum.reduce(1..5, state, fn n, state ->
+        context = Map.new(1..60, &{&1, "value #{n} #{&1}"})
+        {job, state} = admit_job(state, c, n, context)
+        settle_job(state, job)
+      end)
+
+    assert map_size(final.runs[key].contexts) == 5
+  end
+
+  test "a job that changes its context moves the charge with it", c do
+    key = {c.scope, c.generation}
+    [one, two] = for n <- 1..2, do: Map.new(1..(60 * n), &{&1, "value #{&1}"})
+    {job, state} = admit_job(Frontier.new(), c, 1, one)
+    before = state.runs[key]
+    {:ok, state} = Frontier.wait(state, job.id, make_ref())
+
+    identity = %Identity{representation: make_ref(), interpretation: {"https://x.test/", two}}
+    {:ok, _job, state} = Frontier.rebind(state, job.id, identity, %{})
+    run = state.runs[key]
+
+    assert run.context_bytes > 2 * before.context_bytes
+
+    assert run.active_metadata_bytes ==
+             state.jobs[job.id].charge.metadata + elem(run.contexts[two], 1)
+
+    assert state.active_metadata_bytes == run.active_metadata_bytes
+    assert elem(run.contexts[one], 2) == 0
+  end
+
+  defp settle_job(state, job) do
+    {:ok, claim, _job, state} = Frontier.claim_target(state, job.id)
+    {:ok, state} = Frontier.complete(state, claim, Crawler.Job.Outcome.new(:succeeded))
+    {:ok, state} = Frontier.release(state, claim)
+    state
   end
 
   # Disposes of the run one step at a time and returns what is charged after it.

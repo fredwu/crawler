@@ -34,4 +34,26 @@ defmodule Crawler.Store.RetainedMapTest do
       assert bytes >= :erts_debug.flat_size(map) * @word
     end
   end
+
+  # The internal hash of a key decides where the tree keeps it. The search looks
+  # for keys that keep it deep, as a site could.
+  test "the charge covers keys that are chosen to make the tree deep" do
+    for seed <- 1..5 do
+      :rand.seed(:exsss, seed)
+
+      deep =
+        Enum.reduce(1..2_000, Map.new(1..34, &{&1, &1}), fn _, map ->
+          key = :rand.uniform(134_217_727)
+          next = map |> Map.delete(Enum.random(Map.keys(map))) |> Map.put(key, 1)
+
+          if map_size(next) == 34 and :erts_debug.flat_size(next) >= :erts_debug.flat_size(map),
+            do: next,
+            else: map
+        end)
+
+      assert {:ok, bytes} = Retained.bytes(deep, 100_000_000)
+      assert bytes >= :erts_debug.flat_size(deep) * @word
+      assert bytes >= 34 * 96
+    end
+  end
 end

@@ -29,6 +29,15 @@ defmodule Crawler.RobotsProvenanceTest do
     do:
       Req.Request.append_response_steps(request, fail: fn {request, _} -> {request, @failure} end)
 
+  defp replacing(request, test) do
+    replace = fn {request, error} ->
+      send(test, {:replaced, error})
+      {request, @failure}
+    end
+
+    Req.Request.append_error_steps(request, replace: replace)
+  end
+
   test "a request step's transport error in a hop that was not sent is not kept", c do
     answers = [redirect("/elsewhere"), Req.Response.new(status: 404)]
 
@@ -44,17 +53,26 @@ defmodule Crawler.RobotsProvenanceTest do
   end
 
   test "an error step's replacement of the adapter's failure is not kept", c do
-    replace = fn request ->
-      Req.Request.append_error_steps(request, replace: fn {request, _} -> {request, @failure} end)
-    end
-
-    assert {{:ok, false}, 1} = permitted(c, [%RuntimeError{message: "local"}], replace)
+    test = self()
+    local = %RuntimeError{message: "local"}
+    assert {{:ok, false}, 1} = permitted(c, [local], &replacing(&1, test))
+    assert_received {:replaced, ^local}
     assert kept(c) == []
   end
 
   test "an adapter's failure that an error step only reads is kept", c do
-    read = &Req.Request.append_error_steps(&1, read: fn result -> result end)
+    test = self()
+
+    read =
+      &Req.Request.append_error_steps(&1,
+        read: fn {_request, error} = result ->
+          send(test, {:read, error})
+          result
+        end
+      )
+
     assert {{:ok, false}, 1} = permitted(c, [@failure], read)
+    assert_received {:read, @failure}
     assert kept(c) == [@origin]
   end
 
@@ -81,10 +99,13 @@ defmodule Crawler.RobotsProvenanceTest do
   end
 
   test "the documented error shape stays, with its provenance beside it", c do
+    test = self()
+
     for {answers, plugin, transported?} <- [
           {[@failure], & &1, true},
           {[redirect("/next")], &failing_hop/1, false},
-          {[Req.Response.new(status: 200)], &failing_response/1, false}
+          {[Req.Response.new(status: 200)], &failing_response/1, false},
+          {[%RuntimeError{message: "local"}], &replacing(&1, test), false}
         ] do
       request = fn -> %{opts(c, answers, plugin) | respect_robots: false} end
       {:ok, prepared} = Requester.prepare(request.())

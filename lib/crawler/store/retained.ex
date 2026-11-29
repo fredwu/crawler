@@ -69,7 +69,7 @@ defmodule Crawler.Store.Retained do
         space
       )
 
-  defp walk([{:map, iterator, depth, cost, entry} | rest], bytes, work, limit, mode, space) do
+  defp walk([{:map, iterator, depth, cost, size} | rest], bytes, work, limit, mode, space) do
     case :maps.next(iterator) do
       :none ->
         walk(rest, bytes, work, limit, mode, space - cost)
@@ -79,9 +79,9 @@ defmodule Crawler.Store.Retained do
           push(
             key,
             depth + 1,
-            push(value, depth + 1, [{:map, iterator, depth, cost, entry} | rest])
+            push(value, depth + 1, [{:map, iterator, depth, cost, size} | rest])
           ),
-          bytes + entry,
+          bytes + entry_bytes(size, key),
           work + 1,
           limit,
           mode,
@@ -136,7 +136,7 @@ defmodule Crawler.Store.Retained do
           do: :limited,
           else:
             walk(
-              [{:map, :maps.iterator(term), depth, cost, entry_bytes(map_size(term))} | rest],
+              [{:map, :maps.iterator(term), depth, cost, map_size(term)} | rest],
               bytes + 64,
               work,
               limit,
@@ -180,9 +180,18 @@ defmodule Crawler.Store.Retained do
       is_atom(term) or term == [] or
         (is_integer(term) and term <= 134_217_727 and term >= -134_217_728)
 
+  # A large map is a tree of 16-way nodes. With the keys that the crawler makes an
+  # entry takes at most 34 bytes beside its key and value. Keys that come from a
+  # site can be chosen so that their hashes share prefixes: two of them then share
+  # up to eight levels of two words each, with the leaves and branches 11 words.
+  @tree_entry 48
+  @chosen_entry 96
+
   @doc "What one entry of a map with `size` entries takes beside its key and value."
-  def entry_bytes(size) when size <= @flat_map, do: 16
-  def entry_bytes(_size), do: 48
+  def entry_bytes(size, key \\ nil)
+  def entry_bytes(size, _key) when size <= @flat_map, do: 16
+  def entry_bytes(_size, key) when is_atom(key) or is_reference(key), do: @tree_entry
+  def entry_bytes(_size, _key), do: @chosen_entry
 
   # Binaries of at most 64 bytes live on the heap of the process that holds them.
   defp binary_bytes(term, :copy) when byte_size(term) <= 64, do: 24 + byte_size(term)

@@ -5,6 +5,8 @@ defmodule Crawler.Export.Plan do
   # payload. `measure/2` is the structural tariff that plans, manifest
   # records, and replayed metadata are charged by.
 
+  alias Crawler.Store.Retained
+
   @derive {Inspect, only: [:kind, :area, :path, :bytes]}
   @enforce_keys [:kind, :area, :path, :bytes, :digest]
   defstruct [
@@ -73,7 +75,14 @@ defmodule Crawler.Export.Plan do
 
   defp walk(term, depth, used, limit) when is_map(term) do
     with {:ok, used} <- add(used, 40, limit),
-         do: walk_map(:maps.iterator(term), entry_bytes(term), depth, used, limit)
+         do:
+           walk_map(
+             :maps.iterator(term),
+             map_size(term),
+             depth,
+             used,
+             limit
+           )
   end
 
   defp walk(term, depth, used, limit) when is_tuple(term) do
@@ -95,21 +104,16 @@ defmodule Crawler.Export.Plan do
 
   defp walk(_term, _depth, _used, _limit), do: {:error, :unsupported_metadata}
 
-  # A map of at most 32 entries keeps its keys and values in two arrays. A larger
-  # one is a tree whose entries take up to four words each.
-  defp entry_bytes(map) when map_size(map) <= 32, do: 16
-  defp entry_bytes(_map), do: 32
-
-  defp walk_map(iterator, entry, depth, used, limit) do
+  defp walk_map(iterator, size, depth, used, limit) do
     case :maps.next(iterator) do
       :none ->
         {:ok, used}
 
       {key, value, next} ->
-        with {:ok, used} <- add(used, entry, limit),
+        with {:ok, used} <- add(used, Retained.entry_bytes(size, key), limit),
              {:ok, used} <- walk(key, depth + 1, used, limit),
              {:ok, used} <- walk(value, depth + 1, used, limit),
-             do: walk_map(next, entry, depth, used, limit)
+             do: walk_map(next, size, depth, used, limit)
     end
   end
 

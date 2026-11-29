@@ -7,9 +7,12 @@ defmodule Crawler.Store.ResourceOps do
   earlier `:reserve` or `:reserve_up_to` produced. `{:funding, credit}` validates
   a funding token for the worker; `{:funding, credit, holder}` validates one for
   another holder of every receipt in `credit`, such as a process that a
-  `:reserve` with that holder gave its own hold. The batch is atomic: when an
-  operation fails, the receipts that the batch reserved are released before the
-  error is returned, so a failed batch leaves no charge.
+  `:reserve` with that holder gave its own hold. When an operation fails, the
+  receipts that the batch reserved are released before the error is returned, so
+  a failed batch leaves no charge. A malformed operation fails the batch before
+  any of it is applied. A commit states the final size of a payload, so one that
+  came before the operation that failed stays: a caller that waits for credit
+  holds no more than that size, and sends the commit again.
 
   The release list is applied after the operations whether they succeed or not.
   It holds only assertions that the caller has dropped its references, so a
@@ -95,7 +98,6 @@ defmodule Crawler.Store.ResourceOps do
   defp apply_ops(state, lease, worker, ops, true, work?) do
     case state.executions[lease] do
       %{arena: arena} ->
-        # A batch that cannot be applied whole must not commit any of it.
         case Enum.find_value(ops, &invalid/1) do
           nil ->
             step(state, %{lease: lease, worker: worker, arena: arena, work?: work?}, ops, [], [])
@@ -123,7 +125,21 @@ defmodule Crawler.Store.ResourceOps do
        when not is_size(bytes) or not is_size(copy),
        do: :invalid_size
 
-  defp invalid(_op), do: nil
+  defp invalid({:commit_response, _ref, bytes, copy}) when copy > bytes,
+    do: :invalid_response_charge
+
+  defp invalid({:funding, credit}), do: invalid({:funding, credit, nil})
+
+  defp invalid({:funding, credit, _holder}) do
+    case credit do
+      %{retained: _, backing: _, overlap: _, unavailable: _} -> nil
+      _ -> :unfunded
+    end
+  end
+
+  defp invalid({:commit, _ref, _bytes}), do: nil
+  defp invalid({:commit_response, _ref, _bytes, _copy}), do: nil
+  defp invalid(_op), do: :stale
 
   defp step(state, _context, [], results, _reserved), do: {{:ok, Enum.reverse(results)}, state}
 

@@ -39,16 +39,16 @@ defmodule Crawler.Frontier do
       )
       when is_integer(metadata) and metadata >= 0 and is_integer(payload) and payload >= 0 do
     key = run_key(job)
-    {identity, shared?} = share_context(state, key, identity)
-    context = if shared?, do: 0, else: context_bytes(state, identity)
+    identity = share_context(state, key, identity)
     bytes = bookkeeping_charge(state, job, identity, context?(identity))
     charge = %{charge | metadata: metadata + bytes}
+    run = Map.get(state.runs, key, new_run())
     # The run keeps the context after the job that brings it, and pays it apart.
-    metadata = charge.metadata + context
+    # Only the jobs that still use it count it as active.
+    {context, active} = context_growth(state, run, identity)
     identity_key = {key, identity.representation, identity.interpretation, job.kind}
     existing = state.identities[identity_key]
     representation_key = {key, identity.representation}
-    run = Map.get(state.runs, key, new_run())
 
     cond do
       run.retired? ->
@@ -67,7 +67,8 @@ defmodule Crawler.Frontier do
             job,
             representation_key,
             identity.representation_class,
-            %{charge | metadata: metadata}
+            %{charge | metadata: charge.metadata + context},
+            charge.metadata + active
           ) ->
         {:limited, reason, %{state | limited: Map.update(state.limited, reason, 1, &(&1 + 1))}}
 
@@ -96,12 +97,12 @@ defmodule Crawler.Frontier do
           run
           | pending: run.pending + 1,
             representation_count: run.representation_count + growth,
-            metadata_bytes: run.metadata_bytes + metadata,
-            active_metadata_bytes: run.active_metadata_bytes + metadata,
+            metadata_bytes: run.metadata_bytes + charge.metadata + context,
+            active_metadata_bytes: run.active_metadata_bytes + charge.metadata + active,
             payload_bytes: run.payload_bytes + payload,
             queue_pending: Map.update(run.queue_pending, queue(job), 1, &(&1 + 1)),
             jobs: MapSet.put(run.jobs, job.id),
-            contexts: hold_context(run.contexts, identity),
+            contexts: hold_context(run.contexts, identity, context),
             context_bytes: run.context_bytes + context,
             pending_order: Ring.put(run.pending_order, job.id)
         }
@@ -127,8 +128,8 @@ defmodule Crawler.Frontier do
             representation_count: state.representation_count + growth,
             runs: Map.put(state.runs, key, run),
             pending: state.pending + 1,
-            metadata_bytes: state.metadata_bytes + metadata,
-            active_metadata_bytes: state.active_metadata_bytes + metadata,
+            metadata_bytes: state.metadata_bytes + charge.metadata + context,
+            active_metadata_bytes: state.active_metadata_bytes + charge.metadata + active,
             payload_bytes: state.payload_bytes + payload
         }
 
@@ -143,7 +144,7 @@ defmodule Crawler.Frontier do
       %{status: {:waiting, _}} = record ->
         job = %{record.job | opts: opts}
         key = run_key(job)
-        {identity, shared?} = share_context(state, key, identity)
+        identity = share_context(state, key, identity)
         representation_key = {key, identity.representation}
 
         old_identity = %Identity{
@@ -154,10 +155,15 @@ defmodule Crawler.Frontier do
 
         delta =
           max(
-            bookkeeping_charge(state, job, identity, shared?) -
+            bookkeeping_charge(state, job, identity, context?(identity)) -
               bookkeeping_charge(state, job, old_identity, context?(old_identity)),
             0
           )
+
+        run = state.runs[key]
+        {contexts, left} = leave_context(run.contexts, record)
+        {context, used} = context_growth(state, %{run | contexts: contexts}, identity)
+        active = delta + used - left
 
         payload = payload || record.charge.payload
         payload_delta = payload - record.charge.payload
@@ -180,11 +186,10 @@ defmodule Crawler.Frontier do
                    Map.get(opts, :max_representations, state.limits.max_representations)) ->
             {:limited, :max_representations, state}
 
-          retained(state) + delta + payload_delta > state.limits.max_retained_bytes or
-            state.active_metadata_bytes + state.payload_bytes + delta + payload_delta >
+          retained(state) + delta + context + payload_delta > state.limits.max_retained_bytes or
+            state.active_metadata_bytes + state.payload_bytes + active + payload_delta >
               state.limits.max_frontier_bytes or
-              state.runs[key].active_metadata_bytes + state.runs[key].payload_bytes + delta +
-                payload_delta >
+              run.active_metadata_bytes + run.payload_bytes + active + payload_delta >
                 Map.get(opts, :max_frontier_bytes, state.limits.max_frontier_bytes) ->
             {:limited, :max_retained_bytes, state}
 
@@ -208,13 +213,14 @@ defmodule Crawler.Frontier do
                 else: state.identities
 
             identities = Map.put_new(identities, identity_key, id)
-            run = state.runs[key]
 
             run = %{
               run
               | representation_count: run.representation_count + growth - released,
-                metadata_bytes: run.metadata_bytes + delta,
-                active_metadata_bytes: run.active_metadata_bytes + delta,
+                contexts: hold_context(contexts, identity, context),
+                context_bytes: run.context_bytes + context,
+                metadata_bytes: run.metadata_bytes + delta + context,
+                active_metadata_bytes: run.active_metadata_bytes + active,
                 payload_bytes: run.payload_bytes + payload_delta
             }
 
@@ -239,8 +245,8 @@ defmodule Crawler.Frontier do
                 representations: Map.put(representations, representation_key, representation),
                 representation_counts: Map.update(counts, representation_key, 1, &(&1 + 1)),
                 representation_count: state.representation_count + growth - released,
-                metadata_bytes: state.metadata_bytes + delta,
-                active_metadata_bytes: state.active_metadata_bytes + delta,
+                metadata_bytes: state.metadata_bytes + delta + context,
+                active_metadata_bytes: state.active_metadata_bytes + active,
                 payload_bytes: state.payload_bytes + payload_delta
             }
 
@@ -523,12 +529,16 @@ defmodule Crawler.Frontier do
         key = state.claims[claim].run
         run = state.runs[key]
 
+        {contexts, context} = leave_context(run.contexts, record)
+        active = record.charge.metadata + context
+
         run = %{
           run
           | claims: Ring.delete(run.claims, claim),
             released: Ring.put(run.released, id),
+            contexts: contexts,
             payload_bytes: run.payload_bytes - state.jobs[id].charge.payload,
-            active_metadata_bytes: run.active_metadata_bytes - state.jobs[id].charge.metadata
+            active_metadata_bytes: run.active_metadata_bytes - active
         }
 
         {:ok,
@@ -538,7 +548,7 @@ defmodule Crawler.Frontier do
              jobs: Map.put(state.jobs, id, record),
              runs: Map.put(state.runs, key, run),
              payload_bytes: state.payload_bytes - state.jobs[id].charge.payload,
-             active_metadata_bytes: state.active_metadata_bytes - state.jobs[id].charge.metadata
+             active_metadata_bytes: state.active_metadata_bytes - active
          }}
 
       nil ->
@@ -854,7 +864,7 @@ defmodule Crawler.Frontier do
     end
   end
 
-  defp admission_limit(state, run, job, representation_key, representation_class, charge) do
+  defp admission_limit(state, run, job, representation_key, representation_class, charge, active) do
     total = retained(state) + charge.metadata + charge.payload
     group = Map.get(run.groups, job.logical_key, new_group())
 
@@ -863,9 +873,9 @@ defmodule Crawler.Frontier do
           run.pending >= Map.get(job.opts, :max_pending, state.limits.max_pending) ->
         :max_pending
 
-      state.active_metadata_bytes + state.payload_bytes + charge.metadata + charge.payload >
+      state.active_metadata_bytes + state.payload_bytes + active + charge.payload >
         state.limits.max_frontier_bytes or
-          run.active_metadata_bytes + run.payload_bytes + charge.metadata + charge.payload >
+          run.active_metadata_bytes + run.payload_bytes + active + charge.payload >
             Map.get(job.opts, :max_frontier_bytes, state.limits.max_frontier_bytes) ->
         :max_frontier_bytes
 
@@ -1342,25 +1352,53 @@ defmodule Crawler.Frontier do
   defp context_bytes(_state, _identity), do: 0
 
   # The jobs of a run that interpret their pages alike hold one context, which
-  # the run pays.
+  # the run pays. `contexts` has it, its bytes, and how many active jobs use it.
   defp share_context(state, key, %Identity{interpretation: {logical, context}} = identity)
        when is_map(context) do
     case state.runs[key] do
-      %{contexts: %{^context => held}} ->
-        {%{identity | interpretation: {logical, held}}, true}
+      %{contexts: %{^context => {held, _bytes, _jobs}}} ->
+        %{identity | interpretation: {logical, held}}
 
       _ ->
-        {identity, false}
+        identity
     end
   end
 
-  defp share_context(_state, _key, identity), do: {identity, false}
+  defp share_context(_state, _key, identity), do: identity
 
-  defp hold_context(contexts, %Identity{interpretation: {_logical, context}})
+  # What a job adds to what the run keeps, and to what its active jobs use.
+  defp context_growth(state, run, %Identity{interpretation: {_logical, context}} = identity)
+       when is_map(context) do
+    case run.contexts do
+      %{^context => {_held, bytes, 0}} ->
+        {0, bytes}
+
+      %{^context => _used} ->
+        {0, 0}
+
+      _ ->
+        bytes = context_bytes(state, identity)
+        {bytes, bytes}
+    end
+  end
+
+  defp context_growth(_state, _run, _identity), do: {0, 0}
+
+  defp hold_context(contexts, %Identity{interpretation: {_logical, context}}, bytes)
        when is_map(context),
-       do: Map.put_new(contexts, context, context)
+       do: Map.update(contexts, context, {context, bytes, 1}, &put_elem(&1, 2, elem(&1, 2) + 1))
 
-  defp hold_context(contexts, _identity), do: contexts
+  defp hold_context(contexts, _identity, _bytes), do: contexts
+
+  # A job ends. Returns the bytes of its context if no other active job uses it.
+  defp leave_context(contexts, %{identity_key: {_run, _representation, {_, context}, _kind}})
+       when is_map(context) do
+    {held, bytes, jobs} = Map.fetch!(contexts, context)
+    contexts = Map.put(contexts, context, {held, bytes, jobs - 1})
+    {contexts, if(jobs == 1, do: bytes, else: 0)}
+  end
+
+  defp leave_context(contexts, _record), do: {contexts, 0}
 
   defp retained(state),
     do: state.metadata_bytes + state.payload_bytes
@@ -1370,12 +1408,15 @@ defmodule Crawler.Frontier do
     run = state.runs[key]
     job = record.job
     run = if record.status == :pending, do: remove_ready(run, job), else: run
+    {contexts, context} = leave_context(run.contexts, record)
+    active = record.charge.metadata + context
 
     run = %{
       run
       | pending: run.pending - 1,
+        contexts: contexts,
         payload_bytes: run.payload_bytes - record.charge.payload,
-        active_metadata_bytes: run.active_metadata_bytes - record.charge.metadata,
+        active_metadata_bytes: run.active_metadata_bytes - active,
         queue_pending: Map.update!(run.queue_pending, queue(job), &(&1 - 1)),
         pending_order: Ring.delete(run.pending_order, id),
         released: Ring.put(run.released, id)
@@ -1389,7 +1430,7 @@ defmodule Crawler.Frontier do
         jobs: Map.put(state.jobs, id, record),
         pending: state.pending - 1,
         payload_bytes: state.payload_bytes - state.jobs[id].charge.payload,
-        active_metadata_bytes: state.active_metadata_bytes - state.jobs[id].charge.metadata,
+        active_metadata_bytes: state.active_metadata_bytes - active,
         stats: Map.update!(state.stats, :settled, &(&1 + 1))
     }
   end
@@ -1488,8 +1529,7 @@ defmodule Crawler.Frontier do
         state = %{
           state
           | runs: Map.delete(state.runs, key),
-            metadata_bytes: state.metadata_bytes - run.context_bytes,
-            active_metadata_bytes: state.active_metadata_bytes - run.context_bytes
+            metadata_bytes: state.metadata_bytes - run.context_bytes
         }
 
         {:done, count, state}

@@ -356,18 +356,38 @@ defmodule Crawler.Store.Resources do
   defp excess([_lone] = waits, _state), do: waits
 
   defp excess([oldest | younger], state) do
-    missing = (need(state, oldest) || 0) - (state.limit - state.used - state.budget.global)
-
-    {given, _missing} =
+    {given, _state} =
       younger
       |> Enum.reverse()
-      |> Enum.reduce_while({[], missing}, fn arena, {given, missing} ->
-        if given == [] or missing > 0,
-          do: {:cont, {[arena | given], missing - state.arenas[arena].granted}},
-          else: {:halt, {given, missing}}
+      |> Enum.reduce_while({[], state}, fn arena, {given, state} ->
+        if given == [] or not fits?(state, oldest),
+          do: {:cont, {[arena | given], without(state, arena)}},
+          else: {:halt, {given, state}}
       end)
 
     given
+  end
+
+  # Whether the Store and the run have room for what `arena` can still need.
+  defp fits?(state, arena) do
+    case need(state, arena) do
+      nil -> true
+      need -> headroom(state, arena, need) >= need
+    end
+  end
+
+  # What the ledger would be after `arena` ended.
+  defp without(state, arena) do
+    %{run: key, granted: granted} = state.arenas[arena]
+    run = state.runs[key]
+
+    %{
+      state
+      | used: state.used - granted,
+        runs: Map.put(state.runs, key, %{run | used: run.used - granted}),
+        large: Map.delete(state.large, arena),
+        open_arenas: state.open_arenas - 1
+    }
   end
 
   defp mark_waits(waits, state) do

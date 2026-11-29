@@ -47,27 +47,65 @@ defmodule Crawler.Store.CommitHoldersTest do
     assert Enum.flat_map(commits, & &1) == []
   end
 
+  # A process that gave its grant back can still use what it allocated.
+  for release? <- [false, true] do
+    test "a commit beside a running process is seen (released before: #{release?})" do
+      scope = make_ref()
+      on_exit(fn -> Store.dispose_scope(scope) end)
+      observe()
+
+      holder =
+        spawn(fn ->
+          receive do
+            {:release, receipt, from} -> send(from, {:released, Store.release_resource(receipt)})
+          end
+
+          Process.sleep(:infinity)
+        end)
+
+      on_exit(fn -> Process.exit(holder, :kill) end)
+
+      opts = %{scope: scope, max_analysis_bytes: 1_000_000, attempt_timeout: 5_000}
+
+      Crawler.Execution.run(opts, fn owned ->
+        {:ok, receipt} = Store.reserve_resource(owned, :scratch, 1_000, holder)
+
+        if unquote(release?) do
+          send(holder, {:release, receipt, self()})
+          assert_receive {:released, :ok}
+        end
+
+        Store.commit_resource(receipt, 500)
+      end)
+
+      :ok = :sys.remove(Store, {__MODULE__, self()})
+      assert {[{:scratch, ^holder}], [[^holder] | _]} = observations([], [])
+    end
+  end
+
   defp observe do
     test = self()
     services = [Process.whereis(Store), Process.whereis(CssSheets)]
 
     observer = fn
-      state, {:in, {:"$gen_call", {caller, _tag}, request}}, _process ->
+      held, {:in, {:"$gen_call", {caller, _tag}, request}}, _process ->
+        held = holders(held)
+
         for {:reserve, kind, _bytes, holder} <- operations(request),
             holder not in [caller | services],
             do: send(test, {:reserved, kind, holder})
 
         for {commit, receipt} <- commits(request) do
-          send(test, {:commit, commit, running(receipt, [caller | services])})
+          send(test, {:commit, commit, running(held, receipt, [caller | services])})
         end
 
-        state
+        held
 
-      state, _event, _process ->
-        state
+      held, _event, _process ->
+        held
     end
 
-    :ok = :sys.install(Store, {{__MODULE__, test}, observer, nil})
+    :ok = :sys.install(Store, {{__MODULE__, test}, observer, MapSet.new()})
     on_exit(fn -> :sys.remove(Store, {__MODULE__, test}) end)
   end
 
@@ -95,10 +133,15 @@ defmodule Crawler.Store.CommitHoldersTest do
     own ++ batch
   end
 
-  defp running(receipt, known) do
-    for [holder] <- :ets.match(@grants, {{:grant, receipt, :"$1"}, :_, :_, :_}),
-        holder not in known and Process.alive?(holder),
-        do: holder
+  # Every grant so far, with the holders that gave theirs back.
+  defp holders(held) do
+    for [receipt, holder] <- :ets.match(@grants, {{:grant, :"$1", :"$2"}, :_, :_, :_}),
+        into: held,
+        do: {receipt, holder}
+  end
+
+  defp running(held, receipt, known) do
+    for {^receipt, holder} <- held, holder not in known and Process.alive?(holder), do: holder
   end
 
   defp observations(reserved, commits) do

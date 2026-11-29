@@ -50,7 +50,7 @@ defmodule Crawler.ExecutionPayloadTest do
       :ok = :sys.install(Store, {watch, nil})
       on_exit(fn -> :sys.remove(Store, watch) end)
 
-      {:ok, _opts} =
+      {:ok, opts} =
         Crawler.crawl("https://payload.test/",
           scope: scope,
           parser: Parser,
@@ -60,6 +60,7 @@ defmodule Crawler.ExecutionPayloadTest do
           req_options: [adapter: adapter]
         )
 
+      on_exit(fn -> Crawler.stop(opts) end)
       assert_receive {:returned, bytes}
       assert bytes in unquote(range)
     end

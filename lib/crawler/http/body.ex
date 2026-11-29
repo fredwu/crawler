@@ -110,13 +110,15 @@ defmodule Crawler.HTTP.Body do
 
   # A body that names its length is funded, with the copy that flattens it, before
   # the rest arrives. It then waits for credit while it holds almost none. One
-  # that arrives whole needs no copy.
+  # that arrives whole, in a binary of its own, needs no copy.
   defp fund_length(%{layers: [], fund: fund, max: max} = state, response, data)
        when is_function(fund, 1) do
     with [value] <- Req.Response.get_header(response, "content-length"),
          {length, ""} when length >= 0 and length <= max <- Integer.parse(value),
-         true <- IO.iodata_length(data) < length do
-      fund_exactly(state, 2 * length)
+         present = IO.iodata_length(data),
+         true <- present <= max do
+      whole? = is_binary(data) and present >= length and not shared?(data)
+      fund_exactly(state, if(whole?, do: present, else: 2 * max(present, length)))
     else
       _ -> {:ok, state}
     end
@@ -285,12 +287,13 @@ defmodule Crawler.HTTP.Body do
   # The flattened copy and the chunks it copies are live at once. A body that
   # arrived as one binary of its own is kept as it is.
   defp flatten(%{chunks: [[], body]} = state) when is_binary(body) do
-    if :binary.referenced_byte_size(body) == byte_size(body),
-      do: {:ok, body, state},
-      else: copy(state)
+    if shared?(body), do: copy(state), else: {:ok, body, state}
   end
 
   defp flatten(state), do: copy(state)
+
+  # A part of a larger binary keeps all of it.
+  defp shared?(body), do: :binary.referenced_byte_size(body) != byte_size(body)
 
   defp copy(state) do
     with {:ok, state} <- ensure(state, state.input + 2 * state.size),
