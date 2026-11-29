@@ -32,8 +32,9 @@ defmodule Crawler.Fetcher.UrlFilter do
   @doc """
   Whether to pass through a given URL.
 
-  - `true` for letting the url through
-  - `false` for rejecting the url
+  Returns `{:ok, true}` to let the URL through, or `{:ok, false}` to reject it.
+  Links, image maps, and meta refresh stay on the seed site; one leading `www`
+  label is ignored, and `http` on port 80 matches `https` on port 443.
   """
   def filter(url, opts) do
     site = opts[:site]

@@ -13,6 +13,17 @@ defmodule Crawler.QueueHandler do
   so that consumer apps don't have to manually handle the queue initialisation.
 
   An unavailable named queue returns `{:error, {:queue_unavailable, name}}`.
+
+  Crawler enrolls each physical queue with the queue-ticket service, which
+  reads `:max_queue_tickets` and `:max_tracked_queues` from the application
+  environment when it starts. A crawl can lower these ceilings but not raise
+  them. A queue keeps its first ticket cap for its lifetime: a different cap
+  returns `{:error, {:queue_capacity_conflict, existing_cap}}`, a cap above the
+  service ceiling returns `{:error, {:limit, :max_queue_tickets}}`, and a full
+  roster returns `{:error, {:limit, :max_tracked_queues}}`. Each ticket stays
+  charged until it is acknowledged or the queue dies, and an enrolled queue
+  keeps its roster slot until it dies. These caps cover Crawler submissions,
+  not work that callers add to an external queue directly.
   """
   def enqueue(opts, ingress \\ :reference), do: enqueue_job(opts, :fetch, ingress)
 

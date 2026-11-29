@@ -17,10 +17,37 @@ defmodule Crawler.Analysis do
   APIs remain available; rendering a supplied list charges a conservative structural
   adoption against the lexical budget. Caller options cannot replace this budget.
 
-  Bind each occurrence to its admitted target with `Occurrence.bind/2`. A render
-  resolver receives that occurrence and returns `{:local, path}`, `{:online, url}`,
-  `:keep`, or `{:error, reason}`. Local results require a bound target handle.
-  Discovery and export must retain the same occurrence collection.
+  Bind the collection with `bind/2`; its resolver returns the admitted target of
+  each occurrence. A render resolver receives that occurrence and returns
+  `{:local, path}`, `{:online, url}`, `:keep`, or `{:error, reason}`. Local
+  results require a bound target handle. Discovery and export must retain the
+  same occurrence collection.
+
+  ## Limits
+
+  The limit map has eleven keys. A crawl maps its options to this map; a
+  standalone `analyze/2` call takes the keys from its options and otherwise uses
+  the standalone defaults, whose allocation and output caps differ from the
+  crawl defaults. The XML defaults follow the `:crawler` application
+  configuration.
+
+  | Analysis key | Crawl option | Crawl default | Standalone default |
+  | --- | --- | ---: | ---: |
+  | `:max_bytes` | `:max_body` | `10_485_760` | `10_485_760` |
+  | `:max_total_bytes` | `:max_analysis_bytes` | `20_000_000` | `41_943_040` |
+  | `:max_output_bytes` | `:max_analysis_bytes` | `20_000_000` | `41_943_040` |
+  | `:max_regions` | `:max_analysis_regions` | `100_000` | `100_000` |
+  | `:max_depth` | `:max_analysis_depth` | `16` | `16` |
+  | `:max_facts` | `:max_analysis_facts` | `200_000` | `200_000` |
+  | `:max_occurrences` | `:max_analysis_occurrences` | `100_000` | `100_000` |
+  | `:max_edits` | `:max_analysis_edits` | `100_000` | `100_000` |
+  | `:max_xml_depth` | `:max_xml_depth` | `256` | `256` |
+  | `:max_xml_tokens` | `:max_xml_tokens` | `100_000` | `100_000` |
+  | `:max_xml_attributes` | `:max_xml_attributes` | `1_024` | `1_024` |
+
+  A limit failure returns `{:error, {:limit, key}}`, for example
+  `{:error, {:limit, :analysis_bytes}}`. Invalid UTF-8 returns
+  `{:error, :invalid_utf8}`.
   """
 
   alias Crawler.Analysis.Budget

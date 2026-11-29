@@ -31,10 +31,25 @@ defmodule Crawler.Store do
   Store call (`resources/3`, `finish_execution/7`): credit is reserved before the
   allocation it pays for, and a charge stays until every holder of its payload
   releases it. Funding and settlement stay separate calls across transport,
-  decoding, and filesystem work.
+  decoding, and filesystem work. All runs share one 64 MiB retained budget; a
+  run's `:max_retained_bytes` limits that run inside it. A reservation that
+  current credit cannot pay waits within its deadline while other work holds
+  credit; a reservation over the execution's own cap fails at once.
+
+  Returned callback errors and exception data are charged for their complete
+  backing and process copy until the receiving process exits. A return that
+  cannot be funded gives `{:error, {:limit, :max_retained_bytes}}`. Stored job
+  outcomes keep only bounded failure classes, not callback payloads.
+  Transported stack frames keep the module, function, arity, and location, but
+  not the arguments.
 
   Logical URLs use canonical URL identity for pages, aliases, and shared page
-  counts. Request representations are the bytes fetched with a frozen effective
+  counts. Identity keeps one trailing DNS dot and normalizes other
+  browser-equivalent host and IPv4 spellings. A path pipe, a bare percent sign,
+  and the query characters backtick, brace, pipe, backslash, and caret stay
+  literal and do not share a page with their percent-encoded forms; other bytes
+  that need escaping share a page with that form. Escaped separators stay
+  distinct, and the fragment is not part of the identity. Request representations are the bytes fetched with a frozen effective
   request, including eligible credentials, cookies, headers, and partition.
   Interpretation contexts apply document bases, stylesheet groups, and script
   goals to those bytes. A logical URL alone does not establish representation
@@ -76,7 +91,7 @@ defmodule Crawler.Store do
   end
 
   @doc """
-  Adds a URL to the registry.
+  Adds a URL to the page table.
   """
   def add({url, scope}, generation \\ nil, queue \\ nil, fetch_tag \\ nil, target \\ nil) do
     call({:add, identity(url, scope), generation, queue, fetch_tag, target})
@@ -197,7 +212,9 @@ defmodule Crawler.Store do
   end
 
   @doc """
-  Adds the page data for a URL to the registry.
+  Adds the page data for a URL to the page table.
+
+  A custom `:store` module implements this function with the same arguments.
   """
   def add_page_data(key, body, opts) do
     add_page_data(key, body, opts, opts[:generation], opts[:queue])
@@ -275,7 +292,7 @@ defmodule Crawler.Store do
   end
 
   @doc """
-  Marks a URL as processed in the registry.
+  Marks a URL as processed in the page table.
   """
   def processed({url, scope}, generation \\ nil, queue \\ nil) do
     call({:processed, identity(url, scope), generation, queue})
@@ -297,7 +314,7 @@ defmodule Crawler.Store do
   end
 
   @doc """
-  Removes one URL from the registry.
+  Removes one URL from the page table.
   """
   def delete({url, scope}, generation \\ nil, queue \\ nil) do
     call({:delete, identity(url, scope), generation, queue})

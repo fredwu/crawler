@@ -61,6 +61,9 @@ defmodule Crawler do
 
   Copying crawl options into a different scope acquires authority for that
   scope. A stale token for the same scope stays stale unless `:force` resets it.
+
+  Reusing the returned options for the same run keeps its absolute run
+  deadline. A `:force` reset or another scope starts a new run deadline.
   """
   def crawl(url, opts \\ []) do
     opts =
@@ -149,6 +152,12 @@ defmodule Crawler do
 
   This is the latest save result, not a cumulative report. A retired generation
   or queue returns `{:error, :stale}`.
+
+  The outcome has exactly `:status` (`:ok` or `:limited`), `:processed`,
+  `:expired`, `:evicted`, `:rejected`, `:unprocessed?`, and a sorted `:limits`
+  list. It has no cookie values, domains, or partition keys. When the jar is
+  full, the oldest-created cookie is evicted first. An oversized `Set-Cookie`
+  value is rejected, and values past `:max_cookie_updates` are not processed.
   """
   def cookie_outcome(opts) do
     opts = Map.new(opts)

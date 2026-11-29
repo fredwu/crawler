@@ -89,8 +89,8 @@ defmodule Crawler.Options do
   @doc """
   Takes the `url` argument and puts it in the `opts`.
 
-  The `opts` map gets passed around internally and eventually gets stored in
-  the registry.
+  The `opts` map gets passed around internally and is stored with the page
+  when `:store` keeps page data.
 
   ## Examples
 
