@@ -63,6 +63,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
         html_tag: "script",
         javascript_goal: :script,
         representation_observer: self(),
+        max_body: 262_144,
         req_options: [plug: plug]
       })
 
@@ -120,6 +121,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
       site: "https://seed.test/",
       cookie_site: "https://seed.test/",
       reference_tag: "script",
+      max_body: 262_144,
       req_options: [plug: {Req.Test, name}]
     }
 

@@ -20,11 +20,11 @@ defmodule Crawler.ReqTestSite.TimeoutTest do
     end)
 
     request = Task.async(fn -> Req.get(fixture.url <> "/timeout", fixture.req_options) end)
-    assert_receive {:handler_started, handler}, 2_000
+    assert_receive {:handler_started, handler}
     on_exit(fn -> Process.exit(handler, :kill) end)
     handler_monitor = Process.monitor(handler)
-    assert {:ok, %Req.Response{status: 500}} = Task.await(request, 2_000)
-    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, _reason}, 2_000
+    assert {:ok, %Req.Response{status: 500}} = Task.await(request)
+    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, _reason}
     refute Process.alive?(handler)
     assert Agent.get(fixture.site.agent, & &1.requests) == %{}
 

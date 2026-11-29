@@ -434,6 +434,8 @@ defmodule Crawler.Store.DirectIntegrationTest do
       javascript_goal: :script,
       html_tag: "script",
       attempt_timeout: attempt_timeout,
+      # A held request keeps this much credit from the modules that run beside it.
+      max_body: 262_144,
       req_options: req_options
     })
   end
