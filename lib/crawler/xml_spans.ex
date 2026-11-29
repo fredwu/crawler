@@ -51,6 +51,9 @@ defmodule Crawler.XMLSpans do
   # What a name space declaration adds to the map of the frame, besides a copy.
   @namespace_words 40
 
+  # The value of a declaration, which the frames keep and later tags share.
+  @declaration_words 12
+
   # The attributes that control documents read, besides those of reference policy.
   @control_attributes ~w(href rel url src ispermalink xml:base)
   # Nothing reads more than this of a closing tag.
@@ -521,15 +524,16 @@ defmodule Crawler.XMLSpans do
 
   defp keep(tag, document, mode, budget) do
     kept = Enum.filter(tag.attributes, &keep_attribute?(&1, tag, mode))
+    declared = Enum.filter(tag.attributes, &declaration?/1)
+    budget = keep!(budget, @declaration_words * length(declared), declared)
 
     if mode == :control or HTMLSpans.reference_tag?(tag.name, tag.attributes) or
          Enum.any?(kept, &xml_base?/1) do
-      words = @reference_words + kept_words(kept) + declared_words(tag.attributes)
-      budget = keep!(budget, words, kept)
+      budget = keep!(budget, @reference_words + kept_words(kept), kept)
       attributes = Enum.map(kept, &kept_attribute(&1, tag, mode))
       {kept_tag(tag, attributes, document), budget}
     else
-      {nil, grow!(budget, declared_words(tag.attributes))}
+      {nil, budget}
     end
   end
 
@@ -553,9 +557,6 @@ defmodule Crawler.XMLSpans do
       words + @kept_attribute_words + @segment_words * length(attr.segments)
     end)
   end
-
-  # The frames keep the values of the declarations, and later tags share them.
-  defp declared_words(attributes), do: 12 * Enum.count(attributes, &declaration?/1)
 
   defp keep_attribute?(_attr, %{name: "base"}, _mode), do: true
 
@@ -776,7 +777,7 @@ defmodule Crawler.XMLSpans do
 
   defp instruction_attributes(attrs, state, budget) do
     read = Budget.growth(budget, state.budget)
-    kept = Enum.filter(attrs, &(&1.name in ["href", "type"]))
+    kept = Enum.filter(attrs, &instruction_attribute?(&1.name))
     budget = keep!(budget, @reference_words + kept_words(kept), kept)
 
     attributes =
@@ -784,6 +785,13 @@ defmodule Crawler.XMLSpans do
 
     {attributes, shrink!(budget, read)}
   end
+
+  defp instruction_attribute?("href"), do: true
+  # Policy reads this one in each case.
+  defp instruction_attribute?(<<name::binary-size(4)>>),
+    do: String.downcase(name, :ascii) == "type"
+
+  defp instruction_attribute?(_name), do: false
 
   defp declaration(body, offset, _state, _quote, _depth) when offset >= byte_size(body),
     do: {:error, :invalid_xml}

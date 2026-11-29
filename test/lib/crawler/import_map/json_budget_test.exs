@@ -25,6 +25,21 @@ defmodule Crawler.ImportMap.JSONBudgetTest do
              JSON.decode_located_result(~S([0,"unterminated), budget(max_facts: 2))
   end
 
+  test "members that nothing reads are not charged" do
+    assert {:ok, tree, plain} = JSON.decode_located_result("{}", budget(), :read)
+
+    for source <- [
+          ~S({"skip":0,"other":{"start_url":["x"]}}),
+          ~S({"s\u006bip":"a\u0062c"}),
+          "{" <> Enum.map_join(1..100, ",", &~s("key#{&1}":[#{&1}])) <> "}"
+        ] do
+      assert {:ok, ^tree, read} = JSON.decode_located_result(source, budget(), :read)
+      assert read.retained == plain.retained
+      assert read.scratch == plain.scratch
+      assert read.counts.facts > plain.counts.facts
+    end
+  end
+
   test "a returned budget remains shared across subsequent reads" do
     assert {:ok, 0, residual} = JSON.decode_located_result("0", budget(max_facts: 1))
 
@@ -33,14 +48,17 @@ defmodule Crawler.ImportMap.JSONBudgetTest do
   end
 
   test "strings and collection scratch stop at the byte allowance" do
-    for source <- [
-          "\"" <> String.duplicate("x", 4096) <> "\"",
-          "\"" <> String.duplicate(~S(\u0061), 1024) <> "\"",
-          "[" <> Enum.map_join(1..128, ",", fn _ -> "0" end) <> "]",
-          "{" <> Enum.map_join(1..128, ",", fn i -> "\"k#{i}\":0" end) <> "}"
+    budget = budget(max_total_bytes: 4096)
+
+    for {small, large} <- [
+          {~S("\u0061"), "\"" <> String.duplicate(~S(\u0061), 1024) <> "\""},
+          {"[]", "[" <> Enum.map_join(1..128, ",", fn _ -> "0" end) <> "]"},
+          {"{}", "{" <> Enum.map_join(1..128, ",", fn i -> "\"k#{i}\":0" end) <> "}"}
         ] do
+      assert {:ok, _decoded, %Budget{}} = JSON.decode_located_result(small, budget)
+
       assert {:error, {:limit, :analysis_bytes}, %Budget{}} =
-               JSON.decode_located_result(source, budget(max_total_bytes: 512))
+               JSON.decode_located_result(large, budget)
     end
   end
 
@@ -234,6 +252,41 @@ defmodule Crawler.ImportMap.JSONBudgetStopTest do
     after
       :erlang.trace_pattern(call, false, [:local, :call_count])
     end
+  end
+
+  test "the scopes are indexed only after their index is reserved" do
+    scope = fn i -> {"https://example.test/#{i}/", %{"x" => "https://example.test/x"}} end
+    old = %{imports: %{}, scopes: Enum.map(1..1_000, scope)}
+    new = %{imports: %{}, scopes: [scope.(1)]}
+    parent = self()
+
+    run = fn bytes ->
+      pid =
+        spawn_link(fn ->
+          receive do: (:go -> send(parent, {:merged, merge(new, old, bytes)}))
+        end)
+
+      :erlang.trace(pid, true, [:call])
+      send(pid, :go)
+      assert_receive {:merged, result}
+      result
+    end
+
+    :erlang.trace_pattern({Map, :new, 2}, true, [])
+
+    try do
+      assert {:error, {:limit, :analysis_bytes}} = run.(100_000)
+      refute_received {:trace, _pid, :call, _mfa}
+      assert {:ok, _map, %Budget{scratch: 0}} = run.(10_000_000)
+      assert_receive {:trace, _pid, :call, {Map, :new, _arguments}}
+    after
+      :erlang.trace_pattern({Map, :new, 2}, false, [])
+    end
+  end
+
+  defp merge(new, old, bytes) do
+    limits = %{max_facts: 1, max_regions: 1, max_occurrences: 1, max_edits: 1}
+    Crawler.ImportMap.merge_result(new, old, Budget.new(Map.put(limits, :max_total_bytes, bytes)))
   end
 
   test "a string with escapes is not decoded before its bytes are reserved" do

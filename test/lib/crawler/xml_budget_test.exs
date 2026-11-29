@@ -29,6 +29,33 @@ defmodule Crawler.XMLBudgetTest do
     assert ledger.peak > ledger.retained
   end
 
+  test "the decoded value of a name space is charged while a tag or a frame has it" do
+    uri = String.duplicate("n", 50_000)
+    one = fn i -> ~s|<a xmlns:p="#{i}#{uri}&amp;"><p:a href="x"/></a>| end
+    source = "<svg>" <> Enum.map_join(1..8, one) <> "</svg>"
+
+    for keep <- [:references, :control] do
+      opts = [keep: keep]
+
+      assert {:ok, %{tags: tags}, ledger} =
+               XMLSpans.analyze_result(source, opts, budget(4_000_000))
+
+      held =
+        tags
+        |> Enum.map(& &1[:namespace_uri])
+        |> Enum.filter(&(is_binary(&1) and byte_size(&1) > 1_000))
+        |> Enum.uniq()
+        |> Enum.map(&byte_size/1)
+        |> Enum.sum()
+
+      assert held > 400_000
+      assert ledger.retained > 400_000
+
+      assert XMLSpans.analyze_result(source, opts, budget(400_000)) ==
+               {:error, {:limit, :analysis_bytes}}
+    end
+  end
+
   test "facts aggregate tags attributes and decoded segments" do
     source = ~s|<svg a="x" b="y"/>|
     assert {:ok, _analysis, ledger} = XMLSpans.analyze_result(source, [], budget(1_000_000, 5))

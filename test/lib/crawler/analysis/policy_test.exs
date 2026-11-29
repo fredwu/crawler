@@ -881,7 +881,7 @@ defmodule Crawler.Analysis.FacadeContractTest do
 
   test "XML stylesheet PI MIME eligibility differs from style-element type eligibility" do
     source =
-      ~s|<?xml-stylesheet type="text/css" href="theme.css"?><?xml-stylesheet type="text/css; charset=utf-8" href="param.css"?><?xml-stylesheet href="missing.css"?><?xml-stylesheet type="text/xsl" href="no.xsl"?><svg/>|
+      ~s|<?xml-stylesheet type="text/css" href="theme.css"?><?xml-stylesheet type="text/css; charset=utf-8" href="param.css"?><?xml-stylesheet href="missing.css"?><?xml-stylesheet type="text/xsl" href="no.xsl"?><?xml-stylesheet href="folded.css" TYPE="text/css"?><svg/>|
 
     opts = Map.merge(@opts, %{content_type: "image/svg+xml", style_group: {:document, @opts.url}})
     assert {:ok, analysis} = Analysis.analyze(source, opts)
@@ -890,7 +890,7 @@ defmodule Crawler.Analysis.FacadeContractTest do
       for revision <- [:before, :after] do
         current = Map.merge(opts, %{css_tokens: %{}, css_revision: revision})
         assert {:ok, refs} = Analysis.occurrences(analysis, current)
-        assert Enum.map(refs, & &1.value) == ["theme.css", "param.css"]
+        assert Enum.map(refs, & &1.value) == ["theme.css", "param.css", "folded.css"]
         assert Enum.all?(refs, &(&1.context.reference_tag == "link"))
 
         for ref <- refs do

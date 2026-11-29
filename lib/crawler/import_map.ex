@@ -9,6 +9,8 @@ defmodule Crawler.ImportMap do
   # sorted.
   @binding_words 14
   @scope_words 24
+  # The size of a scope with its pair and its place in the index of the sizes.
+  @index_words 16
   # A large map that gets another key has one new node in each of its levels.
   @node_words 17
 
@@ -37,11 +39,14 @@ defmodule Crawler.ImportMap do
   defp from_located_attempt(_decoded, _base, budget), do: {:error, :invalid_import_map, budget}
 
   def merge_result(new, old, budget) do
-    words =
-      @map_words + merge_words(map_size(new.imports), map_size(old.imports)) +
-        scope_words(new.scopes, old.scopes)
+    index = Budget.heap(@index_words, length(old.scopes))
 
-    with {:ok, budget} <- Budget.grow(budget, words) do
+    with {:ok, budget} <- Budget.reserve(budget, index),
+         words =
+           @map_words + merge_words(map_size(new.imports), map_size(old.imports)) +
+             scope_words(new.scopes, old.scopes),
+         {:ok, budget} <- Budget.release(budget, index),
+         {:ok, budget} <- Budget.grow(budget, words) do
       imports = Map.merge(new.imports, old.imports)
       {:ok, %{imports: imports, scopes: merge_scopes(new.scopes, old.scopes)}, budget}
     end

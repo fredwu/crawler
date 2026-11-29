@@ -184,7 +184,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
       JsBudgetTraceTest.calls_to(
         Crawler.ImportMap.JSON,
         :decode_located_result,
-        2,
+        3,
         fn ->
           ScriptReferences.reduce(source, opts, scan, budget(), [], &collect/3)
         end
