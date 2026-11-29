@@ -48,7 +48,8 @@ defmodule Crawler.QueueAtomLifetimeTest do
       repeat(count, services)
       measured = resources()
       assert measured.atoms == stable.atoms
-      assert measured.processes <= stable.processes
+      # A process that is ending goes away. One that is retained does not.
+      Crawler.TestHelpers.wait(fn -> assert resources().processes <= stable.processes end)
       assert measured.registry == baseline.registry
       assert measured.queues == baseline.queues
       assert measured.tickets == baseline.tickets

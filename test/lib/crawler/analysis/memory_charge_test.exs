@@ -1,18 +1,21 @@
 defmodule Crawler.Analysis.MemoryChargeTest do
-  # A charge must cover what the work holds. Each text below is the worst found
-  # for one part of the scanners, by construction or by a search. The work runs
-  # in a process that may not have a larger heap than its charge: the VM counts
-  # the live data, the garbage, and the room of a collection, and ends a process
-  # that exceeds its limit. The heap of a process does not depend on the load of
-  # the machine or on its cores, so these tests give one result per VM version.
+  # A charge must cover what the work holds: its heap and its binaries. Each text
+  # below is the worst found for one part of the scanners, by construction or by a
+  # search. A collection copies the live data to a second heap, which the charge
+  # does not cover. The work also runs in a process that may not have more than
+  # `@copying` times its charge with that heap: the VM ends a process that exceeds
+  # its limit. The heap of a process does not depend on the load of the machine or
+  # on its cores, so these tests give one result per VM version and processor type.
   use ExUnit.Case, async: true
 
   alias Crawler.Analysis
   alias Crawler.Parser.Callbacks
 
-  # The charge is at least 2 % above the heap and the binaries. The lowest
-  # margin that a sweep over 40 sizes per text found is 5 %.
+  # The charge is at least 2 % above the heap and the binaries. The lowest margin
+  # that a sweep over 45 sizes per text found is 7 %, on x86.
   @margin 1.02
+  # The highest factor that the sweep found is 1.55, on x86.
+  @copying 1.75
   @module %{content_type: "text/javascript", javascript_goal: :module}
   @classic %{content_type: "text/javascript", javascript_goal: :script}
   @css %{content_type: "text/css"}
@@ -98,12 +101,12 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     {"list links", "<li><a href=\"/p~\">Page ~</a></li>", [300, 1_026, 2_000]},
     {"links in text", "<p>lorem ipsum dolor<a href=/a/b/c.html>", [1_079]},
     {"names", "<a name=x>", [300, 5_000]},
-    {"fragments", "<a href='x#abcdefghijklmnopqrstuvwxyzabcdefghijklmnop'>", [39, 834]},
+    {"fragments", "<a href='x#abcdefghijklmnopqrstuvwxyzabcdefghijklmnop'>", [15, 39, 834]},
     {"long URLs", "<a href='/abcdefgh/abcdefgh/abcdefgh/abcdefgh/abcdefgh/abcdefgh/~'>",
      [125, 1_059]},
     {"URLs that need folds", "<a href='../b%20c'>", [39, 834, 1_344]},
     {"relation tokens", "<link href=x rel='a b c d e f g h'>", [128, 675, 1_381]},
-    {"integrity", "<script src=x integrity=sha256-a></script>", [300, 1_000]},
+    {"integrity", "<script src=x integrity=sha256-a></script>", [10, 300, 735, 1_000]},
     {"images", "<img src=a~.png srcset='b~.png 1x, c~.png 2x' alt=x>", [78, 657]},
     {"backgrounds", "<td background=x>", [330, 1_000]},
     {"refreshes", "<meta http-equiv=refresh content='0;url=x'>", [99, 834]},
@@ -159,7 +162,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
      {~S|<script type=importmap>{"scopes":{|, ~S|"/s~/":{"a":"./b~.js"},|, [340, 1_650],
       ~S|"b":{}}}</script>|}},
     {"import map that a script uses",
-     {~S|<script type=importmap>{"imports":{|, ~S|"a~":"./b~.js",|, [760, 3_000],
+     {~S|<script type=importmap>{"imports":{|, ~S|"a~":"./b~.js",|, [405, 760, 3_000],
       ~S|"b":""}}</script><script type=module>import "a1";</script>|}},
     {"list of rules",
      {~S|<script type=speculationrules>{"prefetch":[{"urls":[|, ~S|"/p~",|, [340, 3_000],
@@ -433,7 +436,8 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert budget.peak < 1_000_000
     end
 
-    # The peak is the one of the charge before XML and JSON were calibrated.
+    # The peak is the one of the charge before XML and JSON were calibrated, with
+    # the 16 KB that a phase costs more since then.
     test "a shop page of 300 KB is not charged more" do
       card =
         ~s|<li class="card" data-id="~"><a href="/products/~"><img src="/i/~.jpg" | <>
@@ -449,7 +453,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
 
       assert byte_size(source) > 300_000
       assert {budget, 552} = analyzed(source, @html)
-      assert budget.peak <= 5_770_366
+      assert budget.peak <= 5_770_366 + 16_384
     end
 
     test "a stylesheet of 2 MB without references is analyzed" do
@@ -644,8 +648,8 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   test "the measure of live binaries sees one that the work drops" do
-    {:done, live} =
-      traced_binaries(fn ->
+    {:done, live, _heap} =
+      traced(fn ->
         binary = :crypto.strong_rand_bytes(200_000)
         :erlang.garbage_collect()
         assert byte_size(binary) == 200_000
@@ -682,14 +686,20 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     options = options(options)
 
     for {phase, work} <- [analysis: &analyze/2, all: &prepare/2] do
-      {{budget, held}, live} =
-        traced_binaries(fn -> measure(work, source, options) end)
+      {{budget, held}, live, heap} =
+        traced(fn -> measure(work, source, options) end)
 
       binaries = max(held, live - byte_size(source))
-      words = trunc((budget.peak - binaries) / @margin / 8)
+
+      assert @margin * (heap + binaries) <= budget.peak,
+             "#{phase} of #{byte_size(source)} bytes holds #{heap} bytes of heap and #{binaries} " <>
+               "of binaries, and is charged #{budget.peak}"
+
+      words = trunc(@copying * (budget.peak - binaries) / 8)
 
       assert survives?(fn -> work.(source, options) end, words),
-             "#{phase} of #{byte_size(source)} bytes exceeds its charge of #{budget.peak} bytes"
+             "#{phase} of #{byte_size(source)} bytes is charged #{budget.peak} bytes, and needs " <>
+               "#{@copying} times that to be collected"
     end
   end
 
@@ -698,39 +708,49 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   # Runs the work, and returns with its result the most bytes of binaries that were
-  # alive after one of its collections. The size before one counts a binary once for
-  # each reference, so it says nothing. A binary that the work drops before it
-  # returns counts there. The process that first uses a module also loads it, and
-  # holds its code, so another process does the work before.
-  defp traced_binaries(work) do
+  # alive after one of its collections, and the most bytes of its heap. The size of
+  # the binaries before a collection counts one once for each reference, so it says
+  # nothing. A binary that the work drops before it returns counts. The process that
+  # first uses a module also loads it, and holds its code, so another process does
+  # the work before.
+  defp traced(work) do
     in_process(work)
 
     task =
       Task.async(fn ->
         receive do: (:start -> :ok)
-        work.()
+        result = work.()
+        {:garbage_collection_info, info} = Process.info(self(), :garbage_collection_info)
+        {result, info}
       end)
 
     :erlang.trace(task.pid, true, [:garbage_collection])
     send(task.pid, :start)
-    result = Task.await(task, 60_000)
+    {result, last} = Task.await(task, 60_000)
     delivered = :erlang.trace_delivered(task.pid)
-    {result, live_binaries(task.pid, delivered, 0)}
+    {live, heap} = collected(task.pid, delivered, {0, heap_bytes(last)})
+    {result, live, heap}
   end
 
-  defp live_binaries(pid, delivered, most) do
+  defp collected(pid, delivered, {live, heap}) do
     receive do
-      {:trace, ^pid, event, info} when event in [:gc_minor_end, :gc_major_end] ->
-        words = info[:bin_vheap_size] + info[:bin_old_vheap_size]
-        live_binaries(pid, delivered, max(most, 8 * words))
+      {:trace, ^pid, event, info} ->
+        heap = max(heap, heap_bytes(info))
 
-      {:trace, ^pid, _event, _info} ->
-        live_binaries(pid, delivered, most)
+        live =
+          if event in [:gc_minor_end, :gc_major_end],
+            do: max(live, 8 * (info[:bin_vheap_size] + info[:bin_old_vheap_size])),
+            else: live
+
+        collected(pid, delivered, {live, heap})
 
       {:trace_delivered, ^pid, ^delivered} ->
-        most
+        {live, heap}
     end
   end
+
+  defp heap_bytes(info),
+    do: 8 * (info[:heap_block_size] + info[:old_heap_block_size] + info[:mbuf_size])
 
   # The binaries that the process refers to, without the source.
   defp measure(work, source, options) do

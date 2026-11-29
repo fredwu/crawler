@@ -148,6 +148,35 @@ defmodule Crawler.Export.CustodyTest do
     refute MapSet.member?(:sys.get_state(Store).holds.deferred, source)
   end
 
+  # Both executions share one response, which the first one fetched and has not
+  # staged yet. The Store's hold on it is of that execution.
+  test "an execution can stage a source before the one that fetched it", c do
+    plug = fn conn ->
+      conn
+      |> Plug.Conn.put_resp_content_type("application/octet-stream")
+      |> Plug.Conn.resp(200, @body)
+    end
+
+    req_options = [plug: plug]
+    {first, fetched} = start_writer(c, :write_source, req_options: req_options)
+
+    # Another referrer is another interpretation of the same response.
+    other = [req_options: req_options, referrer_url: "https://example.test/other"]
+    {second, writer} = start_writer(c, :write_source, other)
+
+    assert writer.payload == fetched.payload
+    assert writer.executor != fetched.executor
+    send(writer.executor, {writer.barrier, :go})
+    assert_receive {:write_result, {:ok, operation}}, 5000
+    assert is_reference(operation)
+    assert Task.await(second, 5000) == :ok
+
+    # The end of the write leaves the hold to the response that the run published.
+    assert Holds.count(:sys.get_state(Store).holds, writer.payload, :export) == 0
+    assert held?(writer.payload)
+    kill(first, fetched.executor)
+  end
+
   test "a completed write settles custody", c do
     {task, writer} = start_writer(c, :write)
     send(writer.executor, {writer.barrier, :go})

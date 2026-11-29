@@ -144,7 +144,9 @@ defmodule Crawler.Sitemap.DocumentAnalysisTest do
   end
 
   test "shared semantic peak has an exact accepted boundary" do
-    body = ~s(<feed xml:base="/blog/"><entry><link href="post"/></entry></feed>)
+    # A long URL takes most when it is resolved.
+    path = String.duplicate("post/", 200)
+    body = ~s(<feed xml:base="/blog/"><entry><link href="#{path}"/></entry></feed>)
     analysis = analyze(body)
     assert {:ok, document, _} = Document.from_analysis(analysis, collection(analysis), opts())
     peak = document.stats.peak_analysis_bytes

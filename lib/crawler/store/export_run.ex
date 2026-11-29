@@ -1097,10 +1097,9 @@ defmodule Crawler.Store.ExportRun do
     case Resources.receipt(state.resources, receipt) do
       %{holders: %{^owner => %{status: status, lease: lease, arena: arena}}}
       when status in [:owned, :adopted, :retained] ->
-        if lease == execution.lease and arena == execution.arena and
-             Authority.resource_current?(receipt, lease, owner),
-           do: {:shared, state},
-           else: {{:error, :invalid_store_grant}, state}
+        if shared_hold?(state, execution, receipt, {lease, arena}),
+          do: {:shared, state},
+          else: {{:error, :invalid_store_grant}, state}
 
       %{holders: %{^owner => %{status: :pending, origin: origin}}}
       when origin == execution.worker ->
@@ -1139,6 +1138,17 @@ defmodule Crawler.Store.ExportRun do
         {{:error, :invalid_store_grant}, state}
     end
   end
+
+  # A source that another execution of the run fetched can be staged by this one
+  # first. The Store's hold, which that execution made, then pays for it: custody
+  # defers the release of the hold until the write ends.
+  defp shared_hold?(_state, %{lease: lease, arena: arena}, receipt, {lease, arena}),
+    do: Authority.resource_current?(receipt, lease, self())
+
+  defp shared_hold?(state, execution, receipt, {_lease, _arena}),
+    do: Resources.receipt(state.resources, receipt).run === execution_run(state, execution)
+
+  defp execution_run(state, execution), do: state.resources.arenas[execution.arena].run
 
   defp adopted({:ok, state}), do: {:created, state}
   defp adopted({error, state}), do: {error, state}

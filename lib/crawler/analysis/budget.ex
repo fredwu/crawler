@@ -5,7 +5,7 @@ defmodule Crawler.Analysis.Budget do
   `max_total_bytes`. Counters are cumulative and are never refunded.
 
   Data on the process heap is charged by `grow/4`, in words, with the garbage and
-  the room for a collection that the heap has while work runs. `begin_work/2` and
+  the room that the heap has while work runs. `begin_work/2` and
   `finish_work/1` enclose the work of one phase. After it, the retained bytes are
   only those of the data, and the next phase pays the rest again.
   """
@@ -72,11 +72,12 @@ defmodule Crawler.Analysis.Budget do
   def cost(kind, count \\ 1) when is_integer(count) and count >= 0,
     do: Map.fetch!(@tariffs, kind) * count
 
-  # A heap holds garbage beside its live data until a collection, the VM sizes
-  # heaps ahead of their need, and a collection needs a second heap. With full
-  # sweeps (see `sweeping/1`), the scanners reach at most 9.6 times the live data
-  # that they charge, measured over a size range of 1 to 100 for each kind of text.
-  # Without them, they reach 12.5 times. The memory charge test holds the texts.
+  # A heap holds garbage beside its live data until a collection, and the VM sizes
+  # heaps ahead of their need. With full sweeps (see `sweeping/1`), the heap that a
+  # scanner has stays below its charge. A collection copies the live data to a
+  # second heap, and for that moment both can exceed the charge by about a half.
+  # Both were measured over sizes of 10 to 1,400 units for each kind of text, on
+  # ARM and on x86. The memory charge test holds the texts.
   @heap_word 80
 
   # The growth that a phase may leave on the heap, and beside it.
@@ -135,7 +136,7 @@ defmodule Crawler.Analysis.Budget do
   end
 
   # What a process takes to analyze an empty source, with the smallest heaps.
-  @phase_bytes 65_536
+  @phase_bytes 81_920
 
   @doc "Starts a phase that begins with live heap data of `words` words."
   @spec begin_work(t(), non_neg_integer()) :: result()
@@ -154,7 +155,7 @@ defmodule Crawler.Analysis.Budget do
 
   @doc """
   Bytes of process heap for live data of `words` words, with its garbage and the
-  room that a collection takes. It includes no off-heap binary.
+  room that the VM keeps. It includes no off-heap binary.
   """
   def heap(words, count \\ 1) when is_integer(words) and words >= 0,
     do: @heap_word * words * count

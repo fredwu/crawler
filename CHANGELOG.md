@@ -35,7 +35,7 @@
 
 ### Changed
 
-- The memory charge of an analysis follows what a document has, instead of a flat rate per byte. Under the default limits, a script of 1 MB, a stylesheet of 500 KB, and a page of 1 MB with 2,000 links are analyzed. A page or a stylesheet with more references can reach `:max_analysis_bytes` sooner, because the charge now covers the whole process heap.
+- The memory charge of an analysis follows what a document has, instead of a flat rate per byte. Under the default limits, a script of 1 MB, a stylesheet of 500 KB, and a page of 1 MB with 2,000 links are analyzed. A page or a stylesheet with more references can reach `:max_analysis_bytes` sooner, because the charge now covers the heap that the process has.
 - XML and JSON documents are charged for the memory that they hold. An analysis of XML keeps only the elements that references, feeds, and sitemaps need, and one of JSON only the members that are read, so a large drawing or source map takes less memory. A drawing with many references, or a page close to `:max_analysis_bytes`, can reach that limit sooner.
 - A response body is funded as it arrives with a streaming adapter. A request through an adapter that returns the whole body at once, such as `Req.Test`, reserves `:max_body` bytes first, so fewer of them run at once.
 - Large requests take turns when the shared budget cannot hold them together: the oldest keeps the memory that it can still need, and the others wait. When every running request waits for memory, the newest large one ends with `{:error, {:limit, :max_retained_bytes}}`. A crawl whose large files do not fit the budget can take longer to report it.
@@ -48,6 +48,7 @@
 ### Fixed
 
 - Publish an archive only when no limit or deadline stopped part of the crawl. Otherwise `Crawler.export_status/1` reports `:limited` with that reason. `:max_pages`, `:max_body`, the attempt deadline of one page, and a script, stylesheet, or picture that is too large to analyze do not refuse an archive that has at least one page.
+- Archive a file that two references share when the later request stages it first. It could fail the whole archive with `:source_staging_failed`.
 - Archive flat sites of about 600 pages under the default limits. Memory charges follow the size of the data, and idle source caches give way when memory is short. Exports of more than about 500 targets can seal.
 - Keep a `robots.txt` failure only when the request's adapter or the origin caused it, not when a Req step did.
 - Treat scopes as the running OTP version compares them, such as `0.0` and `-0.0`.
