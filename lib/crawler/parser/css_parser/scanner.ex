@@ -359,14 +359,14 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp begin_at(state, "property") do
-    %{state | rule: :property, property_name: nil}
+    %{drop_property(state) | rule: :property}
   end
 
   defp begin_at(state, name) when name in ["media", "supports", "container"] do
-    %{state | rule: {:at, name}, condition_depth: state.depth}
+    %{state | rule: :other, condition_depth: state.depth}
   end
 
-  defp begin_at(state, name), do: %{state | rule: {:at, name}}
+  defp begin_at(state, _name), do: %{state | rule: :other}
 
   defp begin_import(%{mode: :declarations} = state) do
     %{state | rule: :import, import_rule: ImportRule.declaration()}
@@ -404,7 +404,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp open_block(state) do
-    state = state |> prelude_block() |> open_rule() |> keep_property_name()
+    state = state |> drop_decl() |> prelude_block() |> open_rule() |> keep_property_name()
     depth = state.depth + 1
 
     state = %{
@@ -453,7 +453,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp opened_font_depth(state, _depth), do: state.font_depth
 
   defp close_block(state) do
-    state = state |> commit_value() |> close_property() |> close_rule()
+    state = state |> drop_decl() |> commit_value() |> close_property() |> close_rule()
     closed_font? = state.font_depth == state.depth
     depth = max(state.depth - 1, 0)
 
@@ -529,6 +529,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp end_semicolon(state) do
     state =
       state
+      |> drop_decl()
       |> finish_import()
       |> commit_value()
       |> close_statement()
@@ -585,7 +586,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
     state =
       if match?("--" <> _, state.decl_name) do
         {name, state} = state |> record(:binding) |> keep_name(state.decl_name)
-        %{state | decl_name: name}
+        %{drop_decl(state) | decl_name: name}
       else
         state
       end
@@ -932,6 +933,11 @@ defmodule Crawler.Parser.CssParser.Scanner do
     drop_name(state, bytes)
   end
 
+  defp drop_decl(state), do: %{drop_name(state, state.decl_bytes) | decl_bytes: 0, decl_name: nil}
+
+  defp drop_property(state),
+    do: %{drop_name(state, state.property_bytes) | property_bytes: 0, property_name: nil}
+
   defp own_field(state, field, bytes) do
     held = Map.fetch!(state, field)
     budget = take!(Budget.charge(state.budget, bytes))
@@ -943,7 +949,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp keep_property_name(%{rule: :property, property_name: name} = state) when is_binary(name) do
     {name, state} = keep_name(state, name)
-    %{state | property_name: name}
+    %{drop_property(state) | property_name: name}
   end
 
   defp keep_property_name(state), do: state

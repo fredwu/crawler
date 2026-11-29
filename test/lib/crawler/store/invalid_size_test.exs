@@ -68,17 +68,21 @@ defmodule Crawler.Store.InvalidSizeTest do
         invalid_response_charge: {:commit_response, 8, 16},
         unfunded: {:funding, %{}},
         unfunded: {:funding, :credit, :holder},
+        unfunded: {:funding, :improper},
+        unfunded: {:funding, :long},
+        unfunded: {:funding, :later},
+        stale: {:commit, {:op, 1}, 8},
+        stale: {:commit, "ref", 8},
+        stale: {:commit_response, {:op, :first}, 8, 8},
+        stale: {:reserve, :scratch, 8, :holder},
+        stale: {:reserve_up_to, :scratch, 8, nil},
         stale: {:unknown, 1}
       ] do
     test "a batch with #{inspect(op)} is refused before any of it is applied", c do
       owned(c, fn owned ->
         {:ok, receipt} = Store.reserve_resource(owned, :response, 4_096)
 
-        bad =
-          case unquote(Macro.escape(op)) do
-            {:commit_response, bytes, copy} -> {:commit_response, receipt, bytes, copy}
-            op -> op
-          end
+        bad = malformed(unquote(Macro.escape(op)), receipt)
 
         assert Store.resources(owned, [{:commit, receipt, 1_024}, bad]) ==
                  {:error, unquote(reason)}
@@ -87,6 +91,38 @@ defmodule Crawler.Store.InvalidSizeTest do
         Store.release_resource(receipt)
       end)
     end
+  end
+
+  defp malformed({:commit_response, bytes, copy}, receipt),
+    do: {:commit_response, receipt, bytes, copy}
+
+  defp malformed({:funding, role}, receipt) when is_atom(role),
+    do: {:funding, credit(role, receipt)}
+
+  defp malformed(op, _receipt), do: op
+
+  defp credit(role, receipt) do
+    credit = %{retained: [], backing: [], overlap: receipt, unavailable: 0}
+
+    case role do
+      :improper -> %{credit | retained: [receipt | receipt]}
+      :long -> %{credit | backing: List.duplicate(receipt, 5)}
+      :later -> %{credit | retained: [{:op, 2}]}
+    end
+  end
+
+  test "lists that are no lists are rejected", c do
+    owned(c, fn owned ->
+      {:ok, receipt} = Store.reserve_resource(owned, :scratch, 1_024)
+      commit = {:commit, receipt, 512}
+      lease = owned.execution_lease
+      state = :sys.get_state(Store)
+      run = &Crawler.Store.ResourceOps.run(state, lease, self(), &1, &2, true, true)
+
+      assert run.([commit | :tail], []) == {{:error, :stale}, state}
+      assert run.([commit], [receipt | :tail]) == {{:error, :stale}, state}
+      Store.release_resource(receipt)
+    end)
   end
 
   test "an unknown kind of resource is rejected", c do

@@ -640,18 +640,7 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp javascript(%{metadata: %{tag: tag}} = region, goal, opts, state) do
-    hold = Crawler.Analysis.policy_scratch(tag)
-
-    with {:ok, budget} <- Budget.reserve(state.budget, hold),
-         {:ok, state} <- javascript_reserved(region, goal, opts, %{state | budget: budget}),
-         {:ok, budget} <- Budget.release(state.budget, hold),
-         do: {:ok, %{state | budget: budget}}
-  end
-
-  defp javascript(region, goal, opts, state), do: javascript_reserved(region, goal, opts, state)
-
-  defp javascript_reserved(region, goal, opts, state) do
+  defp javascript(region, goal, opts, state) do
     cond do
       opts[:javascript_goal] not in [nil, goal] and region.parent == nil ->
         {:error, :incompatible_script_goal}
@@ -660,33 +649,46 @@ defmodule Crawler.Analysis.Interpretation do
         {:ok, state}
 
       true ->
-        with {:ok, budget} <-
-               Budget.charge(
-                 state.budget,
-                 Budget.cost(:context) +
-                   Budget.cost(
-                     :map_entry,
-                     length(region.facts.source_map_urls) + length(region.children)
-                   )
-               ),
-             opts <- script_options(region, goal, opts) |> source_map_options(region, state),
-             {:ok, note, budget} <-
-               SourceMap.javascript_result(region.source, opts, region.facts.scan, budget),
-             opts <- Map.put(opts, :source_map_note, note),
-             {:ok, state} <-
-               ScriptReferences.reduce(
-                 region.source,
-                 opts,
-                 region.facts.scan,
-                 budget,
-                 state,
-                 fn ref, state, budget ->
-                   script_reference(region, ref, opts, state, budget)
-                 end
-               )
-               |> projection_result(),
-             do: interpret_data_map(region, note, opts, state)
+        hold = script_policy(region)
+
+        with {:ok, budget} <- Budget.reserve(state.budget, hold),
+             {:ok, state} <- enabled_javascript(region, goal, opts, %{state | budget: budget}),
+             {:ok, budget} <- Budget.release(state.budget, hold),
+             do: {:ok, %{state | budget: budget}}
     end
+  end
+
+  # The policy of the element of an inline script is read again.
+  defp script_policy(%{metadata: %{tag: tag}}), do: Crawler.Analysis.policy_scratch(tag)
+  defp script_policy(_region), do: 0
+
+  defp enabled_javascript(region, goal, opts, state) do
+    with {:ok, budget} <-
+           Budget.charge(
+             state.budget,
+             Budget.cost(:context) +
+               Budget.cost(
+                 :map_entry,
+                 length(region.facts.source_map_urls) + length(region.children)
+               )
+           ),
+         opts <- script_options(region, goal, opts) |> source_map_options(region, state),
+         {:ok, note, budget} <-
+           SourceMap.javascript_result(region.source, opts, region.facts.scan, budget),
+         opts <- Map.put(opts, :source_map_note, note),
+         {:ok, state} <-
+           ScriptReferences.reduce(
+             region.source,
+             opts,
+             region.facts.scan,
+             budget,
+             state,
+             fn ref, state, budget ->
+               script_reference(region, ref, opts, state, budget)
+             end
+           )
+           |> projection_result(),
+         do: interpret_data_map(region, note, opts, state)
   end
 
   defp script_reference(region, ref, opts, state, budget) do

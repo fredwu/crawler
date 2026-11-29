@@ -10,9 +10,9 @@ defmodule Crawler.Store.CreditWaitTest do
   # Small enough that an execution which holds it and retains it is not large.
   @copy 262_144
 
-  # The tests fill what is free, so the previous one's executions must be gone.
+  # The tests fill what is free, so the previous one must have released it all.
   setup do
-    Crawler.TestHelpers.wait(fn -> assert :sys.get_state(Store).resources.open_arenas == 0 end)
+    Crawler.TestHelpers.wait(fn -> assert :sys.get_state(Store).resources.runs == %{} end)
     :ok
   end
 
@@ -505,6 +505,53 @@ defmodule Crawler.Store.CreditWaitTest do
     ledger = Resources.give_way(with_budget(ledger), elem(younger, 0))
     refute Resources.gives_way?(ledger, elem(older, 0))
     assert Resources.gives_way?(ledger, elem(younger, 0))
+  end
+
+  # The oldest has its body, and works in what it can get: 8 of 64 MB, beside the
+  # margin of 2 MB. 4 MB are free.
+  for {name, held, transferred, given} <- [
+        {"the newest one releases enough", [13_000_000, 7_000_000], 0, [false, true]},
+        {"credit that moved to another owner stays", [12_000_000, 3_000_000], 5_000_000,
+         [true, true]}
+      ] do
+    test "waits give way until the oldest gets its partial credit: #{name}" do
+      limit = 64_000_000
+      ledger = Resources.new(%{max_retained_bytes: limit})
+      transferred = unquote(transferred)
+      wide = &%{&1 | budget: %{global: -limit, run: fn _ -> -limit end}}
+
+      {[{oldest, lease, _} | younger], ledger} =
+        Enum.map_reduce([40_000_000 | unquote(held)], ledger, fn bytes, ledger ->
+          {{arena, lease, receipt}, ledger} = open_body(ledger, 45_000_000, 70_000_000)
+          {:ok, ledger, _} = Resources.extend(wide.(ledger), receipt, lease, bytes)
+          {:ok, ledger, _} = Resources.commit(ledger, receipt, lease, bytes)
+          {{arena, lease, receipt}, Resources.press(ledger, arena)}
+        end)
+
+      {newest, newest_lease, _} = List.last(younger)
+      ledger = wide.(ledger)
+      {:ok, ledger, _} = Resources.transfer_external(ledger, newest, newest_lease, transferred)
+      ledger = Resources.press(ledger, newest)
+      budget = fn ledger -> %{ledger | budget: %{free_budget() | global: transferred}} end
+      reserve = &Resources.reserve_up_to(budget.(&1), oldest, lease, :scratch, 20_000_000)
+      assert {{:error, {:limit, :max_retained_bytes}}, _, _} = reserve.(ledger)
+
+      marked = Resources.give_way(budget.(ledger), oldest)
+      refute Resources.gives_way?(marked, oldest)
+
+      assert Enum.map(younger, fn {arena, _, _} -> Resources.gives_way?(marked, arena) end) ==
+               unquote(given)
+
+      released =
+        for {arena, _, body} <- younger, Resources.gives_way?(marked, arena), reduce: marked do
+          ledger ->
+            {:ok, ledger, _} = Resources.close(ledger, arena)
+            {_, ledger, _} = Resources.release(ledger, body, self())
+            ledger
+        end
+
+      assert {{:ok, _, _}, _, _} = reserve.(released)
+    end
   end
 
   # The Store has room, but the run has 8 MB. The oldest can still need 26 MB, and

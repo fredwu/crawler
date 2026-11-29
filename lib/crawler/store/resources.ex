@@ -368,27 +368,54 @@ defmodule Crawler.Store.Resources do
     given
   end
 
-  # Whether the Store and the run have room for what `arena` can still need.
+  # Whether the Store and the run would grow `arena` by what it can still need: the
+  # rest of its body, or its first partial credit after that.
   defp fits?(state, arena) do
-    case need(state, arena) do
-      nil -> true
-      need -> headroom(state, arena, need) >= need
+    record = state.arenas[arena]
+
+    case state.receipts[record.body] do
+      %{actual: nil, capacity: capacity} ->
+        needed = record.body_cap - capacity - record.free
+        needed <= 0 or headroom(state, arena, needed) >= needed
+
+      %{actual: _} when not record.partial? ->
+        needed = record.cap - record.granted
+
+        needed <= 0 or
+          headroom(state, arena, needed) >= min(needed, partial_floor(state, record.run))
+
+      _ ->
+        true
     end
   end
 
-  # What the ledger would be after `arena` ended.
+  # What the ledger would be after `arena` ended. Credit that it transferred, or
+  # that another process holds, stays.
   defp without(state, arena) do
-    %{run: key, granted: granted} = state.arenas[arena]
-    run = state.runs[key]
-
-    %{
-      state
-      | used: state.used - granted,
-        runs: Map.put(state.runs, key, %{run | used: run.used - granted}),
-        large: Map.delete(state.large, arena),
-        open_arenas: state.open_arenas - 1
-    }
+    state = account(state, state.arenas[arena].run, -released(state, arena))
+    %{state | large: Map.delete(state.large, arena), open_arenas: state.open_arenas - 1}
   end
+
+  defp released(state, arena) do
+    %{executor: executor, free: free} = state.arenas[arena]
+
+    entries =
+      case state.holders[executor] do
+        %{entries: entries} -> :gb_sets.to_list(entries)
+        nil -> []
+      end
+
+    for {:grant, ref} <- entries,
+        %{arena: ^arena} = receipt <- [state.receipts[ref]],
+        reduce: free do
+      bytes -> bytes + receipt.holders[executor].metadata + sole_bytes(receipt)
+    end
+  end
+
+  defp sole_bytes(%{holders: holders} = receipt) when map_size(holders) == 1,
+    do: receipt.metadata + (receipt.actual || receipt.capacity)
+
+  defp sole_bytes(_receipt), do: 0
 
   defp mark_waits(waits, state) do
     Enum.reduce(waits, state, fn arena, state ->

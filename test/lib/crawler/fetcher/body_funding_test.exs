@@ -389,6 +389,40 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     end
   end
 
+  for {name, data} <- [
+        part: quote(do: &binary_part(&1, 1_000, 80_000)),
+        list: quote(do: &[binary_part(&1, 1_000, 40_000), binary_part(&1, 41_000, 40_000)])
+      ] do
+    test "a chunk does not keep the buffer of its transport (#{name})" do
+      request = LengthPort.request(self())
+      buffer = :crypto.strong_rand_bytes(4_000_000)
+      data = unquote(data).(buffer)
+      stream = &Crawler.HTTP.Body.stream({:data, data}, {request, &1})
+      assert {:cont, {_, response}} = stream.(Req.Response.new())
+      assert_received {:fund, first}
+      assert first >= 2 * 80_000 + @overhead
+      assert {:cont, {_, response} = acc} = stream.(response)
+      assert_received {:fund, second}
+      assert second >= 3 * 80_000 + @overhead
+
+      %{chunks: [[[], one], two]} = Req.Response.get_private(response, :crawler_body)
+      assert Enum.map([one, two], &:binary.referenced_byte_size/1) == [80_000, 80_000]
+      body = IO.iodata_to_binary([data, data])
+      assert {_request, %Req.Response{body: ^body}} = Crawler.HTTP.Body.finish(acc)
+    end
+  end
+
+  test "a chunk above the body bound is not copied" do
+    request = LengthPort.request(self())
+    data = [String.duplicate("x", 12_000_000)]
+
+    assert {:halt, {request, _}} =
+             Crawler.HTTP.Body.stream({:data, data}, {request, Req.Response.new()})
+
+    refute_received {:fund, _}
+    assert request
+  end
+
   test "a length reserves exactly the body and its copy" do
     request = LengthPort.request(self())
     response = Req.Response.new(headers: [{"content-length", "49152"}])

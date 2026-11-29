@@ -159,6 +159,30 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
     assert many - one <= 2 * 1_003
   end
 
+  # A long name and another one after it are only charged together while a field
+  # has the first, or the facts have their copy of it.
+  test "a name that its field drops is charged no more" do
+    name = "\\61 " <> String.duplicate("a", 10_000)
+
+    peak = fn source ->
+      assert {:ok, _facts, budget} = Scanner.analyze_result(source, [], budget())
+      budget.peak
+    end
+
+    for {wrap, kept} <- [
+          {&"c{#{&1};", 0},
+          {&"c{#{&1}}", 0},
+          {&"c{#{&1}{", 0},
+          {&"@property --#{&1};@property ", 0},
+          {&"c{--#{&1}:", 10_300},
+          {&"@property --#{&1}{", 10_300}
+        ] do
+      alone = peak.(wrap.(name))
+      next = peak.(wrap.("\\61 ") <> "##{name}")
+      assert peak.(wrap.(name) <> "##{name}") <= max(alone, next + kept) + 1_000
+    end
+  end
+
   test "a name that is kept is charged before it is copied" do
     source = "c{d:var(--" <> String.duplicate("a", 100_000)
 

@@ -79,6 +79,9 @@ defmodule Crawler.Analysis.Budget do
   # Without them, they reach 12.5 times. The memory charge test holds the texts.
   @heap_word 80
 
+  # The growth that a phase may leave on the heap.
+  @slack_words 4_096
+
   # A heap that is not collected again has up to about twice its live data.
   @kept_word 2 * 8
   @work_word @heap_word - @kept_word
@@ -86,21 +89,26 @@ defmodule Crawler.Analysis.Budget do
   @doc """
   Runs `work` with full sweeps only in this process. A process that keeps an old
   heap holds the garbage of that heap, and allocates a third heap beside it.
-  Afterwards the heap has no garbage, so its owner can give back what the work
-  took.
+  Afterwards a heap that the work grew has no garbage, so its owner can give back
+  what the work took, also when the work failed.
   """
   def sweeping(work) do
     previous = Process.flag(:fullsweep_after, 0)
+    before = heap_words()
 
-    result =
-      try do
-        work.()
-      after
-        Process.flag(:fullsweep_after, previous)
-      end
+    try do
+      work.()
+    after
+      Process.flag(:fullsweep_after, previous)
+      # A caller that keeps the results of many small phases has a large heap, which
+      # each collection reads.
+      if heap_words() > before + max(@slack_words, div(before, 2)), do: :erlang.garbage_collect()
+    end
+  end
 
-    :erlang.garbage_collect()
-    result
+  defp heap_words do
+    {:total_heap_size, words} = Process.info(self(), :total_heap_size)
+    words
   end
 
   @doc "Wraps a function of the caller, which `sweeping/1` work calls without the sweeps."

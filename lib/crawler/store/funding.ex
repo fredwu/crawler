@@ -33,10 +33,9 @@ defmodule Crawler.Store.Funding do
         lease,
         holder
       )
-      when is_list(retained) and is_list(backing) and is_reference(overlap) and
-             is_integer(unavailable) and unavailable >= 0 and is_reference(lease) and
-             is_pid(holder) and map_size(capsule) == 4 do
-    with true <- bounded_refs?(retained, 4) and bounded_refs?(backing, 4),
+      when is_integer(unavailable) and unavailable >= 0 and is_reference(lease) and
+             is_pid(holder) do
+    with true <- capsule?(capsule, &is_reference/1),
          refs = retained ++ backing ++ [overlap],
          true <- length(Enum.uniq(refs)) == length(refs),
          {:ok, grants} <- grants(ledger, refs, lease, holder),
@@ -68,12 +67,23 @@ defmodule Crawler.Store.Funding do
 
   def validate(_ledger, _capsule, _lease, _holder), do: {:error, :unfunded}
 
-  defp bounded_refs?([], _remaining), do: true
+  @doc "Whether `capsule` has the shape of a credit whose receipts `ref?` accepts."
+  def capsule?(
+        %{retained: retained, backing: backing, overlap: overlap, unavailable: _} = capsule,
+        ref?
+      )
+      when map_size(capsule) == 4,
+      do: bounded_refs?(retained, ref?) and bounded_refs?(backing, ref?) and ref?.(overlap)
 
-  defp bounded_refs?([ref | rest], remaining) when remaining > 0 and is_reference(ref),
-    do: bounded_refs?(rest, remaining - 1)
+  def capsule?(_capsule, _ref?), do: false
 
-  defp bounded_refs?(_refs, _remaining), do: false
+  defp bounded_refs?(refs, ref?, remaining \\ 4)
+  defp bounded_refs?([], _ref?, _remaining), do: true
+
+  defp bounded_refs?([ref | rest], ref?, remaining) when remaining > 0,
+    do: ref?.(ref) and bounded_refs?(rest, ref?, remaining - 1)
+
+  defp bounded_refs?(_refs, _ref?, _remaining), do: false
 
   defp grants(ledger, refs, lease, holder) do
     Enum.reduce_while(refs, {:ok, %{}}, fn ref, {:ok, found} ->

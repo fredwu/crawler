@@ -292,7 +292,37 @@ defmodule Crawler.HTTP.Body do
 
   defp flatten(state), do: copy(state)
 
-  # A part of a larger binary keeps all of it.
+  # A part of a larger binary keeps all of it, for example the buffer of the
+  # transport. The copy is funded beside the data that the adapter delivered.
+  defp own(state, data) do
+    if is_binary(data) and not shared?(data) do
+      {:ok, data, state}
+    else
+      size = IO.iodata_length(data)
+
+      cond do
+        state.size + size > state.max -> {:ok, data, state}
+        stop = deadline_stop(state) -> stop
+        true -> own_copy(state, data, size)
+      end
+    end
+  end
+
+  defp deadline_stop(state) do
+    case check(state.deadline) do
+      :ok -> nil
+      {:error, reason} -> {:stop, %{state | error: reason, chunks: []}}
+    end
+  end
+
+  defp own_copy(state, data, size) do
+    with {:ok, state} <- ensure(state, state.input + state.size + 2 * size),
+         do: {:ok, copied(data), state}
+  end
+
+  defp copied(data) when is_binary(data), do: :binary.copy(data)
+  defp copied(data), do: IO.iodata_to_binary(data)
+
   defp shared?(body), do: :binary.referenced_byte_size(body) != byte_size(body)
 
   defp copy(state) do
@@ -465,7 +495,11 @@ defmodule Crawler.HTTP.Body do
 
   defp consume(%{overflow: true} = state, _data), do: {:stop, state}
   defp consume(%{error: error} = state, _data) when not is_nil(error), do: {:stop, state}
-  defp consume(%{layers: []} = state, data), do: take(state, data)
+
+  defp consume(%{layers: []} = state, data) do
+    with {:ok, data, state} <- own(state, data), do: take(state, data)
+  end
+
   defp consume(state, data), do: state |> with_input(data) |> pull(data)
 
   defp with_input(%{whole?: true} = state, data),
@@ -537,12 +571,7 @@ defmodule Crawler.HTTP.Body do
     end
   end
 
-  defp take(state, output) do
-    case check(state.deadline) do
-      :ok -> take_output(state, output)
-      {:error, reason} -> {:stop, %{state | error: reason, chunks: []}}
-    end
-  end
+  defp take(state, output), do: deadline_stop(state) || take_output(state, output)
 
   defp take_output(state, output) do
     size = state.size + IO.iodata_length(output)

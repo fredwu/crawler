@@ -503,6 +503,63 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     assert 8 * words < 65_536
   end
 
+  test "a phase that raises or throws leaves no garbage behind" do
+    for stop <- [&throw/1, &raise(inspect(&1)), &exit/1] do
+      {:total_heap_size, words} =
+        in_process(fn ->
+          try do
+            Crawler.Analysis.Budget.sweeping(fn ->
+              stop.(length(Enum.to_list(1..50_000)))
+            end)
+          rescue
+            error in RuntimeError -> assert error.message == "50000"
+          catch
+            kind, value -> assert {kind, value} in [{:throw, 50_000}, {:exit, 50_000}]
+          end
+
+          Process.info(self(), :total_heap_size)
+        end)
+
+      assert 8 * words < 65_536
+    end
+  end
+
+  # Each collection reads the results that the caller keeps.
+  test "a caller that keeps the results of small documents is not collected for each" do
+    options = options(@html)
+
+    collections =
+      in_process(fn ->
+        parent = self()
+
+        counter =
+          spawn_link(fn ->
+            send(parent, {:major, count_major(0)})
+          end)
+
+        :erlang.trace(self(), true, [:garbage_collection, {:tracer, counter}])
+
+        kept =
+          for _ <- 1..500, do: elem(Analysis.analyze("<a href=x>y</a>", options), 1)
+
+        :erlang.trace(self(), false, [:garbage_collection])
+        send(counter, :stop)
+        assert length(kept) == 500
+        assert_receive {:major, count}
+        count
+      end)
+
+    assert collections < 250
+  end
+
+  defp count_major(count) do
+    receive do
+      {:trace, _pid, :gc_major_end, _info} -> count_major(count + 1)
+      {:trace, _pid, _event, _info} -> count_major(count)
+      :stop -> count
+    end
+  end
+
   test "the functions of the caller run with its own garbage collection" do
     options = options(@html)
 
@@ -553,6 +610,31 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     assert Analysis.policy_scratch(%{attributes: [attribute]}) > 100_000
   end
 
+  # A script that nothing reads has no policy to read again.
+  test "the policy of a disabled inline script is not reserved" do
+    spaces = String.duplicate(" ", 4_000)
+    source = String.duplicate("<a href=x>", 300) <> "<script type='module#{spaces}'>a</script>"
+    options = Map.merge(options(@html), %{assets: [], max_total_bytes: 3_200_000})
+
+    in_process(fn ->
+      assert {:ok, analysis} = Analysis.analyze(source, options)
+      assert {:ok, collection} = Analysis.occurrences_result(analysis, options)
+      assert length(collection.occurrences) == 300
+    end)
+  end
+
+  test "the measure of live binaries sees one that the work drops" do
+    {:done, live} =
+      traced_binaries(fn ->
+        binary = :crypto.strong_rand_bytes(200_000)
+        :erlang.garbage_collect()
+        assert byte_size(binary) == 200_000
+        :done
+      end)
+
+    assert live in 200_000..400_000
+  end
+
   # A deep nest is refused where its levels exceed the limit, so the text behind
   # that place costs nothing.
   test "the levels of a script are paid before they are built" do
@@ -596,7 +678,8 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   # Runs the work, and returns with its result the most bytes of binaries that were
-  # alive after one of its collections. A binary that the work drops before it
+  # alive after one of its collections. The size before one counts a binary once for
+  # each reference, so it says nothing. A binary that the work drops before it
   # returns counts there. The process that first uses a module also loads it, and
   # holds its code, so another process does the work before.
   defp traced_binaries(work) do

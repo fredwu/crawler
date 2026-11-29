@@ -28,6 +28,12 @@ defmodule Crawler.Export.FlatArchiveTest do
       conn |> put_resp_content_type("application/xml") |> send_resp(200, urlset)
     end
 
+    def call(%{request_path: "/slow-map.xml"} = conn, _links) do
+      url = "<url><loc>http://flat.test/slow</loc></url>"
+      urlset = ~s(<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">#{url}</urlset>)
+      conn |> put_resp_content_type("application/xml") |> send_resp(200, urlset)
+    end
+
     def call(%{request_path: "/slow"} = conn, _links) do
       Process.sleep(:infinity)
       conn
@@ -106,7 +112,15 @@ defmodule Crawler.Export.FlatArchiveTest do
     end
 
     test "{:deadline, :attempt} when only a sitemap succeeded", c do
-      opts = crawl(c, 1, [attempt_timeout: 300, timeout: :infinity], "/slow", "sitemap.test")
+      opts = crawl(c, 1, [attempt_timeout: 1_000, timeout: :infinity], "/slow", "sitemap.test")
+
+      wait(900, fn ->
+        jobs = Map.values(:sys.get_state(Store).scheduler.frontier.jobs)
+        mine = Enum.filter(jobs, &(elem(&1.job.authority, 0) == opts.scope))
+        outcomes = for %{job: %{kind: :sitemap}} = job <- mine, do: job.outcome
+        assert [%{status: :succeeded}] = outcomes
+      end)
+
       assert_limited(c, opts, {:deadline, :attempt})
     end
   end
@@ -116,6 +130,19 @@ defmodule Crawler.Export.FlatArchiveTest do
     export = ready_export(opts)
     assert length(export.manifest["resources"]) == 1
     assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
+  end
+
+  test "a sitemap that the crawl starts with is no page", c do
+    extra = [attempt_timeout: 1_000, timeout: :infinity]
+    opts = crawl(c, 1, extra, "/slow-map.xml")
+    assert_limited(c, opts, {:deadline, :attempt})
+  end
+
+  test "a page that is not counted is a page of the archive", c do
+    extra = [attempt_timeout: 1_000, timeout: :infinity, count_page: false]
+    opts = crawl(c, 2, extra, "/with-slow")
+    export = ready_export(opts)
+    assert length(export.manifest["resources"]) == 1
   end
 
   # A queue worker's exit empties the job before its outcome is projected.
