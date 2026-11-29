@@ -39,9 +39,9 @@ defmodule Crawler.RobotsFailureTest do
   test "an expired failure returns its charge before its origin is asked again", c do
     reply(c, [Req.Response.new(status: 503), Req.Response.new(status: 404)])
 
-    assert permitted(c, robots_failure_ttl: 1) == {:ok, false}
+    assert permitted(c, robots_failure_ttl: 200) == {:ok, false}
     assert %{@origin => failure} = receipts(c)
-    Process.sleep(5)
+    Crawler.TestHelpers.wait(fn -> assert receipts(c) == %{} end)
     assert permitted(c, robots_failure_ttl: 1) == {:ok, true}
     assert %{@origin => rules} = receipts(c)
     assert rules != failure
@@ -51,6 +51,28 @@ defmodule Crawler.RobotsFailureTest do
     :sys.get_state(Store)
     assert receipts(c) == %{}
     assert held(rules) == 0
+  end
+
+  test "a kept failure and its charge end with its time, without another request", c do
+    reply(c, [Req.Response.new(status: 503)])
+    assert permitted(c, robots_failure_ttl: 200) == {:ok, false}
+    assert %{@origin => receipt} = receipts(c)
+    Crawler.TestHelpers.wait(fn -> assert receipts(c) == %{} end)
+    assert held(receipt) == 0
+    refute Map.has_key?(:sys.get_state(Store).robots, c.scope)
+  end
+
+  test "the time of a replaced failure does not end its replacement", c do
+    reply(c, [Req.Response.new(status: 503), Req.Response.new(status: 404)])
+    assert permitted(c, robots_failure_ttl: 200) == {:ok, false}
+    assert %{@origin => failure} = receipts(c)
+    Crawler.TestHelpers.wait(fn -> assert receipts(c) == %{} end)
+    assert permitted(c) == {:ok, true}
+    assert %{@origin => rules} = receipts(c)
+
+    send(Store, {:expire_robots, {c.scope, c.generation}, @origin, failure})
+    :sys.get_state(Store)
+    assert %{@origin => ^rules} = receipts(c)
   end
 
   defp permitted(c, opts \\ []) do

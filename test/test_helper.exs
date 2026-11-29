@@ -35,4 +35,11 @@ end)
 
 # An assert_receive without a timeout waits this long; a loaded runner can take
 # seconds to schedule the sender. refute_receive keeps its short default.
-ExUnit.start(capture_log: true, assert_receive_timeout: 5_000)
+#
+# Async crawl tests share one Store and its 64 MiB budget, which a few large
+# reservations fill. More cases than that only make them wait for each other.
+ExUnit.start(
+  capture_log: true,
+  assert_receive_timeout: 5_000,
+  max_cases: 8
+)

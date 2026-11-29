@@ -74,6 +74,7 @@ defmodule Crawler.Store.Server.Robots do
         State.cache_robots_failure(state, scope, origin, rules, pid, queue, ttl)
 
       state = keep_receipt(state, scope, origin, receipt)
+      Process.send_after(self(), {:expire_robots, {scope, generation}, origin, receipt}, ttl)
       reply_robots(waiters, {:ready, rules})
       {:reply, :ok, state}
     else
@@ -94,6 +95,23 @@ defmodule Crawler.Store.Server.Robots do
       {:reply, :ok, state}
     else
       {:reply, {:error, :stale}, state}
+    end
+  end
+
+  # A kept failure ends with its time, not with the next request for its origin.
+  # A receipt that is no longer the origin's was replaced or retired.
+  def info({:expire_robots, {scope, generation} = run, origin, receipt}, state) do
+    case state.robots_receipts do
+      %{^run => %{^origin => ^receipt}} ->
+        state = drop_receipt(state, run, origin)
+
+        if State.generation(state, scope) === generation and
+             match?({:ready, _, _}, get_in(state.robots, [scope, origin])),
+           do: {:noreply, State.forget_robot(state, scope, origin)},
+           else: {:noreply, state}
+
+      _ ->
+        {:noreply, state}
     end
   end
 

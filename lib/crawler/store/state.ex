@@ -84,7 +84,6 @@ defmodule Crawler.Store.State do
             robots: %{},
             robots_monitors: %{},
             robots_receipts: %{},
-            credit_stall: nil,
             authority_dirty: MapSet.new(),
             owner_dirty: MapSet.new(),
             queue_scopes: %{}

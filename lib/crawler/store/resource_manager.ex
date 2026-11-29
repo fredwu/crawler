@@ -67,49 +67,28 @@ defmodule Crawler.Store.ResourceManager do
   end
 
   @doc """
-  Answers an execution that keeps waiting for credit. When every execution that
-  could release the credit waits too, none of them can progress, so the last
-  of them to become large fails with the limit, and its release lets the others
-  go on. It must see the
-  same ledger twice: a wait can have ended without its arena having grown.
+  Answers an execution that keeps waiting for credit. When nothing that it waits
+  for can progress, it fails with the limit, and its release lets the others go
+  on. It must see the same ledger twice: a wait can have ended without its arena
+  having grown.
   """
   def credit_stall(state, lease) do
     %{arena: arena} = state.executions[lease]
-    %{run: run} = state.resources.arenas[arena]
-    peers = credit_peers(state, arena, run)
-    mark = {lease, state.resources.used, external_bytes(state)}
+    ledger = ledger(state)
 
-    cond do
-      Crawler.Frontier.Ring.size(state.retiring_runs) > 0 or
-        not Enum.all?(peers, & &1.waiting?) or
-          List.last(peers).arena != arena ->
-        {:ok, state}
+    if Crawler.Frontier.Ring.size(state.retiring_runs) == 0 and Resources.stalled?(ledger, arena) do
+      external = %{
+        global: ledger.budget.global,
+        run: ledger.budget.run.(ledger.arenas[arena].run)
+      }
 
-      state.credit_stall == mark ->
-        {{:error, {:limit, :max_retained_bytes}}, %{state | credit_stall: nil}}
-
-      true ->
-        {:ok, %{state | credit_stall: mark}}
+      {again?, resources} = Resources.mark(ledger, arena, external)
+      reply = if again?, do: {:error, {:limit, :max_retained_bytes}}, else: :ok
+      {reply, %{state | resources: %{resources | budget: nil}}}
+    else
+      {:ok, state}
     end
   end
-
-  # The open arenas whose release can help `run`: its own when its cap is what
-  # limits it, and every one otherwise.
-  defp credit_peers(state, arena, run) do
-    run_bound? = Resources.run_bound?(ledger(state), arena)
-
-    peers =
-      for {_lease, %{arena: peer}} <- state.executions,
-          %{open?: true} = record <- [state.resources.arenas[peer]],
-          not run_bound? or record.run == run,
-          do: %{arena: peer, waiting?: record.waiting?, order: order(state, peer, record)}
-
-    Enum.sort_by(peers, & &1.order)
-  end
-
-  # Arenas that hold little come first: their failure would release little.
-  defp order(state, arena, record),
-    do: {Map.get(state.resources.large, arena, -1), record.order}
 
   defp alone_at_run_cap?(state, lease) do
     with %{arena: arena} <- state.executions[lease],

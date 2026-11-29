@@ -3,6 +3,7 @@ defmodule Crawler.HTTP.BodyTest do
 
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.BodyTooLarge
+  alias Crawler.HTTP.Exchange
   alias Crawler.HTTP.UnsupportedEncoding
 
   test "gzip, deflate, and identity bodies decode to the original bytes" do
@@ -276,7 +277,7 @@ defmodule Crawler.HTTP.BodyTest do
 
   # An adapter can stream a body and also return it in the response. Flattening
   # must not keep that copy alive beside the chunks and the flattened body.
-  for streamed? <- [true, false] do
+  for streamed? <- [true, false, :installed] do
     test "the encoded body is dead when the copy is funded (streamed: #{streamed?})" do
       test = self()
 
@@ -315,17 +316,26 @@ defmodule Crawler.HTTP.BodyTest do
         body_receipt: make_ref(),
         body_funded: 1_000,
         port: LivePort,
-        streams?: streamed?,
+        streams?: streamed? != false,
         test: test
       })
 
     response = response("gzip")
 
-    if streamed? do
-      {:cont, {request, response}} = Body.stream({:data, gzip}, {request, response})
-      {request, %{response | body: gzip}}
-    else
-      {request, %{response | body: gzip}}
+    case streamed? do
+      # The installed callback also keeps state for a send that never finishes.
+      :installed ->
+        request = Req.Request.put_private(request, :crawler_cleanup, :body_test_cleanup)
+        {:cont, acc} = Exchange.stream({:data, gzip}, {request, %{response | body: gzip}})
+        assert Process.get(:body_test_cleanup)
+        acc
+
+      true ->
+        {:cont, {request, response}} = Body.stream({:data, gzip}, {request, response})
+        {request, %{response | body: gzip}}
+
+      false ->
+        {request, %{response | body: gzip}}
     end
   end
 

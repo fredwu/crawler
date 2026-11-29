@@ -217,24 +217,263 @@ defmodule Crawler.Store.CreditWaitTest do
     filler
   end
 
+  # Each run is stalled at its own cap, beside the other's calls and charges.
+  test "two runs that each stall at their own cap both report the limit" do
+    runs =
+      for _ <- 1..2 do
+        scope = make_ref()
+        generation = Store.generation(scope)
+        on_exit(fn -> Store.dispose_scope(scope) end)
+        limits = %{scope: scope, generation: generation, max_retained_bytes: 20_000_000}
+        for _ <- 1..2, do: start_filler(8_000_000, nil, limits)
+      end
+
+    for filler <- List.flatten(runs), do: send(filler, {:grow, 6_000_000})
+
+    for [a, b] <- runs do
+      assert_receive {:grown, refused, {:error, {:limit, :max_retained_bytes}}}
+                     when refused == a or refused == b,
+                     4_000
+
+      other = if refused == a, do: b, else: a
+      send(refused, :done)
+      assert_receive {:grown, ^other, {:ok, _receipt}}, 4_000
+      send(other, :done)
+    end
+  end
+
+  # The producer has ended; only the process that it gave its grant to can free
+  # the credit, and that process is about to.
+  test "a grant that another process still has to settle is waited for" do
+    test = self()
+
+    holder =
+      spawn(fn ->
+        receive do
+          :settle -> :ok
+        end
+      end)
+
+    producer =
+      spawn(fn ->
+        opts = %{scope: make_ref(), max_analysis_bytes: 67_108_864, attempt_timeout: 30_000}
+
+        Crawler.Execution.run(opts, fn owned ->
+          for _ <- 1..10 do
+            {:ok, receipt} = Store.reserve_resource(owned, :scratch, 4_000_000, holder)
+            :ok = Store.commit_resource(receipt, 4_000_000)
+            :ok = Store.release_resource(receipt)
+          end
+
+          send(test, :produced)
+        end)
+      end)
+
+    monitor = Process.monitor(producer)
+    assert_receive :produced
+    assert_receive {:DOWN, ^monitor, :process, ^producer, _}
+    Crawler.TestHelpers.wait(fn -> assert :sys.get_state(Store).resources.open_arenas == 0 end)
+
+    waiting = start_filler(4_000_000)
+    send(waiting, {:grow, 30_000_000})
+    refute_receive {:grown, ^waiting, _}, 1_500
+    send(holder, :settle)
+    assert_receive {:grown, ^waiting, {:ok, _receipt}}, 3_000
+    send(waiting, :done)
+  end
+
+  test "a younger body is refused what the older one still needs" do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+    {older, ledger} = open_body(ledger, 21_000_000)
+    {younger, ledger} = open_body(ledger, 21_000_000)
+    {third, ledger} = open_body(ledger, 21_000_000)
+
+    grow = fn ledger, {_, lease, receipt}, bytes ->
+      Resources.extend(with_budget(ledger), receipt, lease, bytes)
+    end
+
+    {:ok, ledger, _} = grow.(ledger, older, 10_000_000)
+    {:ok, ledger, _} = grow.(ledger, younger, 18_000_000)
+    {:ok, ledger, _} = grow.(ledger, third, 18_000_000)
+
+    # 18 MB are free, and the older body can still need 11 MB of them.
+    assert {{:error, {:limit, :max_retained_bytes}}, _, _} = grow.(ledger, younger, 26_000_000)
+    assert {:ok, ledger, _} = grow.(ledger, older, 16_000_000)
+    assert {:ok, _, _} = grow.(ledger, older, 21_000_000)
+  end
+
+  # Such as executions that wait for a disk: they hold their bodies and need no
+  # credit, so nothing is left for them.
+  test "arenas that have their bodies and do not wait for credit block no one" do
+    ledger = Resources.new(%{max_retained_bytes: 40_000_000})
+
+    # Small holders of small bodies, and one large holder.
+    {holders, ledger} =
+      Enum.map_reduce([2_000_000 | List.duplicate(450_000, 40)], ledger, fn bytes, ledger ->
+        {{_, lease, receipt} = body, ledger} = open_body(ledger, 21_000_000)
+        {:ok, ledger, _} = Resources.extend(with_budget(ledger), receipt, lease, bytes)
+        {:ok, ledger, _} = Resources.commit(ledger, receipt, lease, bytes)
+        {body, ledger}
+      end)
+
+    {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+    ledger = Resources.press(ledger, arena)
+    free = 40_000_000 - ledger.used
+    wanted = free - 4_000_000
+    assert {:ok, _, _} = Resources.extend(with_budget(ledger), receipt, lease, wanted)
+
+    # Once the large holder waits, its partial credit is left for it.
+    [{large, _, _} | _] = holders
+    waiting = Resources.press(ledger, large)
+
+    assert {{:error, {:limit, :max_retained_bytes}}, _, _} =
+             Resources.extend(with_budget(waiting), receipt, lease, wanted)
+  end
+
+  test "an unfinished body leaves bounded room for the small growth of others" do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+    {{_, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+    {:ok, ledger, _} = Resources.extend(with_budget(ledger), receipt, lease, 2_000_000)
+
+    # These hold less than a small share, so none of them is large.
+    ledger =
+      Enum.reduce(1..30, ledger, fn _, ledger ->
+        {{_, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+        {:ok, ledger, _} = Resources.extend(with_budget(ledger), receipt, lease, 800_000)
+        ledger
+      end)
+
+    assert map_size(ledger.large) == 1
+
+    # 38 MB are free. The body can still need 19 MB, and an eighth of the budget
+    # is left for small growth, however many arenas there are.
+    {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+    ledger = Resources.press(ledger, arena)
+    grow = &Resources.extend(with_budget(ledger), receipt, lease, &1)
+    assert {:ok, _, _} = grow.(9_000_000)
+    assert {{:error, {:limit, :max_retained_bytes}}, _, _} = grow.(14_000_000)
+  end
+
+  test "the tallies match the arenas and grants through any order of calls" do
+    :rand.seed(:exsss, {1, 2, 3})
+
+    Enum.reduce(1..4_000, {with_budget(Resources.new()), [], []}, fn _,
+                                                                     {ledger, arenas, grants} ->
+      {ledger, arenas, grants} = step(:rand.uniform(7), with_budget(ledger), arenas, grants)
+      assert tallies(ledger) == expected_tallies(ledger)
+      {ledger, arenas, grants}
+    end)
+  end
+
+  defp step(1, ledger, arenas, grants) do
+    run = {:scope, :rand.uniform(3)}
+    lease = make_ref()
+
+    case Resources.acquire(ledger, run, lease, self(), 0, %{arena_cap: 30_000_000}) do
+      {{:ok, arena}, ledger, _} -> {ledger, [{arena, lease} | arenas], grants}
+      {_, ledger, _} -> {ledger, arenas, grants}
+    end
+  end
+
+  defp step(op, ledger, [], grants) when op in [2, 3, 4, 5], do: {ledger, [], grants}
+
+  defp step(2, ledger, arenas, grants) do
+    {arena, lease} = Enum.random(arenas)
+    holder = Enum.random([self(), Process.whereis(Store)])
+
+    case Resources.reserve(ledger, arena, lease, :scratch, 10_000, holder) do
+      {{:ok, receipt}, ledger, _} ->
+        {ledger, arenas, Enum.uniq([{receipt, holder}, {receipt, self()}]) ++ grants}
+
+      {_, ledger, _} ->
+        {ledger, arenas, grants}
+    end
+  end
+
+  defp step(3, ledger, arenas, grants) do
+    {arena, _} = Enum.random(arenas)
+    {Resources.press(ledger, arena), arenas, grants}
+  end
+
+  defp step(4, ledger, arenas, grants) do
+    {arena, _} = Enum.random(arenas)
+    {Resources.granted(ledger, arena), arenas, grants}
+  end
+
+  defp step(5, ledger, arenas, grants) do
+    {arena, _} = closed = Enum.random(arenas)
+    {:ok, ledger, _} = Resources.close(ledger, arena)
+    {ledger, List.delete(arenas, closed), grants}
+  end
+
+  defp step(_op, ledger, arenas, []), do: {ledger, arenas, []}
+
+  defp step(6, ledger, arenas, grants) do
+    {receipt, holder} = Enum.random(grants)
+    {_, ledger, _} = Resources.adopt(ledger, receipt, holder)
+    {ledger, arenas, grants}
+  end
+
+  defp step(7, ledger, arenas, grants) do
+    {receipt, holder} = grant = Enum.random(grants)
+    {_, ledger, _} = Resources.release(ledger, receipt, holder)
+    {ledger, arenas, List.delete(grants, grant)}
+  end
+
+  defp tallies(ledger),
+    do: {ledger.tally, Map.new(ledger.runs, fn {run, record} -> {run, record.tally} end)}
+
+  defp expected_tallies(ledger) do
+    count = fn arenas ->
+      open = Enum.filter(arenas, fn {_, arena} -> arena.open? end)
+      ids = MapSet.new(arenas, &elem(&1, 0))
+
+      pending =
+        for {_, receipt} <- ledger.receipts,
+            {_, grant} <- receipt.holders,
+            grant.status in [:pending, :abandoned],
+            grant.arena in ids,
+            do: grant.arena
+
+      %{
+        open: length(open),
+        waiting: Enum.count(open, fn {_, arena} -> arena.waiting? end),
+        pending: length(pending),
+        open_pending: Enum.count(pending, &ledger.arenas[&1].open?)
+      }
+    end
+
+    runs =
+      Map.new(ledger.runs, fn {run, _} ->
+        {run, count.(Enum.filter(ledger.arenas, fn {_, arena} -> arena.run == run end))}
+      end)
+
+    {count.(ledger.arenas), runs}
+  end
+
+  defp open_body(ledger, cap) do
+    lease = make_ref()
+
+    {{:ok, arena}, ledger, _} =
+      Resources.acquire(ledger, {make_ref(), make_ref()}, lease, self(), 0, %{
+        arena_cap: 30_000_000,
+        body_cap: cap
+      })
+
+    {{:ok, receipt}, ledger, _} =
+      Resources.reserve(with_budget(ledger), arena, lease, :response, 65_536)
+
+    {{arena, lease, receipt}, ledger}
+  end
+
   test "bodies that grow in steps never hold what the oldest needs to finish" do
     cap = 21_000_000
     ledger = %{Resources.new(%{max_retained_bytes: 64_000_000}) | budget: free_budget()}
 
     {bodies, ledger} =
       Enum.map_reduce(1..8, ledger, fn _, ledger ->
-        lease = make_ref()
-
-        {{:ok, arena}, ledger, _} =
-          Resources.acquire(ledger, {make_ref(), make_ref()}, lease, self(), 0, %{
-            arena_cap: 30_000_000,
-            body_cap: cap
-          })
-
-        {{:ok, receipt}, ledger, _} =
-          Resources.reserve(with_budget(ledger), arena, lease, :response, 65_536)
-
-        {{{arena, lease, receipt}, 65_536}, ledger}
+        {body, ledger} = open_body(ledger, cap)
+        {{body, 65_536}, ledger}
       end)
 
     grow_in_turn(with_budget(ledger), Map.new(bodies), cap)
