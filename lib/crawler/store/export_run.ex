@@ -781,6 +781,10 @@ defmodule Crawler.Store.ExportRun do
   Reserve one write and take custody of its payload credit before the executor
   enqueues the bytes. The Store holds every receipt backing the payload until the
   filesystem reports the write or its shutdown is verified.
+
+  The write's descriptor and Manifest charges and its custody are reserved
+  together. When current credit cannot pay both, the write is not applied, and
+  the caller may send it again.
   """
   def write(state, opts, epoch, operation, %Plan{} = plan, credit) do
     key = {opts[:scope], opts.generation}
@@ -792,21 +796,28 @@ defmodule Crawler.Store.ExportRun do
          execution = Map.put(execution, :lease, opts.execution_lease),
          {:ok, receipts} <- payload_receipts(state, opts, execution, plan, credit),
          {:ok, helper} <- Export.reserve(record.helper, epoch, operation, plan),
-         {:ok, custody, state} <- take_custody(state, execution, receipts, opts) do
+         record = %{record | helper: helper},
+         {:ok, grown} <- grow_owner(state, opts, record),
+         {:ok, custody, grown} <- take_custody(grown, execution, receipts, opts) do
       custody = Map.put(custody, :lease, opts.execution_lease)
-
-      record = %{
-        record
-        | helper: helper,
-          custody: Map.put(record.custody, operation, custody)
-      }
-
-      {:ok, set_operation(put(state, key, record), opts, {epoch, operation})}
+      record = %{grown.exports[key] | custody: Map.put(record.custody, operation, custody)}
+      {:ok, set_operation(put(grown, key, record), opts, {epoch, operation})}
     else
-      %{epoch: ^epoch, failure: reason} when not is_nil(reason) -> {{:error, reason}, state}
-      {:error, _} = error -> {error, export_limit(state, key, error)}
-      {error, %{} = state} -> {error, state}
-      _ -> {{:error, :stale_export}, state}
+      %{epoch: ^epoch, failure: reason} when not is_nil(reason) ->
+        {{:error, reason}, state}
+
+      {:unfunded, error} ->
+        {ResourceManager.credit_reply(state, error, opts.execution_lease), state}
+
+      {:error, _} = error ->
+        {error, export_limit(state, key, error)}
+
+      # Custody that could not be taken was settled again; the owner's growth goes too.
+      {error, %{} = grown} ->
+        {error, put(grown, key, state.exports[key])}
+
+      _ ->
+        {{:error, :stale_export}, state}
     end
   end
 
@@ -1207,13 +1218,18 @@ defmodule Crawler.Store.ExportRun do
 
       case callback.(record, ceiling) do
         {:payload, payload, record} ->
-          with {:ok, bytes} <- Retained.copy_bytes(payload, ceiling) do
-            case commit_reply(state, opts, receipt, capacity, bytes) do
-              {:ok, state} -> {{:ok, payload}, put(state, key, record)}
-              {error, state} -> {error, state}
+          with {:ok, bytes} <- Retained.copy_bytes(payload, ceiling),
+               {:ok, grown} <- grow_owner(state, opts, record) do
+            case commit_reply(grown, opts, receipt, capacity, bytes) do
+              {:ok, grown} -> {{:ok, payload}, grown}
+              {error, _grown} -> {error, state}
             end
           else
-            error -> {error, state}
+            {:unfunded, error} ->
+              {ResourceManager.shortfall_reply(state, error, opts.execution_lease), state}
+
+            error ->
+              {error, state}
           end
 
         {:reply, reply, _record} ->
@@ -1912,9 +1928,9 @@ defmodule Crawler.Store.ExportRun do
   end
 
   def refresh_discovered(state, opts, job, epoch, target, version, groups, bound, edges) do
-    with {:ok, _owner} <- refresh_target(state, opts, job, epoch, target, version) do
-      discovered(state, opts, epoch, target, version, groups, bound, edges)
-    else
+    case refresh_target(state, opts, job, epoch, target, version) do
+      {:ok, _owner} -> discovered(state, opts, epoch, target, version, groups, bound, edges)
+      :superseded -> superseded_refresh(state, opts, epoch, target, bound)
       error -> {error, state}
     end
   end
@@ -1940,6 +1956,18 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
+  # The refresh lost its target before discovery; its staged bound version goes too.
+  defp superseded_refresh(state, opts, epoch, target, bound) do
+    case change(state, opts, epoch, &superseded(&1, target, bound)) do
+      {{:superseded, released}, state} ->
+        discard(state.exports[{opts[:scope], opts.generation}], released)
+        {:superseded, state}
+
+      result ->
+        result
+    end
+  end
+
   defp update_refresh_version(state, lease, target, version) do
     execution = state.executions[lease]
     batch = execution.export_refresh
@@ -1947,6 +1975,8 @@ defmodule Crawler.Store.ExportRun do
     %{state | executions: Map.put(state.executions, lease, %{execution | export_refresh: batch})}
   end
 
+  # The files of released plans are discarded only once the owner has committed
+  # the decision that released them.
   def discovered(state, opts, epoch, target, version, groups, bound, edges) do
     result =
       change(
@@ -1956,14 +1986,13 @@ defmodule Crawler.Store.ExportRun do
         fn record ->
           case Export.discovered(record.helper, target, version, groups, bound, edges) do
             {:ok, helper, released} ->
-              discard(record, released)
-              {:reply, :ok, %{record | helper: helper}}
+              {:reply, {:ok, released}, %{record | helper: helper}}
 
             {:existing, helper} ->
-              {:reply, :ok, %{record | helper: helper}}
+              {:reply, {:ok, []}, %{record | helper: helper}}
 
             {:superseded, helper} ->
-              {:reply, :superseded, %{record | helper: helper}}
+              superseded(%{record | helper: helper}, target, bound)
 
             error ->
               error
@@ -1972,7 +2001,29 @@ defmodule Crawler.Store.ExportRun do
         true
       )
 
-    result
+    case result do
+      {{status, released}, state} when status in [:ok, :superseded] ->
+        discard(state.exports[{opts[:scope], opts.generation}], released)
+        {status, state}
+
+      result ->
+        result
+    end
+  end
+
+  # A discovery that was superseded leaves the bound version it staged unused.
+  defp superseded(record, target, bound) do
+    prefix = assignment_prefix(record, target)
+
+    with {:ok, helper, released} <- Export.discard_bound(record.helper, target, bound, prefix),
+         do: {:reply, {:superseded, released}, %{record | helper: helper}}
+  end
+
+  defp assignment_prefix(record, target) do
+    case record.target_contexts[target] do
+      %{bound_prefix: prefix} -> prefix
+      nil -> nil
+    end
   end
 
   defp discard(%{filesystem: filesystem}, plans) when is_pid(filesystem),
@@ -2427,9 +2478,17 @@ defmodule Crawler.Store.ExportRun do
   defp charge(helper),
     do: @owner_bytes + helper.manifest.metadata_bytes + helper.descriptor_bytes
 
+  # Charges the record's growth before a reservation that depends on it, so the
+  # ledger that funds the reservation already counts the growth.
+  defp grow_owner(state, opts, record) do
+    with {:reply, :ok, record} <-
+           funded({:reply, :ok, record}, state, opts, state.exports[record.run]),
+         do: {:ok, put(state, record.run, record)}
+  end
+
   # A command that grows the export's charge needs that credit in both the
   # Store-wide and the run's retained budget. Without it the command is not
-  # applied and the export ends at that limit.
+  # applied; `change/5` then ends the export at that limit.
   defp funded({:reply, _reply, next} = result, state, opts, record) do
     growth = charge(next.helper) - record.reserved_bytes
 

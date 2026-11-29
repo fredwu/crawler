@@ -672,6 +672,83 @@ defmodule Crawler.Store.ExportTest do
     assert sealed.finalizer.id == c.finalizer.id
   end
 
+  test "admission refuses a foreign run and a write plan without its digest", c do
+    {_scope, generation, queue} = c.authority
+    foreign = %{job(c) | authority: {make_ref(), generation, queue}}
+    assert {:error, :stale_run} = Export.admit(c.state, c.epoch, foreign)
+
+    {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
+    unencoded = %{plan | digest: nil}
+    assert {:error, :unencoded_plan} = Export.reserve(c.state, c.epoch, make_ref(), unencoded)
+    assert {:error, :invalid_operation} = Export.reserve(c.state, c.epoch, :operation, plan)
+  end
+
+  test "a pending write blocks close, and a staged one keeps its bytes charged", c do
+    limits = %{@limits | max_staged_bytes: 8}
+    {:ok, state} = Export.new(c.state.manifest.id, c.state.run, c.epoch, limits)
+    {:ok, plan} = StagedIO.plan_source("one.bin", "123456", make_ref(), :borrowed)
+    {:ok, state} = Export.reserve(state, c.epoch, make_ref(), plan)
+    assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
+
+    [operation] = Map.keys(state.pending)
+    {:ok, state} = Export.written(state, operation)
+    assert state.staged[operation] == plan
+    assert state.manifest.bytes == 6
+    {:ok, next} = StagedIO.plan_source("two.bin", "123", make_ref(), :borrowed)
+
+    assert {:error, {:limit, :max_staged_bytes}} =
+             Export.reserve(state, c.epoch, make_ref(), next)
+
+    assert {:ok, _token, _state} = Export.close(state, c.epoch, proof(state), c.finalizer)
+  end
+
+  test "a finalizer cannot become ready without output coverage or after termination", c do
+    {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
+    {:ok, snapshot, state} = Export.seal(state, token)
+    seal = snapshot.seal_token
+    validate = &Export.validate_commit(&1, c.epoch, seal, &2, &3)
+
+    assert {:error, :missing_public_manifest} = validate.(state, c.finalizer.id, make_ref())
+    assert {:error, :stale_finalizer} = validate.(state, make_ref(), make_ref())
+
+    assert {:error, :stale_epoch} =
+             Export.validate_commit(state, make_ref(), seal, c.finalizer.id, make_ref())
+
+    assert {:error, :missing_finalizer} = validate.(c.state, c.finalizer.id, make_ref())
+    succeeded = Outcome.new(:succeeded)
+    assert {:error, :closed_finalizer} = Export.promoted(state, make_ref(), succeeded)
+
+    # A manifest write that is still pending cannot be committed.
+    {:ok, plan} = StagedIO.plan_bytes(:archive, "manifest.json", "{}")
+    {:ok, pending} = Export.reserve(state, c.epoch, make_ref(), plan)
+    [operation] = Map.keys(pending.pending)
+    assert {:error, :pending_io} = validate.(pending, c.finalizer.id, operation)
+    {:ok, written} = Export.written(pending, operation)
+    assert :ok = validate.(written, c.finalizer.id, operation)
+
+    assert {:ok, cancelled} = Export.terminate(written, Outcome.new(:cancelled, :run_retired))
+    assert cancelled.finalizer_outcome.status == :cancelled
+    assert Export.status(cancelled).state == :cancelled
+    assert {:error, _} = Export.terminate(cancelled, Outcome.new(:failed))
+    assert {:error, :closed_finalizer} = Export.promoted(cancelled, operation, succeeded)
+    assert {:error, _} = validate.(cancelled, c.finalizer.id, operation)
+  end
+
+  test "public status derives from the manifest and exposes no private authority", c do
+    {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
+    {:ok, _snapshot, state} = Export.seal(state, token)
+    public = Export.status(state)
+    assert public.state == :finalizing
+
+    for key <- [:epoch, :run, :finalizer, :close_proof, :seal_token],
+        do: refute(Map.has_key?(public, key))
+
+    assert {:ok, limited} = Export.terminate(state, Outcome.limited(:max_control_documents))
+    assert limited.finalizer_outcome.status == :limited
+    assert Export.status(limited).state == :failed
+    assert Export.status(limited).reason == :limited
+  end
+
   test "invalid batch limits and cursors cannot persist an iterator or reopen state", c do
     assert {:error, :invalid_batch_limit} = Export.refresh_batch(c.state, 0)
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)

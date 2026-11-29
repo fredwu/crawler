@@ -20,21 +20,54 @@ defmodule Crawler.HTTP.Body do
   @moduledoc false
 
   # Decodes and bounds a response body. A response with a receipt asks the
-  # port to fund more credit before it keeps output past what is funded. A
-  # streaming adapter (the default Finch) is funded per chunk. An adapter that
-  # delivers the whole body at once has allocated it before this step runs;
-  # `max_body` still bounds what is kept.
+  # port to fund more credit before it allocates past what is funded:
+  #
+  #   * a streaming adapter (the default Finch) is funded per chunk, before the
+  #     chunk is kept;
+  #   * a decoder is funded for its next output before it produces it, beside
+  #     the encoded input it reads;
+  #   * the flattened body is funded beside the chunks it copies.
+  #
+  # An adapter that delivers the whole body at once has allocated it before this
+  # step runs; `max_body` still bounds what is kept. Once the chunk state is
+  # dropped, `narrow/1` returns the credit that the finished body does not need.
 
   alias Crawler.Deadline
   alias Crawler.HTTP.BodyLimitExceeded
   alias Crawler.HTTP.DeadlineExceeded
+  alias Crawler.HTTP.Execution
+  alias Crawler.HTTP.Failure
+  alias Crawler.HTTP.Transport
 
   @default_max 10_485_760
   # The response structure beyond its body bytes, as the fetch layer reserves it.
   @receipt_overhead 16_384
+  # `:zlib.safeInflate/2` produces at most this much output per call.
+  @inflate_output 16_384
   # These caps bound header tokenization and native decoder allocation before body decoding.
   @max_content_encoding_bytes 8192
   @max_content_encoding_layers 8
+
+  @doc """
+  Returns the credit that the hop's outcome does not need, after the chunk
+  state is dropped. A kept body keeps its own bytes funded, and never less than
+  the fetch layer reserved first.
+  """
+  def narrow({request, outcome} = result) do
+    case funding(request) do
+      nil ->
+        result
+
+      %{port: port, body_funded: initial} = context ->
+        kept = max(initial, kept_bytes(outcome))
+
+        # A hop that ended without a body did not record what it had funded.
+        if funded_bytes(outcome) != kept,
+          do: port.narrow_body(context, kept + @receipt_overhead)
+
+        {request, put_funded(outcome, kept)}
+    end
+  end
 
   def stream({:data, data}, {request, response}) do
     case check_deadline(request, response) do
@@ -90,7 +123,8 @@ defmodule Crawler.HTTP.Body do
     case result do
       {:ok, state} ->
         close(state)
-        {:ok, IO.iodata_to_binary(state.chunks)}
+        {:ok, body, _state} = flatten(state)
+        {:ok, body}
 
       {:stop, state} ->
         close(state)
@@ -132,10 +166,11 @@ defmodule Crawler.HTTP.Body do
 
   defp finish_unstreamed(request, response) do
     state = request |> open_body(response) |> fund_with(request)
+    data = body_data(response.body)
 
-    case consume(state, body_data(response.body)) do
+    case consume(state, data) do
       {:ok, state} ->
-        finish_stream(request, response, state)
+        finish_stream(request, %{response | body: ""}, state)
 
       {:stop, state} ->
         close(state)
@@ -156,10 +191,13 @@ defmodule Crawler.HTTP.Body do
   defp finish_stream(request, response, state) do
     case flush(state) do
       {:ok, state} ->
-        close(state)
+        state = close(state)
 
-        case check_deadline(request, response) do
-          :ok -> {request, funded(%{response | body: IO.iodata_to_binary(state.chunks)}, state)}
+        with :ok <- check_deadline(request, response),
+             {:ok, body, state} <- flatten(state) do
+          {request, finished(response, body, state)}
+        else
+          {:stop, state} -> halt_stream(request, state)
           {:error, error} -> Req.Request.halt(request, error)
         end
 
@@ -182,7 +220,7 @@ defmodule Crawler.HTTP.Body do
   end
 
   defp halt_stream(request, %{error: {:funding, reason}}),
-    do: Req.Request.halt(request, Crawler.HTTP.Failure.new(reason))
+    do: Req.Request.halt(request, Failure.new(reason))
 
   defp halt_stream(request, %{error: {:deadline, kind}}) do
     Req.Request.halt(request, %DeadlineExceeded{kind: kind, reason: {:deadline, kind}})
@@ -192,23 +230,66 @@ defmodule Crawler.HTTP.Body do
     Req.Request.halt(request, %Crawler.HTTP.UnsupportedEncoding{encoding: state.error})
   end
 
-  defp funded(response, %{funded: funded}) when is_integer(funded),
+  # The flattened copy and the chunks it copies are live at once. A body that
+  # arrived as one binary of its own is kept as it is.
+  defp flatten(%{chunks: [[], body]} = state) when is_binary(body) do
+    if :binary.referenced_byte_size(body) == byte_size(body),
+      do: {:ok, body, state},
+      else: copy(state)
+  end
+
+  defp flatten(state), do: copy(state)
+
+  defp copy(state) do
+    with {:ok, state} <- ensure(state, state.input + 2 * state.size),
+         do: {:ok, IO.iodata_to_binary(state.chunks), state}
+  end
+
+  # The finished response no longer references the chunks.
+  defp finished(response, body, state) do
+    response = %{response | body: body}
+    response = if state(response), do: put(response, %{state | chunks: []}), else: response
+    put_funded(response, state.funded)
+  end
+
+  defp put_funded(%Req.Response{} = response, funded) when is_integer(funded),
     do: Req.Response.put_private(response, :crawler_body_funded, funded)
 
-  defp funded(response, _state), do: response
+  defp put_funded(outcome, _funded), do: outcome
+
+  defp funded_bytes(%Req.Response{private: %{crawler_body_funded: funded}}), do: funded
+  defp funded_bytes(_outcome), do: nil
+
+  defp kept_bytes(%Req.Response{body: body}) when is_binary(body), do: byte_size(body)
+  defp kept_bytes(_outcome), do: 0
 
   defp open_body(request, response), do: open(response, max_body(request), deadline(request))
 
   # A response with a receipt holds credit for `body_funded` bytes; the body
-  # asks the port for more before it keeps output past that.
+  # asks the port for more before it allocates past that.
   defp fund_with(state, request) do
-    case Crawler.HTTP.Execution.context(request) do
-      %{body_receipt: receipt, body_funded: funded, port: port} = context
+    case funding(request) do
+      nil ->
+        state
+
+      %{port: port} = context ->
+        %{
+          state
+          | whole?: not Transport.streams?(request),
+            funded: context.body_funded,
+            fund: &port.fund_body(context, &1)
+        }
+    end
+  end
+
+  defp funding(request) do
+    case Execution.context(request) do
+      %{body_receipt: receipt, body_funded: funded, port: _} = context
       when is_reference(receipt) and is_integer(funded) ->
-        %{state | funded: funded, fund: &port.fund_body(context, &1)}
+        context
 
       _ ->
-        state
+        nil
     end
   end
 
@@ -238,6 +319,10 @@ defmodule Crawler.HTTP.Body do
       error: nil,
       closed?: false,
       finished?: false,
+      # Encoded input that is live beside the output: the whole body, or the
+      # chunk that a streaming adapter delivered last.
+      input: 0,
+      whole?: false,
       funded: nil,
       fund: nil
     }
@@ -316,87 +401,6 @@ defmodule Crawler.HTTP.Body do
   defp classify_coding("deflate"), do: {:ok, :deflate}
   defp classify_coding(other), do: {:error, other}
 
-  # `:finished` means this input was consumed, not that the member is closed.
-  # A later chunk still belongs to the same decoder.
-  defp step([layer | rest], data, max) do
-    case next_output(layer, data) do
-      {:error, reason} ->
-        {:error, reason}
-
-      {status, output} ->
-        push(layer, rest, status, output, max)
-    end
-  end
-
-  defp push(layer, rest, status, output, max) do
-    chunk = IO.iodata_length(output)
-    layer = %{layer | produced: layer.produced + chunk, finished?: status == :finished}
-
-    if rest != [] and layer.produced > max do
-      {:overflow, layer.produced, [layer | rest]}
-    else
-      case pipe(rest, output, max) do
-        {:ok, final, rest} -> {status, final, [layer | rest]}
-        {:overflow, produced, layers} -> {:overflow, produced, [layer | layers]}
-        {:error, reason} -> {:error, reason}
-      end
-    end
-  end
-
-  defp pipe([], data, _max), do: {:ok, data, []}
-
-  defp pipe(layers, data, max) do
-    case feed(layers, data, [], max) do
-      {:ok, output, seen} -> {:ok, output, Enum.reverse(seen)}
-      {:overflow, produced, seen, rest} -> {:overflow, produced, Enum.reverse(seen, rest)}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp feed([], data, seen, _max), do: {:ok, data, seen}
-
-  defp feed([layer | rest], data, seen, max) do
-    case drain_layer(layer, data, max, []) do
-      {:ok, output, layer} ->
-        feed(rest, output, [layer | seen], max)
-
-      {:overflow, produced, layer} ->
-        {:overflow, produced, [layer | seen], rest}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp drain_layer(layer, data, max, acc) do
-    case next_output(layer, data) do
-      {:error, reason} ->
-        {:error, reason}
-
-      {status, output} ->
-        drain_output(layer, status, output, data, max, acc)
-    end
-  end
-
-  defp drain_output(layer, status, output, data, max, acc) do
-    produced = layer.produced + IO.iodata_length(output)
-    layer = %{layer | produced: produced, finished?: layer.finished? or status == :finished}
-
-    cond do
-      produced > max ->
-        {:overflow, produced, layer}
-
-      status == :finished ->
-        {:ok, [acc, output], layer}
-
-      IO.iodata_length(output) > 0 or data not in [<<>>, []] ->
-        drain_layer(layer, <<>>, max, [acc, output])
-
-      true ->
-        {:ok, acc, layer}
-    end
-  end
-
   defp all_finished?(layers), do: Enum.all?(layers, & &1.finished?)
 
   defp inflate_init(window) do
@@ -408,38 +412,58 @@ defmodule Crawler.HTTP.Body do
   defp consume(%{overflow: true} = state, _data), do: {:stop, state}
   defp consume(%{error: error} = state, _data) when not is_nil(error), do: {:stop, state}
   defp consume(%{layers: []} = state, data), do: take(state, data)
-  defp consume(state, data), do: pull(state, data)
+  defp consume(state, data), do: state |> with_input(data) |> pull(data)
 
+  defp with_input(%{whole?: true} = state, data),
+    do: %{state | input: state.input + IO.iodata_length(data)}
+
+  defp with_input(state, data), do: %{state | input: IO.iodata_length(data)}
+
+  # Feeds one input through the decoders and keeps what comes out. Each output
+  # passes through the inner layers before the next one is produced, so at most
+  # one output per layer is live besides the kept chunks.
   defp pull(state, data) do
-    case step(state.layers, data, state.max) do
-      {:error, reason} ->
-        {:stop, %{state | error: reason, chunks: []}}
+    case step(state.layers, data, state, true) do
+      {:ok, layers, state} ->
+        {:ok, %{state | layers: layers, finished?: all_finished?(layers)}}
 
-      {:overflow, produced, layers} ->
-        {:stop,
-         %{state | layers: layers, overflow: true, chunks: [], size: max(state.size, produced)}}
-
-      {status, output, layers} ->
-        state = %{state | layers: layers, finished?: all_finished?(layers)}
-        release(state, status, output, data)
+      {:stop, state} ->
+        {:stop, state}
     end
   end
 
-  defp release(state, :finished, output, _data), do: take(state, output)
-  defp release(state, :continue, output, data), do: continue(state, output, data)
+  defp step([], data, state, _outer?) do
+    with {:ok, state} <- take(state, data), do: {:ok, [], state}
+  end
 
-  defp continue(state, output, data) do
-    case take(state, output) do
+  # `:finished` means this input was consumed, not that the member is closed.
+  # A later chunk still belongs to the same decoder.
+  defp step([layer | rest], data, state, outer?) do
+    with {:ok, state} <- ensure(state, state.input + state.size + workspace(state)),
+         {status, output} when status != :error <- next_output(layer, data) do
+      bytes = IO.iodata_length(output)
+      finished? = status == :finished or (not outer? and layer.finished?)
+      layer = %{layer | produced: layer.produced + bytes, finished?: finished?}
+
+      if layer.produced > state.max do
+        size = max(state.size, layer.produced)
+        {:stop, %{state | overflow: true, chunks: [], size: size}}
+      else
+        more? = status == :continue and (bytes > 0 or data not in [<<>>, []])
+
+        case step(rest, output, state, false) do
+          {:ok, rest, state} when more? -> step([layer | rest], [], state, outer?)
+          {:ok, rest, state} -> {:ok, [layer | rest], state}
+          stop -> stop
+        end
+      end
+    else
+      {:error, reason} -> {:stop, %{state | error: reason, chunks: []}}
       {:stop, state} -> {:stop, state}
-      {:ok, state} -> more(state, output, data)
     end
   end
 
-  defp more(state, output, data) do
-    if IO.iodata_length(output) > 0 or data not in [<<>>, []],
-      do: pull(state, []),
-      else: {:ok, state}
-  end
+  defp workspace(state), do: @inflate_output * length(state.layers)
 
   defp next_output(layer, data) do
     case check(layer.deadline) do
@@ -469,24 +493,24 @@ defmodule Crawler.HTTP.Body do
   defp take_output(state, output) do
     size = state.size + IO.iodata_length(output)
 
-    cond do
-      size > state.max ->
-        {:stop, %{state | overflow: true, chunks: [], size: size}}
-
-      is_integer(state.funded) and size > state.funded ->
-        fund_output(state, output, size)
-
-      true ->
-        {:ok, %{state | chunks: [state.chunks, output], size: size}}
+    if size > state.max do
+      {:stop, %{state | overflow: true, chunks: [], size: size}}
+    else
+      with {:ok, state} <- ensure(state, state.input + size),
+           do: {:ok, %{state | chunks: [state.chunks, output], size: size}}
     end
   end
 
-  # Funding doubles toward `max`, so a large body costs few Store calls.
-  defp fund_output(state, output, size) do
-    funded = min(max(2 * state.funded, size), state.max)
+  # Asks the port to fund `bytes` before they are allocated. Funding doubles
+  # toward `max`, so a large body costs few Store calls.
+  defp ensure(%{funded: funded} = state, bytes) when is_nil(funded) or bytes <= funded,
+    do: {:ok, state}
+
+  defp ensure(state, bytes) do
+    funded = max(min(2 * state.funded, state.max), bytes)
 
     case state.fund.(funded + @receipt_overhead) do
-      :ok -> take_output(%{state | funded: funded}, output)
+      :ok -> {:ok, %{state | funded: funded}}
       {:error, reason} -> {:stop, %{state | error: {:funding, reason}, chunks: []}}
     end
   end

@@ -83,6 +83,20 @@ defmodule Crawler.Store.Server.Grants do
     end
   end
 
+  def handle({:narrow_resource, lease, receipt, capacity}, {worker, _}, state, _execution) do
+    if Shared.resource_execution_current?(state, lease, worker) do
+      {reply, state} =
+        ResourceManager.transition(
+          state,
+          Resources.narrow(state.resources, receipt, lease, capacity)
+        )
+
+      {:reply, reply, state}
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
   def handle({:commit_resource, lease, receipt, bytes}, {worker, _}, state, _execution) do
     if Shared.resource_execution_current?(state, lease, worker) do
       {reply, state} =

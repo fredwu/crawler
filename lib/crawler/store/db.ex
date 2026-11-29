@@ -3,10 +3,11 @@ defmodule Crawler.Store.DB do
   The page table: one ETS row per `{url, scope}` page.
 
   The Store owns and writes the table; any process reads it. Rows are keyed
-  by scope first, so dropping a scope deletes one key range. The table is
-  ordered, so a scope key that is not an atom, binary, reference, or pid is
-  replaced by its encoding: ordered comparison treats `1` and `1.0` as equal,
-  but they are different scopes.
+  by scope first, so dropping a scope deletes one key range. A scope key that
+  is not a binary, reference, or pid is replaced by its encoding: the table is
+  ordered, and ordered comparison treats the different scopes `1` and `1.0` as
+  equal; a match pattern treats the atoms `:_` and `:"$1"` as variables, which
+  would match every scope.
   """
 
   alias Crawler.Store.Page
@@ -72,9 +73,7 @@ defmodule Crawler.Store.DB do
   defp row_key({url, scope}), do: row_key(url, scope)
   defp row_key(url, scope), do: {scope_key(scope), url}
 
-  defp scope_key(scope)
-       when is_atom(scope) or is_binary(scope) or is_reference(scope) or is_pid(scope),
-       do: scope
+  defp scope_key(scope) when is_binary(scope) or is_reference(scope) or is_pid(scope), do: scope
 
   defp scope_key(scope), do: {:term, :erlang.term_to_binary(scope, [:deterministic])}
 end

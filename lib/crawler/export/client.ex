@@ -185,6 +185,12 @@ defmodule Crawler.Export.Client do
     do: request(opts, {:write, epoch, operation, plan, credit})
 
   @doc false
+  # Like `write/5`, without the credit wait, for a caller that holds credit it
+  # can release before it sends the write again.
+  def try_write(opts, epoch, operation, plan, credit),
+    do: Store.request({:export, options(opts), {:write, epoch, operation, plan, credit}})
+
+  @doc false
   def written(opts, epoch, operation, ticket, rendered \\ nil),
     do: request(opts, {:written, epoch, operation, ticket, rendered})
 

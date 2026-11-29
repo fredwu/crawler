@@ -143,13 +143,62 @@ defmodule Crawler.Fetcher.RetrierTest do
     assert :counters.get(attempts, 1) == 1
   end
 
+  test "an advertised delay longer than a day is compared with the deadline unchanged" do
+    two_days = 172_800
+    date = DateTime.add(DateTime.utc_now(), two_days, :second)
+
+    for value <- [
+          Integer.to_string(two_days),
+          Calendar.strftime(date, "%a, %d %b %Y %H:%M:%S GMT")
+        ] do
+      attempts = :counters.new(1, [:atomics])
+      response = Req.Response.new(status: 503, headers: [{"retry-after", value}])
+      failure = Retryable.new(:busy, response)
+      assert_in_delta failure.retry_after, two_days * 1_000, 5_000
+
+      # The deadline leaves room for a day, but not for the two days advertised.
+      task =
+        Task.async(fn ->
+          Retrier.perform(
+            fn ->
+              :counters.add(attempts, 1, 1)
+              {:error, failure}
+            end,
+            %{retries: 1, crawler_deadline: Deadline.after_ms(86_500_000)}
+          )
+        end)
+
+      outcome = Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+      assert outcome == {:ok, {:error, failure}}
+      assert :counters.get(attempts, 1) == 1
+    end
+  end
+
+  test "a delay that a timer cannot represent fails without a retry" do
+    attempts = :counters.new(1, [:atomics])
+    response = Req.Response.new(status: 503, headers: [{"retry-after", "9999999999"}])
+    failure = Retryable.new(:busy, response)
+
+    for opts <- [%{}, %{crawler_deadline: Deadline.after_ms(99_999_999_999_999)}] do
+      assert Retrier.perform(
+               fn ->
+                 :counters.add(attempts, 1, 1)
+                 {:error, failure}
+               end,
+               Map.put(opts, :retries, 1)
+             ) == {:error, failure}
+    end
+
+    assert :counters.get(attempts, 1) == 2
+  end
+
   test "Retry-After evidence is bounded and parsed from seconds or an HTTP date" do
     evidence = fn value ->
       Retryable.new(:busy, Req.Response.new(status: 503, headers: [{"retry-after", value}]))
     end
 
     assert %Retryable{status: 503, retry_after: 2_000} = evidence.("2")
-    assert %Retryable{retry_after: 86_400_000} = evidence.("999999999999")
+    assert %Retryable{retry_after: 999_999_999_999_000} = evidence.("999999999999")
     assert %Retryable{retry_after: 0} = evidence.("Wed, 21 Oct 2015 07:28:00 GMT")
     assert %Retryable{retry_after: nil} = evidence.("-1")
     assert %Retryable{retry_after: nil} = evidence.("soon")

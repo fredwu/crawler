@@ -10,7 +10,8 @@ defmodule Crawler.Fetcher.Retrier do
   The delay before attempt `n` (from 0) is the response `Retry-After` when it
   is present. Otherwise it is `:retry_base_delay * 2^n` milliseconds, capped at
   30 seconds, with jitter over its upper half. The delay must end before the
-  attempt and run deadlines. When it cannot, the fetch fails without a retry.
+  attempt and run deadlines, and a timer must be able to represent it. When it
+  cannot, the fetch fails without a retry.
   """
 
   defmodule Spec do
@@ -35,6 +36,8 @@ defmodule Crawler.Fetcher.Retrier do
 
   @base_delay 1_000
   @max_backoff 30_000
+  # The longest delay that a BEAM timer accepts.
+  @max_sleep 4_294_967_295
 
   @impl true
   def perform(fetch_url, opts), do: attempt(fetch_url, opts, 0)
@@ -58,7 +61,7 @@ defmodule Crawler.Fetcher.Retrier do
   defp fitting_delay(failure, opts, count) do
     delay = failure.retry_after || backoff(opts, count)
 
-    if Enum.all?(deadlines(opts), &(delay < Deadline.remaining(&1))),
+    if delay <= @max_sleep and Enum.all?(deadlines(opts), &(delay < Deadline.remaining(&1))),
       do: {:ok, delay},
       else: :no_time
   end

@@ -5,8 +5,9 @@ defmodule Crawler.Fetcher.Retryable do
   A fetch callback returns `{:error, %Crawler.Fetcher.Retryable{}}` for a
   transport error or a 408, 429, or 5xx response. `:status` is the response
   status, or `nil` for a transport error. `:retry_after` is the response
-  `Retry-After` delay in milliseconds, or `nil`. `:result` is the
-  `{:error, reason}` that the fetch returns when no retry follows.
+  `Retry-After` delay in milliseconds exactly as advertised, or `nil`. It can be
+  longer than any deadline or timer. `:result` is the `{:error, reason}` that
+  the fetch returns when no retry follows.
 
   Every other result is final: a retrier returns it unchanged.
   """
@@ -21,7 +22,6 @@ defmodule Crawler.Fetcher.Retryable do
         }
 
   @transport_reasons [:timeout, :econnrefused, :econnreset, :closed]
-  @max_retry_after_seconds 86_400
   @max_header_bytes 64
 
   @doc false
@@ -57,7 +57,7 @@ defmodule Crawler.Fetcher.Retryable do
 
   defp parse(value) do
     case Integer.parse(value) do
-      {seconds, ""} when seconds >= 0 -> min(seconds, @max_retry_after_seconds) * 1_000
+      {seconds, ""} when seconds >= 0 -> seconds * 1_000
       {_seconds, _rest} -> nil
       :error -> http_date(value)
     end
@@ -66,10 +66,7 @@ defmodule Crawler.Fetcher.Retryable do
   defp http_date(value) do
     case Req.Utils.parse_http_date(value) do
       {:ok, at} ->
-        at
-        |> DateTime.diff(DateTime.utc_now(), :millisecond)
-        |> max(0)
-        |> min(@max_retry_after_seconds * 1_000)
+        at |> DateTime.diff(DateTime.utc_now(), :millisecond) |> max(0)
 
       {:error, _reason} ->
         nil

@@ -15,11 +15,15 @@ defmodule Crawler.Export.Renders do
   #
   # Only the executor calls the Store and the filesystem: it narrows each
   # workspace to its output, stages the output, and links copied artifacts.
-  # At most `:workers` renders run at once. When credit is short, the executor
-  # first stages a finished render, which releases credit, and asks again; with
-  # no render in flight it waits through the Store's credit back-off. Artifacts
-  # start in snapshot order, and a failure reports the first failing artifact
-  # in that order, as a serial render would.
+  # At most `:workers` renders run at once. When credit is short, for a start or
+  # for a write that was not applied, the executor first drains a render in
+  # flight, which releases credit, and asks again. A finished output whose write
+  # is short stays parked under its narrowed workspace, and nothing new starts
+  # until it is staged. When no render is left to drain, the executor gives the
+  # other parked outputs up and renders them again later, so that the last
+  # request waits alone through the Store's credit back-off, as a serial render
+  # would. Artifacts start in snapshot order, and a failure reports the first
+  # failing artifact in that order.
 
   alias Crawler.Deadline
   alias Crawler.Export.Finalizer
@@ -32,7 +36,17 @@ defmodule Crawler.Export.Renders do
   # The helper's process, the funding token, and the render message.
   @slice_overhead 16_384
 
-  defstruct [:owned, :runtime, :snapshot, :staged, :limit, queue: [], running: %{}, failure: nil]
+  defstruct [
+    :owned,
+    :runtime,
+    :snapshot,
+    :staged,
+    :limit,
+    queue: [],
+    running: %{},
+    parked: [],
+    failure: nil
+  ]
 
   def run(owned, runtime, %{snapshot: snapshot, staged: staged}, workers) do
     queue =
@@ -52,6 +66,9 @@ defmodule Crawler.Export.Renders do
 
   defp loop(state) do
     cond do
+      state.parked != [] ->
+        state |> stage_parked() |> loop()
+
       launchable?(state) ->
         case launch(state) do
           {:short, state} -> state |> await() |> loop()
@@ -98,20 +115,8 @@ defmodule Crawler.Export.Renders do
 
     case reserve(state, ops) do
       {:ok, [receipt, funding]} ->
-        rendered = {state.snapshot.seal_token, target}
-
         try do
-          case Runtime.link(
-                 state.runtime,
-                 state.snapshot,
-                 target,
-                 state.staged,
-                 rendered,
-                 funding
-               ) do
-            {:ok, _operation} -> :done
-            error -> error
-          end
+          link(state, target, funding)
         after
           Store.release_resource(receipt)
         end
@@ -155,6 +160,7 @@ defmodule Crawler.Export.Renders do
              index: index,
              target: target,
              artifact: artifact,
+             attempt: attempt,
              retry?: bytes < full,
              helper: helper,
              monitor: monitor,
@@ -241,40 +247,20 @@ defmodule Crawler.Export.Renders do
 
   defp settle(state, entry, {:ok, %Plan{} = plan, bytes, _stats}) do
     release = [{entry.slice, entry.helper}, entry.slice, {entry.workspace, entry.helper}]
-    size = :binary.referenced_byte_size(bytes)
+    commit = {:commit, entry.workspace, :binary.referenced_byte_size(bytes)}
 
-    result =
-      try do
-        with {:ok, [:ok]} <-
-               Store.resources(state.owned, [{:commit, entry.workspace, size}], release) do
-          credit = %{
-            retained: [],
-            backing: [],
-            overlap: entry.workspace,
-            unavailable: entry.unavailable
-          }
+    case Store.resources(state.owned, [commit], release) do
+      {:ok, [:ok]} ->
+        %{state | parked: state.parked ++ [{entry, plan, bytes}]}
 
-          Runtime.stage_output(
-            state.runtime,
-            plan,
-            bytes,
-            credit,
-            {state.snapshot.seal_token, entry.target}
-          )
-        end
-      after
+      error ->
         Store.release_resource(entry.workspace)
-      end
-
-    case result do
-      {:ok, _operation} -> state
-      error -> fail(state, entry.index, error)
+        fail(state, entry.index, error)
     end
   end
 
   defp settle(state, %{retry?: true} = entry, {:error, reason}) when reason in @retry do
-    state = release(state, [entry])
-    %{state | queue: [{entry.index, entry.target, entry.artifact, :full} | state.queue]}
+    state |> release([entry]) |> requeue(entry, :full)
   end
 
   defp settle(state, entry, {:raised, kind, reason, stacktrace}) do
@@ -284,6 +270,66 @@ defmodule Crawler.Export.Renders do
 
   defp settle(state, entry, error), do: state |> release([entry]) |> fail(entry.index, error)
 
+  # A copy beside renders in flight does not wait for credit that they hold.
+  defp link(state, target, funding) do
+    mode = if map_size(state.running) == 0, do: :wait, else: :try
+    rendered = {state.snapshot.seal_token, target}
+
+    case Runtime.link(
+           state.runtime,
+           state.snapshot,
+           target,
+           state.staged,
+           rendered,
+           funding,
+           mode
+         ) do
+      {:ok, _operation} -> :done
+      {:unapplied, _error} -> :short
+      error -> error
+    end
+  end
+
+  # Stages the first parked output. It waits for credit only when nothing that
+  # this executor holds can be released first.
+  defp stage_parked(%{parked: [{entry, plan, bytes} | rest]} = state) do
+    alone? = map_size(state.running) == 0 and rest == []
+
+    credit = %{
+      retained: [],
+      backing: [],
+      overlap: entry.workspace,
+      unavailable: entry.unavailable
+    }
+
+    rendered = {state.snapshot.seal_token, entry.target}
+    mode = if alone?, do: :wait, else: :try
+
+    case Runtime.stage_output(state.runtime, plan, bytes, credit, rendered, mode) do
+      {:unapplied, _error} when map_size(state.running) > 0 ->
+        await(state)
+
+      {:unapplied, _error} ->
+        give_up_last(state)
+
+      result ->
+        Store.release_resource(entry.workspace)
+        state = %{state | parked: rest}
+        if match?({:ok, _operation}, result), do: state, else: fail(state, entry.index, result)
+    end
+  end
+
+  defp give_up_last(state) do
+    {{entry, _plan, _bytes}, parked} = List.pop_at(state.parked, -1)
+    Store.release_resource(entry.workspace)
+    requeue(%{state | parked: parked}, entry, entry.attempt)
+  end
+
+  defp requeue(state, entry, attempt) do
+    item = {entry.index, entry.target, entry.artifact, attempt}
+    %{state | queue: Enum.sort_by([item | state.queue], &elem(&1, 0))}
+  end
+
   # Keeps the first failure in snapshot order: later renders are cancelled and
   # never start, and earlier ones still finish.
   defp fail(%{failure: {failed, _}} = state, index, _error) when failed <= index, do: state
@@ -292,17 +338,27 @@ defmodule Crawler.Export.Renders do
     {later, running} =
       Enum.split_with(state.running, fn {_helper, entry} -> entry.index > index end)
 
+    {late, parked} = Enum.split_with(state.parked, fn {entry, _, _} -> entry.index > index end)
+    release_parked(late)
+
     state = %{
       state
       | failure: {index, error},
         running: Map.new(running),
+        parked: parked,
         queue: Enum.filter(state.queue, fn {queued, _, _, _} -> queued < index end)
     }
 
     cancel(state, Enum.map(later, &elem(&1, 1)))
   end
 
-  defp cancel_all(state), do: %{cancel(state, Map.values(state.running)) | running: %{}}
+  defp cancel_all(state) do
+    release_parked(state.parked)
+    %{cancel(state, Map.values(state.running)) | running: %{}, parked: []}
+  end
+
+  defp release_parked(parked),
+    do: Enum.each(parked, fn {entry, _, _} -> Store.release_resource(entry.workspace) end)
 
   defp cancel(state, entries) do
     Enum.each(entries, fn entry ->

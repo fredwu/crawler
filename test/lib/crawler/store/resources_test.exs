@@ -120,6 +120,29 @@ defmodule Crawler.Store.ResourcesTest do
     assert_empty(state)
   end
 
+  test "narrowing an uncommitted receipt refunds it once and never raises or reopens it" do
+    {state, arena, lease} = arena()
+    {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :response, 12_000)
+    free = state.arenas[arena].free
+
+    assert {:ok, state, []} = Resources.narrow(state, ref, lease, 4_000)
+    assert state.arenas[arena].free == free + 8_000
+    assert Resources.receipt(state, ref).capacity == 4_000
+    assert_accounted(state)
+
+    assert {:ok, ^state, []} = Resources.narrow(state, ref, lease, 12_000)
+    assert {{:error, :stale}, ^state, []} = Resources.narrow(state, ref, make_ref(), 1)
+
+    assert {{:error, {:limit, :receipt_capacity}}, ^state, []} =
+             Resources.commit(state, ref, lease, 4_001)
+
+    {:ok, state, []} = Resources.commit(state, ref, lease, 4_000)
+    assert {{:error, :stale}, ^state, []} = Resources.narrow(state, ref, lease, 1)
+    {:ok, state, _} = Resources.release(state, ref, self())
+    {:ok, state, _} = Resources.close(state, arena)
+    assert_empty(state)
+  end
+
   test "adopted cache and source survive retirement and executor release" do
     cache = holder()
     source = holder()

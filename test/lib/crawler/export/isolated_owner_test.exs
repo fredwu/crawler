@@ -29,7 +29,11 @@ defmodule Crawler.Export.IsolatedOwnerTest do
      Crawler.Store.ExportLifecycleTest, :killed_retiring_filesystem_case,
      "../store/export_lifecycle_test.exs"},
     {"a live finalizer keeps its seal structural receipt across retirement and filesystem DOWN",
-     Crawler.Export.RunnerTest, :seal_receipt_retirement_case, "runner_test.exs"}
+     Crawler.Export.RunnerTest, :seal_receipt_retirement_case, "runner_test.exs"},
+    {"filesystem death settles custody, stops later writes, and keeps the recovery record",
+     Crawler.Export.RuntimeTest, :filesystem_death_case, "runtime_test.exs"},
+    {"owner death during a blocked write cleans up after that write and publishes nothing",
+     Crawler.Export.RuntimeTest, :owner_death_case, "runtime_test.exs"}
   ]
 
   for {name, module, function, file} <- @cases do

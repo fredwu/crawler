@@ -227,6 +227,7 @@ defmodule Crawler.Store.Server do
     close_export: Exports,
     commit_resource: Grants,
     extend_resource: Grants,
+    narrow_resource: Grants,
     commit_response_resource: Grants,
     complete_css: Css,
     complete_job: Jobs,

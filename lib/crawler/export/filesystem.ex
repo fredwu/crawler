@@ -21,8 +21,8 @@ defmodule Crawler.Export.Filesystem do
   in one deadline-bounded call and reports the result to the acquiring owner
   before it replies, so completion reaches the owner even if the caller is gone.
   `link/6` stages an archive file as a hard link to an already staged file whose
-  identity is unchanged, and falls back to a copy when the filesystem refuses the
-  link. `discard/3` removes a staged, unpublished file and refunds its budget.
+  identity, size, and SHA-256 digest are unchanged, and falls back to a copy when
+  the filesystem refuses the link. `discard/3` removes a staged, unpublished file and refunds its budget.
   Original sources, metadata, and archive files all count against the disk budget.
   Reservations are not filesystem preallocation; IO failures (including ENOSPC)
   remain explicit errors. Journal bytes have their own fixed bound. A failed write
@@ -85,6 +85,8 @@ defmodule Crawler.Export.Filesystem do
     max_journal_bytes: 8 * 1024 * 1024
   }
   @areas [:archive, :source, :metadata]
+  # One bounded read while a staged file is verified.
+  @verify_bytes 65_536
   @registry ".crawler-fs-claims"
   @registry_marker ".crawler-fs-owner"
   @registry_header "crawler-filesystem-v1:"
@@ -156,7 +158,8 @@ defmodule Crawler.Export.Filesystem do
   @doc """
   Stages `to` as a hard link to the staged `from` file, or as a copy when linking fails.
 
-  `from` is `{area, path}` of a file this actor wrote; its identity must be unchanged.
+  `from` is `{area, path}` of a file this actor wrote; its identity, size, and
+  digest must be unchanged.
   The owner notice and timeout behave as in `stage/6`.
   """
   def link(filesystem, operation, from, to, bytes, timeout),
@@ -647,11 +650,11 @@ defmodule Crawler.Export.Filesystem do
             create_file(state.receipt, area, path, bytes)
           end
 
-        record_file(%{state | tickets: tickets}, area, path, size, result)
+        record_file(%{state | tickets: tickets}, area, path, size, digested(result, bytes))
     end
   end
 
-  defp link_reserved(state, ticket, {source, source_id}) do
+  defp link_reserved(state, ticket, source) do
     {area, path, size} = Map.fetch!(state.tickets, ticket)
     state = %{state | tickets: Map.delete(state.tickets, ticket)}
 
@@ -659,14 +662,17 @@ defmodule Crawler.Export.Filesystem do
       with :ok <- writable(state),
            :ok <- write_boundaries(state.receipt, area),
            :ok <- parents(state.receipt, area, Enum.drop(Path.split(path), -1)) do
-        link_file(state.receipt, area, path, source, source_id, size)
+        link_file(state.receipt, area, path, source, size)
       end
 
     record_file(state, area, path, size, result)
   end
 
-  defp record_file(state, area, path, size, {:ok, id}),
-    do: {:ok, %{state | staged: Map.put(state.staged, {area, path}, {id, size})}}
+  defp digested({:ok, id}, bytes), do: {:ok, id, :crypto.hash(:sha256, bytes)}
+  defp digested(error, _bytes), do: error
+
+  defp record_file(state, area, path, size, {:ok, id, digest}),
+    do: {:ok, %{state | staged: Map.put(state.staged, {area, path}, {id, size, digest})}}
 
   defp record_file(state, _area, _path, _size, error), do: {error, %{state | poisoned: true}}
 
@@ -680,10 +686,10 @@ defmodule Crawler.Export.Filesystem do
   defp byte_size_or(_bytes), do: -1
 
   defp staged_file(state, area, path, bytes) do
-    with {id, ^bytes} <- state.staged[{area, path}],
+    with {id, ^bytes, digest} <- state.staged[{area, path}],
          full = Path.join(area_path(state.receipt, area), path),
          :ok <- matches(full, id) do
-      {{:ok, {full, id}}, state}
+      {{:ok, {full, id, digest}}, state}
     else
       {:error, _} = error -> {error, state}
       _ -> {{:error, :unstaged_source}, state}
@@ -692,7 +698,7 @@ defmodule Crawler.Export.Filesystem do
 
   defp discard_staged(state, area, path) do
     with :ok <- writable(state),
-         {id, size} <- state.staged[{area, path}],
+         {id, size, _digest} <- state.staged[{area, path}],
          :ok <- write_boundaries(state.receipt, area),
          :ok <- remove_matching(Path.join(area_path(state.receipt, area), path), id) do
       %{
@@ -880,31 +886,65 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  defp link_file(receipt, area, path, source, source_id, size) do
+  # An in-place change keeps the staged file's identity, so its bytes are read
+  # again in bounded pieces before they become part of the archive.
+  defp link_file(receipt, area, path, {source, id, digest} = staged, size) do
     full = Path.join(area_path(receipt, area), path)
 
     with :ok <- journal_room(receipt),
-         :ok <- matches(source, source_id) do
+         :ok <- matches(source, id),
+         :ok <- verify_file(source, id, size, digest) do
       case :file.make_link(source, full) do
         :ok ->
-          with :ok <- matches(full, source_id),
-               :ok <- append(receipt, {:entry, area, path, source_id}),
-               do: {:ok, source_id}
+          with :ok <- matches(full, id),
+               :ok <- append(receipt, {:entry, area, path, id}),
+               do: {:ok, id, digest}
 
         {:error, reason} when reason in [:eexist, :enoent] ->
           {:error, reason}
 
         {:error, _unsupported} ->
-          copy_file(receipt, area, path, source, source_id, size)
+          copy_file(receipt, area, path, staged, size)
       end
     end
   end
 
-  defp copy_file(receipt, area, path, source, source_id, size) do
+  # The bytes that are written are the bytes that are verified.
+  defp copy_file(receipt, area, path, {source, id, digest}, size) do
     with {:ok, bytes} <- bounded_read(source, size),
          true <- byte_size(bytes) == size or {:error, :size_mismatch},
-         :ok <- matches(source, source_id),
-         do: create_file(receipt, area, path, bytes)
+         true <- :crypto.hash(:sha256, bytes) == digest or {:error, :digest_mismatch},
+         :ok <- matches(source, id),
+         {:ok, copy} <- create_file(receipt, area, path, bytes),
+         do: {:ok, copy, digest}
+  end
+
+  defp verify_file(path, id, size, digest) do
+    with {:ok, file} <- File.open(path, [:read, :binary, :raw]) do
+      try do
+        with {:ok, info} <- :file.read_file_info(file),
+             true <- record_identity(info) == id or {:error, :ownership_changed},
+             do: verify_bytes(file, size, digest, :crypto.hash_init(:sha256))
+      after
+        File.close(file)
+      end
+    end
+  end
+
+  defp verify_bytes(file, remaining, digest, hash) do
+    case :file.read(file, min(remaining + 1, @verify_bytes)) do
+      {:ok, bytes} when byte_size(bytes) <= remaining ->
+        verify_bytes(file, remaining - byte_size(bytes), digest, :crypto.hash_update(hash, bytes))
+
+      :eof when remaining == 0 ->
+        if :crypto.hash_final(hash) == digest, do: :ok, else: {:error, :digest_mismatch}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :size_mismatch}
+    end
   end
 
   defp journal_room(receipt) do

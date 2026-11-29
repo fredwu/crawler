@@ -861,6 +861,13 @@ defmodule Crawler.Store do
     end)
   end
 
+  @doc false
+  # Lowers an uncommitted receipt's capacity once the caller needs no more of it.
+  def narrow_resource(opts, receipt, capacity) do
+    lease = opts[:execution_lease] || resource_lease()
+    GenServer.call(__MODULE__, {:narrow_resource, lease, receipt, capacity})
+  end
+
   def commit_resource(receipt, bytes),
     do:
       GenServer.call(

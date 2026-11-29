@@ -177,6 +177,180 @@ defmodule Crawler.HTTP.BodyTest do
              finish([:zlib.gzip("12345")], "gzip", 4)
   end
 
+  defmodule Port do
+    @moduledoc false
+
+    # Answers the body's credit requests: grants up to the context's `:allowed`
+    # capacity, and reports every request to the test.
+
+    def fund_body(%{allowed: allowed, test: test}, capacity) do
+      send(test, {:fund, capacity})
+      if capacity <= allowed, do: :ok, else: {:error, {:limit, :max_retained_bytes}}
+    end
+
+    def narrow_body(%{test: test}, capacity) do
+      send(test, {:narrow, capacity})
+      :ok
+    end
+  end
+
+  # The response structure beyond its body bytes.
+  @overhead 16_384
+
+  for encoding <- [nil, "gzip", "gzip, gzip"] do
+    test "flattening a #{inspect(encoding)} body is funded beside its chunks, then narrowed" do
+      body = random(600_000)
+      encoded = encode(body, unquote(encoding))
+      acc = {streaming(1_000_000, 10_000_000, 65_536), response(unquote(encoding))}
+
+      acc =
+        Enum.reduce(chunks(encoded, 50_000), acc, fn chunk, acc ->
+          assert {:cont, acc} = Body.stream({:data, chunk}, acc)
+          acc
+        end)
+
+      assert {request, %{body: ^body} = response} = Body.finish(acc)
+      assert Enum.max(requests(:fund)) >= 2 * byte_size(body) + @overhead
+
+      # The chunks are gone, so only the body itself stays funded.
+      assert Req.Response.get_private(response, :crawler_body).chunks == []
+      assert {_request, %{body: ^body}} = Body.narrow({request, response})
+      assert requests(:narrow) == [byte_size(body) + @overhead]
+    end
+  end
+
+  test "a body whose copy cannot be funded is refused instead of copied" do
+    body = random(600_000)
+    # The chunks fit, but not the copy beside them.
+    allowed = 1_000_000 + @overhead
+    acc = {streaming(1_000_000, allowed, 65_536), response(nil)}
+
+    acc =
+      Enum.reduce(chunks(body, 50_000), acc, fn chunk, acc ->
+        assert {:cont, acc} = Body.stream({:data, chunk}, acc)
+        acc
+      end)
+
+    assert {_request, %Crawler.HTTP.Failure{reason: {:limit, :max_retained_bytes}}} =
+             Body.finish(acc)
+  end
+
+  test "a decoder produces no output before that output is funded" do
+    gzip = :zlib.gzip(:binary.copy("output", 100_000))
+
+    # Too little is funded for one decoder output, and no more is granted.
+    request = streaming(1_000_000, 0, 1_000)
+
+    events =
+      trace_inflates(fn ->
+        assert {:halt, acc} = Body.stream({:data, gzip}, {request, response("gzip")})
+
+        assert {_request, %Crawler.HTTP.Failure{reason: {:limit, :max_retained_bytes}}} =
+                 Body.finish(acc)
+      end)
+
+    assert [{:fund, _}] = events
+  end
+
+  test "a decoder's output, its input, and the kept chunks are funded together" do
+    body = :binary.copy("output", 50_000)
+    gzip = :zlib.gzip(:zlib.gzip(body))
+    request = streaming(1_000_000, 10_000_000, 1_000)
+
+    events =
+      trace_inflates(fn ->
+        assert {:cont, acc} = Body.stream({:data, gzip}, {request, response("gzip, gzip")})
+        assert {_request, %{body: ^body}} = Body.finish(acc)
+      end)
+
+    # Each call may produce one 16 KB output of either decoder.
+    funded =
+      Enum.reduce(events, 1_000, fn
+        {:fund, capacity}, funded -> max(funded, capacity - @overhead)
+        :inflate, funded -> assert(funded >= byte_size(gzip) + 2 * 16_384) && funded
+      end)
+
+    assert Enum.count(events, &(&1 == :inflate)) > byte_size(body) / 16_384
+    assert funded >= byte_size(gzip) + 2 * byte_size(body)
+  end
+
+  defp streaming(max, allowed, funded) do
+    max
+    |> request()
+    |> Req.Request.put_private(:crawler_transport_adapter, &Req.Steps.run_finch/1)
+    |> Req.Request.put_private(:crawler_execution_context, %{
+      body_receipt: make_ref(),
+      body_funded: funded,
+      port: Port,
+      allowed: allowed,
+      test: self()
+    })
+  end
+
+  defp requests(tag) do
+    receive do
+      {^tag, capacity} -> [capacity | requests(tag)]
+    after
+      0 -> []
+    end
+  end
+
+  # The credit requests and decoder calls of `fun`, in order.
+  defp trace_inflates(fun) do
+    :global.trans({:crawler_zlib_close_trace, self()}, fn ->
+      :erlang.trace_pattern({:zlib, :safeInflate, 2}, true, [])
+      test = self()
+
+      tracer =
+        spawn_link(fn ->
+          inflate_events(test, [])
+        end)
+
+      try do
+        :erlang.trace(test, true, [:call, :send, {:tracer, tracer}])
+        fun.()
+      after
+        :erlang.trace(test, false, [:call, :send])
+        :erlang.trace_pattern({:zlib, :safeInflate, 2}, false, [])
+      end
+
+      delivered = :erlang.trace_delivered(test)
+      assert_receive {:trace_delivered, ^test, ^delivered}
+      send(tracer, :report)
+      assert_receive {:inflate_events, events}
+      events
+    end)
+  end
+
+  defp inflate_events(test, events) do
+    receive do
+      {:trace, ^test, :call, {:zlib, :safeInflate, _}} ->
+        inflate_events(test, [:inflate | events])
+
+      {:trace, ^test, :send, {:fund, capacity}, _to} ->
+        inflate_events(test, [{:fund, capacity} | events])
+
+      :report ->
+        send(test, {:inflate_events, Enum.reverse(events)})
+
+      _other ->
+        inflate_events(test, events)
+    end
+  end
+
+  defp random(size), do: :crypto.strong_rand_bytes(size)
+
+  defp chunks(binary, size) when byte_size(binary) <= size, do: [binary]
+
+  defp chunks(binary, size) do
+    <<chunk::binary-size(size), rest::binary>> = binary
+    [chunk | chunks(rest, size)]
+  end
+
+  defp encode(body, nil), do: body
+  defp encode(body, "gzip"), do: :zlib.gzip(body)
+  defp encode(body, "gzip, gzip"), do: :zlib.gzip(:zlib.gzip(body))
+
   # StreamHeadersTest traces this same global pattern. :global.trans/2
   # reads {ResourceId, LockRequesterId}. A shared requester id grants the
   # lock to every caller, so this process has to be the requester.

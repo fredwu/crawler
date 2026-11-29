@@ -49,6 +49,13 @@ defmodule Crawler.HTTP.Port do
   """
   @callback fund_body(context :: map(), capacity :: non_neg_integer()) :: :ok | {:error, term()}
 
+  @doc """
+  Lowers the response receipt in `context` to `capacity` bytes once the body
+  needs no more.
+  """
+  @callback narrow_body(context :: map(), capacity :: non_neg_integer()) ::
+              :ok | {:error, term()}
+
   @callback account_control(
               context :: map(),
               sequence :: pos_integer(),

@@ -46,6 +46,10 @@ defmodule Crawler.Fetcher.HTTPPort do
     do: Store.extend_resource(context, receipt, capacity)
 
   @impl true
+  def narrow_body(%{body_receipt: receipt} = context, capacity),
+    do: Store.narrow_resource(context, receipt, capacity)
+
+  @impl true
   def account_control(context, sequence, bytes),
     do: Store.account_control_entity(context, sequence, bytes)
 

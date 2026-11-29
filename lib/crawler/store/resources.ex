@@ -335,6 +335,25 @@ defmodule Crawler.Store.Resources do
     end
   end
 
+  @doc """
+  Lowers an uncommitted receipt's capacity to `capacity`, after the caller
+  dropped what the rest paid for. A receipt at or below it is left unchanged.
+  """
+  def narrow(state, ref, lease, capacity) when is_integer(capacity) and capacity >= 0 do
+    with %{lease: ^lease, actual: nil, arena: arena} = record <- state.receipts[ref],
+         %{} <- live_arena(state, arena, lease) do
+      if capacity < record.capacity do
+        state = refund(state, arena, record.capacity - capacity)
+        record = %{record | capacity: capacity}
+        {:ok, %{state | receipts: Map.put(state.receipts, ref, record)}, []}
+      else
+        {:ok, state, []}
+      end
+    else
+      _ -> error(state, :stale)
+    end
+  end
+
   def commit(state, ref, lease, actual) when is_integer(actual) and actual >= 0 do
     case state.receipts[ref] do
       %{lease: ^lease, actual: nil} = record ->

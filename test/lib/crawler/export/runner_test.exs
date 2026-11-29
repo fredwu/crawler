@@ -328,6 +328,203 @@ defmodule Crawler.Export.RunnerTest do
     end)
   end
 
+  test "a copy whose custody does not fit beside a render in flight waits for that render", c do
+    opts = Map.put(c.opts, :workers, 2)
+    stage(opts, "/document", "text/html", @html, :rewrite)
+    [rewrite] = export_targets(opts)
+    stage_copy_after(opts, rewrite, 1)
+    closed = close(opts)
+    watch(hold_renders(self()))
+    watch(watch_writes(self()))
+    task = Task.async(fn -> Runner.finalize(opts, closed) end)
+
+    assert_receive {:render_held, helper, executor, ref, store}, 5000
+    true = :erlang.suspend_process(helper)
+    flush_writes()
+
+    # The copy's own reservation of about 9 KB fits, but no custody beside it.
+    queue_room(store, executor, 12_000, fn -> send(store, {ref, :suspended}) end)
+    assert_receive {:write_sent, ^executor, path}, 5000
+    assert Path.extname(path) == ".png"
+    true = :erlang.resume_process(helper)
+
+    assert Task.await(task, 10_000) == {:ok, :committed}
+    assert_received {:write_sent, ^executor, ^path}
+    assert length(manifest(c)["resources"]) == length(export_targets(opts))
+    assert_no_run_grants(opts)
+  end
+
+  for pressure <- [:first, :both] do
+    test "a finished render whose write does not fit is staged later (#{pressure})", c do
+      with_cycle(c, ["a", "b"], 1_048_576, fn opts, base, _failed ->
+        closed = close(opts)
+        renders = watch(hold_renders(self()))
+        task = Task.async(fn -> Runner.finalize(opts, closed) end)
+        first = suspend_render()
+        second = suspend_render()
+        :ok = :sys.remove(Store, renders)
+        executor = held_executor(first)
+        watch(watch_writes(self()))
+        watch(hold_requests(self()))
+
+        # The first output has no room for its custody once it is narrowed.
+        true = :erlang.resume_process(first)
+        assert_receive {:request_held, :commit, ^executor, ref, store}, 5000
+        queue_room(store, executor, 1_000, fn -> send(store, {ref, :continue}) end)
+        assert_receive {:write_sent, ^executor, path}, 5000
+        true = :erlang.resume_process(second)
+        assert_receive {:request_held, :commit, ^executor, ref, store}, 5000
+
+        case unquote(pressure) do
+          # The second render's credit is enough for the first output.
+          :first ->
+            send(store, {ref, :continue})
+
+          # It is not, so the second output is given up and rendered again.
+          :both ->
+            queue_room(store, executor, 1_000, fn -> send(store, {ref, :continue}) end)
+            assert_receive {:request_held, :written, ^executor, ref, store}, 5000
+            queue_room(store, executor, 4_194_304, fn -> send(store, {ref, :continue}) end)
+            assert_receive {:request_held, :commit, ^executor, ref, store}, 5000
+            send(store, {ref, :continue})
+        end
+
+        continue_requests(task)
+        assert Task.await(task, 10_000) == {:ok, :committed}
+        assert_received {:write_sent, ^executor, ^path}
+
+        public = manifest(c)
+
+        assert Enum.sort(Enum.map(public["resources"], & &1["url"])) == [
+                 base <> "/a",
+                 base <> "/b"
+               ]
+
+        for %{"path" => path} <- public["resources"] do
+          assert File.read!(Path.join([c.root, "archive", path])) =~ "#part"
+        end
+
+        assert_no_run_grants(opts)
+      end)
+    end
+  end
+
+  # Copies whose handle sorts after the rewrite render after it starts.
+  defp stage_copy_after(opts, rewrite, number) do
+    assert number < 32
+    stage(opts, "/copy#{number}", "image/png", "png", :copy)
+
+    unless List.last(export_targets(opts)) != rewrite,
+      do: stage_copy_after(opts, rewrite, number + 1)
+  end
+
+  defp export_targets(opts),
+    do: Map.keys(:sys.get_state(Store).exports[{opts.scope, opts.generation}].helper.targets)
+
+  defp watch(callback) do
+    :ok = :sys.install(Store, {callback, nil})
+    on_exit(fn -> :sys.remove(Store, callback) end)
+    callback
+  end
+
+  defp watch_writes(test) do
+    fn
+      nil, {:in, {:"$gen_call", {executor, _}, request}}, _name ->
+        case request do
+          {:execution, _, {:export, _, {:write, _, _, plan, _}}} ->
+            send(test, {:write_sent, executor, plan.path})
+
+          _ ->
+            nil
+        end
+
+        nil
+
+      nil, _event, _name ->
+        nil
+    end
+  end
+
+  defp flush_writes do
+    receive do
+      {:write_sent, _executor, _path} -> flush_writes()
+    after
+      0 -> :ok
+    end
+  end
+
+  # A Store debug hook that holds each narrowing of a finished render and each
+  # confirmed write until the test continues it.
+  defp hold_requests(test) do
+    fn
+      nil, {:in, {:"$gen_call", {executor, _}, request}}, _name ->
+        case request do
+          {:resources, _, [{:commit, _, _}], _} ->
+            hold_request(test, :commit, executor)
+
+          {:execution, _, {:export, _, {:written, _, _, _, {_, _}}}} ->
+            hold_request(test, :written, executor)
+
+          _ ->
+            nil
+        end
+
+        nil
+
+      nil, _event, _name ->
+        nil
+    end
+  end
+
+  defp hold_request(test, tag, executor) do
+    ref = make_ref()
+    send(test, {:request_held, tag, executor, ref, self()})
+
+    receive do
+      {^ref, :continue} -> :ok
+    after
+      5000 -> :ok
+    end
+  end
+
+  defp continue_requests(task) do
+    if Process.alive?(task.pid) do
+      receive do
+        {:request_held, _tag, _executor, ref, store} -> send(store, {ref, :continue})
+      after
+        20 -> :ok
+      end
+
+      continue_requests(task)
+    end
+  end
+
+  # While the Store is held, queues a change that leaves `executor`'s arena
+  # `room` bytes to grow once the held request is done, then continues it.
+  defp queue_room(store, executor, room, continue) do
+    task =
+      Task.async(fn ->
+        :sys.replace_state(Store, fn state ->
+          %{arena: arena} = state.executions[state.execution_workers[executor]]
+          record = state.resources.arenas[arena]
+          record = %{record | cap: record.granted + room}
+          put_in(state.resources.arenas, Map.put(state.resources.arenas, arena, record))
+        end)
+      end)
+
+    wait(fn ->
+      {:messages, messages} = Process.info(store, :messages)
+
+      assert Enum.any?(messages, fn
+               {:system, {pid, _}, _} -> pid == task.pid
+               _ -> false
+             end)
+    end)
+
+    continue.()
+    Task.await(task)
+  end
+
   test "a small body cap permits cyclic rendering with one command workspace", c do
     with_cycle(c, ["a", "b"], 4096, fn opts, base, failed ->
       assert opts.max_body == 4096

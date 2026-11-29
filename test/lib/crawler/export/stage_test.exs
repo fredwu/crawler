@@ -12,6 +12,8 @@ defmodule Crawler.Export.StageTest do
   alias Crawler.Fetcher
   alias Crawler.Parser
   alias Crawler.Store
+  alias Crawler.Store.Export
+  alias Crawler.Store.ExportRun
   alias Crawler.StoreInspection
 
   @moduletag :tmp_dir
@@ -1189,6 +1191,208 @@ defmodule Crawler.Export.StageTest do
         end)
       )
     end)
+  end
+
+  # The refresh loses at discovery, or because another refresh already settled
+  # its target.
+  for loss <- [:discovery, :target] do
+    test "a refresh that is superseded after its metadata is staged releases it (#{loss})", c do
+      Req.Test.stub(__MODULE__, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_content_type("text/html")
+        |> Plug.Conn.resp(200, ~s|<style>.x{--i:url(one.png);background:var(--i)}</style>|)
+      end)
+
+      {generation, target, group} = outdated_css_target(c)
+      hook = hold_staging(self())
+      refresh = Task.async(fn -> refresh(c, "/refresh", generation, hook) end)
+      assert_receive {:bound_staging, filesystem, hook, executor, superseded}
+      true = :erlang.suspend_process(executor)
+      send(filesystem, {hook, :continue})
+      change_css(c, generation, group, "three.png")
+      if unquote(loss) == :target, do: assert(refresh(c, "/other-refresh", generation) == :ok)
+      true = :erlang.resume_process(executor)
+      assert Task.await(refresh, 10_000) == :ok
+      {record, row} = settled_target(c, generation, target)
+      lexical = record.helper.staged[row.descriptor.lexical_operation]
+      current = record.helper.staged[row.bound.operation]
+      refute current.path == superseded
+
+      # Only the lexical version and the current bound version stay staged.
+      metadata = for {_, %Plan{kind: :metadata} = plan} <- record.helper.staged, do: plan
+      paths = metadata |> Enum.map(& &1.path) |> Enum.sort()
+      assert paths == Enum.sort([lexical.path, current.path])
+      assert record.helper.manifest.staged_metadata_bytes == lexical.bytes + current.bytes
+
+      # The discard cast precedes this call.
+      :sys.get_state(filesystem)
+      root = Path.join(record.receipt.stage, "metadata")
+      refute File.exists?(Path.join(root, superseded))
+      assert File.exists?(Path.join(root, current.path))
+    end
+  end
+
+  test "a discovery that is not applied discards no file of the version it would replace", c do
+    body = Enum.map_join(1..60, &~s|<a href="/child-with-a-long-name-#{&1}">x</a>|)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      conn |> Plug.Conn.put_resp_content_type("text/html") |> Plug.Conn.resp(200, body)
+    end)
+
+    with_page(
+      c,
+      "/html",
+      fn runtime, page, export ->
+        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+        assert {:ok, 1} =
+                 Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+
+        key = {runtime.opts.scope, runtime.opts.generation}
+        target = runtime.job.id
+        %{bound: bound, edges: edges, descriptor: descriptor} = row(runtime)
+        plan = helper(runtime).staged[bound.operation]
+        second = make_ref()
+        third = make_ref()
+        memberships = %{make_ref() => %{serial: 1, revision: make_ref()}}
+
+        # A second bound version, dirtied by a new candidate, and a third one.
+        {:ok, helper} = staged_copy(helper(runtime), export.epoch, second, plan, "second.etf")
+
+        {:ok, helper, []} =
+          Export.discovered(helper, target, 1, %{}, %{bound | operation: second}, edges)
+
+        {:ok, 2, helper} = Export.candidate(helper, target, 1, descriptor, memberships)
+        {:ok, helper} = staged_copy(helper, export.epoch, third, plan, "third.etf")
+        next = %{bound | operation: third}
+
+        # This process stands in for the filesystem, so it sees every discard.
+        record = %{export_record(runtime) | helper: helper, filesystem: self()}
+        state = ExportRun.put(:sys.get_state(Store), key, record)
+
+        discover =
+          &ExportRun.discovered(
+            &1,
+            runtime.opts,
+            export.epoch,
+            target,
+            2,
+            memberships,
+            next,
+            edges
+          )
+
+        ledger = Crawler.Store.ResourceManager.ledger(state)
+        spent = put_in(state.resources.limit, ledger.used + ledger.budget.global)
+        assert {{:error, _reason}, _state} = discover.(spent)
+        refute_received {:"$gen_cast", {:discard, _area, _path}}
+
+        assert {:ok, applied} = discover.(state)
+        assert_received {:"$gen_cast", {:discard, :metadata, "metadata/bound/copy/second.etf"}}
+        refute Map.has_key?(applied.exports[key].helper.staged, second)
+        :ok
+      end,
+      %{max_manifest_bytes: 1_048_576}
+    )
+  end
+
+  defp staged_copy(helper, epoch, operation, plan, name) do
+    plan = %{plan | path: "metadata/bound/copy/" <> name}
+
+    with {:ok, helper} <- Export.reserve(helper, epoch, operation, plan),
+         do: Export.written(helper, operation)
+  end
+
+  # Stages a target whose style group changed before its first staging, so the
+  # target has a lexical candidate and no bound version.
+  defp outdated_css_target(c) do
+    test = self()
+    key = make_ref()
+
+    with_page(
+      c,
+      "/css-refresh",
+      fn runtime, page, export ->
+        assert [%{style_group: group}] = page.interpretation.css_collection.groups
+        prepared = page.interpretation
+        assert :ok = Stage.source(runtime, prepared, page.credit, export.assignment)
+        resolve_group(runtime.opts, group, "two.png")
+        assert :superseded = Stage.stage(runtime, prepared, page.credit, export.assignment, %{})
+        send(test, {key, {runtime.opts.generation, runtime.job.id, group}})
+        :ok
+      end,
+      %{assets: ["css", "images"], max_css_work: 500, max_css_pictures: 100}
+    )
+
+    assert_receive {^key, staged}
+    staged
+  end
+
+  # A filesystem debug hook that holds the first bound version it stages, after
+  # the candidate and before discovery.
+  defp hold_staging(test) do
+    hook = make_ref()
+
+    {hook,
+     fn
+       :armed,
+       {:in,
+        {:"$gen_call", {executor, _}, {:stage, _, :metadata, "metadata/bound/" <> _ = path, _}}},
+       _ ->
+         send(test, {:bound_staging, self(), hook, executor, path})
+
+         receive do
+           {^hook, :continue} -> :held
+         end
+
+       state, _event, _name ->
+         state
+     end}
+  end
+
+  # Refreshes the run in its own execution.
+  defp refresh(c, path, generation, hook \\ nil) do
+    Execution.run_job(Map.put(options(c, path), :generation, generation), fn owned ->
+      assert {:ok, export} = Crawler.Export.Client.context(owned)
+      assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
+      if hook, do: :ok = :sys.install(filesystem.filesystem, Tuple.append(hook, :armed))
+      Store.release_resource(export.context_receipt)
+      Crawler.Export.Producer.refresh(owned)
+    end)
+  end
+
+  # A late notice of the same CSS change dirties the target again; refresh it
+  # until it is clean.
+  defp settled_target(c, generation, target) do
+    wait(fn ->
+      path = "/settle-refresh/#{System.unique_integer([:positive])}"
+      assert refresh(c, path, generation) == :ok
+      record = :sys.get_state(Store).exports[{c.scope, generation}]
+      row = record.helper.targets[target]
+      assert not row.dirty? and record.helper.pending_fanouts == 0
+      {record, row}
+    end)
+  end
+
+  defp change_css(c, generation, group, url) do
+    epoch = fn -> :sys.get_state(Store).exports[{c.scope, generation}].css_epoch end
+    before = epoch.()
+
+    assert :ok =
+             Execution.run_job(
+               Map.put(options(c, "/change-css"), :generation, generation),
+               fn owned ->
+                 resolve_group(owned, group, url)
+                 :ok
+               end
+             )
+
+    wait(fn -> assert epoch.() > before end)
+  end
+
+  defp resolve_group(opts, group, url) do
+    css = Map.merge(opts, %{mode: :stylesheet, style_group: group})
+    assert {:ok, _} = resolve_stylesheet(css, ".x{--i:url(#{url});background:var(--i)}")
   end
 
   test "rewrite refresh replays the immutable capsule and releases grants after callback failure",

@@ -9,11 +9,14 @@ defmodule Crawler.Export.Runtime do
   it replies. `Client.written/5` confirms the result. The Store settles the
   credit on that completion or after verified filesystem shutdown, never on a
   caller timeout or exit, so no credit is refunded while queued work can run.
+  A write waits for the credit it needs. In the credit mode `:try` it answers
+  `{:unapplied, error}` at once instead, so a caller that holds credit can
+  release some before it sends the write again.
 
   Render and preparation require a finalizer Job; the Store proves the current
   claim, closed admission and sealed immutable snapshot. `render_output/5` makes
   no Store call, so a render helper can run it under its own hold;
-  `stage_output/5` stages that output from the executor.
+  `stage_output/6` stages that output from the executor.
   """
 
   alias Crawler.Deadline
@@ -25,6 +28,9 @@ defmodule Crawler.Export.Runtime do
   alias Crawler.Job
   alias Crawler.Store
   alias Crawler.Store.Funding
+
+  # Answers to a write that current credit cannot pay. The write is not applied.
+  @short [:credit_busy, {:limit, :arena_capacity}, {:limit, :max_retained_bytes}]
 
   @derive {Inspect, only: []}
   @enforce_keys [:job, :opts, :epoch, :filesystem, :recovery_receipt]
@@ -66,17 +72,18 @@ defmodule Crawler.Export.Runtime do
   @doc """
   Stage output from `render_output/5`. `credit` names the workspace that paid
   for the output as its overlap; the executor holds it, and has already
-  narrowed it to the output size.
+  narrowed it to the output size. `mode` is the credit mode.
   """
-  def stage_output(runtime, %Plan{kind: :archive} = plan, bytes, credit, rendered) do
-    with :ok <- finalizer(runtime), do: write_credit(runtime, plan, bytes, credit, rendered)
+  def stage_output(runtime, %Plan{kind: :archive} = plan, bytes, credit, rendered, mode \\ :wait) do
+    with :ok <- finalizer(runtime), do: write_credit(runtime, plan, bytes, credit, rendered, mode)
   end
 
   @doc """
   Stage one copied artifact as a hard link to its staged source. `funding`
   covers the source bytes in case the filesystem must fall back to a copy.
+  `mode` is the credit mode.
   """
-  def link(runtime, snapshot, target, staged, rendered, %Funding{} = funding) do
+  def link(runtime, snapshot, target, staged, rendered, %Funding{} = funding, mode \\ :wait) do
     with :ok <- finalizer(runtime),
          %{source_handle: handle, path: path} <- snapshot.artifacts[target],
          %Plan{kind: :source} = source <- staged[handle],
@@ -92,7 +99,7 @@ defmodule Crawler.Export.Runtime do
       operation = make_ref()
       credit = StagedIO.credit_spec(funding)
 
-      with :ok <- Client.write(runtime.opts, runtime.epoch, operation, plan, credit) do
+      with :ok <- custody(runtime, operation, plan, credit, mode) do
         runtime.filesystem
         |> Filesystem.link(
           operation,
@@ -145,16 +152,26 @@ defmodule Crawler.Export.Runtime do
 
   defp write_plan(runtime, %Plan{} = plan, bytes, funding) do
     with :ok <- StagedIO.authorized(funding, 0),
-         do: write_credit(runtime, plan, bytes, StagedIO.credit_spec(funding), nil)
+         do: write_credit(runtime, plan, bytes, StagedIO.credit_spec(funding), nil, :wait)
   end
 
-  defp write_credit(runtime, plan, bytes, credit, rendered) do
+  defp write_credit(runtime, plan, bytes, credit, rendered, mode) do
     operation = make_ref()
 
-    with :ok <- Client.write(runtime.opts, runtime.epoch, operation, plan, credit) do
+    with :ok <- custody(runtime, operation, plan, credit, mode) do
       runtime.filesystem
       |> Filesystem.stage(operation, plan.area, plan.path, bytes, timeout(runtime))
       |> written(runtime, operation, rendered)
+    end
+  end
+
+  defp custody(runtime, operation, plan, credit, :wait),
+    do: Client.write(runtime.opts, runtime.epoch, operation, plan, credit)
+
+  defp custody(runtime, operation, plan, credit, :try) do
+    case Client.try_write(runtime.opts, runtime.epoch, operation, plan, credit) do
+      {:error, reason} = error when reason in @short -> {:unapplied, error}
+      reply -> reply
     end
   end
 

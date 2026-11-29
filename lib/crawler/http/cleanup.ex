@@ -8,6 +8,7 @@ defmodule Crawler.HTTP.Cleanup do
   # under the send's cleanup key. That is the only channel back to the send.
 
   alias Crawler.HTTP.Body
+  alias Crawler.HTTP.Transport
 
   def track(request, result) do
     if cleanup = Req.Request.get_private(request, :crawler_cleanup),
@@ -29,17 +30,9 @@ defmodule Crawler.HTTP.Cleanup do
 
   def failed_transport(request, returned, _response) do
     if cleanup = Req.Request.get_private(returned, :crawler_cleanup) do
-      if released_by_stream?(request),
+      if Transport.streams?(request),
         do: Process.delete(cleanup),
         else: release(cleanup)
     end
-  end
-
-  defp released_by_stream?(request) do
-    adapter = Req.Request.get_private(request, :crawler_transport_adapter)
-    callback = request.options[:finch_request]
-
-    adapter in [&Req.Steps.run_finch/1, {Req.Steps, :run_finch, []}] and
-      (not is_function(callback, 4) or callback == (&Crawler.HTTP.Stream.stream/4))
   end
 end

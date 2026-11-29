@@ -182,6 +182,43 @@ defmodule Crawler.Export.FilesystemTest do
     assert {:error, :ownership_changed} = FS.abort(owner)
   end
 
+  for {change, reason} <- [
+        {:same_size, :digest_mismatch},
+        {:shorter, :size_mismatch},
+        {:longer, :size_mismatch}
+      ] do
+    test "a staged source changed in place (#{change}) cannot be linked into the archive", %{
+      root: root
+    } do
+      bytes = :binary.copy("verified", 20_000)
+      {:ok, fs, receipt} = acquire(root, "archive")
+      assert {:ok, _} = FS.stage(fs, make_ref(), :source, "asset", bytes, 5000)
+      assert_receive {:crawler_filesystem_staged, ^fs, _, {:ok, _}}
+      source = Path.join([receipt.stage, "source", "asset"])
+      inode = File.stat!(source).inode
+
+      File.write!(
+        source,
+        case unquote(change) do
+          :same_size -> binary_part(bytes, 0, byte_size(bytes) - 1) <> "!"
+          :shorter -> binary_part(bytes, 0, 65_536)
+          :longer -> bytes <> "!"
+        end
+      )
+
+      assert File.stat!(source).inode == inode
+      to = {:archive, "asset.bin"}
+      expected = {:error, unquote(reason)}
+      operation = make_ref()
+      assert FS.link(fs, operation, {:source, "asset"}, to, byte_size(bytes), 5000) == expected
+      assert_receive {:crawler_filesystem_staged, ^fs, ^operation, ^expected}
+      refute File.exists?(Path.join([receipt.stage, "archive", "asset.bin"]))
+      assert {:error, :failed} = FS.prepare(fs)
+      assert {:ok, :aborted} = FS.abort(fs)
+      refute File.exists?(Path.join(root, "archive"))
+    end
+  end
+
   test "a discarded staged file is removed and refunds its budget", %{root: root} do
     {:ok, owner, receipt} =
       acquire(root, "archive",

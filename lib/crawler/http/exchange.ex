@@ -4,7 +4,8 @@ defmodule Crawler.HTTP.Exchange do
   # The adapter, body callback, and body step installed on every prepared request.
   # Streamed chunks reach `Crawler.HTTP.Body` through the body callback and are
   # funded before they are kept. A whole body that an adapter delivers at once
-  # reaches the body step already allocated; `max_body` still bounds it.
+  # reaches the body step already allocated; `max_body` still bounds it. Each hop
+  # returns the credit that its outcome does not need before the next step runs.
 
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.Cleanup
@@ -41,7 +42,7 @@ defmodule Crawler.HTTP.Exchange do
   def finish_body({request, _response} = result) do
     result = Body.finish(result)
     Cleanup.forget(request)
-    Control.account(result)
+    result |> Body.narrow() |> Control.account()
   end
 
   def transport(request) do
@@ -64,12 +65,12 @@ defmodule Crawler.HTTP.Exchange do
         :ok ->
           if match?(%Req.Response{}, response),
             do: {returned, response},
-            else: Control.account({returned, response})
+            else: {returned, response} |> Body.narrow() |> Control.account()
 
         {:error, reason} ->
           Body.release({returned, response})
           Cleanup.forget(returned)
-          Control.account({returned, Failure.new(reason)})
+          {returned, Failure.new(reason)} |> Body.narrow() |> Control.account()
       end
     else
       {:error, reason} -> Req.Request.halt(request, Control.error(reason))

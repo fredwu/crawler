@@ -432,6 +432,25 @@ defmodule Crawler.Store.Export do
     end
   end
 
+  @doc """
+  Release the bound version that a superseded discovery of `target` staged
+  under `prefix`, unless the target's record still references it. Returns the
+  released plans; the owner discards their files.
+  """
+  def discard_bound(state, target, %{operation: operation}, prefix)
+      when is_reference(operation) and is_binary(prefix) do
+    with %{} = row <- state.targets[target],
+         %Plan{kind: :metadata, path: path} <- state.staged[operation],
+         true <- String.starts_with?(path, prefix),
+         false <- operation in [row.stale_bound, row.bound && row.bound.operation] do
+      release_superseded(state, [operation], [])
+    else
+      _ -> {:ok, state, []}
+    end
+  end
+
+  def discard_bound(state, _target, _bound, _prefix), do: {:ok, state, []}
+
   defp stale_bound(%{bound: %{operation: operation}}), do: operation
   defp stale_bound(%{stale_bound: operation}), do: operation
 

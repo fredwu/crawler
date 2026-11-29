@@ -74,6 +74,39 @@ defmodule Crawler.StoreScopeIdentityTest do
     assert Process.whereis(Store) == store
   end
 
+  # A match pattern would read these atoms as variables that match every scope.
+  for scope <- [:_, :"$1", :"$2"] do
+    test "dropping the scope #{inspect(scope)} keeps every other scope's pages", c do
+      {scope, key, other, other_key} = pattern_scopes(c, unquote(scope))
+
+      Store.drop_scope(scope)
+      refute Store.find(key)
+      assert Store.find(other_key)
+      assert [{_url, _page}] = Store.DB.pages(other)
+    end
+
+    test "listing the scope #{inspect(scope)} returns only its own pages", c do
+      {scope, {url, _}, other, _} = pattern_scopes(c, unquote(scope))
+
+      assert [{^url, _page}] = Store.DB.pages(scope)
+      assert [{^url, _page}] = Store.DB.pages(other)
+    end
+  end
+
+  defp pattern_scopes(c, scope) do
+    other = make_ref()
+    url = c.url <> "/pattern-scope"
+
+    on_exit(fn ->
+      Store.dispose_scope(scope)
+      Store.dispose_scope(other)
+    end)
+
+    assert {:ok, _} = Store.add({url, scope})
+    assert {:ok, _} = Store.add({url, other})
+    {scope, {url, scope}, other, {url, other}}
+  end
+
   defp exercise_tuple_scope(event, %{site: site, url: url, req_options: req_options}) do
     scope = {:tenant, System.unique_integer([:positive])}
     unrelated = {:tenant, System.unique_integer([:positive])}
