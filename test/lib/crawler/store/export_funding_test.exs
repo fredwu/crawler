@@ -430,12 +430,24 @@ defmodule Crawler.Store.ExportFundingTest do
         assert headroom < 2_097_152
         assert state.exports[run] == before.exports[run]
         assert state.export_bytes == before.export_bytes
-        assert state.scheduler.frontier == before.scheduler.frontier
+        assert run_frontier(state, run) == run_frontier(before, run)
         close_with_rising_credit(c, opts, cap, headroom + 1_024)
 
       applied ->
         applied
     end
+  end
+
+  # The run's own part: other runs can retire at any time.
+  defp run_frontier(state, {scope, generation} = run) do
+    frontier = state.scheduler.frontier
+
+    jobs =
+      for {id, %{job: %{scope: ^scope, generation: ^generation}} = record} <- frontier.jobs,
+          into: %{},
+          do: {id, record}
+
+    {frontier.runs[run], jobs}
   end
 
   # An execution whose write is in custody and whose target is not settled.

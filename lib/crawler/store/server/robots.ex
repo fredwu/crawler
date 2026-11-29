@@ -12,6 +12,9 @@ defmodule Crawler.Store.Server.Robots do
   alias Crawler.Store.Server.Shared
   alias Crawler.Store.State
 
+  # The longest time that a BEAM timer accepts.
+  @max_timer 4_294_967_295
+
   def handle({:claim_robots, scope, origin, generation, queue, user_agent}, from, state, lease) do
     {pid, _tag} = from
 
@@ -74,7 +77,7 @@ defmodule Crawler.Store.Server.Robots do
         State.cache_robots_failure(state, scope, origin, rules, pid, queue, ttl)
 
       state = keep_receipt(state, scope, origin, receipt)
-      Process.send_after(self(), {:expire_robots, {scope, generation}, origin, receipt}, ttl)
+      state = await_expiry(state, {scope, generation}, origin, receipt, ttl)
       reply_robots(waiters, {:ready, rules})
       {:reply, :ok, state}
     else
@@ -100,19 +103,44 @@ defmodule Crawler.Store.Server.Robots do
 
   # A kept failure ends with its time, not with the next request for its origin.
   # A receipt that is no longer the origin's was replaced or retired.
-  def info({:expire_robots, {scope, generation} = run, origin, receipt}, state) do
+  def info({:expire_robots, {scope, _generation} = run, origin, receipt}, state) do
     case state.robots_receipts do
       %{^run => %{^origin => ^receipt}} ->
-        state = drop_receipt(state, run, origin)
-
-        if State.generation(state, scope) === generation and
-             match?({:ready, _, _}, get_in(state.robots, [scope, origin])),
-           do: {:noreply, State.forget_robot(state, scope, origin)},
-           else: {:noreply, state}
+        {:noreply, expire(state, run, origin, receipt, get_in(state.robots, [scope, origin]))}
 
       _ ->
         {:noreply, state}
     end
+  end
+
+  defp expire(state, {scope, generation} = run, origin, receipt, entry) do
+    current? = State.generation(state, scope) === generation
+    now = Crawler.Deadline.now()
+
+    case entry do
+      {:ready, _rules, expires_at} when current? and expires_at > now ->
+        await_expiry(state, run, origin, receipt, expires_at - now)
+
+      {:ready, _rules, _expires_at} when current? ->
+        state |> drop_receipt(run, origin) |> State.forget_robot(scope, origin)
+
+      _ ->
+        drop_receipt(state, run, origin)
+    end
+  end
+
+  # A timer cannot wait for every time that an option can name, so a long one
+  # waits again when it fires.
+  defp await_expiry(state, run, origin, receipt, time) do
+    message = {:expire_robots, run, origin, receipt}
+    timer = Process.send_after(self(), message, min(time, @max_timer))
+    %{state | robots_timers: Map.put(state.robots_timers, receipt, timer)}
+  end
+
+  defp cancel_expiry(state, receipt) do
+    {timer, timers} = Map.pop(state.robots_timers, receipt)
+    if timer, do: Process.cancel_timer(timer)
+    %{state | robots_timers: timers}
   end
 
   def retire_robots_receipt(state, {scope, generation} = run) do
@@ -139,6 +167,7 @@ defmodule Crawler.Store.Server.Robots do
             else: Map.put(state.robots_receipts, run, origins)
 
         state = retire_robots_cache(%{state | robots_receipts: index}, run, origin)
+        state = cancel_expiry(state, receipt)
         {map_size(origins) > 0, ResourceManager.unhold(state, receipt, :robots)}
     end
   end
@@ -243,7 +272,8 @@ defmodule Crawler.Store.Server.Robots do
             do: Map.delete(state.robots_receipts, run),
             else: Map.put(state.robots_receipts, run, Map.delete(origins, origin))
 
-        ResourceManager.unhold(%{state | robots_receipts: index}, receipt, :robots)
+        state = cancel_expiry(%{state | robots_receipts: index}, receipt)
+        ResourceManager.unhold(state, receipt, :robots)
 
       _ ->
         state

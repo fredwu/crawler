@@ -59,6 +59,7 @@ defmodule Crawler.RobotsFailureTest do
     assert %{@origin => receipt} = receipts(c)
     Crawler.TestHelpers.wait(fn -> assert receipts(c) == %{} end)
     assert held(receipt) == 0
+    refute :sys.get_state(Store).robots_timers[receipt]
     refute Map.has_key?(:sys.get_state(Store).robots, c.scope)
   end
 
@@ -73,6 +74,32 @@ defmodule Crawler.RobotsFailureTest do
     send(Store, {:expire_robots, {c.scope, c.generation}, @origin, failure})
     :sys.get_state(Store)
     assert %{@origin => ^rules} = receipts(c)
+  end
+
+  test "a time that no timer can represent keeps the failure and the Store", c do
+    store = Process.whereis(Store)
+    reply(c, [Req.Response.new(status: 503)])
+    assert permitted(c, robots_failure_ttl: 10_000_000_000_000_000) == {:ok, false}
+    assert permitted(c) == {:ok, false}
+    assert %{@origin => receipt} = receipts(c)
+
+    # A timer that ends before the failure does waits again.
+    send(Store, {:expire_robots, {c.scope, c.generation}, @origin, receipt})
+    assert %{@origin => ^receipt} = receipts(c)
+    assert Process.whereis(Store) == store
+  end
+
+  test "a failure that its scope's disposal ends leaves no timer", c do
+    reply(c, [Req.Response.new(status: 503)])
+    assert permitted(c, robots_failure_ttl: 100_000) == {:ok, false}
+    assert %{@origin => receipt} = receipts(c)
+    timer = :sys.get_state(Store).robots_timers[receipt]
+    assert is_reference(timer)
+
+    Store.dispose_scope(c.scope)
+    Crawler.TestHelpers.wait(fn -> refute :sys.get_state(Store).robots_timers[receipt] end)
+    assert Process.read_timer(timer) == false
+    assert held(receipt) == 0
   end
 
   defp permitted(c, opts \\ []) do

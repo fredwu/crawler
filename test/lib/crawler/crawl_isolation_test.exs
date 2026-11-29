@@ -52,7 +52,7 @@ defmodule Crawler.CrawlIsolationTest do
         req_options: req_options
       )
 
-    assert_receive {:started, :b, held_pid}, 1_000
+    assert_receive {:started, :b, held_pid}
 
     {:ok, other} =
       start_crawl("#{url}/behavior/iso/a",
@@ -64,7 +64,7 @@ defmodule Crawler.CrawlIsolationTest do
         req_options: req_options
       )
 
-    assert_receive {:started, :a, other_pid}, 1_000
+    assert_receive {:started, :a, other_pid}
     assert other[:queue] != held[:queue]
 
     Crawler.pause(held)

@@ -9,6 +9,9 @@ defmodule Crawler.Store.ResourceManager do
   alias Crawler.Store.Resources
   alias Crawler.Store.State
 
+  # How long a stalled ledger must stay the same, in milliseconds.
+  @stall 500
+
   @doc """
   The most one execution may hold: its arena's cap. An execution starts with no
   credit and draws it as its reservations need it.
@@ -69,21 +72,25 @@ defmodule Crawler.Store.ResourceManager do
   @doc """
   Answers an execution that keeps waiting for credit. When nothing that it waits
   for can progress, it fails with the limit, and its release lets the others go
-  on. It must see the same ledger twice: a wait can have ended without its arena
-  having grown.
+  on. It must see the same ledger for a while: a wait can have ended without its
+  arena having grown, and a process that has ended its work can still be about to
+  release what it holds.
   """
   def credit_stall(state, lease) do
     %{arena: arena} = state.executions[lease]
     ledger = ledger(state)
 
-    if Crawler.Frontier.Ring.size(state.retiring_runs) == 0 and Resources.stalled?(ledger, arena) do
+    if Crawler.Frontier.Ring.size(state.retiring_runs) == 0 and
+         Resources.stalled?(ledger, arena) do
       external = %{
         global: ledger.budget.global,
         run: ledger.budget.run.(ledger.arenas[arena].run)
       }
 
-      {again?, resources} = Resources.mark(ledger, arena, external)
-      reply = if again?, do: {:error, {:limit, :max_retained_bytes}}, else: :ok
+      {time, resources} =
+        Resources.mark(ledger, arena, external, System.monotonic_time(:millisecond))
+
+      reply = if time >= @stall, do: {:error, {:limit, :max_retained_bytes}}, else: :ok
       {reply, %{state | resources: %{resources | budget: nil}}}
     else
       {:ok, state}

@@ -56,13 +56,17 @@ defmodule Crawler.Store.Resources do
   ]
   @unit 4_096
   # Open arenas, those that wait for credit, undelivered grants, and those of
-  # them that open arenas made; kept for the Store and for each run.
+  # them that open arenas made to the ledger's owner; kept for the Store and for
+  # each run. The owner settles a grant only when its maker asks. Any other
+  # process can settle one while its maker waits.
   @tally %{open: 0, waiting: 0, pending: 0, open_pending: 0}
   defstruct limit: 67_108_864,
             used: 0,
             open_arenas: 0,
             pending_grants: 0,
             tally: @tally,
+            owner: nil,
+            waiters: %{},
             runs: %{},
             arenas: %{},
             receipts: %{},
@@ -76,7 +80,7 @@ defmodule Crawler.Store.Resources do
   def new(opts \\ %{}) do
     limit = Map.get(Map.new(opts), :max_retained_bytes, 67_108_864)
     if not is_integer(limit) or limit < 1, do: raise(ArgumentError, "invalid retained cap")
-    %__MODULE__{limit: limit}
+    %__MODULE__{limit: limit, owner: self()}
   end
 
   def bytes(state), do: state.used
@@ -275,8 +279,13 @@ defmodule Crawler.Store.Resources do
       %{open?: true, waiting?: before} = record when before != waiting? ->
         record = %{record | waiting?: waiting?, stall: nil}
 
+        waiters =
+          if waiting?,
+            do: Map.put(state.waiters, arena, record.order),
+            else: Map.delete(state.waiters, arena)
+
         tally(
-          %{state | arenas: Map.put(state.arenas, arena, record)},
+          %{state | arenas: Map.put(state.arenas, arena, record), waiters: waiters},
           record.run,
           %{waiting: if(waiting?, do: 1, else: -1)}
         )
@@ -289,8 +298,8 @@ defmodule Crawler.Store.Resources do
   @doc """
   Whether `arena`, which waits, can only be helped by other waits: every open
   arena that could release what it needs waits too, and no grant that another
-  process still has to settle is left. The arena that became large last then has
-  to give way, and `mark/3` must find the ledger unchanged since its last call.
+  process can still settle is left. The arena that became large last then has
+  to give way, or the youngest when none is large, and `mark/3` must find the ledger unchanged since its last call.
   """
   def stalled?(state, arena) do
     run = state.arenas[arena].run
@@ -298,26 +307,44 @@ defmodule Crawler.Store.Resources do
     tally = if run_bound?, do: state.runs[run].tally, else: state.tally
 
     tally.waiting == tally.open and tally.pending == tally.open_pending and
-      last?(state, arena, if(run_bound?, do: in_run(state, run), else: Map.keys(state.large)))
+      arena == last(state, run, run_bound?)
   end
 
   # Arenas that hold little fail only when no large one is left: their failure
   # would release little.
-  defp last?(_state, _arena, []), do: true
-  defp last?(state, arena, large), do: Enum.max_by(large, &state.large[&1]) == arena
+  defp last(state, run, run_bound?),
+    do:
+      last_of(state, state.large, run, run_bound?) ||
+        last_of(state, state.waiters, run, run_bound?)
 
-  @doc "Records what `arena` saw while stalled, and whether it saw the same before."
-  def mark(state, arena, external) do
+  defp last_of(state, orders, run, run_bound?) do
+    orders
+    |> Enum.filter(fn {arena, _order} -> not run_bound? or state.arenas[arena].run == run end)
+    |> Enum.max_by(&elem(&1, 1), fn -> {nil, nil} end)
+    |> elem(0)
+  end
+
+  @doc """
+  Records what `arena` sees while stalled, and answers for how long it has seen
+  the same, in milliseconds.
+  """
+  def mark(state, arena, external, now) do
     record = state.arenas[arena]
     run = state.runs[record.run]
 
-    mark =
+    seen =
       if run_bound?(state, arena),
         do: {run.used, external.run},
         else: {state.used, external.global}
 
-    arenas = Map.put(state.arenas, arena, %{record | stall: mark})
-    {record.stall == mark, %{state | arenas: arenas}}
+    since =
+      case record.stall do
+        {^seen, since} -> since
+        _ -> now
+      end
+
+    arenas = Map.put(state.arenas, arena, %{record | stall: {seen, since}})
+    {now - since, %{state | arenas: arenas}}
   end
 
   defp tally(state, run, changes) do
@@ -327,11 +354,12 @@ defmodule Crawler.Store.Resources do
     %{state | runs: Map.put(state.runs, run, record)}
   end
 
-  defp pending(state, _arena, 0), do: state
+  defp pending(state, _arena, _holder, 0), do: state
 
-  defp pending(state, arena, change) do
+  defp pending(state, arena, holder, change) do
     record = state.arenas[arena]
-    record = %{record | pending: record.pending + change}
+    owned = if holder == state.owner, do: change, else: 0
+    record = %{record | pending: record.pending + owned}
 
     state = %{
       state
@@ -339,7 +367,7 @@ defmodule Crawler.Store.Resources do
         arenas: Map.put(state.arenas, arena, record)
     }
 
-    changes = %{pending: change, open_pending: if(record.open?, do: change, else: 0)}
+    changes = %{pending: change, open_pending: if(record.open?, do: owned, else: 0)}
     tally(state, record.run, changes)
   end
 
@@ -415,9 +443,9 @@ defmodule Crawler.Store.Resources do
   # Large arenas could each hold part of what they need and wait for the others.
   # Growth beyond a small share therefore leaves, in the Store and in the run,
   # what the oldest large arena can still need for its body, or for the partial
-  # credit that it waits for after its body. Arenas that became large before it
+  # credit that it works in after its body. Arenas that became large before it
   # are exempt: they need no more, and they release what they take. Small growth
-  # is not refused for it, so room for that is left too.
+  # is not refused for it, so a body is left room for that too.
   defp headroom(%{budget: budget} = state, arena, needed) do
     %{run: run, pressed?: pressed?, granted: granted} = state.arenas[arena]
     record = state.runs[run]
@@ -456,7 +484,7 @@ defmodule Crawler.Store.Resources do
         # An arena that is not large yet comes after every large one.
         if Map.get(state.large, arena, state.large_next) <= order,
           do: 0,
-          else: need + small_room(state)
+          else: need
     end
   end
 
@@ -466,17 +494,15 @@ defmodule Crawler.Store.Resources do
     min(small(state) * others, div(state.limit, 8))
   end
 
-  # An arena that has its body works on it, or waits for something else than
-  # credit, without needing more; only one that waits for credit is left any.
+  # An arena with its body needs the partial credit that it works in, until it
+  # has had it; after that it needs no more.
   defp need(state, arena) do
-    %{body: body, body_cap: cap, partial?: partial?, waiting?: waiting?, run: run} =
-      state.arenas[arena]
-
+    %{body: body, body_cap: cap, partial?: partial?, run: run} = state.arenas[arena]
     margin = partial_floor(state, run)
 
     case state.receipts[body] do
-      %{actual: nil, capacity: capacity} -> max(cap - capacity, 0)
-      %{actual: _} when waiting? and not partial? -> margin + div(margin, 4)
+      %{actual: nil, capacity: capacity} -> max(cap - capacity, 0) + small_room(state)
+      %{actual: _} when not partial? -> margin + div(margin, 4)
       _ -> nil
     end
   end
@@ -687,7 +713,7 @@ defmodule Crawler.Store.Resources do
           record = %{record | holders: Map.put(record.holders, holder, grant)}
 
           state = %{state | receipts: Map.put(state.receipts, ref, record)}
-          state = pending(state, arena, 1)
+          state = pending(state, arena, holder, 1)
           {state, effects} = index_put(state, holder, {:grant, ref}, [])
           {state, effects} = index_put(state, origin, {:probe, ref, holder}, effects)
           {:ok, state, effects(publish(state, record, ref, holder, effects))}
@@ -725,7 +751,7 @@ defmodule Crawler.Store.Resources do
     record = %{record | holders: Map.put(record.holders, holder, grant)}
 
     state = %{state | receipts: Map.put(state.receipts, ref, record)}
-    {:ok, pending(state, grant.arena, -decrement), []}
+    {:ok, pending(state, grant.arena, holder, -decrement), []}
   end
 
   def release(state, ref, holder) do
@@ -876,7 +902,7 @@ defmodule Crawler.Store.Resources do
             receipts: Map.put(state.receipts, ref, receipt)
         }
 
-        state = pending(state, arena, if(holder == record.executor, do: 0, else: 1))
+        state = pending(state, arena, holder, if(holder == record.executor, do: 0, else: 1))
         {state, effects} = index_put(state, record.executor, {:grant, ref}, [])
         effects = publish(state, receipt, ref, record.executor, effects)
 
@@ -967,7 +993,7 @@ defmodule Crawler.Store.Resources do
 
     state =
       if grant.status in [:pending, :abandoned],
-        do: pending(state, grant.arena, -1),
+        do: pending(state, grant.arena, holder, -1),
         else: state
 
     state = refund(state, grant.arena, grant.metadata)
