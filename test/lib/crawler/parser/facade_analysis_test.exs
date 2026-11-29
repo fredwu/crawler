@@ -76,7 +76,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     assert prepared.occurrences == []
     assert prepared.groups == List.duplicate({:element, [], []}, 3)
     root = prepared.analysis.regions[prepared.analysis.root]
-    assert Enum.all?(root.facts.tags, &(&1.active_attributes == []))
+    assert Enum.all?(root.facts.tags, &(Crawler.HTMLSpans.policy_attributes(&1) == []))
 
     assert Parser.emit(prepared, fn _, _ -> flunk("inert XML emitted a callback") end) == [
              nil,

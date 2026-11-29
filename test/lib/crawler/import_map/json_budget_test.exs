@@ -40,7 +40,7 @@ defmodule Crawler.ImportMap.JSONBudgetTest do
           "{" <> Enum.map_join(1..128, ",", fn i -> "\"k#{i}\":0" end) <> "}"
         ] do
       assert {:error, {:limit, :analysis_bytes}, %Budget{}} =
-               JSON.decode_located_result(source, budget(max_total_bytes: 1024))
+               JSON.decode_located_result(source, budget(max_total_bytes: 512))
     end
   end
 
@@ -159,7 +159,7 @@ defmodule Crawler.ImportMap.JSONBudgetTest do
     assert exhausted.retained == initial.retained
     assert exhausted.scratch == initial.scratch
 
-    source = "[\"" <> String.duplicate("x", 10_000) <> "\",]"
+    source = "[\"" <> String.duplicate("\\\\", 5_000) <> "\",]"
     assert {:error, :invalid_json, high} = JSON.decode_located_result(source, budget())
     assert high.retained == 0
     assert high.scratch == 0
@@ -212,7 +212,7 @@ defmodule Crawler.ImportMap.JSONBudgetStopTest do
   alias Crawler.ImportMap.JSON
 
   test "the parser constructs no next value after the aggregate fact cap" do
-    call = {JSON, :parse_value, 5}
+    call = {JSON, :parse_value, 6}
     :erlang.trace_pattern(call, true, [:local, :call_count])
 
     try do
@@ -236,28 +236,26 @@ defmodule Crawler.ImportMap.JSONBudgetStopTest do
     end
   end
 
-  test "byte exhaustion stops a raw string scan within its reserved allowance" do
-    call = {JSON, :raw_chunk, 6}
+  test "a string with escapes is not decoded before its bytes are reserved" do
+    call = {JSON, :unescape, 2}
     :erlang.trace_pattern(call, true, [:local, :call_count])
 
     try do
       budget =
         Budget.new(%{
-          max_total_bytes: 1024,
-          max_facts: 1000,
+          max_total_bytes: 16_384,
+          max_facts: 10_000,
           max_regions: 1,
           max_occurrences: 1,
           max_edits: 1
         })
 
-      source = "\"" <> String.duplicate("a", 8192) <> "\""
+      source = "\"" <> String.duplicate("a", 8192) <> "\\n\""
 
       assert {:error, {:limit, :analysis_bytes}, %Budget{}} =
                JSON.decode_located_result(source, budget)
 
-      assert {:call_count, calls} = :erlang.trace_info(call, :call_count)
-      assert calls > 0
-      assert calls < 1024
+      assert {:call_count, 0} = :erlang.trace_info(call, :call_count)
     after
       :erlang.trace_pattern(call, false, [:local, :call_count])
     end

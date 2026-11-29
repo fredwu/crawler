@@ -17,6 +17,12 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   @classic %{content_type: "text/javascript", javascript_goal: :script}
   @css %{content_type: "text/css"}
   @html %{content_type: "text/html"}
+  @svg %{content_type: "image/svg+xml"}
+  @xhtml %{content_type: "application/xhtml+xml"}
+  @xml %{content_type: "application/xml"}
+  @manifest %{content_type: "application/manifest+json", fetch_kind: :manifest}
+  @rules %{content_type: "application/speculationrules+json", fetch_kind: :speculation_rules}
+  @source_map %{content_type: "application/json", fetch_kind: :source_map}
   @unlimited %{
     max_bytes: 10_485_760,
     max_total_bytes: 2_000_000_000,
@@ -24,7 +30,8 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     max_facts: 10_000_000,
     max_regions: 10_000_000,
     max_occurrences: 10_000_000,
-    max_edits: 10_000_000
+    max_edits: 10_000_000,
+    max_xml_tokens: 10_000_000
   }
 
   # {name, unit, repeats}. `~` in a unit becomes its number.
@@ -141,13 +148,157 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     {"relations of one value", {"<link href=x rel='", "a ", 5_000, "'>"}},
     {"type", {"<script src=x type='", "a", 20_000, "'></script>"}},
     {"document", {"<iframe srcdoc=\"", "&lt;a href=x&gt;", 408, "\">"}},
-    {"name", {"<", "A", 300_000, ">"}}
+    {"name", {"<", "A", 300_000, ">"}},
+    {"import map",
+     {~S|<script type=importmap>{"imports":{|, ~S|"a~":"./b~.js",|, [340, 3_000],
+      ~S|"b":""}}</script>|}},
+    {"import map of prefixes",
+     {~S|<script type=importmap>{"imports":{|, ~S|"./a~/":"./b~/",|, [111, 3_000],
+      ~S|"b":""}}</script>|}},
+    {"import map of scopes",
+     {~S|<script type=importmap>{"scopes":{|, ~S|"/s~/":{"a":"./b~.js"},|, [340, 1_650],
+      ~S|"b":{}}}</script>|}},
+    {"import map that a script uses",
+     {~S|<script type=importmap>{"imports":{|, ~S|"a~":"./b~.js",|, [760, 3_000],
+      ~S|"b":""}}</script><script type=module>import "a1";</script>|}},
+    {"list of rules",
+     {~S|<script type=speculationrules>{"prefetch":[{"urls":[|, ~S|"/p~",|, [340, 3_000],
+      ~S|"/"]}]}</script>|}},
+    {"run of import maps",
+     {"", ~S|<script type=importmap>{"imports":{"a~":"./b~.js"}}</script>|, [400, 1_650], ""}},
+    {"run of rules",
+     {"", ~S|<script type=speculationrules>{"prefetch":[{"urls":["/p~"]}]}</script>|, [340, 400],
+      ""}}
+  ]
+
+  @svg_root ~S|<svg xmlns:xlink="http://www.w3.org/1999/xlink">|
+  # {name, {open, unit, sizes, close}}.
+  @drawings [
+    {"elements", {"<svg>", "<g/>", [512, 3_000], "</svg>"}},
+    {"closed elements", {"<svg>", "<g></g>", [400, 3_000], "</svg>"}},
+    {"texts", {"<svg>", "<g>a</g>", [400, 3_000], "</svg>"}},
+    {"paths", {"<svg>", ~S|<path d="M0"/>|, [78, 3_000], "</svg>"}},
+    {"shapes", {"<svg>", ~S|<rect x="1" y="2" width="3" height="4"/>|, [78, 3_000], "</svg>"}},
+    {"fills", {"<svg>", ~S|<path fill="red" d="M0"/>|, [111, 512, 1_100], "</svg>"}},
+    {"fill URLs", {"<svg>", ~S|<path fill="url(x~.svg#a)"/>|, [111, 340, 400], "</svg>"}},
+    {"styles", {"<svg>", ~S|<p style="color:red"/>|, [340, 512, 1_100], "</svg>"}},
+    {"uses", {"<svg>", ~S|<use href="a~.svg#b"/>|, [340, 760, 1_650], "</svg>"}},
+    {"images", {@svg_root, ~S|<image xlink:href="a~.png"/>|, [164, 400, 1_100], "</svg>"}},
+    {"script elements", {"<svg>", ~S|<script href="a~.js"/>|, [164, 700, 1_650], "</svg>"}},
+    {"style elements with references",
+     {"<svg>", "<style>a&gt;b</style>", [400, 3_000], "</svg>"}},
+    {"character data", {"<svg>", "<style><![CDATA[a{b:c}]]></style>", [400, 1_100], "</svg>"}},
+    {"references in values", {"<svg>", ~S|<a href="a&amp;b&lt;c"/>|, [78, 340, 1_100], "</svg>"}},
+    {"references in text", {"<svg>", "a&amp;b", [3_000], "</svg>"}},
+    {"line endings in text", {"<svg>", "a\r\nb", [3_000], "</svg>"}},
+    {"stylesheets", {"", ~S|<?xml-stylesheet href="a~.css" type="text/css"?>|, [400], "<svg/>"}},
+    {"bases", {"<svg>", ~S|<g xml:base="a~/"><a href="b"/></g>|, [164, 340, 1_100], "</svg>"}},
+    {"bases of references", {"<svg>", ~S|<a xml:base="a~/" href="b"/>|, [340, 1_100], "</svg>"}},
+    {"name spaces", {"<svg>", ~S|<g xmlns:a~="b"/>|, [400, 1_100], "</svg>"}},
+    {"prefixes",
+     {~S|<s:svg xmlns:s="http://www.w3.org/2000/svg">|, "<s:g/>", [3_000], "</s:svg>"}},
+    {"upper case", {"<svg>", ~S|<PATH FILL="X"/>|, [400, 3_000], "</svg>"}},
+    {"long names",
+     {"<svg>", ~S|<abcdefghijklmnopqrstuvwxyz abcdefghijklmnopqrstuvwxyz="x"/>|, [400, 3_000],
+      "</svg>"}},
+    {"templates",
+     {~S|<svg xmlns:h="http://www.w3.org/1999/xhtml">|,
+      ~S|<h:template><a href="x"/></h:template>|, [400, 1_650], "</svg>"}},
+    {"open elements", {"<svg>", "<g>", [111, 250], {"</g>", "</svg>"}}},
+    {"open bases", {"<svg>", ~S|<g xml:base="a/">|, [78, 250], {"</g>", "</svg>"}}},
+    {"open name spaces", {"<svg>", ~S|<g xmlns:a~="b">|, [50, 250], {"</g>", "</svg>"}}},
+    {"one tag with attributes", {"<svg ", ~S|a~="" |, [400, 1_000], "/>"}},
+    {"one tag with fills", {"<svg ", ~S|fill~="x" |, [400, 1_000], "/>"}},
+    {"one value with references", {~S|<a href="|, "&amp;", [400, 3_000], ~S|"/>|}},
+    {"one value with line endings", {~S|<a href="|, "\r\n", [400, 3_000], ~S|"/>|}},
+    {"one style with references", {"<svg><style>", "&amp;", [400, 3_000], "</style></svg>"}}
+  ]
+  @xhtml_pages [
+    {"links", {"<html><body>", ~S|<a href="x">y</a>|, [400, 760], "</body></html>"}},
+    {"list links", {"<html>", ~S|<li><a href="/p~">Page ~</a></li>|, [400, 760], "</html>"}},
+    {"paragraphs", {"<html>", "<p>lorem</p>", [400, 3_000], "</html>"}},
+    {"images",
+     {"<html>", ~S|<img src="a~.png" srcset="b~.png 1x, c~.png 2x" alt="x"/>|, [24, 400, 1_650],
+      "</html>"}},
+    {"relation tokens",
+     {"<html>", ~S|<link href="x" rel="a b c d e f g h"/>|, [400, 1_650], "</html>"}},
+    {"styles", {"<html>", ~S|<p style="color:red">x</p>|, [50, 512], "</html>"}},
+    {"script elements", {"<html>", "<script>a('x')</script>", [400, 1_650], "</html>"}},
+    {"documents",
+     {"<html>", ~S|<iframe srcdoc="&lt;a href=x>"></iframe>|, [10, 400, 1_100], "</html>"}},
+    {"attributes",
+     {"<html>", ~S|<a href="x" onclick="f" class="a" id="q" title="t">y</a>|, [400, 1_100],
+      "</html>"}},
+    {"import maps",
+     {"<html>", ~S|<script type="importmap">{"imports":{"a~":"./b~"}}</script>|, [50, 400],
+      "</html>"}},
+    {"refreshes",
+     {"<html>", ~S|<meta http-equiv="refresh" content="0;url=x"/>|, [50, 400], "</html>"}},
+    {"bases", {"<html>", ~S|<base href="x~"/>|, [400, 760], "</html>"}},
+    {"URLs that need folds", {"<html>", ~S|<a href="../b%20c"/>|, [400, 760], "</html>"}},
+    {"fragments",
+     {"<html>", ~S|<a href="x#abcdefghijklmnopqrstuvwxyzabcdef"/>|, [164, 400], "</html>"}}
+  ]
+  @documents [
+    {"sitemap",
+     {"<urlset>", "<url><loc>https://example.test/p~</loc></url>", [164, 400, 1_100], "</urlset>"}},
+    {"feed items",
+     {"<rss>", "<item><title>a</title><link>/~</link><guid>b~</guid></item>", [10, 50, 400],
+      "</rss>"}},
+    {"feed entries",
+     {"<feed>", ~S|<entry><link rel="alternate" href="/a~"/></entry>|, [50, 400, 1_100],
+      "</feed>"}},
+    {"empty texts", {"<a>", "<loc></loc>", [400, 1_650], "</a>"}},
+    {"texts in parts", {"<a>", "<loc><![CDATA[a]]>b</loc>", [400, 1_650], "</a>"}},
+    {"contents", {"<a>", ~S|<content url="  "/>|, [400, 1_650], "</a>"}},
+    {"one text in parts", {"<loc>", "<b/>a", [400, 3_000], "</loc>"}},
+    {"one text with references", {"<loc>", "&lt;", [400, 3_000], "</loc>"}},
+    {"elements", {"<a>", "<b/>", [512, 1_650], "</a>"}},
+    {"closed elements", {"<a>", "<b></b>", [400, 512], "</a>"}}
+  ]
+  @manifests [
+    {"icons", {~S|{"icons":[|, ~S|{"src":"/i/~.png","sizes":"1x1"},|, [78, 512, 3_000], "{}]}"}},
+    {"shortcuts",
+     {~S|{"shortcuts":[|, ~S|{"url":"/a~","icons":[{"src":"b~"}]},|, [512, 3_000], "{}]}"}},
+    {"strings", {~S|{"icons":[|, ~S|"a~",|, [164, 3_000], "0]}"}},
+    {"long strings",
+     {~S|{"icons":[|, ~s|"#{String.duplicate("a", 65)}",|, [500, 512, 3_000], "0]}"}},
+    {"numbers", {~S|{"icons":[|, "1.5e3,", [512, 3_000], "0]}"}},
+    {"long numbers", {~S|{"icons":[|, "12345678901234567890123,", [512, 3_000], "0]}"}},
+    {"objects", {~S|{"icons":[|, ~S|{"src":1},|, [512, 3_000], "{}]}"}},
+    {"escapes", {~S|{"icons":[|, ~S|"\n\u0061",|, [78, 512, 3_000], "0]}"}},
+    {"surrogates", {~S|{"icons":[|, ~S|"\ud83d\ude00",|, [512, 3_000], "0]}"}},
+    {"one escaped string", {~S|{"src":"|, "\\n", [3_000], ~S|"}|}}
+  ]
+  @rule_lists [
+    {"URLs", {~S|{"prefetch":[{"urls":[|, ~S|"/p~",|, [340, 3_000], ~S|"/"]}]}|}},
+    {"rules", {~S|{"prerender":[|, ~S|{"urls":["/p~"]},|, [340, 3_000], "{}]}"}},
+    {"fragments",
+     {~S|{"prefetch":[{"urls":[|, ~S|"a#abcdefghijklmnopqrstuvwxyzabcdef",|, [340, 3_000],
+      ~S|"/"]}]}|}}
+  ]
+  @source_maps [
+    {"sources", {~S|{"version":3,"sources":[|, ~S|"a~.js",|, [512, 3_000], ~S|"a"]}|}},
+    {"sections",
+     {~S|{"version":3,"sections":[|, ~S|{"map":{"version":3,"sources":["a~.js"]}},|, [340, 3_000],
+      "{}]}"}},
+    {"URLs of sections",
+     {~S|{"version":3,"sections":[|, ~S|{"url":"a~.map"},|, [400, 1_650], "{}]}"}},
+    {"contents",
+     {~S|{"version":3,"sources":["a"],"sourcesContent":[|, ~S|"let a",|, [1_650, 3_000],
+      ~S|"a"]}|}}
   ]
 
   for {kind, options, cases, long} <- [
         {"script", @module, @scripts, @long_scripts},
         {"stylesheet", @css, @sheets, @long_sheets},
-        {"page", @html, @pages, @long_pages}
+        {"page", @html, @pages, @long_pages},
+        {"drawing", @svg, [], @drawings},
+        {"XHTML page", @xhtml, [], @xhtml_pages},
+        {"document", @xml, [], @documents},
+        {"manifest", @manifest, [], @manifests},
+        {"rule list", @rules, [], @rule_lists},
+        {"source map", @source_map, [], @source_maps}
       ] do
     for {name, unit, sizes} <- cases do
       @options options
@@ -158,12 +309,16 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       end
     end
 
-    for {name, {open, unit, size, close}} <- long do
+    for {name, {open, unit, sizes, close}} <- long do
       @options options
-      @source {open, unit, size, close}
-      test "the charge of a #{kind} covers its heap: one long #{name}" do
-        {open, unit, size, close} = @source
-        assert_covered(open <> repeat(unit, size) <> close, @options)
+      @source {open, unit, List.wrap(sizes), close}
+      name = if cases == [], do: name, else: "one long #{name}"
+
+      test "the charge of a #{kind} covers its heap: #{name}" do
+        {open, unit, sizes, close} = @source
+
+        for size <- sizes,
+            do: assert_covered(open <> repeat(unit, size) <> closing(close, size), @options)
       end
     end
   end
@@ -206,6 +361,97 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert {_budget, 1_000} = analyzed(source, @css)
     end
 
+    test "a drawing of 100 KB is analyzed" do
+      path = "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6z"
+
+      for unit <- [
+            ~s|<path d="#{path}"/>|,
+            ~s|<symbol id="a" viewBox="0 0 24 24"><path fill="none" d="#{path}"/></symbol>|,
+            ~s|<g><path class="st0" style="fill:#FF0000;stroke:#000" d="#{path}"/></g>|,
+            ~s|<path fill="#ff0000" stroke="none" d="#{path}"/>|,
+            ~s|<use href="#icon" x="10" y="20"/>|
+          ] do
+        assert {_budget, _count} =
+                 analyzed("<svg>" <> fill(unit, 100_000) <> "</svg>", @svg)
+      end
+    end
+
+    test "a feed of 100 KB is analyzed" do
+      prose = String.duplicate("&lt;p&gt;lorem ipsum&lt;/p&gt;", 20)
+
+      items =
+        Enum.map_join(1..150, fn n ->
+          "<item><title>Post #{n}</title><link>/posts/#{n}</link><guid>/posts/#{n}</guid>" <>
+            "<description>#{prose}</description></item>"
+        end)
+
+      source = "<rss><channel>#{items}</channel></rss>"
+      assert byte_size(source) > 100_000
+      assert {_budget, 0} = analyzed(source, @xml)
+    end
+
+    test "a manifest of 20 KB is analyzed" do
+      icons =
+        Enum.map_join(1..220, ",", fn n ->
+          ~s|{"src":"/icons/icon-#{n}.png","sizes":"192x192","type":"image/png","purpose":"any"}|
+        end)
+
+      source = ~s|{"name":"A","start_url":"/","icons":[#{icons}]}|
+      assert byte_size(source) > 15_000
+      assert {budget, 221} = analyzed(source, @manifest)
+      assert budget.peak < 4_000_000
+    end
+
+    test "a source map of 1 MB is analyzed" do
+      sources = Enum.map_join(1..300, ",", &~s|"../src/components/file-#{&1}.ts"|)
+      names = Enum.map_join(1..20_000, ",", &~s|"name#{&1}"|)
+      contents = Enum.map_join(1..300, ",", fn _n -> ~s|"#{fill("const a = b\\n", 1_500)}"| end)
+
+      source =
+        ~s|{"version":3,"sources":[#{sources}],"names":[#{names}],| <>
+          ~s|"mappings":"#{fill("AAAA,SAASA;", 400_000)}","sourcesContent":[#{contents}]}|
+
+      assert byte_size(source) > 1_000_000
+      assert {budget, 0} = analyzed(source, @source_map)
+      assert budget.peak < 2_000_000
+    end
+
+    test "a page with an import map of 100 entries is analyzed" do
+      entries =
+        Enum.map_join(
+          1..100,
+          ",",
+          &~s|"pkg-#{&1}":"https://cdn.example.test/pkg-#{&1}@1.2/index.js"|
+        )
+
+      source =
+        ~s|<script type=importmap>{"imports":{#{entries}}}</script>| <>
+          fill("<p>lorem ipsum</p>", 10_000) <>
+          ~s|<script type=module>import "pkg-1";import "pkg-100";</script>|
+
+      assert {budget, 2} = analyzed(source, @html)
+      assert budget.peak < 1_000_000
+    end
+
+    # The peak is the one of the charge before XML and JSON were calibrated.
+    test "a shop page of 300 KB is not charged more" do
+      card =
+        ~s|<li class="card" data-id="~"><a href="/products/~"><img src="/i/~.jpg" | <>
+          ~s|srcset="/i/~-1.jpg 1x, /i/~-2.jpg 2x" alt="Item"></a><h3><a href="/products/~">| <>
+          ~s|Item ~</a></h3><p class="price">$12.00</p>#{fill("lorem ipsum ", 600)}</li>|
+
+      source =
+        "<link rel=stylesheet href=/a.css><script src=/a.js></script><style>" <>
+          fill(".a:hover{color:#fff;margin:0 1px}", 60_000) <>
+          "</style><script>" <>
+          fill(~S|function a(e,t){return t.q(/a/g)};|, 155_000) <>
+          "</script><ul>" <> repeat(card, 110) <> "</ul>"
+
+      assert byte_size(source) > 300_000
+      assert {budget, 552} = analyzed(source, @html)
+      assert budget.peak <= 5_770_366
+    end
+
     test "a stylesheet of 2 MB without references is analyzed" do
       assert {_budget, 0} = analyzed(fill(".a-1{margin:1rem!important}", 2_000_000), @css)
     end
@@ -215,7 +461,11 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     for {source, options} <- [
           {~s|import "./a.js";f(function(a){return{b:[`c${a}`]}})/*d*/|, @module},
           {~s|a{--b:url(c);background:var(--b,url(d))}/*e*/@import "f";|, @css},
-          {~s|<p><a href="b&amp;c" rel="d">e</a><style>f{g:url(h)}</style>|, @html}
+          {~s|<p><a href="b&amp;c" rel="d">e</a><style>f{g:url(h)}</style>|, @html},
+          {~s|<svg><g xml:base="a/"><a href="b&amp;c"/></g><style>d&gt;e</style></svg>|, @svg},
+          {~s|<rss><item><link>a&amp;b</link><guid>c</guid></item></rss>|, @xml},
+          {~S|{"icons":[{"src":"a\\n","sizes":"b"},{"src":"c"}],"d":[1,{}]}|, @manifest},
+          {~S|<script type=importmap>{"imports":{"a":"b","c/":"./d/"}}</script>|, @html}
         ] do
       {budget, _binaries} = prepared(source, options)
 
@@ -323,6 +573,9 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       do: Enum.map_join(1..size, &String.replace(unit, "~", Integer.to_string(&1))),
       else: String.duplicate(unit, size)
   end
+
+  defp closing({unit, close}, size), do: String.duplicate(unit, size) <> close
+  defp closing(close, _size), do: close
 
   defp fill(unit, bytes), do: String.duplicate(unit, div(bytes, byte_size(unit)) + 1)
 

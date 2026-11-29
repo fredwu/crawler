@@ -139,16 +139,28 @@ defmodule Crawler.XMLBudgetTest do
     assert ledger.counts.facts == length(expected_segments)
   end
 
-  test "literal decoding reserves its binary and overlapping flattening before copying" do
+  test "a plain value is a part of the source" do
     source = String.duplicate("x", 1_024)
 
-    assert {:ok, ^source, [_segment], ledger} =
+    assert {:ok, ^source, [{0, 1_024, 0, 1_024}], ledger} =
              XMLSpans.decode_with_spans_result(source, 0, :text, budget())
 
-    assert ledger.retained ==
-             Budget.cost(:binary) + 1_024 + Budget.cost(:segment) + Budget.cost(:list_cell)
+    assert :binary.referenced_byte_size(source) == 1_024
+    assert ledger.retained == Budget.heap(9)
+    assert ledger.peak == ledger.retained
+  end
 
-    assert ledger.peak >= ledger.retained + 1_024
+  test "decoding reserves the growth of its text before the new binary is charged" do
+    plain = String.duplicate("x", 1_024)
+    source = plain <> "&amp;"
+    decoded = plain <> "&"
+
+    assert {:ok, ^decoded, [_literal, _reference], ledger} =
+             XMLSpans.decode_with_spans_result(source, 0, :text, budget())
+
+    assert ledger.scratch == 0
+    assert ledger.retained == Budget.heap(2 * 9) + Budget.heap_binary(byte_size(decoded))
+    assert ledger.peak >= ledger.retained + 3 * byte_size(source)
 
     assert XMLSpans.decode_with_spans_result(source, 0, :text, budget(ledger.peak - 1)) ==
              {:error, {:limit, :analysis_bytes}}
@@ -194,7 +206,11 @@ defmodule Crawler.XMLBudgetTest do
           nil
         ] do
       expected = xml_resolve_bases(tags, base)
-      assert {:ok, ^expected, resolved} = XMLSpans.resolve_bases_result(tags, base, ledger)
+      assert {:ok, bases, resolved} = XMLSpans.resolve_bases_result(tags, base, ledger)
+
+      assert Enum.map(tags, &XMLSpans.effective_base(&1, base, bases)) ==
+               Enum.map(expected, & &1.effective_base)
+
       assert resolved.counts == ledger.counts
       assert resolved.scratch == 0
     end
@@ -202,8 +218,8 @@ defmodule Crawler.XMLBudgetTest do
     assert {:ok, resolved, _ledger} =
              XMLSpans.resolve_bases_result(tags, "https://EXAMPLE.test/root.svg", ledger)
 
-    assert hd(resolved).effective_base == "https://EXAMPLE.test/Dir/#Frag"
-    assert Enum.at(resolved, 2).effective_base == hd(resolved).effective_base
+    assert resolved[0] == "https://EXAMPLE.test/Dir/#Frag"
+    assert resolved[2] == resolved[0]
   end
 
   test "base composition uses residual bytes and stops before the next URI merge" do
@@ -259,10 +275,11 @@ defmodule Crawler.XMLBudgetTest do
   test "all entry points keep caller retained bytes scratch and counters" do
     {:ok, upstream} = Budget.charge(budget(), 1_000, facts: 2)
     {:ok, upstream} = Budget.reserve(upstream, 777)
-    assert {:ok, %{tags: tags}, scanned} = XMLSpans.analyze_result("<svg/>", [], upstream)
+    source = ~s|<svg xml:base="a/"/>|
+    assert {:ok, %{tags: tags}, scanned} = XMLSpans.analyze_result(source, [], upstream)
     assert scanned.scratch == 777
     assert scanned.retained > upstream.retained
-    assert scanned.counts.facts == 3
+    assert scanned.counts.facts == 5
 
     assert {:ok, _tags, resolved} =
              XMLSpans.resolve_bases_result(tags, "https://example.test/", scanned)
@@ -275,7 +292,7 @@ defmodule Crawler.XMLBudgetTest do
              XMLSpans.decode_with_spans_result("&amp;", 0, :text, resolved)
 
     assert decoded.scratch == 777
-    assert decoded.counts.facts == 4
+    assert decoded.counts.facts == 6
   end
 
   test "name validation cannot start before its variable scratch is reserved" do
@@ -300,12 +317,10 @@ defmodule Crawler.XMLBudgetTest do
 
     base = "https://example.test/a/"
     assert {:ok, resolved, after_bases} = XMLSpans.resolve_bases_result(tags, base, ledger)
-    assert Enum.map(resolved, & &1.effective_base) == [base, base]
+    assert resolved == %{0 => base, 1 => base}
 
     assert after_bases.retained - ledger.retained ==
-             2 *
-               (Budget.cost(:tag) + Budget.cost(:list_cell) + Budget.cost(:binary) +
-                  byte_size(base))
+             2 * (Budget.heap(14) + Budget.heap_binary(byte_size(base)))
 
     assert after_bases.scratch == 0
   end

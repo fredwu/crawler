@@ -279,8 +279,8 @@ defmodule Crawler.ParseHelpers do
   end
 
   def xml_resolve_bases(tags, base) do
-    {:ok, tags, _budget} = XMLSpans.resolve_bases_result(tags, base, Budget.unlimited())
-    tags
+    {:ok, bases, _budget} = XMLSpans.resolve_bases_result(tags, base, Budget.unlimited())
+    Enum.map(tags, &Map.put(&1, :effective_base, XMLSpans.effective_base(&1, base, bases)))
   end
 
   def xml_decode_with_spans(value, offset \\ 0, context \\ :text) do

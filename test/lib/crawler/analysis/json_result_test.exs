@@ -104,7 +104,7 @@ defmodule Crawler.Analysis.JSONRoleReuseTest do
   @source ~s|{"version":3,"sourceRoot":"../src","sources":["source.js"],"start_url":"./home","prefetch":[{"urls":["./next"]}]}|
 
   test "each supported root role order derives and renders from one located JSON read" do
-    call = {Crawler.ImportMap.JSON, :decode_located_result, 2}
+    call = {Crawler.ImportMap.JSON, :decode_located_result, 3}
 
     for first <- [:manifest, :speculation_rules, :source_map],
         second <- [:manifest, :speculation_rules, :source_map],

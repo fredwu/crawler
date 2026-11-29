@@ -39,12 +39,8 @@ defmodule Crawler.Analysis.Budget do
   @tariffs %{
     tag: 512,
     attribute: 320,
-    segment: 128,
     token: 384,
-    json_scalar: 64,
     json_container: 128,
-    json_pair: 128,
-    binding: 512,
     context: 512,
     occurrence: 1024,
     edit: 192,

@@ -135,12 +135,16 @@ defmodule Crawler.Analysis.Lexical do
   end
 
   defp scan(source, :xml, metadata, state) do
+    type = state.opts[:content_type]
+    control? = MediaType.xml?(type) or MediaType.feed?(type)
+
     with {:ok, facts, budget} <-
            XMLSpans.analyze_result(
              source,
              [
-               content_type: state.opts[:content_type],
-               document_text: true,
+               content_type: type,
+               keep: if(control?, do: :control, else: :references),
+               document_text: control?,
                max_bytes: state.limits.max_bytes,
                max_depth: state.limits.max_xml_depth,
                max_attributes: state.limits.max_xml_attributes,
@@ -179,7 +183,9 @@ defmodule Crawler.Analysis.Lexical do
 
   defp scan(source, kind, _metadata, state)
        when kind in [:json, :import_map, :speculation_rules, :source_map] do
-    case JSON.decode_located_result(source, state.budget) do
+    keep = if kind == :import_map, do: :all, else: :read
+
+    case JSON.decode_located_result(source, state.budget, keep) do
       {:error, {:limit, key}, budget}
       when key in [
              :max_input_bytes,
@@ -473,16 +479,8 @@ defmodule Crawler.Analysis.Lexical do
          do: {:ok, attr.decoded, :attribute, budget}
   end
 
-  defp attribute_source(%{kind: :xml}, attr, budget) do
-    with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment, length(attr.segments))) do
-      mapping =
-        Enum.map(attr.segments, fn {at, len, source_at, source_len} ->
-          %{decoded_span: {at, len}, span: {source_at, source_len}, kind: :attribute}
-        end)
-
-      {:ok, attr.decoded, mapping, budget}
-    end
-  end
+  # The scanner counted the segments of an XML value.
+  defp attribute_source(%{kind: :xml}, attr, budget), do: {:ok, attr.decoded, :attribute, budget}
 
   defp text_child(item, tag, depth, state) do
     kind = text_kind(tag)

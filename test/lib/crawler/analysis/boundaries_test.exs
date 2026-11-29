@@ -231,7 +231,7 @@ defmodule Crawler.Analysis.InstrumentationTest do
     source = "//# sourceMappingURL=data:application/json;base64," <> Base.encode64(payload)
     opts = %{content_type: "text/javascript", url: "https://example.test/app.js"}
 
-    :erlang.trace_pattern({Crawler.ImportMap.JSON, :decode_located_result, 2}, true, [:call_count])
+    :erlang.trace_pattern({Crawler.ImportMap.JSON, :decode_located_result, 3}, true, [:call_count])
 
     try do
       assert {:ok, analysis} = Analysis.analyze(source, opts)
@@ -244,11 +244,11 @@ defmodule Crawler.Analysis.InstrumentationTest do
 
       assert {:call_count, 1} =
                :erlang.trace_info(
-                 {Crawler.ImportMap.JSON, :decode_located_result, 2},
+                 {Crawler.ImportMap.JSON, :decode_located_result, 3},
                  :call_count
                )
     after
-      :erlang.trace_pattern({Crawler.ImportMap.JSON, :decode_located_result, 2}, false, [
+      :erlang.trace_pattern({Crawler.ImportMap.JSON, :decode_located_result, 3}, false, [
         :call_count
       ])
     end

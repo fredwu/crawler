@@ -1,8 +1,16 @@
 defmodule Crawler.ImportMap do
   @moduledoc false
   alias Crawler.Analysis.Budget
-  alias Crawler.ImportMap.JSON
   alias Crawler.URL
+
+  # A map of specifiers with its scopes.
+  @map_words 12
+  # A specifier with its place in a map, and a scope with its cells while they are
+  # sorted.
+  @binding_words 14
+  @scope_words 24
+  # A large map that gets another key has one new node in each of its levels.
+  @node_words 17
 
   def empty, do: %{imports: %{}, scopes: []}
 
@@ -10,7 +18,7 @@ defmodule Crawler.ImportMap do
     case from_located_attempt(decoded, base, budget) do
       {:error, reason, latest} ->
         with {:ok, latest} <- Budget.release(latest, latest.scratch - budget.scratch),
-             {:ok, latest} <- Budget.refund(latest, latest.retained - budget.retained),
+             {:ok, latest} <- Budget.shrink(latest, Budget.growth(latest, budget)),
              do: {:error, reason, latest}
 
       result ->
@@ -19,32 +27,44 @@ defmodule Crawler.ImportMap do
   end
 
   defp from_located_attempt({:object, pairs}, base, budget) when is_binary(base) do
-    with_pairs(pairs, budget, fn pairs, budget ->
-      with {:ok, budget} <- charge(budget, Budget.cost(:context)),
-           {:ok, imports, budget} <- specifier_map(member(pairs, "imports"), base, budget),
-           {:ok, scopes, budget} <- scopes(member(pairs, "scopes"), base, budget) do
-        {:ok, %{imports: imports, scopes: scopes}, budget}
-      end
-    end)
+    with {:ok, budget} <- grow(budget, @map_words),
+         {:ok, imports, budget} <- specifier_map(member(pairs, "imports"), base, budget),
+         {:ok, scopes, budget} <- scopes(member(pairs, "scopes"), base, budget) do
+      {:ok, %{imports: imports, scopes: scopes}, budget}
+    end
   end
 
   defp from_located_attempt(_decoded, _base, budget), do: {:error, :invalid_import_map, budget}
 
   def merge_result(new, old, budget) do
-    entries =
-      map_size(new.imports) + map_size(old.imports) +
-        Enum.reduce(new.scopes, 0, fn {_prefix, imports}, n -> n + map_size(imports) + 1 end) +
-        Enum.reduce(old.scopes, 0, fn {_prefix, imports}, n -> n + map_size(imports) + 1 end)
+    words =
+      @map_words + merge_words(map_size(new.imports), map_size(old.imports)) +
+        scope_words(new.scopes, old.scopes)
 
-    with {:ok, budget} <-
-           Budget.charge(budget, Budget.cost(:map_entry, entries) + Budget.cost(:context)),
-         {:ok, budget} <- Budget.reserve(budget, Budget.cost(:map_entry, entries)) do
-      scopes = merge_scopes(new.scopes, old.scopes)
-      map = %{imports: Map.merge(new.imports, old.imports), scopes: scopes}
-
-      with {:ok, budget} <- Budget.release(budget, Budget.cost(:map_entry, entries)),
-           do: {:ok, map, budget}
+    with {:ok, budget} <- Budget.grow(budget, words) do
+      imports = Map.merge(new.imports, old.imports)
+      {:ok, %{imports: imports, scopes: merge_scopes(new.scopes, old.scopes)}, budget}
     end
+  end
+
+  # Maps of up to 32 keys are copied. Larger ones share what did not change.
+  defp merge_words(0, _size), do: 0
+  defp merge_words(_size, 0), do: 0
+  defp merge_words(left, right) when left + right <= 32, do: 2 * (left + right) + 5
+
+  defp merge_words(left, right) do
+    levels = 1 + div(length(Integer.digits(max(left, right), 2)), 4)
+    min(min(left, right) * @node_words * levels, @binding_words * (left + right))
+  end
+
+  defp scope_words([], []), do: 0
+
+  defp scope_words(new, old) do
+    sizes = Map.new(old, fn {prefix, imports} -> {prefix, map_size(imports)} end)
+
+    Enum.reduce(new, @scope_words * (length(new) + length(old)), fn {prefix, imports}, words ->
+      words + merge_words(map_size(imports), Map.get(sizes, prefix, 0))
+    end)
   end
 
   def resolve_result(specifier, %{imports: imports, scopes: scopes}, base, budget)
@@ -83,21 +103,17 @@ defmodule Crawler.ImportMap do
   defp scopes(:absent, _base, budget), do: {:ok, [], budget}
 
   defp scopes({:present, {:object, pairs}}, base, budget) do
-    with_pairs(pairs, budget, fn pairs, budget ->
-      with {:ok, scopes, budget} <-
-             each(pairs, [], budget, &normalize_scope(&1, base, &2, &3)) do
-        {:ok, sort_scopes(scopes), budget}
-      end
-    end)
+    with {:ok, scopes, budget} <- each(pairs, [], budget, &normalize_scope(&1, base, &2, &3)),
+         do: {:ok, sort_scopes(scopes), budget}
   end
 
   defp scopes(_value, _base, budget), do: {:error, :invalid_import_map, budget}
 
   defp normalize_scope({key, {:object, entries}}, base, acc, budget) when key != "" do
-    case URL.resolve_result(key, base, budget) do
+    case resolve_url(key, base, budget) do
       {:ok, prefix, budget} ->
         with {:ok, imports, budget} <- normalize_pairs(entries, base, budget),
-             {:ok, budget} <- charge(budget, Budget.cost(:binding), facts: 1) do
+             {:ok, budget} <- grow(budget, @scope_words, 0, facts: 1) do
           acc =
             if List.keymember?(acc, prefix, 0),
               do: acc,
@@ -116,16 +132,13 @@ defmodule Crawler.ImportMap do
 
   defp normalize_scope(_entry, _base, acc, budget), do: {:ok, acc, budget}
 
-  defp normalize_pairs(pairs, base, budget) do
-    with_pairs(pairs, budget, fn pairs, budget ->
-      each(pairs, %{}, budget, &normalize_pair(&1, base, &2, &3))
-    end)
-  end
+  defp normalize_pairs(pairs, base, budget),
+    do: each(pairs, %{}, budget, &normalize_pair(&1, base, &2, &3))
 
   defp normalize_pair({"", _value}, _base, acc, budget), do: {:ok, acc, budget}
 
   defp normalize_pair({key, value}, base, acc, budget) do
-    with {:ok, budget} <- charge(budget, Budget.cost(:binding), facts: 1) do
+    with {:ok, budget} <- grow(budget, @binding_words, 0, facts: 1) do
       case normalize_key(key, base, budget) do
         {:ok, normalized, budget} ->
           case normalize_address(text(value), base, String.ends_with?(key, "/"), budget) do
@@ -145,20 +158,31 @@ defmodule Crawler.ImportMap do
 
   defp normalize_key(key, base, budget) do
     if url_like?(key) do
-      case URL.resolve_result(key, base, budget) do
-        {:ok, url, budget} -> {:ok, url, budget}
+      case resolve_url(key, base, budget) do
         {:skip, budget} -> {:ignore, budget}
-        error -> error
+        result -> result
       end
     else
-      {:ok, key, budget}
+      # A context that outlives the source has the specifier, but not the source.
+      size = byte_size(key)
+
+      with {:ok, budget} <-
+             grow(budget, Budget.binary_words(size), Budget.binary_bytes(size)),
+           do: {:ok, :binary.copy(key), budget}
     end
+  end
+
+  # The resolver charges the bytes of the URL.
+  defp resolve_url(value, base, budget) do
+    with {:ok, url, budget} <- URL.resolve_result(value, base, budget),
+         {:ok, budget} <- grow(budget, Budget.binary_words(byte_size(url))),
+         do: {:ok, url, budget}
   end
 
   defp normalize_address(nil, _base, _prefix, budget), do: {:ok, :blocked, budget}
 
   defp normalize_address(value, base, prefix?, budget) when is_binary(value) do
-    case URL.resolve_result(value, base, budget) do
+    case resolve_url(value, base, budget) do
       {:ok, url, budget} ->
         if prefix? and not String.ends_with?(url, "/"),
           do: {:ignore, budget},
@@ -262,21 +286,9 @@ defmodule Crawler.ImportMap do
     end)
   end
 
-  defp with_pairs(pairs, budget, fun) do
-    scratch = length(pairs) * (Budget.cost(:map_entry) * 2 + Budget.cost(:list_cell) * 3)
+  defp grow(budget, words, bytes \\ 0, counters \\ []),
+    do: ledger_result(Budget.grow(budget, words, bytes, counters), budget)
 
-    with {:ok, budget} <- reserve(budget, scratch),
-         {:ok, value, budget} <- fun.(JSON.collapse_pairs(pairs), budget),
-         {:ok, budget} <- release(budget, scratch),
-         do: {:ok, value, budget}
-  end
-
-  defp charge(budget, bytes, counters \\ []) do
-    ledger_result(Budget.charge(budget, bytes, counters), budget)
-  end
-
-  defp reserve(budget, bytes), do: ledger_result(Budget.reserve(budget, bytes), budget)
-  defp release(budget, bytes), do: ledger_result(Budget.release(budget, bytes), budget)
   defp ledger_result({:ok, budget}, _previous), do: {:ok, budget}
   defp ledger_result({:error, reason}, budget), do: {:error, reason, budget}
 

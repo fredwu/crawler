@@ -542,14 +542,27 @@ defmodule Crawler.HTMLSpans do
   end
 
   @doc """
-  The `{name, decoded}` pairs of a tag that reference policy reads. A tag of an
-  XML document or a response header keeps them.
+  The `{name, decoded}` pairs of a tag that reference policy reads. A tag of a
+  response header keeps them.
   """
   def policy_attributes(%{active_attributes: attributes}), do: attributes
+
+  def policy_attributes(%{attributes: attributes, namespace_uri: _uri}),
+    do: attribute_projection(attributes, :xml)
+
   def policy_attributes(%{attributes: attributes}), do: attribute_projection(attributes, :html)
 
-  @doc false
-  def projection_cost(attributes), do: Budget.cost(:list_cell, 3 * length(attributes))
+  @doc "The one copy of a name that reference policy reads, or the name."
+  def intern(name), do: Map.get(@names, name, name)
+
+  @doc "Whether reference policy reads the attribute."
+  def policy_attribute?(name), do: is_map_key(@attribute_names, name)
+
+  @doc "Whether a tag can carry a reference, or policy or callbacks read it."
+  def reference_tag?(name, attributes) do
+    (byte_size(name) <= 14 and String.downcase(name, :ascii) in @reference_tags) or
+      Enum.any?(attributes, &(&1.name in @value_attributes))
+  end
 
   @doc "Projects the active attributes to `{name, decoded}` pairs."
   def attribute_projection(attributes, :html),

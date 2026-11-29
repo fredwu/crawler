@@ -42,7 +42,7 @@ defmodule Crawler.Parser.Callbacks do
     {tags, documents} =
       Enum.reduce(analysis.regions, {0, 0}, fn {_id, region}, {tags, documents} ->
         case region.facts do
-          %{tags: list} -> {tags + length(list), documents + 1}
+          %{tags: list} -> {tags + Enum.count(list, &(not &1.closing?)), documents + 1}
           _other -> {tags, documents}
         end
       end)

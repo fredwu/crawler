@@ -9,26 +9,49 @@ defmodule Crawler.ImportMap.JSON do
   @max_string_bytes 1_048_576
   @max_number_bytes 1_024
   @number_scratch_per_byte 16
-  @raw_chunk_bytes 4096
+
+  # The words of kept values, with the cells of their lists: a string and its span,
+  # which is a part of the source without escapes, an object, a pair with its key,
+  # and an item.
+  @string_words 13
+  @object_words 8
+  @pair_words 13
+  @item_words 4
+  # What the search for duplicate keys holds for each pair, and an open container.
+  @collapse_words 16
+  @frame_words 40
+
+  # The members that manifests, speculation rules, and source maps read.
+  @read_members ~w(start_url icons screenshots shortcuts url src prefetch prerender relative_to
+                   source urls version sections map sourceRoot sources)
+  # Of the contents of sources, only the types are read.
+  @type_members ~w(sourcesContent)
+  @skipped_string {:str, "", 0, 0}
   @number ~r/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/
 
-  # A limit reports the first exhausted budget; the remaining input is not validated.
-  def decode_located_result(input, %Budget{} = entry) do
-    case parse(input, entry) do
+  @doc """
+  Decodes a text. Strings have their spans, and those without escapes are parts of
+  `input`. With `:read`, values that no control document reads are checked, and
+  left out. A limit reports the first exhausted budget; the remaining input is not
+  validated.
+  """
+  def decode_located_result(input, %Budget{} = entry, keep \\ :all) when keep in [:all, :read] do
+    case parse(input, entry, keep) do
       {:ok, _decoded, _budget} = result ->
         result
 
       {:error, reason, budget} ->
         {:ok, budget} = Budget.release(budget, budget.scratch - entry.scratch)
-        {:ok, budget} = Budget.refund(budget, budget.retained - entry.retained)
+        {:ok, budget} = Budget.shrink(budget, Budget.growth(budget, entry))
         {:error, reason, budget}
     end
   end
 
-  defp parse(input, budget) when is_binary(input) and byte_size(input) <= @max_input_bytes do
+  defp parse(input, budget, keep)
+       when is_binary(input) and byte_size(input) <= @max_input_bytes do
     size = byte_size(input)
 
-    case value(skip(strip_bom(input)), size, 0, @max_tokens, budget) do
+    case value(skip(strip_bom(input)), size, 0, @max_tokens, budget, keep) do
       {:ok, decoded, rest, _tokens, budget} ->
         if skip(rest) == "", do: {:ok, decoded, budget}, else: {:error, :invalid_json, budget}
 
@@ -37,13 +60,13 @@ defmodule Crawler.ImportMap.JSON do
     end
   end
 
-  defp parse(input, budget) when is_binary(input),
+  defp parse(input, budget, _keep) when is_binary(input),
     do: {:error, {:limit, :max_input_bytes}, budget}
 
-  defp parse(_input, budget), do: {:error, :invalid_json, budget}
+  defp parse(_input, budget, _keep), do: {:error, :invalid_json, budget}
 
   # JSON objects keep the last duplicate key. The first key stays in place.
-  def collapse_pairs(pairs) do
+  defp collapse_pairs(pairs) do
     {keys, values} =
       Enum.reduce(pairs, {[], %{}}, fn {key, value}, {keys, values} ->
         keys = if Map.has_key?(values, key), do: keys, else: [key | keys]
@@ -56,93 +79,97 @@ defmodule Crawler.ImportMap.JSON do
   defp strip_bom(<<"\uFEFF", rest::binary>>), do: rest
   defp strip_bom(input), do: input
 
-  defp value(_input, _size, _depth, tokens, budget) when tokens <= 0,
+  defp value(_input, _size, _depth, tokens, budget, _keep) when tokens <= 0,
     do: {:error, {:limit, :max_tokens}, budget}
 
-  defp value(<<char, _::binary>>, _size, depth, _tokens, budget)
+  defp value(<<char, _::binary>>, _size, depth, _tokens, budget, _keep)
        when char in ~c"{[" and depth >= @max_depth,
        do: {:error, {:limit, :max_depth}, budget}
 
-  defp value(input, size, depth, tokens, budget) do
-    kind =
-      case input do
-        <<char, _::binary>> when char in ~c"{[" -> :json_container
-        _ -> :json_scalar
-      end
-
-    with {:ok, budget} <- charge(budget, Budget.cost(kind), facts: 1) do
-      parse_value(input, size, depth, tokens - 1, budget)
-    end
+  defp value(input, size, depth, tokens, budget, keep) do
+    with {:ok, budget} <- count(budget),
+         do: parse_value(input, size, depth, tokens - 1, budget, keep)
   end
 
-  defp parse_value(<<?", _::binary>> = input, size, _depth, tokens, budget) do
+  defp parse_value(<<?", _::binary>> = input, size, _depth, tokens, budget, keep) do
     start = size - byte_size(input)
+    kept? = keep in [:all, :read]
 
-    with {:ok, value, rest, budget} <- take_string(input, budget) do
-      {:ok, {:str, value, start, byte_size(input) - byte_size(rest)}, rest, tokens, budget}
-    end
-  end
+    with {:ok, budget} <- grow(budget, if(kept?, do: @string_words, else: 0)),
+         {:ok, value, rest, budget} <- take_string(input, budget, kept?) do
+      value =
+        if kept?,
+          do: {:str, value, start, byte_size(input) - byte_size(rest)},
+          else: @skipped_string
 
-  defp parse_value(<<"{", rest::binary>>, size, depth, tokens, budget) do
-    with {:ok, budget} <- reserve(budget, Budget.cost(:frame)) do
-      result =
-        case skip(rest) do
-          <<"}", rest::binary>> -> {:ok, {:object, []}, rest, tokens, budget}
-          rest -> object(rest, size, depth + 1, tokens, budget, [], 0)
-        end
-
-      release_result(result, Budget.cost(:frame))
-    end
-  end
-
-  defp parse_value(<<"[", rest::binary>>, size, depth, tokens, budget) do
-    with {:ok, budget} <- reserve(budget, Budget.cost(:frame)) do
-      result =
-        case skip(rest) do
-          <<"]", rest::binary>> -> {:ok, [], rest, tokens, budget}
-          rest -> array(rest, size, depth + 1, tokens, budget, [], 0)
-        end
-
-      release_result(result, Budget.cost(:frame))
-    end
-  end
-
-  defp parse_value(<<"null", rest::binary>>, _size, _depth, tokens, budget),
-    do: {:ok, nil, rest, tokens, budget}
-
-  defp parse_value(<<"true", rest::binary>>, _size, _depth, tokens, budget),
-    do: {:ok, true, rest, tokens, budget}
-
-  defp parse_value(<<"false", rest::binary>>, _size, _depth, tokens, budget),
-    do: {:ok, false, rest, tokens, budget}
-
-  defp parse_value(<<char, _::binary>> = input, _size, _depth, tokens, budget)
-       when char in ~c"-0123456789" do
-    with {:ok, value, rest, budget} <- number(input, budget) do
       {:ok, value, rest, tokens, budget}
     end
   end
 
-  defp parse_value(_input, _size, _depth, _tokens, budget), do: {:error, :invalid_json, budget}
+  defp parse_value(<<"{", rest::binary>>, size, depth, tokens, budget, keep) do
+    with {:ok, budget} <- reserve(budget, Budget.heap(@frame_words)),
+         {:ok, budget} <- grow(budget, if(kept?(keep), do: @object_words, else: 0)) do
+      result =
+        case skip(rest) do
+          <<"}", rest::binary>> -> {:ok, {:object, []}, rest, tokens, budget}
+          rest -> object(rest, size, depth + 1, tokens, budget, keep, [], 0)
+        end
 
-  defp object(input, size, depth, tokens, budget, acc, count) when tokens > 0 do
-    with {:ok, budget} <-
-           charge(budget, Budget.cost(:json_pair) + Budget.cost(:list_cell), facts: 1),
-         {:ok, budget} <- reserve(budget, pair_scratch()),
-         {:ok, key, rest, budget} <- take_string(input, budget),
+      release_frame(result)
+    end
+  end
+
+  defp parse_value(<<"[", rest::binary>>, size, depth, tokens, budget, keep) do
+    # A control document that is a list has nothing to read.
+    keep = if keep == :read and depth == 0, do: :skip, else: keep
+
+    with {:ok, budget} <- reserve(budget, Budget.heap(@frame_words)) do
+      result =
+        case skip(rest) do
+          <<"]", rest::binary>> -> {:ok, [], rest, tokens, budget}
+          rest -> array(rest, size, depth + 1, tokens, budget, keep, [])
+        end
+
+      release_frame(result)
+    end
+  end
+
+  defp parse_value(<<"null", rest::binary>>, _size, _depth, tokens, budget, _keep),
+    do: {:ok, nil, rest, tokens, budget}
+
+  defp parse_value(<<"true", rest::binary>>, _size, _depth, tokens, budget, _keep),
+    do: {:ok, true, rest, tokens, budget}
+
+  defp parse_value(<<"false", rest::binary>>, _size, _depth, tokens, budget, _keep),
+    do: {:ok, false, rest, tokens, budget}
+
+  defp parse_value(<<char, _::binary>> = input, _size, _depth, tokens, budget, keep)
+       when char in ~c"-0123456789" do
+    with {:ok, value, rest, budget} <- number(input, budget, keep) do
+      {:ok, value, rest, tokens, budget}
+    end
+  end
+
+  defp parse_value(_input, _size, _depth, _tokens, budget, _keep),
+    do: {:error, :invalid_json, budget}
+
+  defp object(input, size, depth, tokens, budget, keep, acc, kept) when tokens > 0 do
+    with {:ok, budget} <- count(budget),
+         {:ok, budget} <- grow(budget, if(kept?(keep), do: @pair_words, else: 0)),
+         {:ok, key, rest, budget} <- take_string(input, budget, kept?(keep)),
          {:ok, rest, budget} <- object_value_input(rest, budget),
+         member = member(keep, key),
          {:ok, decoded, rest, tokens, budget} <-
-           value(skip(rest), size, depth, tokens - 1, budget) do
+           value(skip(rest), size, depth, tokens - 1, budget, member) do
+      {acc, kept} = if member == :skip, do: {acc, kept}, else: {[{key, decoded} | acc], kept + 1}
+
       case skip(rest) do
         <<",", rest::binary>> ->
-          object(skip(rest), size, depth, tokens, budget, [{key, decoded} | acc], count + 1)
+          object(skip(rest), size, depth, tokens, budget, keep, acc, kept)
 
         <<"}", rest::binary>> ->
-          pairs = [{key, decoded} | acc] |> Enum.reverse() |> collapse_pairs()
-
-          with {:ok, budget} <- release(budget, pair_scratch() * (count + 1)) do
-            {:ok, {:object, pairs}, rest, tokens, budget}
-          end
+          with {:ok, pairs, budget} <- collapse(acc, kept, budget),
+               do: {:ok, {:object, pairs}, rest, tokens, budget}
 
         _ ->
           {:error, :invalid_json, budget}
@@ -150,8 +177,15 @@ defmodule Crawler.ImportMap.JSON do
     end
   end
 
-  defp object(_input, _size, _depth, _tokens, budget, _acc, _count),
+  defp object(_input, _size, _depth, _tokens, budget, _keep, _acc, _kept),
     do: {:error, {:limit, :max_tokens}, budget}
+
+  defp kept?(keep), do: keep in [:all, :read]
+
+  defp member(:all, _key), do: :all
+  defp member(:read, key) when key in @read_members, do: :read
+  defp member(:read, key) when key in @type_members, do: :types
+  defp member(_keep, _key), do: :skip
 
   defp object_value_input(rest, budget) do
     case skip(rest) do
@@ -160,24 +194,29 @@ defmodule Crawler.ImportMap.JSON do
     end
   end
 
-  # Pair reversal, duplicate collapse, and persistent map revisions overlap.
-  defp pair_scratch,
-    do: Budget.cost(:map_entry, 4) + Budget.cost(:list_cell, 4) + Budget.cost(:json_pair)
+  defp collapse(pairs, count, budget) when count < 2, do: {:ok, pairs, budget}
 
-  defp array(input, size, depth, tokens, budget, acc, count) do
-    with {:ok, budget} <- charge(budget, Budget.cost(:list_cell)),
-         {:ok, budget} <- reserve(budget, Budget.cost(:list_cell)),
-         {:ok, decoded, rest, tokens, budget} <- value(input, size, depth, tokens, budget) do
+  defp collapse(pairs, count, budget) do
+    scratch = Budget.heap(@collapse_words, count)
+
+    with {:ok, budget} <- reserve(budget, scratch) do
+      pairs = pairs |> Enum.reverse() |> collapse_pairs()
+      with {:ok, budget} <- release(budget, scratch), do: {:ok, pairs, budget}
+    end
+  end
+
+  defp array(input, size, depth, tokens, budget, keep, acc) do
+    with {:ok, budget} <- grow(budget, if(keep == :skip, do: 0, else: @item_words)),
+         {:ok, decoded, rest, tokens, budget} <-
+           value(input, size, depth, tokens, budget, item(keep)) do
+      acc = if keep == :skip, do: acc, else: [decoded | acc]
+
       case skip(rest) do
         <<",", rest::binary>> ->
-          array(skip(rest), size, depth, tokens, budget, [decoded | acc], count + 1)
+          array(skip(rest), size, depth, tokens, budget, keep, acc)
 
         <<"]", rest::binary>> ->
-          values = Enum.reverse([decoded | acc])
-
-          with {:ok, budget} <- release(budget, Budget.cost(:list_cell, count + 1)) do
-            {:ok, values, rest, tokens, budget}
-          end
+          {:ok, Enum.reverse(acc), rest, tokens, budget}
 
         _ ->
           {:error, :invalid_json, budget}
@@ -185,149 +224,155 @@ defmodule Crawler.ImportMap.JSON do
     end
   end
 
-  defp release_result({:ok, value, rest, tokens, budget}, scratch) do
-    with {:ok, budget} <- release(budget, scratch),
+  defp item(:types), do: :skip
+  defp item(keep), do: keep
+
+  defp release_frame({:ok, value, rest, tokens, budget}) do
+    with {:ok, budget} <- release(budget, Budget.heap(@frame_words)),
          do: {:ok, value, rest, tokens, budget}
   end
 
-  defp release_result(error, _scratch), do: error
+  defp release_frame(error), do: error
 
-  defp take_string(<<?", rest::binary>>, budget) do
-    with {:ok, budget} <- charge(budget, Budget.cost(:binary)),
-         {:ok, budget} <- reserve(budget, Budget.cost(:frame)) do
-      string(rest, [], @max_string_bytes, budget, Budget.cost(:frame))
+  # The first pass checks the string and finds its end. Only a kept string with
+  # escapes is read again, to a new binary.
+  defp take_string(<<?", rest::binary>>, budget, kept?) do
+    with {:ok, length, escaped?, budget} <-
+           string(rest, 0, @max_string_bytes, false, budget) do
+      <<raw::binary-size(length), ?", rest::binary>> = rest
+
+      with {:ok, value, budget} <- string_value(raw, escaped? and kept?, budget),
+           do: {:ok, value, rest, budget}
     end
   end
 
-  defp take_string(_input, budget), do: {:error, :invalid_json, budget}
+  defp take_string(_input, budget, _kept?), do: {:error, :invalid_json, budget}
 
-  defp string(<<?", rest::binary>>, acc, _remaining, budget, scratch) do
-    decoded = IO.iodata_to_binary(Enum.reverse(acc))
-    with {:ok, budget} <- release(budget, scratch), do: {:ok, decoded, rest, budget}
+  defp string_value(raw, false, budget), do: {:ok, raw, budget}
+
+  # The text grows by doubling, and the block that it leaves can still be there.
+  defp string_value(raw, true, budget) do
+    length = byte_size(raw)
+    scratch = 3 * length + 256 + Budget.heap_binary(length)
+
+    with {:ok, budget} <- reserve(budget, scratch) do
+      value = raw |> unescape(<<>>) |> :binary.copy()
+      size = byte_size(value)
+
+      with {:ok, budget} <- release(budget, scratch),
+           {:ok, budget} <-
+             grow(budget, Budget.binary_words(size), Budget.binary_bytes(size)),
+           do: {:ok, value, budget}
+    end
   end
 
-  defp string(<<?\\, escape, rest::binary>>, acc, remaining, budget, scratch)
-       when escape in [?", ?\\, ?/, ?b, ?f, ?n, ?r, ?t] do
-    decoded =
-      case escape do
-        ?b -> ?\b
-        ?f -> ?\f
-        ?n -> ?\n
-        ?r -> ?\r
-        ?t -> ?\t
-        other -> other
-      end
+  defp string(<<?", _rest::binary>>, length, _remaining, escaped?, budget),
+    do: {:ok, length, escaped?, budget}
 
-    string_code(rest, decoded, 2, acc, remaining, budget, scratch)
-  end
+  defp string(<<?\\, escape, rest::binary>>, length, remaining, _escaped?, budget)
+       when escape in [?", ?\\, ?/, ?b, ?f, ?n, ?r, ?t],
+       do: escape(rest, 2, length, remaining, budget)
 
-  defp string(<<"\\u", hex::binary-size(4), rest::binary>>, acc, remaining, budget, scratch) do
+  defp string(<<"\\u", hex::binary-size(4), rest::binary>>, length, remaining, _escaped?, budget) do
     case code_unit(hex) do
       {:ok, high} when high in 0xD800..0xDBFF ->
-        surrogate_pair(high, rest, acc, remaining - 6, budget, scratch)
+        surrogate_pair(rest, length + 6, remaining - 6, budget)
 
       {:ok, low} when low in 0xDC00..0xDFFF ->
         {:error, :invalid_json, budget}
 
-      {:ok, code} ->
-        string_code(rest, code, 6, acc, remaining, budget, scratch)
+      {:ok, _code} ->
+        escape(rest, 6, length, remaining, budget)
 
       :error ->
         {:error, :invalid_json, budget}
     end
   end
 
-  defp string(<<?\\, _::binary>>, _acc, _remaining, budget, _scratch),
+  defp string(<<?\\, _::binary>>, _length, _remaining, _escaped?, budget),
     do: {:error, :invalid_json, budget}
 
-  defp string(input, acc, remaining, budget, scratch) do
-    segment = Budget.cost(:segment) + Budget.cost(:list_cell, 2)
-
-    with {:ok, budget} <- count(budget, :facts),
-         {:ok, budget} <- reserve(budget, segment),
-         {:ok, length, budget} <- raw_string(input, 0, remaining, budget) do
-      <<raw::binary-size(length), rest::binary>> = input
-      string(rest, [raw | acc], remaining - length, budget, scratch + segment)
-    end
-  end
-
-  defp string_code(_rest, _code, consumed, _acc, remaining, budget, _scratch)
-       when consumed > remaining,
-       do: {:error, {:limit, :max_string_bytes}, budget}
-
-  defp string_code(rest, code, consumed, acc, remaining, budget, scratch) do
-    bytes = utf8_bytes(code)
-    segment = Budget.cost(:segment) + Budget.cost(:list_cell, 2) + bytes
-
-    with {:ok, budget} <- charge(budget, bytes, facts: 1),
-         {:ok, budget} <- reserve(budget, segment) do
-      string(rest, [<<code::utf8>> | acc], remaining - consumed, budget, scratch + segment)
-    end
-  end
-
-  defp raw_string(<<char, _::binary>>, length, _remaining, budget) when char in [?", ?\\],
-    do: {:ok, length, budget}
-
-  defp raw_string(<<char::utf8, _::binary>> = input, length, remaining, budget)
-       when char >= 0x20 do
-    bytes = utf8_bytes(char)
-
-    if bytes > remaining do
-      {:error, {:limit, :max_string_bytes}, budget}
+  defp string(input, length, remaining, escaped?, budget) do
+    with {:ok, budget} <- count(budget),
+         {:ok, bytes} <- raw_string(input, 0, remaining) do
+      rest = binary_part(input, bytes, byte_size(input) - bytes)
+      string(rest, length + bytes, remaining - bytes, escaped?, budget)
     else
-      capacity = min(min(byte_size(input), remaining), @raw_chunk_bytes)
-      # Prepay bounded output chunks within the same UTF-8 scan.
-      capacity =
-        case Budget.available(budget) do
-          :infinity -> capacity
-          available -> max(bytes, min(capacity, available))
-        end
-
-      with {:ok, budget} <- reserve(budget, capacity),
-           do: raw_chunk(input, length, remaining, budget, capacity, 0)
+      {:error, reason} -> {:error, reason, budget}
+      error -> error
     end
   end
 
-  defp raw_string(_input, _length, _remaining, budget), do: {:error, :invalid_json, budget}
+  defp escape(_rest, consumed, _length, remaining, budget) when consumed > remaining,
+    do: {:error, {:limit, :max_string_bytes}, budget}
 
-  defp raw_chunk(<<char, _::binary>>, length, _remaining, budget, reserved, used)
-       when char in [?", ?\\] do
-    with {:ok, budget} <- settle(budget, reserved, used), do: {:ok, length, budget}
+  defp escape(rest, consumed, length, remaining, budget) do
+    with {:ok, budget} <- count(budget),
+         do: string(rest, length + consumed, remaining - consumed, true, budget)
   end
 
-  defp raw_chunk(<<char::utf8, rest::binary>> = input, length, remaining, budget, reserved, used)
-       when char >= 0x20 do
+  defp surrogate_pair(<<"\\u", hex::binary-size(4), rest::binary>>, length, remaining, budget) do
+    case code_unit(hex) do
+      {:ok, low} when low in 0xDC00..0xDFFF -> escape(rest, 6, length, remaining, budget)
+      _ -> {:error, :invalid_json, budget}
+    end
+  end
+
+  defp surrogate_pair(_rest, _length, _remaining, budget),
+    do: {:error, :invalid_json, budget}
+
+  defp raw_string(<<char, _::binary>>, length, _remaining) when char in [?", ?\\],
+    do: {:ok, length}
+
+  defp raw_string(<<char::utf8, rest::binary>>, length, remaining) when char >= 0x20 do
     bytes = utf8_bytes(char)
 
-    cond do
-      bytes > remaining ->
-        {:error, {:limit, :max_string_bytes}, budget}
+    if bytes > remaining,
+      do: {:error, {:limit, :max_string_bytes}},
+      else: raw_string(rest, length + bytes, remaining - bytes)
+  end
 
-      used + bytes <= reserved ->
-        raw_chunk(rest, length + bytes, remaining - bytes, budget, reserved, used + bytes)
+  defp raw_string(_input, _length, _remaining), do: {:error, :invalid_json}
 
-      true ->
-        with {:ok, budget} <- settle(budget, reserved, used),
-             do: raw_string(input, length, remaining, budget)
+  defp unescape(<<>>, text), do: text
+
+  defp unescape(<<"\\u", high::binary-size(4), rest::binary>>, text) do
+    case {String.to_integer(high, 16), rest} do
+      {high, <<"\\u", low::binary-size(4), rest::binary>>} when high in 0xD800..0xDBFF ->
+        code = 0x10000 + (high - 0xD800) * 0x400 + (String.to_integer(low, 16) - 0xDC00)
+        unescape(rest, <<text::binary, code::utf8>>)
+
+      {code, rest} ->
+        unescape(rest, <<text::binary, code::utf8>>)
     end
   end
 
-  defp raw_chunk(_input, _length, _remaining, budget, _reserved, _used),
-    do: {:error, :invalid_json, budget}
+  defp unescape(<<?\\, escape, rest::binary>>, text),
+    do: unescape(rest, <<text::binary, unescaped(escape)>>)
+
+  defp unescape(<<char, rest::binary>>, text), do: unescape(rest, <<text::binary, char>>)
+
+  defp unescaped(?b), do: ?\b
+  defp unescaped(?f), do: ?\f
+  defp unescaped(?n), do: ?\n
+  defp unescaped(?r), do: ?\r
+  defp unescaped(?t), do: ?\t
+  defp unescaped(other), do: other
 
   defp utf8_bytes(code) when code <= 0x7F, do: 1
   defp utf8_bytes(code) when code <= 0x7FF, do: 2
   defp utf8_bytes(code) when code <= 0xFFFF, do: 3
   defp utf8_bytes(_code), do: 4
 
-  defp number(input, budget) do
+  defp number(input, budget, keep) do
     with {:ok, budget} <- reserve(budget, Budget.cost(:frame)),
-         {:ok, length, budget} <- number_length(input, 0, budget) do
+         {:ok, length, budget} <- number_length(input, 0, budget),
+         {:ok, budget} <- grow(budget, if(kept?(keep), do: number_words(length), else: 0)) do
       text = binary_part(input, 0, length)
 
       case Regex.run(@number, text) do
         [^text] ->
-          value = parse_number(text)
+          value = if kept?(keep), do: parse_number(text)
 
           with {:ok, budget} <-
                  release(budget, Budget.cost(:frame) + length * @number_scratch_per_byte) do
@@ -340,12 +385,14 @@ defmodule Crawler.ImportMap.JSON do
     end
   end
 
+  # A small integer is in its cell. A digit of a large one takes less than 4 bits.
+  defp number_words(length), do: 2 + div(length, 16)
+
   defp number_length(<<char, rest::binary>>, length, budget) when char in ~c"-+0123456789.eE" do
     if length == @max_number_bytes do
       {:error, {:limit, :max_number_bytes}, budget}
     else
-      with {:ok, budget} <- charge(budget, 1),
-           {:ok, budget} <- reserve(budget, @number_scratch_per_byte) do
+      with {:ok, budget} <- reserve(budget, @number_scratch_per_byte) do
         number_length(rest, length + 1, budget)
       end
     end
@@ -370,27 +417,6 @@ defmodule Crawler.ImportMap.JSON do
     ArgumentError -> :non_finite
   end
 
-  defp surrogate_pair(
-         high,
-         <<"\\u", hex::binary-size(4), rest::binary>>,
-         acc,
-         remaining,
-         budget,
-         scratch
-       ) do
-    case code_unit(hex) do
-      {:ok, low} when low in 0xDC00..0xDFFF ->
-        code = 0x10000 + (high - 0xD800) * 0x400 + (low - 0xDC00)
-        string_code(rest, code, 6, acc, remaining, budget, scratch)
-
-      _ ->
-        {:error, :invalid_json, budget}
-    end
-  end
-
-  defp surrogate_pair(_high, _rest, _acc, _remaining, budget, _scratch),
-    do: {:error, :invalid_json, budget}
-
   defp code_unit(hex) do
     if hex =~ ~r/^[0-9a-fA-F]{4}$/, do: {:ok, String.to_integer(hex, 16)}, else: :error
   end
@@ -398,15 +424,13 @@ defmodule Crawler.ImportMap.JSON do
   defp skip(<<char, rest::binary>>) when char in [?\s, ?\t, ?\n, ?\r], do: skip(rest)
   defp skip(rest), do: rest
 
-  defp charge(budget, bytes, counters \\ []),
-    do: budget_result(Budget.charge(budget, bytes, counters), budget)
+  defp count(budget), do: budget_result(Budget.count(budget, :facts), budget)
 
-  defp count(budget, key), do: budget_result(Budget.count(budget, key), budget)
+  defp grow(budget, words, bytes \\ 0),
+    do: budget_result(Budget.grow(budget, words, bytes), budget)
+
   defp reserve(budget, bytes), do: budget_result(Budget.reserve(budget, bytes), budget)
   defp release(budget, bytes), do: budget_result(Budget.release(budget, bytes), budget)
-
-  defp settle(budget, reserved, retained),
-    do: budget_result(Budget.settle(budget, reserved, retained), budget)
 
   defp budget_result({:ok, budget}, _previous), do: {:ok, budget}
   defp budget_result({:error, reason}, budget), do: {:error, reason, budget}

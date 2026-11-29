@@ -320,7 +320,7 @@ defmodule Crawler.Analysis.PolicyTest do
       assert ref.url == "https://example.test/dir/docs/next"
       raw = analysis.regions[analysis.root].facts.tags
       [foreign, valid] = Enum.filter(raw, &(&1.name == "base"))
-      assert hd(foreign.attributes).value == "https://wrong.test/"
+      assert hd(foreign.attributes).decoded == "https://wrong.test/"
       assert hd(foreign.attributes).span != nil
       assert hd(valid.attributes).name == "href"
       assert {:ok, output} = Analysis.render(analysis, [ref], &Analysis.online_fallback/1)

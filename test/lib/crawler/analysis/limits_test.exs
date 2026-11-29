@@ -186,7 +186,7 @@ defmodule Crawler.Analysis.LexicalReuseTest do
 
     calls = [
       {Crawler.Parser.CssParser.Scanner, :analyze_result, 3},
-      {Crawler.ImportMap.JSON, :decode_located_result, 2}
+      {Crawler.ImportMap.JSON, :decode_located_result, 3}
     ]
 
     for call <- calls, do: trace_call_count(call)
@@ -209,7 +209,7 @@ defmodule Crawler.Analysis.LexicalReuseTest do
   test "invalid data source maps are not parsed again during repeated interpretation" do
     source = ~S|//# sourceMappingURL=data:application/json,{"version":3,"sources":["bad\q"]}|
     opts = %{content_type: "text/javascript", url: "https://example.test/app.js"}
-    call = {Crawler.ImportMap.JSON, :decode_located_result, 2}
+    call = {Crawler.ImportMap.JSON, :decode_located_result, 3}
     trace_call_count(call)
 
     try do
@@ -415,8 +415,10 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     assert {:ok, limits} = Crawler.Analysis.Limits.new(opts)
     assert {:ok, seed} = Budget.charge(Budget.new(limits), 4096, facts: 2, regions: 1)
     assert {:ok, seed} = Budget.reserve(seed, 700)
-    small = ~s|<script type="importmap">["x",]</script>|
-    large = ~s|<script type="importmap">["| <> String.duplicate("x", 10_000) <> ~s|",]</script>|
+    small = ~s|<script type="importmap">["\\nx",]</script>|
+    # A string with escapes is decoded to a new binary.
+    large =
+      ~s|<script type="importmap">["\\n| <> String.duplicate("x", 100_000) <> ~s|",]</script>|
 
     assert {:ok, _root, small_regions, _stats, small_budget} =
              Crawler.Analysis.Lexical.run(small, opts, limits, seed)
@@ -441,7 +443,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
       ~s|<script type="importmap">[0,0,0,0,]</script><script type="importmap">{"imports":{"lib":"./lib.js"}}</script><script type="speculationrules">[0,0,0,0,]</script><script type="module">import "lib";</script>|
 
     opts = Map.put(@opts, :assets, ["js"])
-    calls = [{Crawler.ImportMap.JSON, :decode_located_result, 2}, {Budget, :new, 1}]
+    calls = [{Crawler.ImportMap.JSON, :decode_located_result, 3}, {Budget, :new, 1}]
     for call <- calls, do: trace_call_count(call)
 
     try do
@@ -454,7 +456,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
 
       assert {:call_count, 3} =
                :erlang.trace_info(
-                 {Crawler.ImportMap.JSON, :decode_located_result, 2},
+                 {Crawler.ImportMap.JSON, :decode_located_result, 3},
                  :call_count
                )
 
@@ -948,7 +950,7 @@ defmodule Crawler.Analysis.CachedAllocationTest do
       {Crawler.XMLSpans, :analyze_result, 3},
       {Crawler.Parser.JsParser.Scanner, :scan_result, 3},
       {Crawler.Parser.CssParser.Scanner, :analyze_result, 3},
-      {Crawler.ImportMap.JSON, :decode_located_result, 2}
+      {Crawler.ImportMap.JSON, :decode_located_result, 3}
     ]
 
     for call <- calls, do: trace_call_count(call)
@@ -1113,7 +1115,7 @@ defmodule Crawler.Analysis.CachedAllocationTest do
 
   test "JSON role orders and JavaScript cache hits use existing facts with zero scans" do
     calls = [
-      {Crawler.ImportMap.JSON, :decode_located_result, 2},
+      {Crawler.ImportMap.JSON, :decode_located_result, 3},
       {Crawler.Parser.JsParser.Scanner, :scan_result, 3}
     ]
 

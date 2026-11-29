@@ -184,11 +184,7 @@ defmodule Crawler.Analysis.Interpretation do
     location = opts[:document_url] || opts[:referrer_url] || opts[:url]
 
     with {:ok, base, budget} <- html_document_base(region, opts, base, budget),
-         {:ok, tags, budget} <-
-           if(region.kind == :xml,
-             do: XMLSpans.resolve_bases_result(region.facts.tags, base, budget),
-             else: {:ok, region.facts.tags, budget}
-           ),
+         {:ok, bases, budget} <- element_bases(region, base, budget),
          scratch = document_scratch(region, analysis),
          {:ok, budget} <- Budget.reserve(budget, scratch) do
       opts =
@@ -198,7 +194,7 @@ defmodule Crawler.Analysis.Interpretation do
         |> Map.put(:referrer_url, base)
         |> Map.put_new(:style_group, location)
 
-      document = %{options: opts, tags: tags, region: region, base: base, scratch: scratch}
+      document = %{options: opts, region: region, base: base, bases: bases, scratch: scratch}
 
       {styles, _state} =
         walk_document(document, analysis, {%{}, nil}, fn _tag, children, base, {styles, nil} ->
@@ -218,6 +214,11 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
+  defp element_bases(%{kind: :xml} = region, base, budget),
+    do: XMLSpans.resolve_bases_result(region.facts.tags, base, budget)
+
+  defp element_bases(_region, _base, budget), do: {:ok, %{}, budget}
+
   defp style_bases(children, base, analysis, styles) do
     Enum.reduce(children, styles, fn id, styles ->
       if analysis.regions[id].kind == :css, do: Map.put(styles, id, base), else: styles
@@ -226,8 +227,8 @@ defmodule Crawler.Analysis.Interpretation do
 
   # Reduces the tags with their children and their base. The children of a
   # document are in the order of its tags.
-  defp walk_document(%{tags: tags, region: region} = document, analysis, acc, fun),
-    do: walk_tags(tags, region.children, document, analysis.regions, acc, fun)
+  defp walk_document(%{region: region} = document, analysis, acc, fun),
+    do: walk_tags(region.facts.tags, region.children, document, analysis.regions, acc, fun)
 
   defp walk_tags([], _children, _document, _regions, acc, _fun), do: acc
 
@@ -239,7 +240,7 @@ defmodule Crawler.Analysis.Interpretation do
 
   defp walk_tags([tag | tags], children, document, regions, acc, fun) do
     {own, children} = own_children(children, tag.span, regions, [])
-    base = if document.region.kind == :xml, do: tag.effective_base, else: document.base
+    base = XMLSpans.effective_base(tag, document.base, document.bases)
 
     case fun.(tag, own, base, acc) do
       {:cont, acc} -> walk_tags(tags, children, document, regions, acc, fun)
@@ -315,7 +316,7 @@ defmodule Crawler.Analysis.Interpretation do
 
   defp document(region, opts, state) do
     with {:ok, prepared, budget} <- prepare_document(region, opts, state.analysis, state.budget),
-         {:ok, opts, budget} <- robots_options(region, prepared.tags, prepared.options, budget),
+         {:ok, opts, budget} <- robots_options(region, prepared.options, budget),
          {:ok, opts, budget} <- document_css(prepared.sheets, opts, state.analysis, budget),
          {:ok, state} <- instructions(region, opts, %{state | budget: budget}) do
       initial = %{opts: Map.put(opts, :import_map, ImportMap.empty()), manifest: false}
@@ -357,7 +358,9 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp robots_options(region, tags, opts, budget) do
+  defp robots_options(region, opts, budget) do
+    tags = region.facts.tags
+
     cond do
       opts[:respect_robots] == false ->
         {:ok, Map.put(opts, :robots_nofollow, false), budget}

@@ -541,7 +541,7 @@ defmodule Crawler.Parser.SourceMap do
   end
 
   defp reduce_data_payload(payload, base, budget, acc, emit) do
-    case JSON.decode_located_result(payload, budget) do
+    case JSON.decode_located_result(payload, budget, :read) do
       {:ok, ast, budget} ->
         reduce_located(ast, %{url: base}, budget, acc, fn entry, acc, budget ->
           with {:ok, budget} <- Budget.charge(budget, Budget.cost(:token)),

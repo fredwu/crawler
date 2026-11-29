@@ -20,8 +20,8 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   # The state and the garbage of one token.
   @scan_scratch 8_192
-  # The map of the facts, which gets the notes and the URLs of the source maps.
-  @facts_words 40
+  # The map of the facts. The notes and the URLs of the source maps replace values.
+  @facts_words 20
   # A block that is open, or a function that is open with its fallback.
   @frame_words 12
   # A record with its cells, its lists, and the fallback of a variable.
@@ -39,7 +39,9 @@ defmodule Crawler.Parser.CssParser.Scanner do
       comments: state.comments,
       bindings: Enum.reverse(state.bindings),
       uses: Enum.reverse(state.uses),
-      registrations: Enum.reverse(state.registrations)
+      registrations: Enum.reverse(state.registrations),
+      source_map_notes: [],
+      source_map_urls: []
     }
 
     budget =

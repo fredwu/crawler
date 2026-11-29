@@ -76,7 +76,7 @@ defmodule Crawler.Sitemap.Document do
   def from_analysis(%Analysis{} = analysis, collection, opts) when is_map(opts) do
     with {:ok, budget} <- Analysis.continuation_budget(analysis, collection),
          :xml <- analysis.mode,
-         %{kind: :xml} = root <- analysis.regions[analysis.root] do
+         %{kind: :xml, facts: %{document_summary: _}} = root <- analysis.regions[analysis.root] do
       limits = document_limits(opts)
       deadline = Map.get(opts, :deadline)
 
@@ -142,7 +142,6 @@ defmodule Crawler.Sitemap.Document do
 
   defp fact_elements([tag | rest], state, skipped) do
     check_deadline!(state.deadline)
-    state = token(state, elem(tag.span, 1))
 
     cond do
       tag.closing? and skipped > 1 ->
