@@ -22,10 +22,9 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
   # A page of links only has far more references than the share of a page allows.
   test "a page that outgrows its share is analyzed again with the whole budget", c do
     html = String.duplicate("<a href=x>", 300)
-    assert {300, [share, lexical, whole | _]} = fetch(c, html, "text/html")
+    assert {300, [share, whole, share, whole | _]} = fetch(c, html, "text/html")
 
     assert share == Budget.estimate(20_000_000, byte_size(html))
-    assert lexical == share
     assert whole > 15_000_000
   end
 
@@ -42,10 +41,11 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
   test "a limit that the whole budget does not lift is reported once it was tried", c do
     html = String.duplicate("<a href=x>", 1_300)
 
-    assert {{:error, {:limit, _key}}, [_decode, lexical, whole]} =
+    assert {{:error, {:limit, _key}}, reserved} =
              fetch(c, html, "text/html", %{max_analysis_bytes: 6_000_000})
 
-    assert lexical == Budget.estimate(6_000_000, byte_size(html))
+    share = Budget.estimate(6_000_000, byte_size(html))
+    assert [_decode, _whole, ^share, whole] = reserved
     assert whole > 5_000_000
   end
 

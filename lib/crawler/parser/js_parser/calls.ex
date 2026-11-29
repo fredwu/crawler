@@ -68,16 +68,20 @@ defmodule Crawler.Parser.JsParser.Calls do
   # A site is `{kind, paren, close}`. A site that is not a call has no paren, and
   # still counts as a fact. A call without an end has no close.
   defp sites(%{source: source, masked: masked, strings: strings, goal: goal}, state) do
-    {sites, state} =
-      CallSites.reduce(source, {[], state}, fn
+    # The facts are counted when the calls are collected. Sites that exceed them
+    # end the search here, before their parens are paired.
+    {sites, _facts, state} =
+      CallSites.reduce(source, {[], 0, state}, fn
         {:url, _start, _paren}, found when goal != :module ->
           found
 
-        {kind, start, paren}, {sites, {budget, held}} ->
+        {kind, start, paren}, {sites, facts, {budget, held}} ->
+          facts = facts + site_facts(kind)
           bytes = Budget.heap(@site_words)
           budget = reserve(budget, bytes)
+          take_budget(Budget.count(budget, :facts, facts))
           paren = if call?(masked, strings, start, paren), do: paren
-          {[{kind, paren} | sites], {budget, held + bytes}}
+          {[{kind, paren} | sites], facts, {budget, held + bytes}}
       end)
 
     sites = Enum.reverse(sites)

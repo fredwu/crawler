@@ -211,9 +211,9 @@ defmodule Crawler.Analysis.Budget do
   def refund(_budget, _bytes), do: {:error, :invalid_budget_charge}
 
   # Few documents need more than this for their bytes; one that does is analyzed
-  # again with its whole budget. Scripts have the most tokens for their bytes.
+  # again with its whole budget. Markup is charged for each reference that it has.
   @estimate_base 262_144
-  @estimate_rates %{markup: 384, script: 1_280}
+  @estimate_rates %{markup: 64, script: 32}
 
   @doc """
   Runs `work` with a share of the budget that usually suffices for `bytes` of

@@ -58,7 +58,19 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
     assert 20 * extraction < lexical
   end
 
-  test "unclosed and nested calls do not rescan the rest of the source" do
+  test "the fact limit ends the search for calls at the first site that exceeds it" do
+    source = String.duplicate("new Worker(", 2_000)
+    limits = %{max_total_bytes: 100_000_000, max_facts: 1, max_regions: 10}
+    budget = Budget.new(Map.merge(limits, %{max_occurrences: 10, max_edits: 10}))
+    scan = {mask(source), [], []}
+    spans = &Calls.spans_result(source, :module, scan, &1)
+    limited = work(fn -> {:error, {:limit, :lexical_facts}} = spans.(budget) end)
+    whole = work(fn -> {:ok, _calls, _budget} = spans.(Budget.unlimited()) end)
+    assert 20 * limited < whole
+  end
+
+  # The fixture has no string spans, so this is about pairing the parens only.
+  test "the parens of unclosed and nested calls are paired without rescanning the source" do
     for {open, close} <- [
           {~s|importScripts(|, ""},
           {~s|new Worker("a",|, ""},

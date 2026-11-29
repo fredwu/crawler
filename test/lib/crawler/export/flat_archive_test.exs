@@ -131,7 +131,7 @@ defmodule Crawler.Export.FlatArchiveTest do
   end
 
   test "a script that is too large to analyze does not refuse the archive", c do
-    extra = [assets: ["js"], max_analysis_bytes: 2_000_000, max_body: 1_000_000]
+    extra = [assets: ["js"], max_analysis_bytes: 500_000, max_body: 1_000_000]
     opts = crawl(c, 100_000, extra, "/with-script")
     export = ready_export(opts)
     assert Enum.any?(export.manifest["resources"], &String.ends_with?(&1["url"], "/with-script"))
