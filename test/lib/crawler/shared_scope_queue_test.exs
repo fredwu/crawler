@@ -99,7 +99,7 @@ defmodule Crawler.SharedScopeQueueTest do
     refute_receive :resumed_fetch
 
     Crawler.resume(paused)
-    assert_receive :resumed_fetch, 2_000
+    assert_receive :resumed_fetch
     await_idle(paused)
     assert Store.find_processed({url <> "/named-queue/resumed", scope})
     assert Store.ops_count(scope) == 2
@@ -177,7 +177,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Store.pending_count(replacement_scope) == 1
 
     Crawler.resume(old)
-    assert_receive {:old_queue_fetch, handler}, 2_000
+    assert_receive {:old_queue_fetch, handler}
     on_exit(fn -> send(handler, :release) end)
     assert Crawler.running?(old)
     assert {:paused, _, _} = OPQ.info(name)
@@ -196,7 +196,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Store.pending_count(replacement_scope) == 1
 
     Crawler.resume(replacement)
-    assert_receive :new_queue_fetch, 2_000
+    assert_receive :new_queue_fetch
     await_idle(replacement)
     assert Store.find_processed({url <> "/rebound/new", replacement_scope})
     assert :ok = Crawler.stop(replacement)
@@ -232,11 +232,11 @@ defmodule Crawler.SharedScopeQueueTest do
 
     owner = start_crawl(url <> "/retire/owner", owner_scope, req_options, workers: 2)
     on_exit(fn -> Crawler.stop(owner) end)
-    assert_receive {:blocked, :owner, owner_handler}, 2_000
+    assert_receive {:blocked, :owner, owner_handler}
     on_exit(fn -> send(owner_handler, :release) end)
 
     lost = start_crawl(url <> "/retire/lost", shared_scope, req_options, queue: owner[:queue])
-    assert_receive {:blocked, :lost, lost_handler}, 2_000
+    assert_receive {:blocked, :lost, lost_handler}
     on_exit(fn -> send(lost_handler, :release) end)
 
     start_crawl(url <> "/retire/lost-queued", shared_scope, req_options, queue: owner[:queue])
@@ -251,7 +251,7 @@ defmodule Crawler.SharedScopeQueueTest do
     end)
 
     live = start_crawl(url <> "/retire/live", shared_scope, req_options, queue: survivor[:queue])
-    assert_receive {:blocked, :live, live_handler}, 2_000
+    assert_receive {:blocked, :live, live_handler}
     on_exit(fn -> send(live_handler, :release) end)
 
     start_crawl(url <> "/retire/live-queued", shared_scope, req_options, queue: survivor[:queue])

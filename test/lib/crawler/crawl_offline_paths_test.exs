@@ -125,7 +125,7 @@ defmodule Crawler.CrawlOfflinePathsTest do
         managed_test_gates: [{"#{url}/dot/about.me", "a", self(), key}]
       )
 
-    assert_receive {:managed_parser_held, ^key, held, _, _, _}, 2_000
+    assert_receive {:managed_parser_held, ^key, held, _, _, _}
     on_exit(fn -> send(held, {:managed_parser_release, key}) end)
     {:ok, child} = start_crawl("#{url}/dot/about.me/team", parent)
     send(held, {:managed_parser_release, key})

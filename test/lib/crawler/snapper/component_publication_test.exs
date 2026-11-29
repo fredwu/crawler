@@ -55,7 +55,7 @@ defmodule Crawler.Snapper.ComponentPublicationTest do
                )
              end)
 
-    assert_receive {:temp_names, [temp], artifact_path}, 1_000
+    assert_receive {:temp_names, [temp], artifact_path}
     assert String.starts_with?(temp, ".crawler-fs-")
     assert byte_size(temp) < 64
     refute temp =~ filename

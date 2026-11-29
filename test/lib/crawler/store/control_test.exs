@@ -90,7 +90,7 @@ defmodule Crawler.Store.ControlTest do
     OPQ.resume(context.queue)
 
     for {header, cookie} <- [{"A", ["id=one"]}, {"B", ["id=two"]}, {"C", []}] do
-      assert_receive {:control_variant, [^header], ^cookie}, 1_000
+      assert_receive {:control_variant, [^header], ^cookie}
     end
 
     wait(fn ->
@@ -130,8 +130,8 @@ defmodule Crawler.Store.ControlTest do
     refute first.target_handle == second.target_handle
     refute_receive {:deferred_control_session, _}, 10
     OPQ.resume(context.queue)
-    assert_receive {:deferred_control_session, "A"}, 1_000
-    assert_receive {:deferred_control_session, "B"}, 1_000
+    assert_receive {:deferred_control_session, "A"}
+    assert_receive {:deferred_control_session, "B"}
 
     wait(fn ->
       assert %{status: :succeeded} = Store.target_outcome(first.target_handle)
@@ -195,8 +195,8 @@ defmodule Crawler.Store.ControlTest do
 
     assert deep.target_handle != shallow.target_handle
     OPQ.resume(context.queue)
-    assert_receive {:depth_control, "/root"}, 1_000
-    assert_receive {:depth_control, "/child"}, 1_000
+    assert_receive {:depth_control, "/root"}
+    assert_receive {:depth_control, "/child"}
 
     wait(fn ->
       assert %{status: :limited, reason: {:limit, :max_control_depth}} =
@@ -247,7 +247,7 @@ defmodule Crawler.Store.ControlTest do
     refute first.target_handle == second.target_handle
     Application.put_env(:req, :default_options, auth: {:bearer, "B"})
     OPQ.resume(context.queue)
-    assert_receive {:global_control_auth, ["Bearer B"]}, 1_000
+    assert_receive {:global_control_auth, ["Bearer B"]}
 
     wait(fn ->
       assert %{status: :succeeded} = Store.target_outcome(first.target_handle)
@@ -282,7 +282,7 @@ defmodule Crawler.Store.ControlTest do
 
     url = "https://control.test/capped"
     assert {:ok, first} = Crawler.QueueHandler.enqueue_control(url, opts)
-    assert_receive {:capped_control, []}, 1_000
+    assert_receive {:capped_control, []}
     wait(fn -> assert %{status: :succeeded} = Store.target_outcome(first.target_handle) end)
 
     OPQ.pause(context.queue)
@@ -348,7 +348,7 @@ defmodule Crawler.Store.ControlTest do
                })
              )
 
-    assert_receive :single_control_transport, 1_000
+    assert_receive :single_control_transport
 
     wait(fn ->
       assert %{status: :succeeded} = Store.target_outcome(opts.target_handle)

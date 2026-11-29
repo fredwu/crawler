@@ -71,7 +71,7 @@ defmodule Crawler.DeadlineTest do
 
     assert_receive {:started, executor}
     monitor = Process.monitor(executor)
-    assert_receive {:settled, ^executor, true}, 1_000
+    assert_receive {:settled, ^executor, true}
     assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}
     assert Task.await(task) == {:error, {:deadline, :attempt}}
     assert Process.alive?(self())
@@ -117,7 +117,7 @@ defmodule Crawler.DeadlineTest do
     assert_receive {:owned, executor}
     monitor = Process.monitor(executor)
     Process.exit(caller, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}, 1_000
+    assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}
   end
 
   for terminal <- [:result, :raised, :killed] do
@@ -153,21 +153,21 @@ defmodule Crawler.DeadlineTest do
       end)
 
     on_exit(fn -> if Process.alive?(caller), do: Process.exit(caller, :kill) end)
-    assert_receive {:held_executor, executor}, 1_000
+    assert_receive {:held_executor, executor}
     assert :erlang.suspend_process(caller)
     monitor = Process.monitor(executor)
     send(executor, :finish)
-    assert_receive {:DOWN, ^monitor, :process, ^executor, _reason}, 1_000
+    assert_receive {:DOWN, ^monitor, :process, ^executor, _reason}
     assert {:messages, [_ | _]} = Process.info(caller, :messages)
 
     timer_ref = make_ref()
     Process.send_after(self(), {:deadline_elapsed, timer_ref}, Deadline.remaining(deadline))
-    assert_receive {:deadline_elapsed, ^timer_ref}, 2_000
+    assert_receive {:deadline_elapsed, ^timer_ref}
     assert Deadline.check(deadline) == {:error, {:deadline, :attempt}}
     assert :erlang.resume_process(caller)
-    assert_receive {:expired, ^executor}, 1_000
+    assert_receive {:expired, ^executor}
 
-    assert_receive {:returned, {:error, {:deadline, :attempt}}, {:messages, []}}, 1_000
+    assert_receive {:returned, {:error, {:deadline, :attempt}}, {:messages, []}}
     refute_received {:expired, ^executor}
   end
 

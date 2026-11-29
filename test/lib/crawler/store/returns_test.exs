@@ -545,7 +545,7 @@ defmodule Crawler.Store.ReturnsTest do
       if Process.alive?(caller), do: :erlang.resume_process(caller)
     end
 
-    assert_receive {:returned, {:error, {:deadline, :attempt}}, {:messages, []}}, 1_000
+    assert_receive {:returned, {:error, {:deadline, :attempt}}, {:messages, []}}
 
     wait(fn ->
       refute :sys.get_state(Store).resources.receipts[receipt]

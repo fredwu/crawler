@@ -205,7 +205,7 @@ defmodule Crawler.FetcherAuthorityTest do
         |> Fetcher.fetch()
       end)
 
-    assert_receive {:direct_fetch, worker, observed}, 2_000
+    assert_receive {:direct_fetch, worker, observed}
     on_exit(fn -> send(worker, :release) end)
     retired = observe_fetch_execution(worker, observed)
     fresh_generation = Store.drop_scope(nil)
@@ -273,7 +273,7 @@ defmodule Crawler.FetcherAuthorityTest do
           end)
         end)
 
-      assert_receive {:nil_snapshot_held, worker, owned, filesystem}, 2_000
+      assert_receive {:nil_snapshot_held, worker, owned, filesystem}
       on_exit(fn -> send(worker, :release) end)
       retired = observe_fetch_execution(worker, owned)
       filesystem_monitor = Process.monitor(filesystem)
@@ -292,7 +292,7 @@ defmodule Crawler.FetcherAuthorityTest do
       refute fresh_generation == generation
       assert {:ok, {:error, :stale}} = Task.yield(old, 2_000)
       assert_retired_execution(retired)
-      assert_receive {:DOWN, ^filesystem_monitor, :process, ^filesystem, _}, 2_000
+      assert_receive {:DOWN, ^filesystem_monitor, :process, ^filesystem, _}
       assert {:ok, fresh} = ManagedSnapshotHelpers.stage_copy(opts)
       assert fresh.generation == fresh_generation
       assert {:ok, :committed} = ManagedSnapshotHelpers.finalize_copy(fresh)
@@ -343,7 +343,7 @@ defmodule Crawler.FetcherAuthorityTest do
 
   defp assert_retired_execution(retired) do
     %{worker: worker, monitor: monitor, lease: lease, run: {scope, generation}} = retired
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
     refute Authority.execution_current?(lease)
     refute Authority.current?(scope, generation, nil)
 
@@ -384,8 +384,7 @@ defmodule Crawler.FetcherAuthorityTest do
       store = retired.store
 
       assert_receive {:trace, ^store, :receive, event}
-                     when not is_tuple(event) or elem(event, 0) != :system,
-                     2_000
+                     when not is_tuple(event) or elem(event, 0) != :system
 
       await_fetch_cleanup(retired)
     end

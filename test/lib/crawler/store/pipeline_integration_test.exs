@@ -115,7 +115,7 @@ defmodule Crawler.Store.PipelineIntegrationTest do
 
       assert {:ok, admitted} = Crawler.crawl("https://pipeline.test/index", opts)
       on_exit(fn -> Crawler.stop(admitted) end)
-      assert_receive {:pipeline, executor, observation}, 2_000
+      assert_receive {:pipeline, executor, observation}
       assert observation.decoded_bytes == byte_size(source)
       assert observation.rendered_bytes >= byte_size(source)
       assert observation.decoded_same?
@@ -141,7 +141,7 @@ defmodule Crawler.Store.PipelineIntegrationTest do
       end
 
       for receipt <- Enum.uniq([observation.raw_receipt, observation.body_receipt]) do
-        assert_receive {:backing_held, ^receipt}, 1_000
+        assert_receive {:backing_held, ^receipt}
       end
 
       assert :ok = Store.dispose_scope(scope)

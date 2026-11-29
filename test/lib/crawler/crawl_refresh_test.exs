@@ -76,7 +76,7 @@ defmodule Crawler.CrawlRefreshTest do
         req_options: req_options
       )
 
-    assert_receive {:started, old}, 1_000
+    assert_receive {:started, old}
     old_ref = Process.monitor(old)
 
     {:ok, second} =
@@ -90,7 +90,7 @@ defmodule Crawler.CrawlRefreshTest do
         req_options: req_options
       )
 
-    assert_receive {:started, new}, 1_000
+    assert_receive {:started, new}
     send(new, {:release, "NEW"})
 
     wait(fn ->
@@ -99,7 +99,7 @@ defmodule Crawler.CrawlRefreshTest do
     end)
 
     send(old, {:release, "OLD"})
-    assert_receive {:DOWN, ^old_ref, :process, ^old, _}, 1_000
+    assert_receive {:DOWN, ^old_ref, :process, ^old, _}
 
     wait(fn ->
       assert {:normal, %{data: {[], []}}, 1} = OPQ.info(first[:queue])

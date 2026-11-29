@@ -91,7 +91,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       first = unquote(first)
       second = if first == :fetch, do: :parse, else: :fetch
       first_task = start_call(first, c.opts)
-      assert_receive {:requested, "/root", responder}, 2_000
+      assert_receive {:requested, "/root", responder}
       second_task = start_call(second, c.opts)
 
       wait(fn ->
@@ -103,7 +103,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       end)
 
       send(responder, :respond)
-      assert_receive {:parser_called, url, parser, parsed_target}, 2_000
+      assert_receive {:parser_called, url, parser, parsed_target}
       assert url == c.opts.url
       if first == :parse, do: send(parser, {:continue_parser, parsed_target})
       assert_receive {:call_result, :fetch, direct_caller, direct}, call_timeout(c.opts)
@@ -118,14 +118,14 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
         send(parser, {:continue_parser, parsed_target})
       end
 
-      assert_receive {:call_result, :parse, parsed_caller, %Page{} = parsed}, 2_000
+      assert_receive {:call_result, :parse, parsed_caller, %Page{} = parsed}
       assert parsed.body == source
       assert parsed.interpretation.opts.discovery_mode == :parse
       assert parsed.target_handle == parsed_target
       assert_shared_source(direct, parsed)
 
-      assert_receive {:requested, "/child", _}, 2_000
-      assert_receive {:parser_called, child_url, _, _}, 2_000
+      assert_receive {:requested, "/child", _}
+      assert_receive {:parser_called, child_url, _, _}
       assert child_url == "https://discovery-policy.test/child"
       wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(parsed.opts) end)
       assert_separate_artifacts(c, direct, parsed)
@@ -178,25 +178,25 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       })
 
     direct_task = start_call(:fetch, opts)
-    assert_receive {:requested, "/root", responder}, 2_000
+    assert_receive {:requested, "/root", responder}
     parsed_task = start_call(:parse, opts)
     wait(fn -> assert length(root_jobs(opts)) == 2 end)
     send(responder, :respond)
-    assert_receive {:parser_called, url, parser, parsed_target}, 2_000
+    assert_receive {:parser_called, url, parser, parsed_target}
     assert url == opts.url
-    assert_receive {:call_result, :fetch, direct_caller, %Page{} = direct}, 2_000
+    assert_receive {:call_result, :fetch, direct_caller, %Page{} = direct}
     before = target_row(direct)
     assert before.version == 1
     refute before.dirty?
     refute_received {:requested, "/tokens.css", _}
 
     send(parser, {:continue_parser, parsed_target})
-    assert_receive {:requested, "/tokens.css", import_responder}, 2_000
-    assert_receive {:call_result, :parse, parsed_caller, %Page{} = parsed}, 2_000
+    assert_receive {:requested, "/tokens.css", import_responder}
+    assert_receive {:call_result, :parse, parsed_caller, %Page{} = parsed}
     assert_shared_source(direct, parsed, :css, false)
     assert target_row(parsed).version == 1
     send(import_responder, :respond)
-    assert_receive {:requested, "/shown.png", _}, 2_000
+    assert_receive {:requested, "/shown.png", _}
     ready_export(parsed.opts)
     assert_receive {:parser_called, "https://discovery-policy.test/tokens.css", _, _}
     assert_receive {:parser_called, "https://discovery-policy.test/shown.png", _, _}

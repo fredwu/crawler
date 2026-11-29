@@ -292,7 +292,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       Keyword.update!(opts, :req_options, &Keyword.put(&1, :headers, [{"x-variant", "first"}]))
 
     assert {:ok, first} = Crawler.crawl("https://representation.test/overlap", first_opts)
-    assert_receive {:stored_variant, "first", executor}, 1_000
+    assert_receive {:stored_variant, "first", executor}
 
     second_opts =
       Keyword.update!(opts, :req_options, &Keyword.put(&1, :headers, [{"x-variant", "second"}]))
@@ -566,7 +566,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
                )
 
       OPQ.resume(context.queue)
-      assert_receive {:cap_transport, executor}, 1_000
+      assert_receive {:cap_transport, executor}
 
       assert :ok =
                Store.save_cookies(
@@ -659,7 +659,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
         )
 
       OPQ.resume(context.queue)
-      assert_receive {:initial_transport, executor}, 1_000
+      assert_receive {:initial_transport, executor}
 
       Store.save_cookies(
         context.scope,
@@ -786,7 +786,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
                Keyword.put(opts, :max_pages, 1)
              )
 
-    assert_receive {:held_first_transport, executor}, 1_000
+    assert_receive {:held_first_transport, executor}
 
     assert {:ok, owner} =
              Crawler.crawl(
@@ -952,11 +952,11 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       assert :erlang.trace_pattern({:timer, :sleep, 1}, true, []) == 1
       on_exit(fn -> :erlang.trace_pattern({:timer, :sleep, 1}, false, []) end)
       OPQ.resume(context.queue)
-      assert_receive {:retry_result, executor, target}, 1_000
+      assert_receive {:retry_result, executor, target}
       assert target == owner.target_handle
       assert :erlang.trace(executor, true, [:call]) == 1
       send(executor, :enter_backoff)
-      assert_receive {:trace, ^executor, :call, {:timer, :sleep, [60_000]}}, 1_000
+      assert_receive {:trace, ^executor, :call, {:timer, :sleep, [60_000]}}
       state = :sys.get_state(Store)
       {:running, claim} = state.scheduler.frontier.jobs[target].status
 
@@ -1036,7 +1036,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
         |> Map.merge(%{url: "https://representation.test/local-failure", javascript_goal: :script})
 
       task = Task.async(fn -> Crawler.crawl_now(direct) end)
-      assert_receive {:local_result, executor, owner}, 1_000
+      assert_receive {:local_result, executor, owner}
       assert {:ok, waiter} = Crawler.crawl(direct.url, opts ++ [javascript_goal: :module])
       send(executor, :fail_locally)
       assert {:error, {unquote(failure), _}} = Task.await(task)

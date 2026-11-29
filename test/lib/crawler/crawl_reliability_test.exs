@@ -274,7 +274,7 @@ defmodule Crawler.CrawlReliabilityTest do
         req_options: context.req_options
       )
 
-    assert_receive {:robots, pid}, 1_000
+    assert_receive {:robots, pid}
 
     {:ok, second} =
       start_crawl("#{context.url}/flight-b",

@@ -35,7 +35,7 @@ defmodule Crawler.StoreIncarnationTest do
     opts = crawl_options(context, scope, queue, root)
     install_route(context.site, phase, self())
     {old, old_task} = start_held(phase, page_url, opts)
-    assert_receive {:held, ^phase, worker}, 2_000
+    assert_receive {:held, ^phase, worker}
     on_exit(fn -> send(worker, :release) end)
     worker_monitor = Process.monitor(worker)
     assert Store.inflight_count(scope) == 1
@@ -71,7 +71,7 @@ defmodule Crawler.StoreIncarnationTest do
                )
              )
 
-    assert_receive {:parser_held, fresh_executor, fresh_page}, 2_000
+    assert_receive {:parser_held, fresh_executor, fresh_page}
     on_exit(fn -> send(fresh_executor, :release_parser) end)
     refute fresh.generation == old.generation
     assert fresh.queue == queue
@@ -183,7 +183,7 @@ defmodule Crawler.StoreIncarnationTest do
 
     assert :ok = StoreInspection.note_enqueued(nil, opts.generation, queue)
     task = Task.async(fn -> Crawler.crawl_now(opts) end)
-    assert_receive {:parser_held, worker, _page}, 2_000
+    assert_receive {:parser_held, worker, _page}
     on_exit(fn -> send(worker, :release_parser) end)
     {task, worker, opts}
   end
@@ -239,9 +239,9 @@ defmodule Crawler.StoreIncarnationTest do
         end)
       end)
 
-    assert_receive {:nil_publication_filesystem, filesystem}, 2_000
+    assert_receive {:nil_publication_filesystem, filesystem}
     monitor = Process.monitor(filesystem)
-    assert_receive {:held, :nil_publication, worker}, 2_000
+    assert_receive {:held, :nil_publication, worker}
     on_exit(fn -> send(worker, :release) end)
     {task, worker, opts, filesystem, monitor}
   end

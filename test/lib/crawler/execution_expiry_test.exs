@@ -42,7 +42,7 @@ defmodule Crawler.ExecutionExpiryTest do
       :sys.resume(Store)
     end
 
-    assert_receive {:finished, {:error, {:deadline, :attempt}}}, 1_000
+    assert_receive {:finished, {:error, {:deadline, :attempt}}}
     assert Store.find({"http://queued-expiry/", scope}) == nil
     refute Process.alive?(executor)
     refute Process.alive?(caller)

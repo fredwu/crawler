@@ -55,14 +55,13 @@ defmodule Crawler.FetcherStoredAuthorityTest do
 
       supervisor = start_supervised!(Task.Supervisor)
       old = Task.Supervisor.async_nolink(supervisor, fn -> queued_fetch(opts) end)
-      assert_receive {:custom_store_written, worker}, 2_000
+      assert_receive {:custom_store_written, worker}
       gate = install_storage_gate(worker, scope, generation)
       send(worker, :continue_store)
 
       assert_receive {:store_call_held, ^worker,
                       {:execution, lease,
-                       {:finish_custom_storage, %{scope: ^scope, generation: ^generation}, _}}},
-                     2_000
+                       {:finish_custom_storage, %{scope: ^scope, generation: ^generation}, _}}}
 
       assert is_reference(lease)
 
@@ -120,14 +119,13 @@ defmodule Crawler.FetcherStoredAuthorityTest do
       })
 
     old = Task.async(fn -> Fetcher.fetch(opts) end)
-    assert_receive {:upgrade_admitted, worker}, 2_000
+    assert_receive {:upgrade_admitted, worker}
     gate = install_response_gate(worker, scope, generation)
     send(worker, :continue_upgrade)
 
     assert_receive {:store_call_held, ^worker,
                     {:execution, lease,
-                     {:note_response, %{scope: ^scope, generation: ^generation}, nil}}},
-                   2_000
+                     {:note_response, %{scope: ^scope, generation: ^generation}, nil}}}
 
     assert is_reference(lease)
     fresh_generation = Store.drop_scope(scope)

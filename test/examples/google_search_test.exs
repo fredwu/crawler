@@ -108,7 +108,7 @@ defmodule Crawler.Example.GoogleSearchTest do
       if Process.alive?(output), do: StringIO.close(output)
     end)
 
-    assert_receive {:request_waiting, handler}, 2_000
+    assert_receive {:request_waiting, handler}
     StringIO.close(output)
     send(handler, :release)
 
@@ -130,7 +130,7 @@ defmodule Crawler.Example.GoogleSearchTest do
 
     on_exit(fn -> Process.exit(task.pid, :kill) end)
 
-    assert_receive {:request_waiting, handler}, 2_000
+    assert_receive {:request_waiting, handler}
     on_exit(fn -> send(handler, :release) end)
     data = Process.whereis(Data)
     [owner] = queue_owners() -- context.existing_queues
@@ -139,7 +139,7 @@ defmodule Crawler.Example.GoogleSearchTest do
     Task.await(task, 12_000)
 
     Enum.each(monitors, fn {pid, ref} ->
-      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 1_000
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
       refute Process.alive?(pid)
     end)
 

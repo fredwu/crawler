@@ -107,7 +107,7 @@ defmodule Crawler.Store.PageResourcesTest do
 
     monitor = Process.monitor(holder)
     send(holder, :drop)
-    assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}
     assert_released(scope, receipt)
   end
 
@@ -224,7 +224,7 @@ defmodule Crawler.Store.PageResourcesTest do
     assert :sys.get_state(Store).resources.receipts[receipt] === record
     monitor = Process.monitor(holder)
     send(holder, :drop)
-    assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}
     assert_released(scope, receipt)
   end
 

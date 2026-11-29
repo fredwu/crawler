@@ -291,9 +291,9 @@ defmodule Crawler.CrawlFailureRecoveryTest do
         req_options: req_options
       )
 
-    assert_receive {:parsed, ^from, ^landing, headers}, 2_000
+    assert_receive {:parsed, ^from, ^landing, headers}
     assert is_list(headers)
-    assert_receive {:fetch, ^child, nil, nil}, 2_000
+    assert_receive {:fetch, ^child, nil, nil}
 
     wait(fn ->
       refute Crawler.running?(opts)

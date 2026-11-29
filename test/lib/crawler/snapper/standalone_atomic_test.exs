@@ -112,7 +112,7 @@ defmodule Crawler.Snapper.StandaloneAtomicTest do
         )
       end)
 
-    assert_receive {:staged, writer}, 2_000
+    assert_receive {:staged, writer}
     assert File.read!(target) == "OLD"
 
     [stage] =
@@ -196,7 +196,7 @@ defmodule Crawler.Snapper.StandaloneAtomicTest do
         )
       end)
 
-    assert_receive {:staged, filesystem}, 2_000
+    assert_receive {:staged, filesystem}
     filesystem_monitor = Process.monitor(filesystem)
     Process.exit(caller, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^caller, :killed}

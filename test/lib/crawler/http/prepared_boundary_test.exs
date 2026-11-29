@@ -382,10 +382,10 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       end)
 
     try do
-      assert_receive {:control_interval, ^worker}, 2000
+      assert_receive {:control_interval, ^worker}
       assert :ok = Store.expire_execution(worker)
       Process.exit(worker, :kill)
-      assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2000
+      assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
       assert control_bytes(scope) == expected
     after
       Process.exit(worker, :kill)

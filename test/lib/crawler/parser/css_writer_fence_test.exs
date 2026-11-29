@@ -180,7 +180,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
                           {:commit, owned, key(opts), before.group.revision, result}
                         )
 
-               assert_receive {^ref, {:error, :stale}}, 2_000
+               assert_receive {^ref, {:error, :stale}}
                assert frozen(opts) == before
                {:error, :fixture_finalizer_end}
              end)

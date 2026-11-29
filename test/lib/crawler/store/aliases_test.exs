@@ -290,7 +290,7 @@ defmodule Crawler.Store.AliasesTest do
       end)
 
     on_exit(fn -> Process.exit(owner, :kill) end)
-    assert_receive {:claim_ready, executor}, 2_000
+    assert_receive {:claim_ready, executor}
     executor
   end
 

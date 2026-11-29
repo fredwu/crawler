@@ -351,7 +351,7 @@ defmodule CrawlerTest do
     end)
 
     {:ok, opts} = start_crawl(url, workers: 1, req_options: req_options)
-    assert_receive {:root_requested, handler}, 2_000
+    assert_receive {:root_requested, handler}
     Crawler.pause(opts)
     send(handler, :release)
 

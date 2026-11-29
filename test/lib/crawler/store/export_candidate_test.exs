@@ -383,13 +383,12 @@ defmodule Crawler.Store.ExportCandidateTest do
 
     on_exit(fn -> Process.exit(consumer, :kill) end)
 
-    assert_receive {^key, executor, lease, epoch, old_receipt, old_metadata, completed, pending},
-                   1_000
+    assert_receive {^key, executor, lease, epoch, old_receipt, old_metadata, completed, pending}
 
     executor_monitor = Process.monitor(executor)
     Process.exit(executor, :kill)
-    assert_receive {:DOWN, ^executor_monitor, :process, ^executor, :killed}, 1_000
-    assert_receive {:DOWN, ^consumer_monitor, :process, ^consumer, :normal}, 1_000
+    assert_receive {:DOWN, ^executor_monitor, :process, ^executor, :killed}
+    assert_receive {:DOWN, ^consumer_monitor, :process, ^consumer, :normal}
 
     wait(fn ->
       state = :sys.get_state(Store)

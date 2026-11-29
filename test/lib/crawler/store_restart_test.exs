@@ -51,7 +51,7 @@ defmodule Crawler.StoreRestartTest do
                req_options: context.req_options
              )
 
-    assert_receive {:held_request, handler}, 2_000
+    assert_receive {:held_request, handler}
     on_exit(fn -> send(handler, :release) end)
     assert {:ok, _queued} = start_crawl(context.url <> "/store-restart/queued", old)
     assert Store.pending_count(scope) == 2

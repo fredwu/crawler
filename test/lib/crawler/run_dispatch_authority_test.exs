@@ -35,7 +35,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       opts = options(context, root, "/held-parent")
       opts = if unquote(identity) == :absent, do: Map.delete(opts, :scope), else: opts
       task = Task.async(fn -> Crawler.crawl_now(opts) end)
-      assert_receive {:parser_held, worker, page}, 2_000
+      assert_receive {:parser_held, worker, page}
       on_exit(fn -> send(worker, :release_parser) end)
       assert page.opts[:scope] == nil
       assert {:ok, %{state: :admitting, ready?: false}} = Crawler.export_status(page.opts)
@@ -70,7 +70,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       state_before = :sys.get_state(Store)
       assert {:ok, bound} = QueueHandler.enqueue(opts)
       assert bound[:scope] == nil
-      assert_receive {:parser_held, worker, parent}, 2_000
+      assert_receive {:parser_held, worker, parent}
       on_exit(fn -> send(worker, :release_parser) end)
       assert parent.opts[:scope] == nil
       send(worker, :release_parser)
@@ -131,7 +131,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
         })
 
       task = Task.async(fn -> Crawler.crawl_now(opts) end)
-      assert_receive {:parser_held, worker, page}, 2_000
+      assert_receive {:parser_held, worker, page}
       on_exit(fn -> send(worker, :release_parser) end)
       assert page.opts.depth == 1
       retired = observe_execution(worker, page.opts)
@@ -170,7 +170,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
 
     assert {:ok, bound} = Crawler.crawl(opts.url, opts)
     on_exit(fn -> Crawler.stop(bound) end)
-    assert_receive {:parser_held, worker, _page}, 2_000
+    assert_receive {:parser_held, worker, _page}
     on_exit(fn -> send(worker, :release_parser) end)
     send(worker, :release_parser)
     await_idle(bound)
@@ -191,7 +191,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
     install_route(context, "/completion-parent", "OLD", self())
     opts = options(context, root, "/completion-parent")
     task = Task.async(fn -> Crawler.crawl_now(opts) end)
-    assert_receive {:parser_held, worker, old}, 2_000
+    assert_receive {:parser_held, worker, old}
     on_exit(fn -> send(worker, :release_parser) end)
     retired = observe_execution(worker, old.opts)
     generation = Store.drop_scope(nil)
@@ -323,8 +323,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
     on_exit(fn -> Store.dispose_scope(bound.scope) end)
 
     assert_receive {:trace, ^queue, :receive,
-                    {:"$gen_cast", {:enqueue, %Crawler.QueueTickets.Ticket{queue: ^queue}}}},
-                   2_000
+                    {:"$gen_cast", {:enqueue, %Crawler.QueueTickets.Ticket{queue: ^queue}}}}
 
     assert {:paused, %OPQ.Queue{data: pending}, _} = OPQ.info(queue)
     assert [%Crawler.QueueTickets.Ticket{queue: ^queue}] = :queue.to_list(pending)
@@ -349,7 +348,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
     install_route(context, "/live-completion-parent", "ORIGINAL", self())
     opts = options(context, nil, "/live-completion-parent")
     task = Task.async(fn -> Crawler.crawl_now(opts) end)
-    assert_receive {:parser_held, worker, original}, 2_000
+    assert_receive {:parser_held, worker, original}
     on_exit(fn -> send(worker, :release_parser) end)
 
     generation = Store.generation(foreign_scope)
@@ -376,7 +375,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
     install_route(context, "/protected-lease", "PROTECTED", self())
     opts = options(context, nil, "/protected-lease")
     task = Task.async(fn -> Crawler.crawl_now(opts) end)
-    assert_receive {:parser_held, worker, page}, 2_000
+    assert_receive {:parser_held, worker, page}
     on_exit(fn -> send(worker, :release_parser) end)
     state = :sys.get_state(Store)
     lease = state.execution_workers[worker]
@@ -428,7 +427,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
   defp assert_retired(task, retired) do
     %{worker: worker, monitor: monitor, lease: lease, run: {scope, generation}} = retired
     assert {:warn, :stale} = Task.await(task)
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
     refute Authority.execution_current?(lease)
     refute Authority.current?(scope, generation, nil)
 
@@ -461,8 +460,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       store = retired.store
 
       assert_receive {:trace, ^store, :receive, event}
-                     when not is_tuple(event) or elem(event, 0) != :system,
-                     2_000
+                     when not is_tuple(event) or elem(event, 0) != :system
 
       await_cleanup(retired)
     end

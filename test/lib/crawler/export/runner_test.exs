@@ -1167,7 +1167,7 @@ defmodule Crawler.Export.RunnerTest do
   defp stop_server(listener, server) do
     :gen_tcp.close(listener)
     monitor = Process.monitor(server)
-    assert_receive {:DOWN, ^monitor, :process, ^server, _}, 2000
+    assert_receive {:DOWN, ^monitor, :process, ^server, _}
   end
 
   defp serve_loop(listener, routes) do

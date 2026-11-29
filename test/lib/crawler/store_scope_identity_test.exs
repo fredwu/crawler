@@ -49,7 +49,7 @@ defmodule Crawler.StoreScopeIdentityTest do
                req_options: req_options
              )
 
-    assert_receive {:parser_held, executor, _page}, 2_000
+    assert_receive {:parser_held, executor, _page}
     on_exit(fn -> send(executor, :release_parser) end)
 
     retired_integer = Store.drop_scope(integer)

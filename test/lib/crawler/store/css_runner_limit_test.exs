@@ -35,7 +35,7 @@ defmodule Crawler.Store.CssRunnerLimitTest do
       Enum.find(state.css_runners, fn {_ref, key} -> state.css_jobs[key].runner == pid end)
 
     send(pid, :finish)
-    assert_receive {:css_runner_finished, ^pid, _key, _revision, _result} = finished, 2_000
+    assert_receive {:css_runner_finished, ^pid, _key, _revision, _result} = finished
     {:noreply, state} = Css.info(finished, state)
     state = Css.runner_down(state, ref, pid)
     assert state.css_runs == %{run => 1}
@@ -80,7 +80,7 @@ defmodule Crawler.Store.CssRunnerLimitTest do
 
   defp runners(count) do
     for _ <- 1..count do
-      assert_receive {:runner, pid, group}, 2_000
+      assert_receive {:runner, pid, group}
       {pid, group}
     end
   end

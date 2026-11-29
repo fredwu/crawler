@@ -185,8 +185,8 @@ defmodule Crawler.RedirectTraversalTest do
     end)
 
     first = crawl(seed, opts)
-    assert_receive {:holding_export, holder}, 2_000
-    assert_receive {:holding_redirect, redirect_holder}, 2_000
+    assert_receive {:holding_export, holder}
+    assert_receive {:holding_redirect, redirect_holder}
 
     on_exit(fn ->
       send(holder, :release_export)

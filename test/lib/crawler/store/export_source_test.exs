@@ -146,7 +146,7 @@ defmodule Crawler.Store.ExportSourceTest do
         refute first_result == :ok
         # The waiter is answered as soon as its owner ends, well before a
         # Store call would time out.
-        assert_receive {^barrier, :returned, :second, second_result}, 1_000
+        assert_receive {^barrier, :returned, :second, second_result}
         refute second_result == :ok
         refute match?({:exit, _}, second_result)
 

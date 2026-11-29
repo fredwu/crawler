@@ -129,7 +129,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
         end
       end)
 
-    assert_receive {:decoding, executor, revision, producer_lease}, 2000
+    assert_receive {:decoding, executor, revision, producer_lease}
 
     waiter =
       Task.async(fn ->
@@ -155,7 +155,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
         end)
       end)
 
-    assert_receive {:waiting, target, waiter_lease}, 2000
+    assert_receive {:waiting, target, waiter_lease}
     Process.exit(executor, :kill)
     assert Task.await(producer) == :producer_down
     assert Task.await(waiter) == :ok
@@ -190,7 +190,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
         end
       end)
 
-    assert_receive {:lexical_producer, executor, revision, producer_lease}, 2000
+    assert_receive {:lexical_producer, executor, revision, producer_lease}
 
     waiter =
       Task.async(fn ->
@@ -219,7 +219,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
         end)
       end)
 
-    assert_receive {:lexical_waiting, waiter_lease}, 2000
+    assert_receive {:lexical_waiting, waiter_lease}
     Process.exit(executor, :kill)
     assert Task.await(producer) == :producer_down
     assert Task.await(waiter) == :ok

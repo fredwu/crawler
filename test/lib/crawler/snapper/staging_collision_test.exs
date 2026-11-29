@@ -37,7 +37,7 @@ defmodule Crawler.Snapper.StagingCollisionTest do
       end)
 
     on_exit(fn -> Process.exit(driver, :kill) end)
-    assert_receive {:staged, executor, temp}, 2_000
+    assert_receive {:staged, executor, temp}
     on_exit(fn -> send(executor, :publish) end)
     basename = Path.basename(temp)
     second_url = context.url <> "/" <> basename
@@ -81,8 +81,8 @@ defmodule Crawler.Snapper.StagingCollisionTest do
     assert {:error, {:snapshot, :destination_owned}} = stage_copy(contender)
     assert File.read!(temp) == "FIRST"
     send(executor, :publish)
-    assert_receive {:first_result, {:ok, :committed}}, 2_000
-    assert_receive {:DOWN, ^driver_ref, :process, ^driver, :normal}, 2_000
+    assert_receive {:first_result, {:ok, :committed}}
+    assert_receive {:DOWN, ^driver_ref, :process, ^driver, :normal}
     first_export = ready_export(first)
     assert read_resource(first_export, resource_for_url(first_export, first_url)) == "FIRST"
     assert read_resource(export, resource_for_url(export, second_url)) == "SECOND"

@@ -49,15 +49,15 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
 
     caller = spawn(fn -> Req.get(fixture.url <> "/held", fixture.req_options) end)
     on_exit(fn -> Process.exit(caller, :kill) end)
-    assert_receive {:handler_started, handler}, 2_000
+    assert_receive {:handler_started, handler}
     on_exit(fn -> Process.exit(handler, :kill) end)
     caller_monitor = Process.monitor(caller)
     handler_monitor = Process.monitor(handler)
     Process.exit(caller, :kill)
-    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, :killed}, 2_000
+    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, :killed}
     assert :ok = ReqTestSite.verify!(fixture)
     refute Process.alive?(handler)
-    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :killed}, 2_000
+    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :killed}
     assert Agent.get(fixture.site.agent, & &1.requests) == %{}
     send(handler, :release)
     refute_receive :late_side_effect
@@ -133,8 +133,8 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
     refute_received :callback_started
     assert Task.yield(closer, 0) == nil
     true = :erlang.resume_process(watcher)
-    assert :ok = Task.await(closer, 2_000)
-    assert_receive {:trace, ^watcher, :spawn, handler, _}, 2_000
+    assert :ok = Task.await(closer)
+    assert_receive {:trace, ^watcher, :spawn, handler, _}
     refute Process.alive?(handler)
     refute Process.alive?(watcher)
     send(handler, :release)
@@ -151,8 +151,8 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
     closer = Task.async(fn -> ReqTestSite.close(fixture) end)
     wait(fn -> assert elem(Process.info(agent, :message_queue_len), 1) == 2 end)
     true = :erlang.resume_process(agent)
-    assert :ok = Task.await(registration, 2_000)
-    assert :ok = Task.await(closer, 2_000)
+    assert :ok = Task.await(registration)
+    assert :ok = Task.await(closer)
     refute Process.alive?(opts.queue_owner)
     refute Process.alive?(opts.queue)
   end
@@ -207,7 +207,7 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
     end)
 
     request = Task.async(fn -> Req.get(fixture.url <> "/complete", fixture.req_options) end)
-    assert_receive {:handler_started, handler}, 2_000
+    assert_receive {:handler_started, handler}
     on_exit(fn -> Process.exit(handler, :kill) end)
     handler_monitor = Process.monitor(handler)
     [watcher] = Agent.get(fixture.site.agent, &Map.values(&1.requests))
@@ -221,12 +221,12 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
     end)
 
     send(handler, :release)
-    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :normal}, 2_000
+    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :normal}
     assert Task.yield(closer, 0) == nil
     true = :erlang.resume_process(watcher)
-    assert :ok = Task.await(closer, 2_000)
+    assert :ok = Task.await(closer)
     refute Process.alive?(handler)
-    assert {:ok, %Req.Response{status: 200, body: "done"}} = Task.await(request, 2_000)
+    assert {:ok, %Req.Response{status: 200, body: "done"}} = Task.await(request)
   end
 
   test "closing from a handler completes cleanup of the fixture and other handlers", %{
@@ -247,7 +247,7 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
 
     other_caller = spawn(fn -> request_until_closed(fixture, "/other") end)
     on_exit(fn -> Process.exit(other_caller, :kill) end)
-    assert_receive {:other_started, other_handler}, 2_000
+    assert_receive {:other_started, other_handler}
     on_exit(fn -> Process.exit(other_handler, :kill) end)
 
     ReqTestSite.expect_once(fixture.site, "GET", "/self-close", fn _conn ->
@@ -260,17 +260,17 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
 
     closer_caller = spawn(fn -> request_until_closed(fixture, "/self-close") end)
     on_exit(fn -> Process.exit(closer_caller, :kill) end)
-    assert_receive {:closer_started, closer_handler}, 2_000
+    assert_receive {:closer_started, closer_handler}
     on_exit(fn -> Process.exit(closer_handler, :kill) end)
     fixture_monitor = Process.monitor(fixture.site.agent)
     other_monitor = Process.monitor(other_handler)
     closer_monitor = Process.monitor(closer_handler)
     send(closer_handler, :close)
-    assert_receive {:DOWN, ^fixture_monitor, :process, _, :normal}, 2_000
+    assert_receive {:DOWN, ^fixture_monitor, :process, _, :normal}
     refute Process.alive?(other_handler)
     refute Process.alive?(closer_handler)
-    assert_receive {:DOWN, ^other_monitor, :process, ^other_handler, :killed}, 2_000
-    assert_receive {:DOWN, ^closer_monitor, :process, ^closer_handler, :killed}, 2_000
+    assert_receive {:DOWN, ^other_monitor, :process, ^other_handler, :killed}
+    assert_receive {:DOWN, ^closer_monitor, :process, ^closer_handler, :killed}
     send(other_handler, :release)
     refute_receive :late_side_effect
   end
@@ -407,7 +407,7 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
     caller = spawn(fn -> request_until_closed(fixture, "/close") end)
 
     on_exit(fn -> Process.exit(caller, :kill) end)
-    assert_receive {:handler_started, handler}, 2_000
+    assert_receive {:handler_started, handler}
     on_exit(fn -> Process.exit(handler, :kill) end)
 
     watcher =
@@ -434,9 +434,9 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
     end
 
     refute Process.alive?(handler)
-    assert_receive {:DOWN, ^watcher_monitor, :process, ^watcher, :normal}, 2_000
-    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :killed}, 2_000
-    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, :normal}, 2_000
+    assert_receive {:DOWN, ^watcher_monitor, :process, ^watcher, :normal}
+    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :killed}
+    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, :normal}
     send(handler, :release)
     refute_receive :late_side_effect
   end
@@ -470,7 +470,7 @@ defmodule Crawler.ReqTestSite.LifecycleTest do
     refute Process.alive?(opts.queue)
 
     true = :erlang.resume_process(watcher)
-    assert :ok = Task.await(closer, 2_000)
+    assert :ok = Task.await(closer)
   end
 
   defp request_until_closed(fixture, path) do

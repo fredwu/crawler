@@ -180,12 +180,12 @@ defmodule Crawler.Snapper.PublicationLifecycleTest do
         end)
       end)
 
-    assert_receive {:staged, executor, filesystem, stage}, 2_000
+    assert_receive {:staged, executor, filesystem, stage}
     assert File.dir?(stage)
     filesystem_ref = Process.monitor(filesystem)
     Process.exit(executor, :kill)
-    assert_receive {:DOWN, ^caller_ref, :process, ^caller, _}, 2_000
-    assert_receive {:DOWN, ^filesystem_ref, :process, ^filesystem, _}, 2_000
+    assert_receive {:DOWN, ^caller_ref, :process, ^caller, _}
+    assert_receive {:DOWN, ^filesystem_ref, :process, ^filesystem, _}
     refute File.exists?(opts.save_to)
     assert_no_stages(parent)
     Store.drop_scope(opts.scope)

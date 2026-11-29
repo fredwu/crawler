@@ -298,7 +298,7 @@ defmodule Crawler.Store.SourceManagerTest do
         end
       end)
 
-    assert_receive {:producer, executor, source, producer_lease, run}, 2000
+    assert_receive {:producer, executor, source, producer_lease, run}
 
     waiter =
       Task.async(fn ->
@@ -328,7 +328,7 @@ defmodule Crawler.Store.SourceManagerTest do
         end)
       end)
 
-    assert_receive {:waiting, target, waiter_lease}, 2000
+    assert_receive {:waiting, target, waiter_lease}
     Process.exit(executor, :kill)
     assert Task.await(producer, 5000) == :producer_down
     assert Task.await(waiter, 5000) == :ok

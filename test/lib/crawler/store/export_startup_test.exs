@@ -207,7 +207,7 @@ defmodule Crawler.Store.ExportStartupTest do
     wait(fn -> assert(Store.ops_count(c.scope) == 5 and not Crawler.running?(ordinary)) end)
 
     for path <- ["/ordinary", "/app.css", "/tokens.css", "/image.png"] do
-      assert_receive {:retained_scope_request, ^path}, 2_000
+      assert_receive {:retained_scope_request, ^path}
       assert Store.find_processed({"https://example.test" <> path, c.scope})
     end
 

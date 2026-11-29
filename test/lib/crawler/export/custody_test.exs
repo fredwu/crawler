@@ -244,7 +244,7 @@ defmodule Crawler.Export.CustodyTest do
     Process.unlink(task.pid)
     monitor = Process.monitor(executor)
     Process.exit(executor, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}, 2000
+    assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}
     Task.shutdown(task, :brutal_kill)
   end
 

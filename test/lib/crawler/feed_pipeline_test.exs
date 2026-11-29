@@ -93,7 +93,7 @@ defmodule Crawler.FeedPipelineTest do
              )
 
     on_exit(fn -> Crawler.stop(opts) end)
-    assert_receive :feed_child_requested, 1_000
+    assert_receive :feed_child_requested
 
     wait(fn ->
       assert Store.pending_count(scope) == 0

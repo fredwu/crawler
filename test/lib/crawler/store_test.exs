@@ -44,7 +44,7 @@ defmodule Crawler.StoreTest do
         end)
       end)
 
-    assert_receive {:staged, holder, receipt}, 2_000
+    assert_receive {:staged, holder, receipt}
     on_exit(fn -> send(holder, :release_save) end)
     assert File.dir?(receipt.stage)
     generation = Store.drop_scope(scope)

@@ -142,7 +142,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
       send(rig.redirected, :release)
       wait(fn -> assert Store.find_processed({rig.old, rig.scope}) end)
       send(rig.direct, :release)
-      assert_receive {:settlement, callback}, 2_000
+      assert_receive {:settlement, callback}
       on_exit(fn -> send(callback, {:release_settlement, :ok}) end)
       monitor = Process.monitor(callback)
       assert Process.alive?(rig.opts.queue)
@@ -155,7 +155,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
 
       assert Store.generation(rig.scope) == rig.opts.generation
       send(callback, {:release_settlement, unquote(action)})
-      assert_receive {:DOWN, ^monitor, _, _, _}, 2_000
+      assert_receive {:DOWN, ^monitor, _, _, _}
       await_idle(rig.opts)
       refute Store.find({rig.landing, rig.scope})
       assert Store.find_processed({rig.old, rig.scope})
@@ -210,7 +210,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
       send(rig.redirected, :release)
       wait(fn -> assert Store.find_processed({rig.old, rig.scope}) end)
       send(rig.direct, :release)
-      assert_receive {:settlement, callback}, 2_000
+      assert_receive {:settlement, callback}
       on_exit(fn -> send(callback, {:release_settlement, :ok}) end)
       monitor = Process.monitor(callback)
       assert Store.pending_count(rig.scope) == 1
@@ -245,7 +245,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
       resource = resource_for_url(export, rig.landing)
       assert read_resource(export, resource) == "RETRY"
       send(callback, {:release_settlement, :ok})
-      assert_receive {:DOWN, ^monitor, _, _, _}, 2_000
+      assert_receive {:DOWN, ^monitor, _, _, _}
       assert Store.find_processed({rig.landing, rig.scope}).body == "RETRY"
       assert read_resource(export, resource) == "RETRY"
       refute File.exists?(root)
@@ -338,10 +338,10 @@ defmodule Crawler.RedirectAliasOverlapTest do
              )
 
     on_exit(fn -> Crawler.stop(opts) end)
-    assert_receive {:landing_request, direct}, 2_000
+    assert_receive {:landing_request, direct}
     on_exit(fn -> send(direct, :release) end)
     assert {:ok, redirect} = start_crawl(old, opts)
-    assert_receive {:parsed, redirected}, 2_000
+    assert_receive {:parsed, redirected}
 
     on_exit(fn -> send(redirected, :release) end)
 

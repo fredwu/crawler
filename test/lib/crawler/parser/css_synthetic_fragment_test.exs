@@ -200,7 +200,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
 
     assert Store.pending_count(opts.scope) == 2
     OPQ.resume(opts.queue)
-    assert_receive {:synthetic_external_requested, "/picture.png"}, 2_000
+    assert_receive {:synthetic_external_requested, "/picture.png"}
     Crawler.TestHelpers.await_idle(opts)
   end
 

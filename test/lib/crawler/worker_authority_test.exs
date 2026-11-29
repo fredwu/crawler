@@ -24,7 +24,7 @@ defmodule Crawler.WorkerAuthorityTest do
       try do
         assert :erlang.trace(gate.store, true, [:receive, {:tracer, self()}]) == 1
         send(old.pid, :start)
-        assert_receive {:execution_begin_held, worker, bound}, 2_000
+        assert_receive {:execution_begin_held, worker, bound}
         state = :sys.get_state(Store)
         lease = Map.fetch!(state.execution_workers, worker)
         execution = Map.fetch!(state.executions, lease)
@@ -45,7 +45,7 @@ defmodule Crawler.WorkerAuthorityTest do
         fresh = Store.find_processed({context.url <> "/fresh-worker", scope})
         assert fresh
         assert {:warn, :stale} = Task.await(old)
-        assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2_000
+        assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
 
         await_execution_cleanup(%{
           store: gate.store,
@@ -131,8 +131,7 @@ defmodule Crawler.WorkerAuthorityTest do
       assert {:ok, old} = result
 
       assert_receive {:trace, ^queue, :receive,
-                      {:"$gen_cast", {:enqueue, %Crawler.QueueTickets.Ticket{queue: ^queue}}}},
-                     2_000
+                      {:"$gen_cast", {:enqueue, %Crawler.QueueTickets.Ticket{queue: ^queue}}}}
 
       assert {:paused, %OPQ.Queue{data: pending}, _} = OPQ.info(queue)
       assert [%Crawler.QueueTickets.Ticket{queue: ^queue} = ticket] = :queue.to_list(pending)
@@ -227,8 +226,7 @@ defmodule Crawler.WorkerAuthorityTest do
       store = retired.store
 
       assert_receive {:trace, ^store, :receive, event}
-                     when not is_tuple(event) or elem(event, 0) != :system,
-                     2_000
+                     when not is_tuple(event) or elem(event, 0) != :system
 
       await_execution_cleanup(retired)
     end

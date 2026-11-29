@@ -38,14 +38,14 @@ defmodule Crawler.CrawlPageBudgetTest do
 
     owner = crawl(url <> "/budget/root", scope, req_options, workers: 2, max_pages: 3)
     on_exit(fn -> Crawler.stop(owner) end)
-    assert_receive {:blocked, handler}, 2_000
+    assert_receive {:blocked, handler}
     on_exit(fn -> send(handler, :release) end)
 
     crawl(url <> "/budget/small", scope, req_options, queue: owner[:queue], max_pages: 1)
     await_parked(owner, 2, 1)
 
     crawl(url <> "/budget/large", scope, req_options, queue: owner[:queue], max_pages: 2)
-    assert_receive :large_fetched, 2_000
+    assert_receive :large_fetched
 
     wait(fn ->
       assert Store.ops_count(scope) == 1
@@ -79,7 +79,7 @@ defmodule Crawler.CrawlPageBudgetTest do
 
     lost = crawl(url <> "/budget/lost", scope, req_options, max_pages: 1)
     on_exit(fn -> Crawler.stop(lost) end)
-    assert_receive {:blocked, handler}, 2_000
+    assert_receive {:blocked, handler}
     on_exit(fn -> send(handler, :release) end)
 
     live = crawl(url <> "/budget/live", scope, req_options, max_pages: 1)
@@ -132,7 +132,7 @@ defmodule Crawler.CrawlPageBudgetTest do
       max_pages: 3
     )
 
-    assert_receive {:blocked, handler}, 2_000
+    assert_receive {:blocked, handler}
     on_exit(fn -> send(handler, :release) end)
 
     crawl(url <> "/budget/resumed-reset", scope, req_options,
@@ -143,7 +143,7 @@ defmodule Crawler.CrawlPageBudgetTest do
     await_parked(owner, 2, 1)
     refute_receive :resumed_after_reset
     assert :ok = Store.ops_reset()
-    assert_receive :resumed_after_reset, 2_000
+    assert_receive :resumed_after_reset
 
     wait(fn ->
       assert Store.ops_count(scope) == 1
@@ -180,7 +180,7 @@ defmodule Crawler.CrawlPageBudgetTest do
 
     other = crawl(url <> "/budget/completed-other", scope, req_options, max_pages: 1)
     on_exit(fn -> Crawler.stop(other) end)
-    assert_receive {:blocked, handler}, 2_000
+    assert_receive {:blocked, handler}
     on_exit(fn -> send(handler, :release) end)
 
     direct_key = {url <> "/budget/direct", scope}
@@ -200,7 +200,7 @@ defmodule Crawler.CrawlPageBudgetTest do
     failed_key = {url <> "/budget/exhausted-failure", scope}
     owner = crawl(elem(failed_key, 0), scope, req_options, max_pages: 2, workers: 2)
     on_exit(fn -> Crawler.stop(owner) end)
-    assert_receive {:failed_fetch, failure_handler}, 2_000
+    assert_receive {:failed_fetch, failure_handler}
     on_exit(fn -> send(failure_handler, :release) end)
 
     crawl(url <> "/budget/exhausted-parked", scope, req_options,
@@ -226,7 +226,7 @@ defmodule Crawler.CrawlPageBudgetTest do
     refute_receive :exhausted_fetched
 
     assert {:ok, retry} = start_crawl(elem(failed_key, 0), owner)
-    assert_receive :retried_fetch, 2_000
+    assert_receive :retried_fetch
     await_idle(retry)
     assert Agent.get(attempts, & &1) == 2
     assert Store.find_processed(failed_key)
@@ -259,7 +259,7 @@ defmodule Crawler.CrawlPageBudgetTest do
 
     owner = crawl(url <> "/budget/root", scope, req_options, workers: 2, max_pages: 2)
     on_exit(fn -> Crawler.stop(owner) end)
-    assert_receive {:blocked, handler}, 2_000
+    assert_receive {:blocked, handler}
     on_exit(fn -> send(handler, :release) end)
 
     wait(fn -> assert Store.ops_count(scope) == 1 end)
@@ -267,7 +267,7 @@ defmodule Crawler.CrawlPageBudgetTest do
     await_parked(owner, 2, 1)
     refute_receive :success_fetched
     send(handler, :release)
-    assert_receive :success_fetched, 2_000
+    assert_receive :success_fetched
     await_idle(owner)
 
     assert Store.ops_count(scope) == 2

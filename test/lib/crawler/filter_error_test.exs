@@ -188,7 +188,7 @@ defmodule Crawler.FilterErrorTest do
     log =
       ExUnit.CaptureLog.capture_log([level: :debug], fn ->
         assert {:ok, crawl} = start_crawl(opts.url, opts)
-        assert_receive {:filtered, url, {:error, ^reason}}, 2_000
+        assert_receive {:filtered, url, {:error, ^reason}}
         assert url == opts.url
         await_idle(crawl)
         assert_failed_settlement(crawl, requests)

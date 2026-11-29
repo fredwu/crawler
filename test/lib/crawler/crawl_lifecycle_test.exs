@@ -48,7 +48,7 @@ defmodule Crawler.CrawlLifecycleTest do
         req_options: req_options
       )
 
-    assert_receive {:started, handler}, 1_000
+    assert_receive {:started, handler}
     on_exit(fn -> send(handler, :release) end)
 
     owner = opts[:queue_owner]
@@ -135,7 +135,7 @@ defmodule Crawler.CrawlLifecycleTest do
     {:links, owner_links} = Process.info(owner, :links)
     task = Task.async(fn -> DynamicSupervisor.terminate_child(Crawler.QueueSupervisor, owner) end)
 
-    assert :ok = Task.await(task, 2_000)
+    assert :ok = Task.await(task)
     refute Process.alive?(owner)
     refute Process.alive?(queue)
     wait(fn -> assert Registry.lookup(OPQ.Registry, queue) == [] end)

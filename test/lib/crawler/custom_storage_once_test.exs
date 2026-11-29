@@ -48,7 +48,7 @@ defmodule Crawler.CustomStorageOnceTest do
                req_options: context.req_options
              )
 
-    assert_receive {:storage_held, owner, {^url, ^scope}, "SOURCE"}, 2_000
+    assert_receive {:storage_held, owner, {^url, ^scope}, "SOURCE"}
     on_exit(fn -> send(owner, :release_storage) end)
     assert {:ok, _} = start_crawl(url, Map.put(opts, :javascript_goal, :module))
 
@@ -121,7 +121,7 @@ defmodule Crawler.CustomStorageOnceTest do
 
   defp exercise_active_retirement(context, retirement) do
     opts = start_storage(context, "/active-marker", HeldStore)
-    assert_receive {:storage_held, owner, _, "SOURCE"}, 2_000
+    assert_receive {:storage_held, owner, _, "SOURCE"}
     on_exit(fn -> send(owner, :release_storage) end)
     assert {:ok, _} = start_crawl(opts.url, Map.put(opts, :javascript_goal, :module))
 
@@ -159,15 +159,14 @@ defmodule Crawler.CustomStorageOnceTest do
 
     retire_active(context, opts, retirement)
 
-    assert_receive {:trace, ^store, :return_from, {CustomStorage, :retire_marker, 2}, drained},
-                   2_000
+    assert_receive {:trace, ^store, :return_from, {CustomStorage, :retire_marker, 2}, drained}
 
     assert drained.executions[owner_lease].custom_storage.receipt === marker.receipt
     assert drained.executions[waiter_lease].custom_storage.receipt === waiter_receipt
     assert_marker_retained(drained, opts, marker.receipt)
     assert_marker_retained(drained, opts, waiter_receipt)
-    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _}, 2_000
-    assert_receive {:DOWN, ^waiter_monitor, :process, ^waiter, _}, 2_000
+    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _}
+    assert_receive {:DOWN, ^waiter_monitor, :process, ^waiter, _}
 
     wait(fn ->
       state = :sys.get_state(Store)

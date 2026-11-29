@@ -618,7 +618,7 @@ defmodule Crawler.RobotsCrawlTest do
                  req_options: context.req_options
                )
 
-      assert_receive {:robots_response_held, handler}, 2_000
+      assert_receive {:robots_response_held, handler}
       on_exit(fn -> send(handler, :release_robots_response) end)
 
       assert {:loading, _, owner, queue, []} =
@@ -735,13 +735,13 @@ defmodule Crawler.RobotsCrawlTest do
         end
       end)
 
-    assert_receive {:claimed, :owner}, 1_000
+    assert_receive {:claimed, :owner}
 
     waiter = Task.async(fn -> Store.claim_robots(scope, origin, generation) end)
     wait(2_000, fn -> assert waiting_robots?(scope, origin) end)
     Process.exit(owner, :kill)
 
-    assert {:ready, rules} = Task.await(waiter, 2_000)
+    assert {:ready, rules} = Task.await(waiter)
     refute Robots.Rules.allowed?(rules, origin <> "/private", "Crawler/1")
     assert Store.claim_robots(scope, origin, generation) == :owner
     assert Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation) == :ok

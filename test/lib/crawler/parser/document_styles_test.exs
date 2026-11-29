@@ -38,7 +38,7 @@ defmodule Crawler.Parser.DocumentStylesTest do
           end)
 
         on_exit(fn -> Process.exit(task.pid, :kill) end)
-        assert {found, {:ok, rewritten}} = Task.await(task, 2_000)
+        assert {found, {:ok, rewritten}} = Task.await(task)
 
         assert values(found) == [
                  "http://standalone.test/dir/first.png",

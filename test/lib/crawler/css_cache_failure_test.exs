@@ -58,8 +58,8 @@ defmodule Crawler.CssCacheFailureTest do
       wait(2_000, fn -> refute Authority.current?(scope, generation, opts.queue) end)
       assert Process.alive?(css)
       assert :ok = Supervisor.terminate_child(Crawler, CssSheets)
-      assert_receive {:DOWN, ^monitor, :process, ^css, :shutdown}, 2_000
-      result = Task.await(retiring, 2_000)
+      assert_receive {:DOWN, ^monitor, :process, ^css, :shutdown}
+      result = Task.await(retiring)
       if unquote(action) != :reset, do: assert(result == :ok)
       assert Process.whereis(Store) == store
       assert :ets.whereis(DB) == pages

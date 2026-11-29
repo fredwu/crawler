@@ -54,7 +54,7 @@ defmodule Crawler.Store.SettlementTest do
 
     stored =
       for _rig <- rigs do
-        assert_receive {:fallback_stored, url, "FALLBACK"}, 2_000
+        assert_receive {:fallback_stored, url, "FALLBACK"}
         assert_ticket_cap(context.queue)
         url
       end
@@ -158,7 +158,7 @@ defmodule Crawler.Store.SettlementTest do
       end)
 
     on_exit(fn -> Process.exit(actor, :kill) end)
-    assert_receive {:settlement_issued, ^actor, token, bytes}, 2_000
+    assert_receive {:settlement_issued, ^actor, token, bytes}
     assert bytes > 0
     assert candidate(rig).status == {:running, token}
     assert_no_queued_settlements(:sys.get_state(Store), context.scope)
@@ -187,8 +187,8 @@ defmodule Crawler.Store.SettlementTest do
     assert %{outstanding: 1} = QueueTickets.status(context.queue)
     monitor = Process.monitor(actor)
     send(actor, :release_claim)
-    assert_receive {:settlement_released, ^actor}, 2_000
-    assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}, 2_000
+    assert_receive {:settlement_released, ^actor}
+    assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}
     wait(fn -> refute Map.has_key?(:sys.get_state(Store).claims.active, token) end)
     assert_released(receipts)
     assert_idle(context.scope)
@@ -315,7 +315,7 @@ defmodule Crawler.Store.SettlementTest do
       end)
 
     on_exit(fn -> Process.exit(actor, :kill) end)
-    assert_receive {:settlement_issued, ^actor, token}, 2_000
+    assert_receive {:settlement_issued, ^actor, token}
     state = :sys.get_state(Store)
     claim = state.claims.active[token]
     assert claim.worker == actor
@@ -334,8 +334,8 @@ defmodule Crawler.Store.SettlementTest do
     assert {:ok, before_status} = Crawler.run_status(replacement)
     monitor = Process.monitor(actor)
     send(actor, :release_claim)
-    assert_receive {:settlement_released, ^actor}, 2_000
-    assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}, 2_000
+    assert_receive {:settlement_released, ^actor}
+    assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}
     assert {:ok, ^before_status} = Crawler.run_status(replacement)
     assert before_status.reported_limit == nil
     assert before_status.pending == 1
@@ -398,7 +398,7 @@ defmodule Crawler.Store.SettlementTest do
     refute_receive {:fallback_stored, _}
 
     publish_source(rig, :succeeded)
-    assert_receive {:fallback_stored, "FALLBACK"}, 2_000
+    assert_receive {:fallback_stored, "FALLBACK"}
     await_idle(rig.source_opts)
     refute_receive {:fallback_stored, _}
     assert Store.find_processed({rig.landing, context.scope})
@@ -425,7 +425,7 @@ defmodule Crawler.Store.SettlementTest do
 
     send(previous.executor, :complete_landing)
     previous_worker = previous.worker
-    assert_receive {:landing_completed, ^previous_worker}, 2_000
+    assert_receive {:landing_completed, ^previous_worker}
     finish_local_landing(previous, :succeeded)
     assert Store.find_processed({source, context.scope})
     assert %{status: :succeeded} = Store.target_outcome(previous.target)
@@ -448,7 +448,7 @@ defmodule Crawler.Store.SettlementTest do
     assert source_outcome(rig).status == :succeeded
     finish_landing(rig)
     OPQ.resume(context.queue)
-    assert_receive {:fallback_stored, "FALLBACK"}, 2_000
+    assert_receive {:fallback_stored, "FALLBACK"}
     await_idle(rig.source_opts)
     refute_receive {:fallback_stored, _}
     assert Store.find_processed({rig.landing, context.scope})
@@ -464,16 +464,16 @@ defmodule Crawler.Store.SettlementTest do
     publish_source(rig, :succeeded)
     worker = rig.landing_worker
     send(worker, :complete)
-    assert_receive {:completed, ^worker, claim}, 2_000
+    assert_receive {:completed, ^worker, claim}
     assert candidate(rig).status == :queued
     OPQ.resume(context.queue)
-    assert_receive {:fallback_started, callback}, 2_000
+    assert_receive {:fallback_started, callback}
     on_exit(fn -> send(callback, :release_fallback) end)
     assert {:running, _token} = candidate(rig).status
 
     monitor = Process.monitor(worker)
     send(worker, :exit)
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
     wait(fn -> refute Map.has_key?(:sys.get_state(Store).scheduler_workers, claim) end)
 
     key = {rig.landing, context.scope}
@@ -481,7 +481,7 @@ defmodule Crawler.Store.SettlementTest do
     assert Crawler.Store.State.page_owner(:sys.get_state(Store), key) == {:owned, context.queue}
     assert Store.pending_count(context.scope) == 1
     send(callback, :release_fallback)
-    assert_receive {:fallback_stored, "FALLBACK"}, 2_000
+    assert_receive {:fallback_stored, "FALLBACK"}
     await_idle(rig.source_opts)
     refute_receive {:fallback_stored, _}
     assert Store.find_processed(key)
@@ -548,7 +548,7 @@ defmodule Crawler.Store.SettlementTest do
       assert source_outcome(second).status == :succeeded
       finish_landing(first)
       OPQ.resume(context.queue)
-      assert_receive {:fallback_stored, "SUCCESSFUL SECOND"}, 2_000
+      assert_receive {:fallback_stored, "SUCCESSFUL SECOND"}
       await_idle(second.source_opts)
       refute_receive {:fallback_stored, _}
       assert Store.find_processed({first.landing, context.scope})
@@ -757,7 +757,7 @@ defmodule Crawler.Store.SettlementTest do
     finish_competition_keeper(keeper)
     finish_landing(current)
     OPQ.resume(current_context.queue)
-    assert_receive {:fallback_stored, "CURRENT FALLBACK"}, 2_000
+    assert_receive {:fallback_stored, "CURRENT FALLBACK"}
     await_idle(current.source_opts)
     refute_receive {:fallback_stored, _}
     assert candidate(current) == nil
@@ -888,7 +888,7 @@ defmodule Crawler.Store.SettlementTest do
 
     send(replacement.executor, :complete_landing)
     replacement_worker = replacement.worker
-    assert_receive {:landing_completed, ^replacement_worker}, 2_000
+    assert_receive {:landing_completed, ^replacement_worker}
     finish_local_landing(replacement, :succeeded)
     assert Store.find_processed(key).body == "LANDING"
     assert %{status: :succeeded} = Store.target_outcome(replacement.target)
@@ -913,7 +913,7 @@ defmodule Crawler.Store.SettlementTest do
       end)
 
     on_exit(fn -> Process.exit(actor, :kill) end)
-    assert_receive {:settlement_issued, ^actor, token}, 2_000
+    assert_receive {:settlement_issued, ^actor, token}
     {actor, token}
   end
 
@@ -944,12 +944,12 @@ defmodule Crawler.Store.SettlementTest do
     case ending do
       :release ->
         send(actor, :release_claim)
-        assert_receive {:settlement_released, ^actor}, 2_000
-        assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}, 2_000
+        assert_receive {:settlement_released, ^actor}
+        assert_receive {:DOWN, ^monitor, :process, ^actor, :normal}
 
       :down ->
         Process.exit(actor, :kill)
-        assert_receive {:DOWN, ^monitor, :process, ^actor, :killed}, 2_000
+        assert_receive {:DOWN, ^monitor, :process, ^actor, :killed}
     end
 
     wait(fn -> refute Map.has_key?(:sys.get_state(Store).claims.active, token) end)
@@ -984,7 +984,7 @@ defmodule Crawler.Store.SettlementTest do
     holder = spawn(fn -> hold_retired_body(observer) end)
     on_exit(fn -> Process.exit(holder, :kill) end)
     held = start_completed_alias(options, "provisional", holder)
-    assert_receive {:retired_body_held, ^holder, body_receipt}, 2_000
+    assert_receive {:retired_body_held, ^holder, body_receipt}
     assert body_receipt === held.body_receipt
     state = :sys.get_state(Store)
     assert state.scheduler_workers[held.claim].completed_alias == {held.landing, held.receipt}
@@ -1046,7 +1046,7 @@ defmodule Crawler.Store.SettlementTest do
     assert_released([held.receipt])
     holder_monitor = Process.monitor(holder)
     send(holder, :drop)
-    assert_receive {:DOWN, ^holder_monitor, :process, ^holder, :normal}, 2_000
+    assert_receive {:DOWN, ^holder_monitor, :process, ^holder, :normal}
     wait(fn -> assert_released([held.receipt, body_receipt]) end)
     assert Store.find_processed(successful.landing) === successful_landing
     assert Store.ops_count(context.scope) == 1
@@ -1082,7 +1082,7 @@ defmodule Crawler.Store.SettlementTest do
     observer = self()
     worker = spawn(fn -> run_completed_alias(opts, observer) end)
     on_exit(fn -> Process.exit(worker, :kill) end)
-    assert_receive {:canonical_alias_completed, ^worker, held}, 2_000
+    assert_receive {:canonical_alias_completed, ^worker, held}
     held
   end
 
@@ -1147,7 +1147,7 @@ defmodule Crawler.Store.SettlementTest do
   defp finish_completed_alias(held) do
     monitor = Process.monitor(held.worker)
     send(held.executor, :finish_completed_alias)
-    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}
 
     wait(fn ->
       assert %{status: :succeeded} = Store.target_outcome(held.target)
@@ -1343,7 +1343,7 @@ defmodule Crawler.Store.SettlementTest do
 
     on_exit(fn -> Process.exit(worker, :kill) end)
     phase = if context[:defer_source_completion], do: :retained_source, else: :completed_source
-    assert_receive {^phase, ^worker, retained}, 2_000
+    assert_receive {^phase, ^worker, retained}
     Map.put(retained, :worker, worker)
   end
 
@@ -1368,27 +1368,27 @@ defmodule Crawler.Store.SettlementTest do
   defp complete_deferred_source(rig, :both_retained_before_completion) do
     worker = rig.source_claim.worker
     send(rig.source_claim.executor, :complete_source)
-    assert_receive {:completed_source, ^worker, _retained}, 2_000
+    assert_receive {:completed_source, ^worker, _retained}
   end
 
   defp complete_deferred_source(_rig, :completed_before_second_retained), do: :ok
 
   defp assert_fallback_result(:attempt_timeout) do
-    assert_receive {:fallback_started, callback}, 2_000
+    assert_receive {:fallback_started, callback}
     monitor = Process.monitor(callback)
-    assert_receive {:DOWN, ^monitor, :process, ^callback, _reason}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^callback, _reason}
   end
 
   defp assert_fallback_result(:resource_limit) do
-    assert_receive {:fallback_stored, "FALLBACK"}, 2_000
+    assert_receive {:fallback_stored, "FALLBACK"}
   end
 
   defp publish_source(rig, status) do
     worker = rig.source_claim.worker
     monitor = Process.monitor(worker)
     send(worker, {:publish_source, status})
-    assert_receive {:source_published, ^worker}, 2_000
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2_000
+    assert_receive {:source_published, ^worker}
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
   end
 
   defp source_outcome(rig) do
@@ -1468,10 +1468,10 @@ defmodule Crawler.Store.SettlementTest do
     on_exit(fn -> Process.exit(worker, :kill) end)
 
     if local_completion? do
-      assert_receive {:claimed, ^worker, executor, target}, 2_000
+      assert_receive {:claimed, ^worker, executor, target}
       %{worker: worker, executor: executor, target: target}
     else
-      assert_receive {:claimed, ^worker}, 2_000
+      assert_receive {:claimed, ^worker}
       worker
     end
   end
@@ -1505,7 +1505,7 @@ defmodule Crawler.Store.SettlementTest do
             ] do
     send(local.executor, :complete_landing)
     worker = local.worker
-    assert_receive {:landing_completed, ^worker}, 2_000
+    assert_receive {:landing_completed, ^worker}
   end
 
   defp maybe_complete_landing(_local, _order, _phase), do: :ok
@@ -1514,8 +1514,8 @@ defmodule Crawler.Store.SettlementTest do
     worker = local.worker
     monitor = Process.monitor(worker)
     send(worker, {:finish, status})
-    assert_receive {:finished, ^worker, claim}, 2_000
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2_000
+    assert_receive {:finished, ^worker, claim}
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
     wait(fn -> refute Map.has_key?(:sys.get_state(Store).scheduler_workers, claim) end)
   end
 
@@ -1530,7 +1530,7 @@ defmodule Crawler.Store.SettlementTest do
   end
 
   defp assert_landing_result(_status, rig) do
-    assert_receive {:fallback_stored, "FALLBACK"}, 2_000
+    assert_receive {:fallback_stored, "FALLBACK"}
     await_idle(rig.source_opts)
     refute_receive {:fallback_stored, _}
     assert Store.ops_count(rig.source_opts.scope) == 1
@@ -1539,8 +1539,8 @@ defmodule Crawler.Store.SettlementTest do
   defp finish_worker(worker) do
     monitor = Process.monitor(worker)
     send(worker, :finish)
-    assert_receive {:finished, ^worker, claim}, 2_000
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2_000
+    assert_receive {:finished, ^worker, claim}
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
     wait(fn -> refute Map.has_key?(:sys.get_state(Store).scheduler_workers, claim) end)
   end
 

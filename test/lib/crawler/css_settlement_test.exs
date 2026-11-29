@@ -124,7 +124,7 @@ defmodule Crawler.CssSettlementTest do
         end)
       end)
 
-    assert_receive {:held_snapshot, executor, _revision, _receipt}, 2_000
+    assert_receive {:held_snapshot, executor, _revision, _receipt}
     refute executor == Process.whereis(CssSheets)
     other = options("css-other")
 
@@ -132,7 +132,7 @@ defmodule Crawler.CssSettlementTest do
              resolve_stylesheet(other, "a{background:var(--none,url(other.png))}")
 
     send(executor, :release)
-    assert Task.await(task, 2_000) == :ok
+    assert Task.await(task) == :ok
   end
 
   test "the managed resolver calls the graph from its admitted executor" do
@@ -164,8 +164,7 @@ defmodule Crawler.CssSettlementTest do
                end)
 
       assert_receive {:trace, executor, :call,
-                      {Variables, :analyze_result, [_sheets, _fallbacks, _limits, _budget]}},
-                     2_000
+                      {Variables, :analyze_result, [_sheets, _fallbacks, _limits, _budget]}}
 
       refute executor == Process.whereis(CssSheets)
       refute executor == Process.whereis(Store)
@@ -188,7 +187,7 @@ defmodule Crawler.CssSettlementTest do
         end)
       end)
 
-    assert_receive {:held_snapshot, executor, first_revision, _receipt}, 2_000
+    assert_receive {:held_snapshot, executor, first_revision, _receipt}
     later = %{opts | url: "https://css.test/tokens/late.css"}
 
     sheet =
@@ -213,11 +212,11 @@ defmodule Crawler.CssSettlementTest do
 
     try do
       send(executor, :release)
-      assert {:superseded, latest} = Task.await(task, 2_000)
+      assert {:superseded, latest} = Task.await(task)
       refute latest == first_revision
       cache_key = {opts.scope, opts.generation, opts.style_group}
       wait(2_000, fn -> refute Map.has_key?(:sys.get_state(CssSheets).jobs, cache_key) end)
-      assert_receive {:trace, ^runners, :spawn, _runner, _}, 2_000
+      assert_receive {:trace, ^runners, :spawn, _runner, _}
     after
       :erlang.trace(runners, false, [:all])
     end
@@ -242,13 +241,13 @@ defmodule Crawler.CssSettlementTest do
         end)
       end)
 
-    assert_receive {:held_snapshot, executor, _revision, receipt}, 2_000
+    assert_receive {:held_snapshot, executor, _revision, receipt}
     monitor = Process.monitor(executor)
     assert record = receipt_record(receipt)
     assert Map.has_key?(record.holders, executor)
     Store.drop_scope(opts.scope)
     refute Authority.current?(opts.scope, opts.generation, nil)
-    assert Task.await(task, 2_000) == {:error, :stale}
+    assert Task.await(task) == {:error, :stale}
     assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}
     wait(2_000, fn -> assert receipt_record(receipt) == nil end)
   end
@@ -296,7 +295,7 @@ defmodule Crawler.CssSettlementTest do
         end)
       end)
 
-    assert_receive {:queued_registration, executor, receipt, delivery}, 2_000
+    assert_receive {:queued_registration, executor, receipt, delivery}
     Process.exit(caller, :kill)
     wait(2_000, fn -> refute Process.alive?(executor) end)
 
@@ -346,7 +345,7 @@ defmodule Crawler.CssSettlementTest do
         end)
       end)
 
-    assert_receive {:held_snapshot, executor, _revision, receipt}, 2_000
+    assert_receive {:held_snapshot, executor, _revision, receipt}
     store = Process.whereis(Store)
     cache = Process.whereis(CssSheets)
     assert :ok = Supervisor.terminate_child(Crawler, CssSheets)
@@ -356,7 +355,7 @@ defmodule Crawler.CssSettlementTest do
     assert {:ok, restarted} = Supervisor.restart_child(Crawler, CssSheets)
     refute cache == restarted
     send(executor, :release)
-    assert Task.await(task, 2_000) == :ok
+    assert Task.await(task) == :ok
     wait(2_000, fn -> assert receipt_record(receipt) == nil end)
   end
 
@@ -373,8 +372,8 @@ defmodule Crawler.CssSettlementTest do
         end)
       end)
 
-    assert_receive {:held_snapshot, executor, _revision, receipt}, 2_000
-    assert Task.await(task, 2_000) == {:error, {:deadline, :attempt}}
+    assert_receive {:held_snapshot, executor, _revision, receipt}
+    assert Task.await(task) == {:error, {:deadline, :attempt}}
     refute Process.alive?(executor)
     wait(2_000, fn -> assert receipt_record(receipt) == nil end)
     assert Process.alive?(Process.whereis(Store))

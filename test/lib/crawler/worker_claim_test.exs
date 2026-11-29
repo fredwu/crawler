@@ -122,7 +122,7 @@ defmodule Crawler.WorkerClaimTest do
       )
 
     on_exit(fn -> Crawler.stop(owner) end)
-    assert_receive {:scraper_waiting, worker, child}, 2_000
+    assert_receive {:scraper_waiting, worker, child}
     on_exit(fn -> Process.exit(child, :kill) end)
     ref = Process.monitor(worker)
     failed = Store.find(failed_key)
@@ -150,7 +150,7 @@ defmodule Crawler.WorkerClaimTest do
     end)
 
     reason = stop_worker(event, worker, child)
-    assert_receive {:DOWN, ^ref, :process, ^worker, ^reason}, 2_000
+    assert_receive {:DOWN, ^ref, :process, ^worker, ^reason}
     assert Process.alive?(owner[:queue])
     assert Process.alive?(owner[:queue_owner])
     await_idle(sibling)
@@ -205,7 +205,7 @@ defmodule Crawler.WorkerClaimTest do
     assert_no_fallback(owner.scope)
     monitor = Process.monitor(root_worker)
     stop_provisional(event, root_worker)
-    assert_receive {:DOWN, ^monitor, :process, ^root_worker, reason}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^root_worker, reason}
     assert reason == if(event == :kill, do: :killed, else: :normal)
 
     wait(fn ->
@@ -276,10 +276,10 @@ defmodule Crawler.WorkerClaimTest do
 
     on_exit(fn -> Crawler.stop(owner) end)
     root_url = elem(root_key, 0)
-    assert_receive {:provisional_page, root_worker, ^root_url}, 2_000
+    assert_receive {:provisional_page, root_worker, ^root_url}
     assert {:ok, _sibling} = start_crawl(elem(sibling_key, 0), owner)
     sibling_url = elem(sibling_key, 0)
-    assert_receive {:provisional_page, sibling_worker, ^sibling_url}, 2_000
+    assert_receive {:provisional_page, sibling_worker, ^sibling_url}
     {owner, root_worker, sibling_worker, root_key, sibling_key}
   end
 
@@ -379,7 +379,7 @@ defmodule Crawler.WorkerClaimTest do
       end)
 
     on_exit(fn -> Process.exit(worker, :kill) end)
-    assert_receive {:canonical_claim, ^worker, claim}, 2_000
+    assert_receive {:canonical_claim, ^worker, claim}
     monitor = :sys.get_state(Store).scheduler_workers[claim].monitor
     %{worker: worker, claim: claim, monitor: monitor}
   end

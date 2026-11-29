@@ -65,7 +65,7 @@ defmodule Crawler.AliasSettlementPrivacyTest do
                )
 
       on_exit(fn -> Crawler.stop(opts) end)
-      assert_receive {:held_landing, holder}, 2_000
+      assert_receive {:held_landing, holder}
       on_exit(fn -> send(holder, :release) end)
       assert {:ok, _} = start_crawl(source, opts)
       wait(fn -> assert Store.find_processed({source, scope}) end)

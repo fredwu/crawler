@@ -500,7 +500,7 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
              )
 
     on_exit(fn -> Crawler.stop(opts) end)
-    assert_receive {:managed_parser_held, ^seed_key, seed, _, _, _}, 2_000
+    assert_receive {:managed_parser_held, ^seed_key, seed, _, _, _}
     on_exit(fn -> send(seed, {:managed_parser_release, seed_key}) end)
 
     assert {:ok, _} =
@@ -509,8 +509,7 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
                Map.merge(opts, %{html_tag: "fetch", reference_tag: "fetch", depth: 1})
              )
 
-    assert_receive {:managed_parser_held, ^fetch_key, fetch, "text/html", revision, fetch_target},
-                   2_000
+    assert_receive {:managed_parser_held, ^fetch_key, fetch, "text/html", revision, fetch_target}
 
     assert is_reference(revision) and is_reference(fetch_target)
     on_exit(fn -> send(fetch, {:managed_parser_release, fetch_key}) end)
@@ -529,8 +528,7 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
     # The document interprets the bytes that the held fetch published; the
     # page is requested once.
     assert_receive {:managed_parser_held, ^document_key, document, "text/html", ^revision,
-                    document_target},
-                   2_000
+                    document_target}
 
     refute document_target == fetch_target
     refute Store.find_processed({context.url <> "/from-fetch-wait", scope})

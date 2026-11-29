@@ -152,7 +152,7 @@ defmodule Crawler.Store.AdmissionTest do
     assert :queue.len(data) <= 1
     refute_received :transport_sent
     OPQ.resume(queue)
-    assert_receive :transport_sent, 2_000
+    assert_receive :transport_sent
 
     wait(fn ->
       assert %{status: :succeeded} = Store.target_outcome(latest.target_handle)
@@ -227,7 +227,7 @@ defmodule Crawler.Store.AdmissionTest do
                ]
              )
 
-    assert_receive :sibling_progress, 1_000
+    assert_receive :sibling_progress
     wait(fn -> assert %{status: :succeeded} = Store.target_outcome(other.target_handle) end)
     send(executor, :release)
 

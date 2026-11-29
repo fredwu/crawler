@@ -92,7 +92,7 @@ defmodule Crawler.CrawlBehaviorTest do
         req_options: req_options
       )
 
-    assert_receive {:started, "/behavior/limit/a", first}, 1_000
+    assert_receive {:started, "/behavior/limit/a", first}
     assert Crawler.running?(opts)
 
     {:ok, _second} =
@@ -112,7 +112,7 @@ defmodule Crawler.CrawlBehaviorTest do
     Crawler.resume(opts)
     send(first, :release)
 
-    assert_receive {:started, "/behavior/limit/b", second}, 1_000
+    assert_receive {:started, "/behavior/limit/b", second}
     assert Crawler.running?(opts)
     send(second, :release)
 

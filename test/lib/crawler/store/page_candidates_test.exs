@@ -101,7 +101,7 @@ defmodule Crawler.Store.PageCandidatesTest do
                {:error, :bad_direct_variant}
              end)
 
-    assert_receive {:direct_candidate_failed, target, receipt}, 2_000
+    assert_receive {:direct_candidate_failed, target, receipt}
     assert %{status: :failed, reason: :bad_direct_variant} = Store.target_outcome(target)
 
     wait(fn ->
@@ -121,7 +121,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     assert_accepted(rig)
     send(variant.worker, :process_candidate)
     worker = variant.worker
-    assert_receive {:candidate_processed, ^worker}, 2_000
+    assert_receive {:candidate_processed, ^worker}
     assert Store.target_outcome(variant.opts.target_handle) == nil
     assert_accepted(rig)
     assert_candidate_retained(variant)
@@ -280,7 +280,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     on_exit(fn -> Process.exit(holder, :kill) end)
     variant = start_variant(rig, candidate_holder: holder)
     receipt = variant.page.opts.page_resource
-    assert_receive {:candidate_receipt_held, ^holder, ^receipt}, 2_000
+    assert_receive {:candidate_receipt_held, ^holder, ^receipt}
     assert_candidate_retained(variant)
     finish_variant(variant, :failure)
     await_idle(rig.opts)
@@ -299,7 +299,7 @@ defmodule Crawler.Store.PageCandidatesTest do
 
     monitor = Process.monitor(holder)
     send(holder, :drop)
-    assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}
     wait(fn -> assert_candidate_released(variant) end)
     assert_counts_restored(rig)
   end
@@ -360,7 +360,7 @@ defmodule Crawler.Store.PageCandidatesTest do
       |> Map.merge(Map.new(extra))
 
     assert {:ok, opts} = start_crawl(rig.opts.url, options)
-    assert_receive {:candidate_held, worker, page}, 2_000
+    assert_receive {:candidate_held, worker, page}
     on_exit(fn -> send(worker, :candidate_failure) end)
     assert opts.target_handle === page.target_handle
     refute opts.target_handle === rig.opts.target_handle
@@ -372,7 +372,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     worker = variant.worker
     monitor = Process.monitor(worker)
     send(worker, if(result == :success, do: :candidate_success, else: :candidate_failure))
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
     expected = if result == :success, do: :succeeded, else: :failed
 
     wait(fn ->

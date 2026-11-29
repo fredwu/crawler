@@ -99,11 +99,11 @@ defmodule Crawler.RedirectAliasRecoveryTest do
             if unquote(reason) == :stale, do: {:warn, :stale}, else: {:error, unquote(reason)}
 
           worker = task.pid
-          assert_receive {:reused_fetch_result, ^worker, ^expected}, 2_000
+          assert_receive {:reused_fetch_result, ^worker, ^expected}
           assert Store.find({landing, scope}) == original
           refute Store.find_processed({landing, scope})
           send(worker, :finish)
-          assert Task.await(task, 2_000) == expected
+          assert Task.await(task) == expected
         end
       )
     end
@@ -132,7 +132,7 @@ defmodule Crawler.RedirectAliasRecoveryTest do
         req_options: context.req_options
       },
       fn task ->
-        assert_receive {:retiring_alias, executor, lease}, 2_000
+        assert_receive {:retiring_alias, executor, lease}
         assert is_reference(lease)
         assert {:exit, :killed} = Task.yield(task, 2_000)
         wait(fn -> refute Process.alive?(executor) end)
@@ -224,7 +224,7 @@ defmodule Crawler.RedirectAliasRecoveryTest do
                req_options: context.req_options
              )
 
-    assert_receive {:landing_held, request}, 2_000
+    assert_receive {:landing_held, request}
 
     on_exit(fn ->
       send(request, :release)
@@ -265,7 +265,7 @@ defmodule Crawler.RedirectAliasRecoveryTest do
       end)
 
     worker = task.pid
-    assert_receive {:reused_claimed, ^worker}, 2_000
+    assert_receive {:reused_claimed, ^worker}
     send(held.held_request, :release)
     wait(fn -> assert %{status: :failed} = Store.target_outcome(held.target_handle) end)
     send(worker, :fetch)

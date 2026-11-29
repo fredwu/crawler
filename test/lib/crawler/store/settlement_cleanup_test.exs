@@ -74,7 +74,7 @@ defmodule Crawler.Store.SettlementCleanupTest do
              )
 
     assert :ok = Crawler.resume(retry)
-    assert_receive {:retried, _handler}, 2_000
+    assert_receive {:retried, _handler}
     await_idle(retry)
     assert Store.find_processed({failed, scope}).body == "RECOVERED"
     assert Store.pending_count(scope) == 0
@@ -126,7 +126,7 @@ defmodule Crawler.Store.SettlementCleanupTest do
       end)
 
     on_exit(fn -> Process.exit(worker, :kill) end)
-    assert_receive {:claimed, ^worker}, 2_000
+    assert_receive {:claimed, ^worker}
     worker
   end
 
@@ -135,8 +135,8 @@ defmodule Crawler.Store.SettlementCleanupTest do
   defp finish_worker(worker) do
     monitor = Process.monitor(worker)
     send(worker, :finish)
-    assert_receive {:finished, ^worker, claim}, 2_000
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2_000
+    assert_receive {:finished, ^worker, claim}
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
     wait(fn -> refute Map.has_key?(:sys.get_state(Store).scheduler_workers, claim) end)
   end
 

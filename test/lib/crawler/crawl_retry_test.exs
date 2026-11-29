@@ -115,7 +115,7 @@ defmodule Crawler.CrawlRetryTest do
         req_options: req_options
       )
 
-    assert_receive {:transport_timeout, request}, 2_000
+    assert_receive {:transport_timeout, request}
     assert Store.inflight_count(scope) == 1
     assert Store.pending_count(scope) == 1
     send(request, :return_timeout)
@@ -167,7 +167,7 @@ defmodule Crawler.CrawlRetryTest do
         req_options: req_options
       )
 
-    assert_receive {:publication_staged, parser}, 2_000
+    assert_receive {:publication_staged, parser}
     on_exit(fn -> send(parser, :release_staged_parser) end)
     File.write!(blocked, "not-a-directory")
 

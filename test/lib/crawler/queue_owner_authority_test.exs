@@ -37,7 +37,7 @@ defmodule Crawler.QueueOwnerAuthorityTest do
                })
              )
 
-    assert_receive {:parser_held, worker, _page}, 2_000
+    assert_receive {:parser_held, worker, _page}
     on_exit(fn -> send(worker, :release_parser) end)
     assert fresh.queue == old.queue
     assert fresh.queue_owner == old.queue_owner
@@ -95,15 +95,15 @@ defmodule Crawler.QueueOwnerAuthorityTest do
 
     creator = crawl(url <> "/authority/creator", creator_scope, req_options)
     other = crawl(url <> "/authority/other", other_scope, req_options)
-    assert_receive {:blocked, :creator, creator_handler}, 2_000
-    assert_receive {:blocked, :other, other_handler}, 2_000
+    assert_receive {:blocked, :creator, creator_handler}
+    assert_receive {:blocked, :other, other_handler}
     on_exit(fn -> send(creator_handler, :release) end)
     on_exit(fn -> send(other_handler, :release) end)
     queue = if target == :creator, do: creator[:queue], else: other[:queue]
     copied = creator |> Map.put(:scope, guest_scope) |> Map.put(:queue, queue)
     assert copied[:queue_owner] == creator[:queue_owner]
     assert {:ok, guest} = start_crawl(url <> "/authority/guest", copied)
-    assert_receive {:blocked, :guest, guest_handler}, 2_000
+    assert_receive {:blocked, :guest, guest_handler}
     on_exit(fn -> send(guest_handler, :release) end)
 
     assert :ok = Crawler.stop(copied)

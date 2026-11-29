@@ -518,8 +518,7 @@ defmodule Crawler.CrawlDrawingMathTest do
     assert {:ok, %{ready?: false}} = Crawler.export_status(opts)
     send(fetch, {:managed_parser_release, fetch_key})
 
-    assert_receive {:managed_parser_held, :document, document, "image/svg+xml", revision, target},
-                   2_000
+    assert_receive {:managed_parser_held, :document, document, "image/svg+xml", revision, target}
 
     assert is_reference(revision)
     assert target == document_admission.target_handle
@@ -609,8 +608,7 @@ defmodule Crawler.CrawlDrawingMathTest do
         assert_receive {:managed_picture_response_held, ^fetch_key, responder}, 5_000
         responder
       else
-        assert_receive {:managed_parser_held, ^fetch_key, producer, ^type, _, ^picture_target},
-                       2_000
+        assert_receive {:managed_parser_held, ^fetch_key, producer, ^type, _, ^picture_target}
 
         producer
       end
