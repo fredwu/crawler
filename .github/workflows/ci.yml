@@ -13,71 +13,82 @@ defaults:
   run:
     shell: bash
 
-env:
-  MIX_ENV: dev
-
 jobs:
-  build:
-    name: Quality gates
+  static:
+    name: Static checks
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    env:
+      MIX_ENV: dev
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up Elixir
-        id: beam
-        uses: erlef/setup-beam@v1
+      - uses: actions/checkout@v7.0.1
+      - name: Set up Elixir and dependencies
+        uses: ./.github/actions/setup
         with:
-          version-type: strict
-          version-file: .tool-versions
-      - name: Restore dependencies cache
-        uses: actions/cache@v4
-        with:
-          path: deps
-          key: ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ steps.beam.outputs.elixir-version }}-deps-dev-test-${{ hashFiles('.tool-versions', 'mix.exs', 'mix.lock') }}
-      - name: Install development and test dependencies
-        run: |
-          mix deps.get --only dev --check-locked
-          MIX_ENV="test" mix deps.get --only test --check-locked
+          environments: dev
+      - name: Compile development code with warnings as errors
+        run: mix compile --force --warnings-as-errors
       - name: Check formatting
         run: mix format --check-formatted
       - name: Check Recode
-        run: mix recode --dry --force --no-color
-      - name: Compile development code with warnings as errors
-        run: mix compile --force --warnings-as-errors
-      - name: Compile test code with warnings as errors
-        env:
-          MIX_ENV: test
-        run: mix compile --force --warnings-as-errors
-      - name: Run test suite
-        env:
-          MIX_ENV: test
-        run: mix test
+        run: mix run --no-start .github/recode.exs
       - name: Build documentation with warnings as errors
         run: mix docs --warnings-as-errors
 
+  test:
+    name: Tests (${{ matrix.partition }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Set up Elixir and dependencies
+        uses: ./.github/actions/setup
+        with:
+          environments: test
+          save-cache: ${{ matrix.partition == 1 }}
+      - name: Compile test code with warnings as errors
+        run: mix compile --force --warnings-as-errors
+      - name: Run test suite
+        env:
+          MIX_TEST_PARTITION: ${{ matrix.partition }}
+        run: mix test --partitions 3
+
+  # The required check. It fails when a gate fails, is cancelled, or is skipped.
+  quality:
+    name: Quality gates
+    needs: [static, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every gate
+        env:
+          STATIC: ${{ needs.static.result }}
+          TESTS: ${{ needs.test.result }}
+        run: |
+          printf 'Static checks: %s\nTests: %s\n' "$STATIC" "$TESTS"
+          [[ "$STATIC" == success && "$TESTS" == success ]]
+
   long:
     name: Dialyzer and ten seeded suites
-    needs: build
+    needs: quality
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      MIX_ENV: dev
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up Elixir
-        id: beam
-        uses: erlef/setup-beam@v1
+      - uses: actions/checkout@v7.0.1
+      - name: Set up Elixir and dependencies
+        uses: ./.github/actions/setup
         with:
-          version-type: strict
-          version-file: .tool-versions
-      - name: Restore dependencies cache
-        uses: actions/cache@v4
-        with:
-          path: deps
-          key: ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ steps.beam.outputs.elixir-version }}-deps-dev-test-${{ hashFiles('.tool-versions', 'mix.exs', 'mix.lock') }}
-      - name: Install development and test dependencies
-        run: |
-          mix deps.get --only dev --check-locked
-          MIX_ENV="test" mix deps.get --only test --check-locked
+          environments: dev test
       - name: Run Dialyzer
         run: mix dialyzer
       - name: Run ten fresh seeded suites

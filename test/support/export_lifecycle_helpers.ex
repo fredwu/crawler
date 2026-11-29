@@ -26,14 +26,7 @@ defmodule Crawler.ExportLifecycleHelpers do
     on_exit(fn ->
       Store.dispose_scope(scope)
 
-      wait(fn ->
-        assert(
-          not Enum.any?(:sys.get_state(Store).exports, fn {{owner, _}, _} ->
-            owner === scope
-          end)
-        )
-      end)
-
+      wait(fn -> refute exports?(scope) end)
       File.rm_rf!(root)
     end)
 
@@ -136,5 +129,9 @@ defmodule Crawler.ExportLifecycleHelpers do
   def idle?(opts) do
     state = :sys.get_state(Store)
     Crawler.Store.ExportRun.quiescent?(state, {opts.scope, opts.generation})
+  end
+
+  defp exports?(scope) do
+    Enum.any?(:sys.get_state(Store).exports, fn {{owner, _}, _} -> owner === scope end)
   end
 end

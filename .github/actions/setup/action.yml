@@ -1,0 +1,50 @@
+name: Set up Elixir and dependencies
+description: Installs the pinned runtime, and restores or builds the dependencies of each environment.
+
+inputs:
+  environments:
+    description: Mix environments to prepare, separated by spaces.
+    required: true
+  save-cache:
+    description: Whether this job saves the dependency build that it made.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Elixir
+      id: beam
+      uses: erlef/setup-beam@v1.24.1
+      with:
+        version-type: strict
+        version-file: .tool-versions
+    # The key has no fallback, so a build for other versions, options, or
+    # settings is never restored. It holds dependencies only: every job compiles
+    # the project itself.
+    - name: Restore dependency builds
+      id: cache
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: |
+          deps
+          _build/*/lib/*
+          !_build/*/lib/crawler
+        key: ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ steps.beam.outputs.elixir-version }}-build-${{ inputs.environments }}-${{ hashFiles('.tool-versions', 'mix.exs', 'mix.lock', 'config/*.exs') }}
+    - name: Install and compile dependencies
+      shell: bash
+      env:
+        ENVIRONMENTS: ${{ inputs.environments }}
+      run: |
+        for environment in $ENVIRONMENTS; do
+          MIX_ENV="$environment" mix deps.get --only "$environment" --check-locked
+          MIX_ENV="$environment" mix deps.compile
+        done
+    - name: Save dependency builds
+      if: inputs.save-cache == 'true' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: |
+          deps
+          _build/*/lib/*
+          !_build/*/lib/crawler
+        key: ${{ steps.cache.outputs.cache-primary-key }}

@@ -158,7 +158,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
 
     on_exit(fn ->
       Store.dispose_scope(scope)
-      Enum.each(children, fn pid -> if Process.alive?(pid), do: Process.exit(pid, :kill) end)
+      Enum.each(children, &Process.exit(&1, :kill))
     end)
 
     queue
