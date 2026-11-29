@@ -11,6 +11,30 @@ defmodule Crawler.Store.Server.Grants do
   alias Crawler.Store.Resources
   alias Crawler.Store.Server.Shared
 
+  import Crawler.Store.ResourceOps, only: [is_size: 1]
+
+  def handle({:reserve_resource, _lease, _kind, bytes, _holder}, _from, state, _execution)
+      when not is_size(bytes),
+      do: {:reply, {:error, :invalid_size}, state}
+
+  def handle(
+        {:reserve_resource_up_to, _opts, _kind, maximum, _holder},
+        _from,
+        state,
+        _execution
+      )
+      when not is_size(maximum),
+      do: {:reply, {:error, :invalid_size}, state}
+
+  def handle({command, _lease, _receipt, bytes}, _from, state, _execution)
+      when command in [:extend_resource, :narrow_resource, :commit_resource] and
+             not is_size(bytes),
+      do: {:reply, {:error, :invalid_size}, state}
+
+  def handle({:commit_response_resource, _lease, _receipt, bytes, copy}, _from, state, _execution)
+      when not is_size(bytes) or not is_size(copy),
+      do: {:reply, {:error, :invalid_size}, state}
+
   def handle({:resource_funding, opts, credit, holder}, {worker, _}, state, execution) do
     lease = opts[:execution_lease]
 

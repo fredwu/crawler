@@ -22,6 +22,12 @@ defmodule Crawler.Store.Server.Jobs do
   alias Crawler.Store.Settlements
   alias Crawler.Store.State
 
+  import Crawler.Store.ResourceOps, only: [is_size: 1]
+
+  def handle({:admit_job, %{max_frontier_bytes: bytes}, _, _, _}, _from, state, _lease)
+      when not is_size(bytes),
+      do: {:reply, {:error, :invalid_size}, state}
+
   def handle({:admit_job, opts, prepared, kind, ingress}, _from, state, lease) do
     opts = Map.delete(opts, :crawler_ingress)
     scope = opts[:scope]

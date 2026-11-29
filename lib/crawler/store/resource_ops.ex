@@ -17,12 +17,19 @@ defmodule Crawler.Store.ResourceOps do
   only follow, never precede, the allocations the batch funds: a batch
   reserves credit before the payload it pays for, and holds every charge until
   each payload holder releases it.
+
+  A size that is not a non-negative integer fails its operation with
+  `{:error, :invalid_size}`: a caller's mistake must not end the Store, which
+  every crawl shares.
   """
 
   alias Crawler.Store.Authority
   alias Crawler.Store.Funding
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
+
+  @doc "Whether `size` can be the size of a reservation, a receipt, or a limit."
+  defguard is_size(size) when is_integer(size) and size >= 0
 
   @doc """
   Runs `ops` for `worker` under execution `lease` and then applies `release`.
@@ -107,6 +114,21 @@ defmodule Crawler.Store.ResourceOps do
         {error, compensate(state, reserved)}
     end
   end
+
+  defp operate(state, _context, {:reserve, _kind, bytes, _holder}, _results)
+       when not is_size(bytes),
+       do: {{:error, :invalid_size}, state}
+
+  defp operate(state, _context, {:reserve_up_to, _kind, maximum, _holder}, _results)
+       when not is_size(maximum),
+       do: {{:error, :invalid_size}, state}
+
+  defp operate(state, _context, {:commit, _ref, bytes}, _results) when not is_size(bytes),
+    do: {{:error, :invalid_size}, state}
+
+  defp operate(state, _context, {:commit_response, _ref, bytes, copy}, _results)
+       when not is_size(bytes) or not is_size(copy),
+       do: {{:error, :invalid_size}, state}
 
   defp operate(state, context, {:reserve, kind, bytes, holder}, _results) do
     if live?(holder) do
@@ -198,7 +220,7 @@ defmodule Crawler.Store.ResourceOps do
     end
   end
 
-  defp resolve({:op, index}, results) do
+  defp resolve({:op, index}, results) when is_size(index) do
     case Enum.at(results, index) do
       {receipt, _capacity} -> receipt
       receipt -> receipt
@@ -211,9 +233,13 @@ defmodule Crawler.Store.ResourceOps do
   defp resolve_all(refs, results) when is_list(refs), do: Enum.map(refs, &resolve(&1, results))
   defp resolve_all(refs, _results), do: refs
 
-  defp unavailable({:shortfall, base, maximum, index}, results) do
-    {_receipt, capacity} = Enum.at(results, index)
-    base + maximum - capacity
+  # `Funding.validate/4` rejects what is not a size.
+  defp unavailable({:shortfall, base, maximum, index}, results)
+       when is_size(base) and is_size(maximum) and is_size(index) do
+    case Enum.at(results, index) do
+      {_receipt, capacity} -> base + maximum - capacity
+      _ -> nil
+    end
   end
 
   defp unavailable(value, _results), do: value

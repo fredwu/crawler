@@ -15,13 +15,16 @@ defmodule Crawler.Store.Server.Executions do
   alias Crawler.Store.Server.Robots
   alias Crawler.Store.Server.Shared
 
+  import Crawler.Store.ResourceOps, only: [is_size: 1]
+
   def handle(
         {:begin_preparation, limits, deadline, observer},
         {worker, _},
         state,
         _lease
       ) do
-    with :ok <- Crawler.Deadline.check(deadline),
+    with :ok <- limits(limits),
+         :ok <- Crawler.Deadline.check(deadline),
          true <- is_pid(observer) and Process.alive?(observer),
          true <- is_nil(state.execution_workers[worker]) do
       lease = make_ref()
@@ -55,15 +58,18 @@ defmodule Crawler.Store.Server.Executions do
   end
 
   def handle({:begin_execution, opts, deadline}, {worker, _}, state, lease) do
-    if Shared.current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) and
-         Crawler.Deadline.check(deadline) == :ok do
+    with :ok <- limits(opts),
+         true <-
+           Shared.current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) and
+             Crawler.Deadline.check(deadline) == :ok do
       lease = make_ref()
       run = {opts[:scope], opts[:generation]}
       options = ResourceManager.options(state, opts)
 
       acquire_execution(state, opts, deadline, worker, lease, run, options)
     else
-      {:reply, {:error, :stale}, state}
+      {:error, :invalid_size} = error -> {:reply, error, state}
+      false -> {:reply, {:error, :stale}, state}
     end
   end
 
@@ -376,6 +382,20 @@ defmodule Crawler.Store.Server.Executions do
       _ ->
         {{:error, :stale}, state}
     end
+  end
+
+  @limits [
+    :max_body,
+    :max_analysis_bytes,
+    :max_control_bytes,
+    :max_control_documents,
+    :max_retained_bytes
+  ]
+
+  defp limits(opts) do
+    if Enum.all?(@limits, &is_size(opts[&1])),
+      do: :ok,
+      else: {:error, :invalid_size}
   end
 
   # Funds the caller's copy of the return value and prepares its handoff. A

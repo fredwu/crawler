@@ -125,6 +125,13 @@ defmodule Crawler.Store.Server.Cookies do
     end)
   end
 
+  def handle({:control_bytes, _opts, _bytes}, _from, state, _lease),
+    do: {:reply, {:error, :invalid_control_bytes}, state}
+
+  def handle({:control_entity, _opts, sequence, _bytes}, _from, state, _lease)
+      when not is_integer(sequence) or sequence <= 0,
+      do: {:reply, {:error, :stale_control_entity}, state}
+
   def handle({:control_entity, opts, sequence, bytes}, {worker, _}, state, _lease)
       when is_integer(sequence) and sequence > 0 do
     control_transition(state, opts, worker, fn record, scope ->
