@@ -77,9 +77,9 @@ defmodule Crawler.Parser.JsParser.Calls do
 
         {kind, start, paren}, {sites, facts, {budget, held}} ->
           facts = facts + site_facts(kind)
+          take_budget(Budget.count(budget, :facts, facts))
           bytes = Budget.heap(@site_words)
           budget = reserve(budget, bytes)
-          take_budget(Budget.count(budget, :facts, facts))
           paren = if call?(masked, strings, start, paren), do: paren
           {[{kind, paren} | sites], facts, {budget, held + bytes}}
       end)

@@ -39,14 +39,13 @@ defmodule Crawler.Parser.JsParser do
   end
 
   defp decode_span(body, kind, at, len, acc, budget) do
-    words = @span_words + Budget.binary_words(len)
-    scratch = StringLiteral.scratch(len)
+    scratch = StringLiteral.scratch(len) + Budget.heap(@span_words) + Budget.heap_binary(len)
 
     with {:ok, budget} <- Budget.count(budget, :facts),
-         {:ok, budget} <- Budget.grow(budget, words, Budget.binary_bytes(len)),
          {:ok, budget} <- Budget.reserve(budget, scratch),
          result = StringLiteral.decode(binary_part(body, at, len)),
-         {:ok, budget} <- Budget.release(budget, scratch) do
+         {:ok, budget} <- Budget.release(budget, scratch),
+         {:ok, budget} <- keep_spec(result, budget) do
       case result do
         {:ok, spec} -> {:cont, {:ok, [{kind, at, len, spec} | acc], budget}}
         :error -> {:cont, {:ok, acc, budget}}
@@ -55,4 +54,12 @@ defmodule Crawler.Parser.JsParser do
       error -> {:halt, error}
     end
   end
+
+  # Only a specifier that decodes has a result.
+  defp keep_spec({:ok, spec}, budget) do
+    size = byte_size(spec)
+    Budget.grow(budget, @span_words + Budget.binary_words(size), Budget.binary_bytes(size))
+  end
+
+  defp keep_spec(:error, budget), do: {:ok, budget}
 end

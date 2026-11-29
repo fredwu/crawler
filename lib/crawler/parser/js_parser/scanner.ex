@@ -90,16 +90,24 @@ defmodule Crawler.Parser.JsParser.Scanner do
   # hold. `words` bounds it: each token adds the most that it can push, and a
   # count of the lists replaces the bound when it reaches the paid capacity. An
   # open template or parameter list keeps the lists of its start alive, so
-  # `floor` is their count at that time.
-  defp reserve_grammar(context, 0), do: context
+  # `floor` is their count at that time. Text without the list order copies its
+  # lists when a level closes, so it also pays the bound of one copy. A count
+  # doubles what is paid, so the counts of a text take linear work.
+  defp reserve_grammar(context, :none), do: context
 
-  defp reserve_grammar(%{words: words, capacity: capacity} = context, pushed)
-       when words + pushed <= capacity,
-       do: %{context | words: words + pushed}
+  defp reserve_grammar(%{words: words, capacity: capacity} = context, pushed) do
+    if words + pushed + copied_words(context, words) <= capacity,
+      do: %{context | words: words + pushed},
+      else: count_grammar(context, pushed)
+  end
 
-  defp reserve_grammar(context, pushed) do
-    words = counted_words(context) + pushed
-    capacity = max(context.capacity, 2 * words)
+  defp copied_words(%{keywords: %{ordered?: true}}, _words), do: 0
+  defp copied_words(_context, words), do: words
+
+  defp count_grammar(context, pushed) do
+    words = counted_words(context)
+    capacity = max(context.capacity, 2 * (words + pushed + copied_words(context, words)))
+    words = words + pushed
     bytes = Budget.heap(capacity - context.capacity)
 
     %{
@@ -127,26 +135,19 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   # The most heap words that the next token can add to the grammar lists.
-  defp grammar_words(<<>>, _context), do: 0
+  defp grammar_words(<<>>, _context), do: :none
 
-  defp grammar_words(source, %{state: :code} = context), do: code_words(source, context)
+  defp grammar_words(source, %{state: :code}), do: code_words(source)
   defp grammar_words(<<"${", _rest::binary>>, %{quote: ?`}), do: @template_words
-  defp grammar_words(_source, _context), do: 0
+  defp grammar_words(_source, _context), do: :none
 
-  defp code_words(<<char, _rest::binary>>, _context)
+  defp code_words(<<char, _rest::binary>>)
        when char in [?\s, ?\t, ?\n, ?\r, ?,, ?;, ?., ?:, ?!, ?+, ?-, ?/],
-       do: 0
+       do: :none
 
-  defp code_words(<<char, _rest::binary>>, _context) when char in [?(, ?{], do: @open_words
-
-  # Text without the list order copies its lists when a level closes.
-  defp code_words(<<char, _rest::binary>>, context) when char in [?), ?], ?}],
-    do: if(context.keywords.ordered?, do: 0, else: held_words(context))
-
-  defp code_words(_source, %{keywords: %{ordered?: false}} = context),
-    do: @token_words + held_words(context)
-
-  defp code_words(_source, _context), do: @token_words
+  defp code_words(<<char, _rest::binary>>) when char in [?(, ?{], do: @open_words
+  defp code_words(<<char, _rest::binary>>) when char in [?), ?], ?}], do: 0
+  defp code_words(_source), do: @token_words
 
   defp reserve_fact(context) do
     budget = take(Budget.grow(context.budget, @span_words, 0, facts: 1))

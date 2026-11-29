@@ -53,6 +53,20 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
     end
   end
 
+  # A list that closes out of order is copied, but not counted for each token.
+  test "the work of a token does not depend on the depth of unbalanced text" do
+    [shallow, deep] =
+      for depth <- [100, 1_600] do
+        source =
+          String.duplicate("(", depth) <> "(a=>function(]])" <> String.duplicate("a ", 5_000)
+
+        budget = %{Budget.unlimited() | limit: 2_000_000_000}
+        work(fn -> {:ok, _scan, _budget} = Scanner.scan_result(source, :module, budget) end)
+      end
+
+    assert 2 * deep < 3 * shallow
+  end
+
   test "a script without calls needs almost no extraction work" do
     {lexical, extraction} = reductions(~s|callee("@");|, 2_000, 0)
     assert 20 * extraction < lexical

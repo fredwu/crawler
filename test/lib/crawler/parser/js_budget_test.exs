@@ -74,6 +74,44 @@ defmodule Crawler.Parser.JsBudgetTest do
              JsParser.specifier_spans_result(source, :module, scan, budget(max_facts: 1))
   end
 
+  test "a specifier that does not decode keeps no charge" do
+    specifiers = fn source ->
+      scan = js_scan(source)
+
+      assert {:ok, spans, budget} =
+               JsParser.specifier_spans_result(source, :module, scan, budget())
+
+      {spans, budget}
+    end
+
+    assert {[], none} = specifiers.(~S|import "\u{110000}";|)
+    assert none.retained == 0
+    assert none.scratch == 0
+    assert none.counts.facts == 1
+
+    padding = String.duplicate(~S|\x61|, 100)
+    assert {[{_kind, _at, _len, spec}], long} = specifiers.(~s|import "#{padding}";|)
+    assert byte_size(spec) == 100
+    assert {_spans, plain} = specifiers.(~s|import "#{spec}";|)
+    assert long.retained == plain.retained
+  end
+
+  test "the fact limit of call sites is reported before their reservation" do
+    source = ~s|import("a");|
+    scan = js_scan(source)
+
+    assert {:error, {:limit, :analysis_bytes}} =
+             Calls.spans_result(source, :module, scan, budget(max_total_bytes: 33_000))
+
+    assert {:error, {:limit, :lexical_facts}} =
+             Calls.spans_result(
+               source,
+               :module,
+               scan,
+               budget(max_total_bytes: 33_000, max_facts: 0)
+             )
+  end
+
   test "Calls iterates matches and importScripts arguments with a shared quota" do
     source = ~S|importScripts("one.js", "two.js", "three.js");|
     scan = js_scan(source, :script)
