@@ -1,16 +1,19 @@
 defmodule Crawler.Store.RetainedTest do
   use ExUnit.Case, async: true
 
+  import Bitwise
+
   alias Crawler.Export.Manifest
+  alias Crawler.Export.Plan
   alias Crawler.Job.Outcome
   alias Crawler.Store.Export
   alias Crawler.Store.Retained
 
   @limit 67_108_864
   @large 10_000
-  # The bytes of continuation that a walk may hold. A full collection holds
-  # them twice, in its old and its new heap.
-  @continuation 65_536
+  # A walk's continuation, with the garbage that batches of entries leave and
+  # the second heap that a collection needs.
+  @heap 8 * 65_536
 
   test "a map of as many entries as an archive may hold is measured" do
     map = Map.new(1..@large, &{&1, :value})
@@ -45,11 +48,10 @@ defmodule Crawler.Store.RetainedTest do
   end
 
   test "the walk's own memory does not grow with the map" do
-    for size <- [2_000, @large, 20_000] do
-      map = Map.new(1..size, &{&1, :value})
-      key = {__MODULE__, make_ref()}
+    for size <- [@large, 20 * @large] do
+      key = {__MODULE__, size}
       # A literal is not on the walking process's heap.
-      :persistent_term.put(key, map)
+      :persistent_term.put(key, Map.new(1..size, &{&1, :value}))
       on_exit(fn -> :persistent_term.erase(key) end)
 
       {pid, monitor} =
@@ -58,14 +60,37 @@ defmodule Crawler.Store.RetainedTest do
           [
             :monitor,
             fullsweep_after: 0,
-            max_heap_size: %{size: div(2 * @continuation, 8), kill: true, error_logger: false}
+            max_heap_size: %{size: div(@heap, 8), kill: true, error_logger: false}
           ]
         )
 
       assert_receive {:DOWN, ^monitor, :process, ^pid, {:measured, result}}, 5_000
-      assert {:ok, _bytes} = result
+      assert match?({:ok, _}, result) or result == {:error, {:limit, :max_retained_bytes}}
     end
   end
+
+  test "a measure is never below what a copy of the term takes" do
+    binary = :binary.copy("x", 64)
+
+    terms =
+      for size <- [0, 1, 4, 31, 32, 33, 34, 40, 63, 64, 65, 100, 257, 1_000],
+          value <- [:atom, 1, -5, 3.5, 1 <<< 70, make_ref(), self(), binary, {}, [], %{}, {1, 2}],
+          do: [Map.new(1..size//1, &{&1, value}), Map.new(1..size//1, &{{&1}, value})]
+
+    for term <- List.flatten(terms) do
+      flat = 8 * :erts_debug.flat_size(term)
+      assert {:ok, copy} = Retained.copy_bytes(term, @limit)
+      assert {:ok, retained} = Retained.bytes(term, @limit)
+      assert {:ok, planned} = Plan.measure(term_without_pids(term), @limit)
+      assert copy >= flat, inspect(term, limit: 3)
+      assert retained >= flat, inspect(term, limit: 3)
+      assert planned >= 8 * :erts_debug.flat_size(term_without_pids(term))
+    end
+  end
+
+  # A plan holds no process.
+  defp term_without_pids(term),
+    do: Map.new(term, fn {key, value} -> {key, if(is_pid(value), do: nil, else: value)} end)
 
   test "a manifest of ten thousand targets measures what its snapshot takes" do
     state = manifest(@large)

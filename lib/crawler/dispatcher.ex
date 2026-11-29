@@ -3,6 +3,8 @@ defmodule Crawler.Dispatcher do
   Dispatches requests to a queue for crawling.
   """
 
+  alias Crawler.Store
+
   @doc """
   Takes the `request` argument which is a tuple containing either:
 
@@ -12,6 +14,8 @@ defmodule Crawler.Dispatcher do
   Submits a reference under the existing run authority. Reference discovery
   does not repeat root commands such as `:force` or change the run's scope.
   Standalone options without a generation start an ordinary crawl.
+
+  A reference that a limit or a deadline refuses is reported as the run's limit.
 
   Response data from the parent page is removed first. A linked page must not
   keep the parent's redirect target or response headers.
@@ -38,9 +42,19 @@ defmodule Crawler.Dispatcher do
         :crawler_deadline
       ])
 
-    case request do
-      {_, _link, _, url} -> Crawler.crawl_reference(url, opts)
-      {_, url} -> Crawler.crawl_reference(url, opts)
-    end
+    result =
+      case request do
+        {_, _link, _, url} -> Crawler.crawl_reference(url, opts)
+        {_, url} -> Crawler.crawl_reference(url, opts)
+      end
+
+    report_limit(result)
+    result
   end
+
+  # A reference that a limit refuses is missing from the run.
+  defp report_limit({:error, {kind, _} = reason}) when kind in [:limit, :deadline],
+    do: Store.report_run_limit(reason)
+
+  defp report_limit(_result), do: :ok
 end

@@ -1,0 +1,121 @@
+defmodule Crawler.Export.FlatArchiveTest do
+  # Sync because the crawls use most of the Store-wide retained budget.
+  use ExUnit.Case, async: false
+
+  import Crawler.ManagedSnapshotHelpers
+  import Crawler.TestHelpers, only: [physical_tmp: 0, wait: 2]
+
+  alias Crawler.Frontier
+  alias Crawler.Store
+
+  defmodule Site do
+    @moduledoc false
+    import Plug.Conn
+
+    def init(links), do: links
+
+    def call(%{request_path: "/"} = conn, links) do
+      body = Enum.map_join(1..links, &~s(<a href="/leaf/#{&1}">#{&1}</a>))
+      html(conn, "<html><body>#{body}</body></html>")
+    end
+
+    def call(%{request_path: "/slow"} = conn, _links) do
+      Process.sleep(:infinity)
+      conn
+    end
+
+    def call(%{path_info: ["leaf", _]} = conn, _links), do: html(conn, "<html><p>leaf</p></html>")
+    def call(conn, _links), do: send_resp(conn, 404, "")
+
+    defp html(conn, body),
+      do: conn |> put_resp_content_type("text/html") |> send_resp(200, body)
+  end
+
+  setup do
+    parent = Path.join(physical_tmp(), "flat-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
+    File.mkdir!(parent)
+    File.chmod!(parent, 0o700)
+    on_exit(fn -> File.rm_rf!(parent) end)
+    %{root: Path.join(parent, "archive")}
+  end
+
+  for links <- [300, 600] do
+    @tag timeout: 120_000
+    test "a page that links #{links} pages is archived with all of them by default", c do
+      opts = crawl(c, unquote(links))
+      export = ready_export(opts)
+
+      assert {:ok, %{state: :succeeded, reported_limit: nil}} = Crawler.run_status(opts)
+      assert length(export.manifest["resources"]) == unquote(links) + 1
+
+      assert Enum.frequencies_by(export.manifest["references"], & &1["outcome"]) ==
+               %{"succeeded" => unquote(links)}
+    end
+  end
+
+  test "idle source caches give way before the run's retained cap refuses a page", c do
+    opts = crawl(c, 120, max_retained_bytes: 8_388_608, max_body: 65_536, workers: 2)
+    export = ready_export(opts)
+    assert length(export.manifest["resources"]) == 121
+
+    state = :sys.get_state(Store)
+    run = {opts.scope, opts.generation}
+    cached = Enum.count(state.source_caches, fn {_id, row} -> row.run == run end)
+    assert cached < 121
+    assert map_size(state.source_caches) == Frontier.Ring.size(state.source_cache_order)
+  end
+
+  describe "a limit that stops part of the crawl ends the export with that limit" do
+    for {limit, links, extra} <- [
+          {{:limit, :max_pending}, 20, [max_pending: 5]},
+          {{:limit, :max_frontier_bytes}, 20, [max_frontier_bytes: 262_144]},
+          {{:limit, :max_interpretations}, 20, [max_interpretations: 10]},
+          {{:limit, :source_regions}, 20, [max_analysis_regions: 5]},
+          {{:limit, :occurrences}, 20, [max_analysis_occurrences: 5]}
+        ] do
+      test "#{inspect(limit)}", c do
+        opts = crawl(c, unquote(links), unquote(extra))
+        assert_limited(c, opts, unquote(Macro.escape(limit)))
+      end
+    end
+
+    test "{:deadline, :attempt}", c do
+      opts = crawl(c, 1, [attempt_timeout: 300, timeout: :infinity], "/slow")
+      assert_limited(c, opts, {:deadline, :attempt})
+    end
+  end
+
+  test "a page budget that the caller chose does not refuse the archive", c do
+    opts = crawl(c, 20, max_pages: 3, workers: 1)
+    export = ready_export(opts)
+    assert length(export.manifest["resources"]) == 3
+  end
+
+  defp crawl(c, links, extra \\ [], path \\ "/") do
+    options =
+      [
+        scope: make_ref(),
+        save_to: c.root,
+        workers: 10,
+        req_options: [plug: {Site, links}, retry: false]
+      ]
+
+    {:ok, opts} = Crawler.crawl("http://flat.test" <> path, Keyword.merge(options, extra))
+    on_exit(fn -> Crawler.stop(opts) end)
+    opts
+  end
+
+  defp assert_limited(c, opts, limit) do
+    status =
+      wait(10_000, fn ->
+        assert {:ok, status} = Crawler.export_status(opts)
+        assert status.state in [:ready, :failed, :limited, :cancelled]
+        status
+      end)
+
+    assert %{state: :limited, reason: ^limit, ready?: false} = status
+    assert {:ok, %{state: :limited, reported_limit: ^limit}} = Crawler.run_status(opts)
+    wait(10_000, fn -> refute Crawler.running?(opts) end)
+    refute File.exists?(c.root)
+  end
+end

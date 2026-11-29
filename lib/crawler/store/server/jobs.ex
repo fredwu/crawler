@@ -141,7 +141,7 @@ defmodule Crawler.Store.Server.Jobs do
 
         {:limited, key, _scheduler} ->
           {:reply, {:error, {:limit, key}},
-           Shared.note_limit(state, scope, generation, {:limit, key})}
+           Shared.stop_at_limit(state, scope, generation, {:limit, key})}
 
         {:error, reason, _scheduler} ->
           {:reply, {:error, reason}, state}
@@ -305,7 +305,7 @@ defmodule Crawler.Store.Server.Jobs do
          true <- claimant === worker or claimant === observer,
          true <- job.authority === {opts[:scope], opts[:generation], opts[:queue]},
          reason when not is_nil(reason) <- Crawler.Store.RunStatus.limit_reason(reason) do
-      {:reply, :ok, Shared.note_limit(state, opts[:scope], opts[:generation], reason)}
+      {:reply, :ok, Shared.stop_at_limit(state, opts[:scope], opts[:generation], reason)}
     else
       _ -> {:reply, {:error, :stale}, state}
     end
@@ -523,7 +523,7 @@ defmodule Crawler.Store.Server.Jobs do
         candidate =
           case Crawler.Frontier.outcome(scheduler.frontier, id) do
             %{status: :limited, reason: reason} ->
-              Shared.note_limit(candidate, opts.scope, opts.generation, reason)
+              Shared.stop_at_limit(candidate, opts.scope, opts.generation, reason)
 
             _ ->
               candidate
@@ -596,7 +596,7 @@ defmodule Crawler.Store.Server.Jobs do
     if State.current?(state, scope, generation) do
       run = %{state.scopes[scope] | outcome: {:limited, {:deadline, :run}}, run_timer: nil}
       state = Authority.sync(State.put_scope(state, scope, run))
-      state = Shared.note_limit(state, scope, generation, {:deadline, :run})
+      state = Shared.stop_at_limit(state, scope, generation, {:deadline, :run})
 
       {:noreply,
        retire_frontier(
@@ -863,7 +863,7 @@ defmodule Crawler.Store.Server.Jobs do
 
         state =
           if outcome.status == :limited,
-            do: Shared.note_limit(state, scope, generation, outcome.reason),
+            do: Shared.stop_at_limit(state, scope, generation, outcome.reason),
             else: state
 
         case Crawler.Store.ExportRun.settle(state, job, outcome) do
@@ -1296,7 +1296,7 @@ defmodule Crawler.Store.Server.Jobs do
           {:error, reason} -> reason
         end
 
-      {:reply, {:error, reason}, Shared.note_limit(state, scope, generation, reason)}
+      {:reply, {:error, reason}, Shared.stop_at_limit(state, scope, generation, reason)}
     end
   end
 

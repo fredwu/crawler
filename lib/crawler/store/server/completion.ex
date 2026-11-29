@@ -9,6 +9,7 @@ defmodule Crawler.Store.Server.Completion do
   alias Crawler.Store.Server.Pages
   alias Crawler.Store.Server.Shared
   alias Crawler.Store.Settlements
+  alias Crawler.Store.SourceManager
 
   def replay_terminal(state, claim, job) do
     {:ok, outcome, reuse} =
@@ -84,7 +85,7 @@ defmodule Crawler.Store.Server.Completion do
 
     state =
       if outcome.status == :limited,
-        do: Shared.note_limit(state, scope, generation, outcome.reason),
+        do: Shared.stop_at_limit(state, scope, generation, outcome.reason),
         else: state
 
     if outcome.reason == :control_document and
@@ -98,6 +99,7 @@ defmodule Crawler.Store.Server.Completion do
     state = Pages.consume_completed_alias(state, claim, job)
     state = Pages.cleanup_terminal_page(state, job)
     state = Settlements.claim_finished(state, claim)
+    state = SourceManager.relieve(state, {scope, generation})
 
     if Map.has_key?(state.scopes, scope), do: Pages.settle_scope_work(state, scope), else: state
   end
@@ -121,7 +123,7 @@ defmodule Crawler.Store.Server.Completion do
 
     case Crawler.Frontier.outcome(scheduler.frontier, id) do
       %{status: :limited, reason: reason} ->
-        Shared.note_limit(state, opts.scope, opts.generation, reason)
+        Shared.stop_at_limit(state, opts.scope, opts.generation, reason)
 
       _ ->
         state

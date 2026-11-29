@@ -25,6 +25,7 @@ defmodule Crawler.Store.State do
             source_cache_run_refunds: %{},
             source_cache_refund_runs: Crawler.Frontier.Ring.new(),
             source_cache_workspace: 0,
+            source_cache_order: Crawler.Frontier.Ring.new(),
             source_cache_pending: Crawler.Frontier.Ring.new(),
             source_cache_scheduled?: false,
             source_cache_refund: 0,

@@ -87,10 +87,32 @@ defmodule Crawler.Execution do
 
       nil ->
         case Store.bind_run(opts) do
-          bound when is_map(bound) -> run_unbound(bound, callback, claim)
+          bound when is_map(bound) -> run_unbound(bound, completing(callback, claim), claim)
           error -> complete(claim, error)
         end
     end
+  end
+
+  # A caller that completes a claim keeps nothing of the page, so the page is
+  # returned without the payload that the caller would copy.
+  defp completing(callback, nil), do: callback
+
+  defp completing(callback, _claim) do
+    fn opts ->
+      case callback.(opts) do
+        %Crawler.Store.Page{} = page -> without_payload(page)
+        {:ok, %Crawler.Store.Page{} = page} -> {:ok, without_payload(page)}
+        result -> result
+      end
+    end
+  end
+
+  defp without_payload(page) do
+    funded = Process.get(:crawler_funded_page)
+    credit = if funded, do: funded.credit, else: page.credit
+    credit = if is_map(credit), do: %{credit | retained: []}, else: credit
+    page = %{page | body: nil, analysis: nil, interpretation: nil, credit: credit}
+    if funded, do: funded_page(page), else: page
   end
 
   defp run_unbound(opts, callback, claim) do

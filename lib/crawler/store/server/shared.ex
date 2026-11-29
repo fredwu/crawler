@@ -208,6 +208,16 @@ defmodule Crawler.Store.Server.Shared do
 
   def note_limit(state, _scope, _generation, _reason), do: state
 
+  @doc """
+  Records a limit that stopped work of the run, so that work's pages are missing
+  from the run's export too.
+  """
+  def stop_at_limit(state, scope, generation, reason) do
+    state
+    |> note_limit(scope, generation, reason)
+    |> Crawler.Store.ExportRun.limit({scope, generation}, reason)
+  end
+
   def existing_claim_scope?(state, claim) do
     Map.has_key?(state.scopes, claim.scope) and
       State.generation(state, claim.scope) === claim.generation and

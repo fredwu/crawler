@@ -370,7 +370,7 @@ defmodule Crawler.Store.ReturnsTest do
           %Page{
             body: <<>>,
             opts: opts,
-            analysis: Map.new(1..1_000, &{&1, {&1, [&1, &1]}}),
+            analysis: Map.new(1..8_000, &{&1, {&1, [&1, &1]}}),
             credit: %{retained: [receipt], backing: [], reservation: opts.return_reservation}
           }
         end

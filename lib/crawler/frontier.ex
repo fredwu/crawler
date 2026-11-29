@@ -7,6 +7,7 @@ defmodule Crawler.Frontier do
   alias Crawler.Job.Identity
   alias Crawler.Job.Outcome
   alias Crawler.Limits
+  alias Crawler.Store.Retained
 
   defstruct limits: nil,
             runs: %{},
@@ -37,9 +38,10 @@ defmodule Crawler.Frontier do
         %{metadata: metadata, payload: payload} = charge
       )
       when is_integer(metadata) and metadata >= 0 and is_integer(payload) and payload >= 0 do
-    charge = %{charge | metadata: metadata + bookkeeping_charge(state, job, identity)}
-    metadata = charge.metadata
     key = run_key(job)
+    {identity, shared?} = share_context(state, key, identity)
+    charge = %{charge | metadata: metadata + bookkeeping_charge(state, job, identity, shared?)}
+    metadata = charge.metadata
     identity_key = {key, identity.representation, identity.interpretation, job.kind}
     existing = state.identities[identity_key]
     representation_key = {key, identity.representation}
@@ -96,6 +98,7 @@ defmodule Crawler.Frontier do
             payload_bytes: run.payload_bytes + payload,
             queue_pending: Map.update(run.queue_pending, queue(job), 1, &(&1 + 1)),
             jobs: MapSet.put(run.jobs, job.id),
+            contexts: hold_context(run.contexts, identity),
             pending_order: Ring.put(run.pending_order, job.id)
         }
 
@@ -136,6 +139,7 @@ defmodule Crawler.Frontier do
       %{status: {:waiting, _}} = record ->
         job = %{record.job | opts: opts}
         key = run_key(job)
+        {identity, shared?} = share_context(state, key, identity)
         representation_key = {key, identity.representation}
 
         old_identity = %Identity{
@@ -146,8 +150,8 @@ defmodule Crawler.Frontier do
 
         delta =
           max(
-            bookkeeping_charge(state, job, identity) -
-              bookkeeping_charge(state, job, old_identity),
+            bookkeeping_charge(state, job, identity, shared?) -
+              bookkeeping_charge(state, job, old_identity, shared?),
             0
           )
 
@@ -1260,6 +1264,7 @@ defmodule Crawler.Frontier do
       released: Ring.new(),
       claims: Ring.new(),
       groups: %{},
+      contexts: %{},
       dirs: %{},
       queue_order: Ring.new(),
       queue_cursor: nil,
@@ -1302,11 +1307,40 @@ defmodule Crawler.Frontier do
   defp bool(true), do: 1
   defp bool(false), do: 0
 
-  defp bookkeeping_charge(state, job, identity) do
-    slots = max(state.limits.max_interpretations, state.limits.max_tracked_queues)
-    levels = slots |> Integer.digits(2) |> length()
-    8192 + 512 * levels + 8 * :erlang.external_size({job.logical_key, job.authority, identity})
+  # What the frontier and the scheduler keep for a job beside its payload: its
+  # records and index entries, which the constant covers, and its identity.
+  @record_bytes 8_192
+
+  defp bookkeeping_charge(state, job, identity, shared?) do
+    identity = if shared?, do: %{identity | interpretation: nil}, else: identity
+    limit = state.limits.max_frontier_bytes
+
+    case Retained.bytes({job.logical_key, job.authority, identity}, limit) do
+      {:ok, bytes} -> @record_bytes + bytes
+      {:error, _} -> limit + 1
+    end
   end
+
+  # The jobs of a run that interpret their pages alike hold one context, which
+  # the first of them pays.
+  defp share_context(state, key, %Identity{interpretation: {logical, context}} = identity)
+       when is_map(context) do
+    case state.runs[key] do
+      %{contexts: %{^context => held}} ->
+        {%{identity | interpretation: {logical, held}}, true}
+
+      _ ->
+        {identity, false}
+    end
+  end
+
+  defp share_context(_state, _key, identity), do: {identity, false}
+
+  defp hold_context(contexts, %Identity{interpretation: {_logical, context}})
+       when is_map(context),
+       do: Map.put_new(contexts, context, context)
+
+  defp hold_context(contexts, _identity), do: contexts
 
   defp retained(state),
     do: state.metadata_bytes + state.payload_bytes

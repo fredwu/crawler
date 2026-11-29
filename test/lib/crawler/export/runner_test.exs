@@ -112,8 +112,11 @@ defmodule Crawler.Export.RunnerTest do
   end
 
   test "the original manifest cap refuses finalization without publishing ready", c do
+    # A cap that the staged page fits and its finalization does not.
+    cap = staged_bytes(c) + 512
+
     opts =
-      stage(%{c.opts | max_manifest_bytes: 40_000}, "/document", "text/html", @html, :rewrite)
+      stage(%{c.opts | max_manifest_bytes: cap}, "/document", "text/html", @html, :rewrite)
 
     closed = close(opts)
     assert {:error, {:limit, limit}} = Runner.finalize(opts, closed)
@@ -121,6 +124,24 @@ defmodule Crawler.Export.RunnerTest do
     refute File.exists?(Path.join(c.root, "archive"))
     assert {:ok, %{ready?: false}} = Crawler.Export.Client.status(opts)
     assert_no_run_grants(opts)
+  end
+
+  defp staged_bytes(c) do
+    opts = options(c.root, make_ref())
+
+    opts =
+      stage(
+        %{opts | save_to: opts.save_to <> "-probe"},
+        "/document",
+        "text/html",
+        @html,
+        :rewrite
+      )
+
+    close(opts)
+    helper = :sys.get_state(Store).exports[{opts.scope, opts.generation}].helper
+    Store.dispose_scope(opts.scope)
+    helper.manifest.metadata_bytes + helper.descriptor_bytes
   end
 
   test "an archive output cap fails finalization without publishing ready", c do

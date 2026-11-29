@@ -47,7 +47,6 @@ defmodule Crawler.Store.Export do
     :manifest,
     :run,
     :epoch,
-    :snapshot,
     :dirty,
     :fanouts,
     :order,
@@ -272,6 +271,19 @@ defmodule Crawler.Store.Export do
     else
       %{} -> {:error, :unrendered_artifact}
       error -> error
+    end
+  end
+
+  @doc "Forget the plan of a rendered output. The Manifest keeps its write."
+  def drop_output(state, operation) do
+    case state.staged do
+      %{^operation => %Plan{kind: :archive} = plan} ->
+        with {:ok, cost} <- plan_cost(state, operation, plan),
+             {:ok, next} <- charge(state, -cost),
+             do: {:ok, %{next | staged: Map.delete(next.staged, operation)}}
+
+      _ ->
+        {:ok, state}
     end
   end
 
@@ -656,7 +668,7 @@ defmodule Crawler.Store.Export do
        when is_list(edges) do
     with %Plan{} <- state.staged[operation] || {:error, :unstaged_metadata},
          {:ok, manifest} <- register(state, target, row.descriptor, operation, edges),
-         next_row = %{row | prepared: operation, edges: nil},
+         next_row = %{row | prepared: operation, edges: nil, descriptor: nil, bound: nil},
          {:ok, delta} <- row_delta(state, target, row, next_row),
          {:ok, next} <-
            budget(%{state | manifest: manifest}, %{unprepared: state.unprepared - 1}, delta) do
@@ -665,6 +677,21 @@ defmodule Crawler.Store.Export do
   end
 
   defp prepare_row(_state, _target, _row), do: {:error, :unstaged_metadata}
+
+  @doc "The targets that a `prepare/4` of `limit` after `cursor` visits."
+  def sequenced(state, cursor, limit) do
+    iterator = :gb_trees.iterator_from((cursor || -1) + 1, state.order)
+    sequenced_targets(iterator, limit)
+  end
+
+  defp sequenced_targets(_iterator, 0), do: []
+
+  defp sequenced_targets(iterator, remaining) do
+    case :gb_trees.next(iterator) do
+      :none -> []
+      {_sequence, id, next} -> [id | sequenced_targets(next, remaining - 1)]
+    end
+  end
 
   @doc """
   What `seal/2` of this state takes, measured from the retained records before
@@ -676,24 +703,23 @@ defmodule Crawler.Store.Export do
     with :ok <- sealable(state, token),
          {:ok, snapshot} <-
            Manifest.snapshot_bytes(state.manifest, state.close_proof.seal_token, limit),
-         {:ok, key} <- Retained.copy_bytes(:snapshot, limit),
-         {:ok, staged} <- Retained.copy_bytes(%{staged: %{}}, limit),
-         {:ok, payload} <- staged_bytes(state, snapshot + staged + 32 + key, limit),
+         {:ok, payload} <- Retained.copy_bytes(%{snapshot: nil, staged: %{}}, limit),
+         {:ok, payload} <- staged_bytes(state, snapshot + payload, limit),
          do: {:ok, snapshot, payload}
   end
 
   # A source that several artifacts share is copied once.
   defp staged_bytes(state, bytes, limit) do
     result =
-      Enum.reduce_while(state.manifest.targets, {:ok, bytes, MapSet.new()}, fn
+      Enum.reduce_while(state.manifest.targets, {:ok, bytes, 0, MapSet.new()}, fn
         {target, %{outcome: :succeeded, representation_id: representation}},
-        {:ok, bytes, sources} ->
+        {:ok, bytes, count, sources} ->
           source = state.manifest.responses[representation].source_handle
           analysis = state.manifest.interpretations[target].analysis_handle
           handles = if MapSet.member?(sources, source), do: [analysis], else: [source, analysis]
 
-          case plan_bytes(state, handles, bytes, limit) do
-            {:ok, bytes} -> {:cont, {:ok, bytes, MapSet.put(sources, source)}}
+          case plan_bytes(state, handles, bytes, count, limit) do
+            {:ok, bytes, count} -> {:cont, {:ok, bytes, count, MapSet.put(sources, source)}}
             error -> {:halt, error}
           end
 
@@ -701,23 +727,26 @@ defmodule Crawler.Store.Export do
           {:cont, result}
       end)
 
-    with {:ok, bytes, _sources} <- result, do: plan_bytes(state, [], bytes, limit)
+    with {:ok, bytes, count, _sources} <- result,
+         bytes = bytes + count * Retained.entry_bytes(count),
+         true <- bytes <= limit or {:error, {:limit, :max_retained_bytes}},
+         do: {:ok, bytes}
   end
 
-  defp plan_bytes(_state, _handles, bytes, limit) when bytes > limit,
+  defp plan_bytes(_state, _handles, bytes, _count, limit) when bytes > limit,
     do: {:error, {:limit, :max_retained_bytes}}
 
-  defp plan_bytes(_state, [], bytes, _limit), do: {:ok, bytes}
+  defp plan_bytes(_state, [], bytes, count, _limit), do: {:ok, bytes, count}
 
-  defp plan_bytes(state, [handle | handles], bytes, limit) do
+  defp plan_bytes(state, [handle | handles], bytes, count, limit) do
     case state.staged do
       %{^handle => plan} ->
         with {:ok, key} <- Retained.copy_bytes(handle, limit),
              {:ok, plan} <- Retained.copy_bytes(plan, limit),
-             do: plan_bytes(state, handles, bytes + 32 + key + plan, limit)
+             do: plan_bytes(state, handles, bytes + key + plan, count + 1, limit)
 
       _ ->
-        plan_bytes(state, handles, bytes, limit)
+        plan_bytes(state, handles, bytes, count, limit)
     end
   end
 
@@ -734,7 +763,7 @@ defmodule Crawler.Store.Export do
          {:ok, snapshot, manifest} <-
            Manifest.seal(state.manifest, state.epoch, state.close_proof.seal_token),
          {:ok, next} <-
-           budget(%{state | manifest: manifest, snapshot: snapshot}, %{phase: :sealed}, 0) do
+           budget(%{state | manifest: manifest}, %{phase: :sealed}, 0) do
       {:ok, snapshot, next}
     end
   end

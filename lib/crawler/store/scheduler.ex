@@ -55,7 +55,7 @@ defmodule Crawler.Store.Scheduler do
       interpretation: {URL.canonical(opts.url), interpretation(opts)}
     }
 
-    with {:ok, payload} <- Retained.bytes({opts, prepared}, opts.max_frontier_bytes) do
+    with {:ok, payload} <- payload_bytes(opts, prepared, representation) do
       scheduler = retry_root(scheduler, key, identity, kind, ingress)
 
       job =
@@ -83,6 +83,21 @@ defmodule Crawler.Store.Scheduler do
     else
       {:error, {:limit, _}} -> {:limited, :max_frontier_bytes, scheduler}
     end
+  end
+
+  # The identity that the frontier charges apart already holds the request's
+  # equivalence, unless it is an earlier equal one.
+  defp payload_bytes(opts, prepared, representation) do
+    prepared =
+      case {prepared, representation} do
+        {%{equivalence: own}, {held, _proof}} ->
+          if :erts_debug.same(own, held), do: %{prepared | equivalence: nil}, else: prepared
+
+        _ ->
+          prepared
+      end
+
+    Retained.bytes({opts, prepared}, opts.max_frontier_bytes)
   end
 
   defp accept(scheduler, job, frontier, key, identity, prepared, opts) do

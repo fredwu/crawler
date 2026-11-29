@@ -454,6 +454,85 @@ defmodule Crawler.Store.SourceManager do
   def release_source(state, %{receipt: ref} = source),
     do: state |> retire_source(source) |> defer_release(ref)
 
+  # Rows that one relief visits.
+  @relief 8
+
+  @doc """
+  Gives up the oldest caches that no execution uses while the Store or `run` has
+  less than half of its retained budget free. A cache only saves another decode
+  and analysis of a response that its representation still holds.
+  """
+  def relieve(state, run) do
+    case state.resources.runs[run] do
+      nil -> state
+      record -> relieve(state, run, pressure(state, run, record), @relief)
+    end
+  end
+
+  defp relieve(state, _run, :none, _left), do: state
+  defp relieve(state, _run, _pressure, 0), do: state
+
+  defp relieve(state, run, pressure, left) do
+    case Ring.take(state.source_cache_order) do
+      :empty ->
+        state
+
+      {:ok, id, order} ->
+        row = state.source_caches[id]
+        state = %{state | source_cache_order: order}
+
+        state =
+          if idle?(row) and (pressure == :store or row.run == run),
+            do: evict(state, id, row),
+            else: %{state | source_cache_order: Ring.put(order, id)}
+
+        relieve(state, run, pressure, left - 1)
+    end
+  end
+
+  defp pressure(state, {scope, generation} = run, record) do
+    options = ResourceManager.options(state, %{scope: scope, generation: generation})
+    free = Resources.capacity(state.resources, run, options)
+
+    cond do
+      2 * free.global < state.resources.limit -> :store
+      2 * free.run < record.limit -> :run
+      true -> :none
+    end
+  end
+
+  defp idle?(row) do
+    not row.retired? and Ring.size(row.links) == 0 and Ring.size(row.ended) == 0 and
+      :gb_trees.is_empty(row.cache.requests) and idle_decoded?(row.decoded)
+  end
+
+  defp idle_decoded?(nil), do: true
+  defp idle_decoded?(root), do: is_nil(root.producer) and :gb_trees.is_empty(root.waiters)
+
+  # The representation forgets the cache first, so a reader that comes while the
+  # cache drains works without one.
+  defp evict(state, id, row) do
+    representations = state.scheduler.representations
+
+    representations =
+      case representations[row.representation] do
+        %{source: %{lexical: ^id} = source} = record ->
+          record = %{record | source: Map.delete(source, :lexical)}
+          Map.put(representations, row.representation, record)
+
+        _ ->
+          representations
+      end
+
+    retire_source(
+      %{state | scheduler: %{state.scheduler | representations: representations}},
+      %{lexical: id}
+    )
+  end
+
+  defp evicting?(_state, %{lexical: _}, _revision), do: false
+  defp evicting?(state, _source, revision), do: Map.has_key?(state.source_caches, revision)
+
   def drain(state) do
     state = %{state | source_cache_scheduled?: false}
 
@@ -761,6 +840,7 @@ defmodule Crawler.Store.SourceManager do
       row = %{
         cache: cache,
         run: {opts.scope, opts.generation},
+        representation: opts.representation_id,
         charge: bytes,
         root_charge: root,
         decoded: nil,
@@ -782,6 +862,7 @@ defmodule Crawler.Store.SourceManager do
         state
         | scheduler: scheduler,
           source_caches: Map.put(state.source_caches, id, row),
+          source_cache_order: Ring.put(state.source_cache_order, id),
           source_cache_workspace: max(state.source_cache_workspace, cleanup)
       }
 
@@ -830,10 +911,13 @@ defmodule Crawler.Store.SourceManager do
   defp source(state, opts) do
     case state.scheduler.representations[opts[:representation_id]] do
       %{source: %{value: response} = source} ->
-        if Req.Response.get_private(response, :crawler_source_revision) ===
-             opts[:source_revision],
-           do: {:ok, source},
-           else: {:error, :source_superseded}
+        revision = Req.Response.get_private(response, :crawler_source_revision)
+
+        cond do
+          revision !== opts[:source_revision] -> {:error, :source_superseded}
+          evicting?(state, source, revision) -> :private
+          true -> {:ok, source}
+        end
 
       %{source: nil} ->
         :private
@@ -1059,7 +1143,13 @@ defmodule Crawler.Store.SourceManager do
 
   defp drop(state, id) do
     row = state.source_caches[id]
-    state = %{state | source_caches: Map.delete(state.source_caches, id)}
+
+    state = %{
+      state
+      | source_caches: Map.delete(state.source_caches, id),
+        source_cache_order: Ring.delete(state.source_cache_order, id)
+    }
+
     state = account_run(state, row.run, -row.charge)
 
     if map_size(state.source_caches) == 0 do

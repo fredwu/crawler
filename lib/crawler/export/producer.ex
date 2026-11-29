@@ -29,23 +29,9 @@ defmodule Crawler.Export.Producer do
     if managed?(prepared.opts) do
       produce(prepared, credit, if(control?, do: :control, else: :discover))
     else
-      unless control?, do: Parser.emit(prepared, &dispatch_reference/2)
+      unless control?, do: Parser.emit(prepared, &Dispatcher.dispatch/2)
       :ok
     end
-  end
-
-  defp dispatch_reference(request, opts) do
-    result = Dispatcher.dispatch(request, opts)
-
-    case result do
-      {:error, {kind, _} = reason} when kind in [:limit, :deadline] ->
-        Store.report_run_limit(reason)
-
-      _ ->
-        :ok
-    end
-
-    result
   end
 
   defp produce(prepared, credit, mode) do

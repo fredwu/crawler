@@ -90,7 +90,7 @@ Each crawl is bounded. These are per-crawl options too, with the same applicatio
 | `:max_frontier_bytes` | `16_777_216` | Bytes that waiting jobs keep. |
 | `:max_representations` | `10_000` | Distinct effective requests (URL plus credentials and headers). |
 | `:max_interpretations` | `20_000` | Jobs that the run keeps, one for each URL and interpretation context (script goal or stylesheet context). |
-| `:max_retained_bytes` | `67_108_864` | Memory the run keeps for responses, analysis, and archive bookkeeping. |
+| `:max_retained_bytes` | `67_108_864` | Memory the run keeps for responses, analysis, and archive bookkeeping. Also reported for a page whose analysis has more than 100,000 terms, which a page of about 620 plain links has. |
 | `:max_queue_tickets` | `32` | Outstanding Crawler notifications on one queue. |
 | `:max_tracked_queues` | `1_024` | Queues that Crawler tracks at once. |
 | `:max_control_documents` | `128` | `robots.txt` and sitemap documents. |
@@ -151,7 +151,7 @@ Archive file names come from opaque IDs and the response content type, not from 
 
 Publication is atomic against process and VM failure: the archive is either absent or complete. It is not durable against power loss, because no file is fsynced.
 
-Read the outcome with `Crawler.export_status(opts)`. It returns `{:ok, nil}` for a run without an export, `{:ok, status}` for an export, or `{:error, :stale}` for options of a stopped or replaced run. `status.state` is `:admitting`, `:paused`, `:finalizing`, `:ready`, `:failed`, `:limited`, or `:cancelled`. The status also has `:reason`, `:ready?`, `:running?`, `:paused?`, `:reported_limit`, and bounded manifest counts. Use the files only when the state is `:ready`; `Crawler.running?/1` returning `false` does not mean that the archive is ready. A cleanup failure after publication reports `:failed` with `{:snapshot, :cleanup_failed}` and keeps the complete archive.
+Read the outcome with `Crawler.export_status(opts)`. It returns `{:ok, nil}` for a run without an export, `{:ok, status}` for an export, or `{:error, :stale}` for options of a stopped or replaced run. `status.state` is `:admitting`, `:paused`, `:finalizing`, `:ready`, `:failed`, `:limited`, or `:cancelled`. The status also has `:reason`, `:ready?`, `:running?`, `:paused?`, `:reported_limit`, and bounded manifest counts. Use the files only when the state is `:ready`; `Crawler.running?/1` returning `false` does not mean that the archive is ready. An archive is published only when no limit stopped part of the crawl: otherwise the crawl finishes, the state is `:limited`, and `:reason` is the first such limit or deadline. Only `:max_pages` and `:max_body` leave out pages without this, because they are the caller's choice of pages. A cleanup failure after publication reports `:failed` with `{:snapshot, :cleanup_failed}` and keeps the complete archive.
 
 ## Standalone snapshots
 

@@ -362,7 +362,7 @@ defmodule Crawler.Store.Server.Pages do
          true <- Shared.current_work?(state, lease, claim.scope, claim.generation, claim.queue),
          true <-
            Settlements.running?(state, token, claim.primary_key, claim.generation, claim.queue) do
-      Shared.note_limit(state, claim.scope, claim.generation, reason)
+      Shared.stop_at_limit(state, claim.scope, claim.generation, reason)
     else
       _ -> state
     end

@@ -327,9 +327,16 @@ defmodule Crawler.Export.Manifest do
       edges: %{}
     }
 
+    artifacts = Enum.count(state.targets, fn {_, record} -> record.outcome == :succeeded end)
+
+    entries = %{
+      target: Retained.entry_bytes(map_size(state.targets)),
+      artifact: 2 * Retained.entry_bytes(artifacts)
+    }
+
     with {:ok, bytes} <- Retained.copy_bytes(skeleton, limit) do
       Enum.reduce_while(state.targets, {:ok, bytes}, fn {target, record}, {:ok, bytes} ->
-        case target_bytes(state, target, record, limit - bytes) do
+        case target_bytes(state, target, record, entries, limit - bytes) do
           {:ok, more} -> {:cont, {:ok, bytes + more}}
           error -> {:halt, error}
         end
@@ -339,22 +346,30 @@ defmodule Crawler.Export.Manifest do
 
   # Each target is measured alone, so the walk's own bounds hold for one target
   # and not for the number of them.
-  defp target_bytes(state, target, record, limit) do
-    with {:ok, bytes} <- sum_bytes([target, record], 32, limit),
-         {:ok, more} <- artifact_bytes(state, target, record, limit - bytes),
+  defp target_bytes(state, target, record, entries, limit) do
+    with {:ok, bytes} <- sum_bytes([target, record], entries.target, limit),
+         {:ok, more} <- artifact_bytes(state, target, record, entries.artifact, limit - bytes),
          do: {:ok, bytes + more}
   end
 
   # One entry of the artifacts and one of the edges, each under its own copy of
   # the target's key.
-  defp artifact_bytes(state, target, %{outcome: :succeeded} = record, limit) do
+  defp artifact_bytes(state, target, %{outcome: :succeeded} = record, entries, limit) do
     response = state.responses[record.representation_id]
-    terms = [target, target, state.interpretations[target], state.edges[target]]
-    fields = for key <- @response_keys, term <- [key, response[key]], do: term
-    sum_bytes(terms ++ fields, 32 * (2 + length(@response_keys)), limit)
+    artifact = state.interpretations[target]
+    fields = Retained.entry_bytes(map_size(artifact) + length(@response_keys))
+
+    terms = [
+      target,
+      target,
+      artifact,
+      state.edges[target] | Map.values(Map.take(response, @response_keys))
+    ]
+
+    sum_bytes(terms, entries + fields * length(@response_keys), limit)
   end
 
-  defp artifact_bytes(_state, _target, _record, _limit), do: {:ok, 0}
+  defp artifact_bytes(_state, _target, _record, _entries, _limit), do: {:ok, 0}
 
   defp sum_bytes(terms, base, limit) do
     Enum.reduce_while(terms, {:ok, base}, fn term, {:ok, bytes} ->

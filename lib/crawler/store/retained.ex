@@ -23,6 +23,10 @@ defmodule Crawler.Store.Retained do
     end
   end
 
+  # A map of at most this many entries keeps its keys and values in two arrays.
+  # A larger one is a tree whose entries take up to four words each.
+  @flat_map 32
+
   # What the walk's own pending work may take, under the callers' workspace.
   @continuation_limit 65_536
   # A map iterator holds one batch of entries, four words each, however large
@@ -35,7 +39,10 @@ defmodule Crawler.Store.Retained do
 
   defp walk(items, bytes, work, limit, mode), do: walk(items, bytes, work, limit, mode, 0)
 
-  defp walk(_items, bytes, work, limit, _mode, _space) when bytes > limit or work > 100_000,
+  # A measure visits this many terms at most, so that its turn stays short.
+  @max_work 100_000
+
+  defp walk(_items, bytes, work, limit, _mode, _space) when bytes > limit or work > @max_work,
     do: :limited
 
   defp walk([], bytes, _work, _limit, _mode, _space), do: {:ok, bytes}
@@ -60,15 +67,19 @@ defmodule Crawler.Store.Retained do
         space
       )
 
-  defp walk([{:map, iterator, depth, cost} | rest], bytes, work, limit, mode, space) do
+  defp walk([{:map, iterator, depth, cost, entry} | rest], bytes, work, limit, mode, space) do
     case :maps.next(iterator) do
       :none ->
         walk(rest, bytes, work, limit, mode, space - cost)
 
       {key, value, iterator} ->
         walk(
-          [{key, depth + 1}, {value, depth + 1}, {:map, iterator, depth, cost} | rest],
-          bytes + 32,
+          push(
+            key,
+            depth + 1,
+            push(value, depth + 1, [{:map, iterator, depth, cost, entry} | rest])
+          ),
+          bytes + entry,
           work + 1,
           limit,
           mode,
@@ -80,11 +91,7 @@ defmodule Crawler.Store.Retained do
   defp walk([{term, depth} | rest], bytes, work, limit, mode, space) do
     cond do
       is_binary(term) ->
-        payload =
-          if mode == :copy, do: min(byte_size(term), 64), else: :binary.referenced_byte_size(term)
-
-        header = if mode == :copy, do: 128, else: 64
-        walk(rest, bytes + header + payload, work + 1, limit, mode, space)
+        walk(rest, bytes + binary_bytes(term, mode), work + 1, limit, mode, space)
 
       is_bitstring(term) ->
         :limited
@@ -92,12 +99,20 @@ defmodule Crawler.Store.Retained do
       is_integer(term) and (term > 134_217_727 or term < -134_217_728) ->
         walk(rest, bytes + 64 + :erlang.external_size(term), work + 1, limit, mode, space)
 
-      term == [] ->
-        walk(rest, bytes + 8, work + 1, limit, mode, space)
+      immediate?(term) ->
+        walk(rest, bytes, work + 1, limit, mode, space)
 
       is_list(term) ->
         [head | tail] = term
-        walk([{head, depth + 1}, {tail, depth} | rest], bytes + 16, work + 1, limit, mode, space)
+
+        walk(
+          push(head, depth + 1, push(tail, depth, rest)),
+          bytes + 16,
+          work + 1,
+          limit,
+          mode,
+          space
+        )
 
       is_tuple(term) ->
         if space + 256 > @continuation_limit,
@@ -119,7 +134,7 @@ defmodule Crawler.Store.Retained do
           do: :limited,
           else:
             walk(
-              [{:map, :maps.iterator(term), depth, cost} | rest],
+              [{:map, :maps.iterator(term), depth, cost, entry_bytes(map_size(term))} | rest],
               bytes + 64,
               work,
               limit,
@@ -155,6 +170,29 @@ defmodule Crawler.Store.Retained do
   """
   def iterator_batch, do: @iterator_batch
 
+  # An immediate takes the one word that the term which holds it pays.
+  defp push(term, depth, rest), do: if(immediate?(term), do: rest, else: [{term, depth} | rest])
+
+  defp immediate?(term),
+    do:
+      is_atom(term) or term == [] or
+        (is_integer(term) and term <= 134_217_727 and term >= -134_217_728)
+
+  @doc "What one entry of a map with `size` entries takes beside its key and value."
+  def entry_bytes(size) when size <= @flat_map, do: 16
+  def entry_bytes(_size), do: 32
+
+  # Binaries of at most 64 bytes live on the heap of the process that holds them.
+  defp binary_bytes(term, :copy) when byte_size(term) <= 64, do: 24 + byte_size(term)
+  defp binary_bytes(_term, :copy), do: 128 + 64
+
+  defp binary_bytes(term, :retained) do
+    case :binary.referenced_byte_size(term) do
+      size when size <= 64 -> 24 + size
+      size -> 64 + size
+    end
+  end
+
   defp iterator_cost(size), do: @iterator_header + @iterator_entry * min(size, @iterator_batch)
 
   defp previous_map_value({:known, original}, key) when is_map(original) do
@@ -168,7 +206,7 @@ defmodule Crawler.Store.Retained do
 
   defp backings(items, bytes, work, limit), do: backings(items, bytes, work, limit, 0)
 
-  defp backings(_items, bytes, work, limit, _space) when bytes > limit or work > 100_000,
+  defp backings(_items, bytes, work, limit, _space) when bytes > limit or work > @max_work,
     do: {:error, {:limit, :max_retained_bytes}}
 
   defp backings([], bytes, _work, _limit, _space), do: {:ok, bytes}
