@@ -477,6 +477,82 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
   end
 
+  # What the owner gives back must not be on its heap any more.
+  test "a phase that ends leaves no garbage behind" do
+    for source <- [String.duplicate("(", 5_000), String.duplicate("f('a');", 5_000)] do
+      {heap, budget} =
+        in_process(fn ->
+          {:ok, analysis} = Analysis.analyze(source, options(@module))
+          {Process.info(self(), :total_heap_size), analysis.budget}
+        end)
+
+      assert 8 * elem(heap, 1) <= budget.retained + 65_536
+    end
+  end
+
+  test "a phase that fails leaves no garbage behind" do
+    limited = Map.put(options(@html), :max_total_bytes, 1_500_000)
+
+    {:total_heap_size, words} =
+      in_process(fn ->
+        source = String.duplicate("<a href=x>", 1_000)
+        assert Analysis.analyze(source, limited) == {:error, {:limit, :analysis_bytes}}
+        Process.info(self(), :total_heap_size)
+      end)
+
+    assert 8 * words < 65_536
+  end
+
+  test "the functions of the caller run with its own garbage collection" do
+    options = options(@html)
+
+    swept = fn ->
+      {:garbage_collection, info} = Process.info(self(), :garbage_collection)
+      info[:fullsweep_after]
+    end
+
+    in_process(fn ->
+      Process.flag(:fullsweep_after, 7)
+      {:ok, analysis} = Analysis.analyze("<a href=x>y</a>", options)
+      {:ok, collection} = Analysis.occurrences_result(analysis, options)
+      {:ok, collection} = Analysis.bind(collection, fn _occurrence -> swept.() end)
+      assert [%{target: 7}] = collection.occurrences
+
+      assert {:ok, "<a href=7>y</a>", _stats} =
+               Analysis.render_with_stats(analysis, collection, fn _occurrence ->
+                 {:local, Integer.to_string(swept.())}
+               end)
+
+      assert_raise RuntimeError, fn ->
+        Analysis.bind(collection, fn _ref -> raise "failed" end)
+      end
+
+      assert swept.() == 7
+    end)
+  end
+
+  # A document reserves the policy of its largest tag before its walk. The script
+  # reads that policy again, beside the references that were found until then.
+  test "the policy of an inline script is reserved when it is read" do
+    page = fn type ->
+      String.duplicate("<a href=x>", 300) <> "<script type='#{type}'>a</script>"
+    end
+
+    [short, long] =
+      for type <- ["module", "module" <> String.duplicate(" ", 4_000)] do
+        in_process(fn ->
+          {:ok, analysis} = Analysis.analyze(page.(type), options(@html))
+          {:ok, collection} = Analysis.occurrences_result(analysis, options(@html))
+          collection.budget.peak
+        end)
+      end
+
+    assert long - short > 900_000
+
+    attribute = %{name: "language", decoded: String.duplicate("a", 10_000)}
+    assert Analysis.policy_scratch(%{attributes: [attribute]}) > 100_000
+  end
+
   # A deep nest is refused where its levels exceed the limit, so the text behind
   # that place costs nothing.
   test "the levels of a script are paid before they are built" do
@@ -504,7 +580,10 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     options = options(options)
 
     for {phase, work} <- [analysis: &analyze/2, all: &prepare/2] do
-      {budget, binaries} = in_process(fn -> measure(work, source, options) end)
+      {{budget, held}, live} =
+        traced_binaries(fn -> measure(work, source, options) end)
+
+      binaries = max(held, live - byte_size(source))
       words = trunc((budget.peak - binaries) / @margin / 8)
 
       assert survives?(fn -> work.(source, options) end, words),
@@ -514,6 +593,40 @@ defmodule Crawler.Analysis.MemoryChargeTest do
 
   defp prepared(source, options) do
     in_process(fn -> measure(&prepare/2, source, options(options)) end)
+  end
+
+  # Runs the work, and returns with its result the most bytes of binaries that were
+  # alive after one of its collections. A binary that the work drops before it
+  # returns counts there. The process that first uses a module also loads it, and
+  # holds its code, so another process does the work before.
+  defp traced_binaries(work) do
+    in_process(work)
+
+    task =
+      Task.async(fn ->
+        receive do: (:start -> :ok)
+        work.()
+      end)
+
+    :erlang.trace(task.pid, true, [:garbage_collection])
+    send(task.pid, :start)
+    result = Task.await(task, 60_000)
+    delivered = :erlang.trace_delivered(task.pid)
+    {result, live_binaries(task.pid, delivered, 0)}
+  end
+
+  defp live_binaries(pid, delivered, most) do
+    receive do
+      {:trace, ^pid, event, info} when event in [:gc_minor_end, :gc_major_end] ->
+        words = info[:bin_vheap_size] + info[:bin_old_vheap_size]
+        live_binaries(pid, delivered, max(most, 8 * words))
+
+      {:trace, ^pid, _event, _info} ->
+        live_binaries(pid, delivered, most)
+
+      {:trace_delivered, ^pid, ^delivered} ->
+        most
+    end
   end
 
   # The binaries that the process refers to, without the source.

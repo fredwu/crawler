@@ -86,14 +86,36 @@ defmodule Crawler.Analysis.Budget do
   @doc """
   Runs `work` with full sweeps only in this process. A process that keeps an old
   heap holds the garbage of that heap, and allocates a third heap beside it.
+  Afterwards the heap has no garbage, so its owner can give back what the work
+  took.
   """
   def sweeping(work) do
     previous = Process.flag(:fullsweep_after, 0)
 
-    try do
-      work.()
-    after
-      Process.flag(:fullsweep_after, previous)
+    result =
+      try do
+        work.()
+      after
+        Process.flag(:fullsweep_after, previous)
+      end
+
+    :erlang.garbage_collect()
+    result
+  end
+
+  @doc "Wraps a function of the caller, which `sweeping/1` work calls without the sweeps."
+  def unswept(fun) when is_function(fun, 1) do
+    {:garbage_collection, options} = Process.info(self(), :garbage_collection)
+    outer = Keyword.fetch!(options, :fullsweep_after)
+
+    fn argument ->
+      inner = Process.flag(:fullsweep_after, outer)
+
+      try do
+        fun.(argument)
+      after
+        Process.flag(:fullsweep_after, inner)
+      end
     end
   end
 

@@ -640,7 +640,18 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp javascript(region, goal, opts, state) do
+  defp javascript(%{metadata: %{tag: tag}} = region, goal, opts, state) do
+    hold = Crawler.Analysis.policy_scratch(tag)
+
+    with {:ok, budget} <- Budget.reserve(state.budget, hold),
+         {:ok, state} <- javascript_reserved(region, goal, opts, %{state | budget: budget}),
+         {:ok, budget} <- Budget.release(state.budget, hold),
+         do: {:ok, %{state | budget: budget}}
+  end
+
+  defp javascript(region, goal, opts, state), do: javascript_reserved(region, goal, opts, state)
+
+  defp javascript_reserved(region, goal, opts, state) do
     cond do
       opts[:javascript_goal] not in [nil, goal] and region.parent == nil ->
         {:error, :incompatible_script_goal}

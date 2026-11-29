@@ -285,6 +285,8 @@ defmodule Crawler.Analysis do
 
   def bind(%{occurrences: refs, budget: budget} = collection, resolver)
       when is_function(resolver, 1) do
+    resolver = Budget.unswept(resolver)
+
     with {:ok, budget} <- Budget.begin_work(budget, Map.get(collection, :heap, 0)),
          do: Budget.sweeping(fn -> bind(collection, refs, budget, resolver) end)
   end
@@ -348,6 +350,7 @@ defmodule Crawler.Analysis do
   # The policy folds the case of these values, and splits `rel` into its tokens.
   defp policy_bytes("rel"), do: 640
   defp policy_bytes(name) when name in ["type", "as", "crossorigin", "http-equiv"], do: 256
+  defp policy_bytes("language"), do: 256
   defp policy_bytes(_name), do: 0
 
   @doc false
@@ -451,8 +454,10 @@ defmodule Crawler.Analysis do
     end
   end
 
-  def render_with_stats(%__MODULE__{} = analysis, occurrences, resolver, opts \\ []),
-    do: Budget.sweeping(fn -> Render.run(analysis, occurrences, resolver, opts) end)
+  def render_with_stats(%__MODULE__{} = analysis, occurrences, resolver, opts \\ []) do
+    resolver = Budget.unswept(resolver)
+    Budget.sweeping(fn -> Render.run(analysis, occurrences, resolver, opts) end)
+  end
 
   def online_fallback(occurrence), do: {:online, occurrence.url}
 
