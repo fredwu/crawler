@@ -812,8 +812,10 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert held.filesystem == filesystem
       assert held.terminal.operation == :abort
       refute held.terminal.down?
-      # The manifest charge grows on demand; the retired record keeps all of it.
-      assert held.reserved_bytes >= record.reserved_bytes
+      # The retired record keeps its charge except what only a settlement needs.
+      assert record.settling_bytes > 0
+      assert held.settling_bytes == 0
+      assert held.reserved_bytes >= record.reserved_bytes - record.settling_bytes
       refute Authority.current?(c.scope, elem(key, 1), nil)
       assert :ok = :sys.resume(owner)
       assert Task.await(task, 5000) == {:warn, :stale}
@@ -1122,8 +1124,10 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert held.cleanup_failure == nil
       assert held.receipt == nil
       assert held.filesystem == filesystem
-      # The manifest charge grows on demand; the retired record keeps all of it.
-      assert held.reserved_bytes >= record.reserved_bytes
+      # The retired record keeps its charge except what only a settlement needs.
+      assert record.settling_bytes > 0
+      assert held.settling_bytes == 0
+      assert held.reserved_bytes >= record.reserved_bytes - record.settling_bytes
 
       assert after_ack.export_bytes - before.export_bytes ==
                held.reserved_bytes - record.reserved_bytes

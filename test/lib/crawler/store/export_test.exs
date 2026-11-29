@@ -8,6 +8,7 @@ defmodule Crawler.Store.ExportTest do
   alias Crawler.Job
   alias Crawler.Job.Outcome
   alias Crawler.Store.Export
+  alias Crawler.Store.Retained
 
   @limits %{
     max_targets: 40,
@@ -496,7 +497,7 @@ defmodule Crawler.Store.ExportTest do
     {:ok, output_plan} =
       StagedIO.plan_bytes(:archive, snapshot.artifacts[target].path, <<0, 255, 1>>)
 
-    {state, output_operation, _ack} = stage(state, output_plan)
+    {state, output_operation, _ack} = stage(state, output_plan, target)
 
     assert {:ok, state} =
              Export.rendered(state, c.epoch, snapshot.seal_token, target, output_operation)
@@ -660,16 +661,126 @@ defmodule Crawler.Store.ExportTest do
     {:more, cursor, state} = Export.prepare(state, token, nil, 1)
     assert Map.has_key?(state.manifest.interpretations, left_id)
     refute Map.has_key?(state.manifest.interpretations, right_id)
-    {:more, next_cursor, state} = Export.prepare(state, token, cursor, 1)
-    assert next_cursor > cursor
+    {:done, state} = Export.prepare(state, token, cursor, 1)
     assert Map.has_key?(state.manifest.interpretations, right_id)
-    assert {:done, state} = Export.prepare(state, token, next_cursor, 1)
     assert {:done, ^state} = Export.prepare(state, token, nil, 2)
     {:ok, snapshot, sealed} = Export.seal(state, token)
     assert {:local, "./" <> _} = Manifest.resolve(snapshot, left_id, hd(left_edges))
     assert {:local, "./" <> _} = Manifest.resolve(snapshot, right_id, hd(right_edges))
     assert snapshot.artifacts[left_id].path != snapshot.artifacts[right_id].path
     assert sealed.finalizer.id == c.finalizer.id
+  end
+
+  test "every visited row counts against a preparation batch, whatever its outcome", c do
+    failed = fn state ->
+      job = job(c)
+      {:ok, state} = Export.admit(state, c.epoch, job)
+      {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(:failed, :network))
+      state
+    end
+
+    state = Enum.reduce(1..20, c.state, fn _, state -> failed.(state) end)
+    {state, target, _descriptor, bound, _ack} = copy_target(c, state, 1)
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
+    state = Enum.reduce(1..11, state, fn _, state -> failed.(state) end)
+    {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
+
+    # A batch that prepares nothing still ends, and moves the cursor.
+    assert {:more, 7, ^state} = Export.prepare(state, token, nil, 8)
+    assert {:more, 15, ^state} = Export.prepare(state, token, 7, 8)
+    assert state.unprepared == 1
+    assert {:more, 23, state} = Export.prepare(state, token, 15, 8)
+    assert state.unprepared == 0
+    assert {:done, ^state} = Export.prepare(state, token, 23, 8)
+    assert {:ok, snapshot, _state} = Export.seal(state, token)
+    assert Map.keys(snapshot.artifacts) == [target]
+  end
+
+  test "the seal's credit is measured exactly before the snapshot is built", c do
+    failed = job(c)
+    {:ok, state} = Export.admit(c.state, c.epoch, failed)
+    {:ok, state} = Export.settle(state, c.epoch, failed.id, Outcome.new(:failed, :network))
+
+    copies =
+      Enum.reduce(1..3, state, fn number, state ->
+        {state, target, descriptor, bound, _ack} = copy_target(c, state, number)
+        {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+        {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
+        if number == 1, do: share_source(c, state, target, descriptor, bound), else: state
+      end)
+
+    child = make_ref()
+    {state, target, _descriptor, bound, edges, _plan} = rewrite_target(c, copies, 4, child)
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, edges)
+    {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
+
+    for state <- [c.state, copies, state] do
+      {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
+      {:done, state} = Export.prepare(state, token, nil, 16)
+      assert {:ok, snapshot_bytes, payload_bytes} = Export.seal_bytes(state, token, 4_000_000)
+
+      {:ok, snapshot, sealed} = Export.seal(state, token)
+      handles = for {_, a} <- snapshot.artifacts, do: [a.source_handle, a.analysis_handle]
+      payload = %{snapshot: snapshot, staged: Map.take(sealed.staged, List.flatten(handles))}
+      assert Retained.copy_bytes(snapshot, 4_000_000) == {:ok, snapshot_bytes}
+      assert Retained.copy_bytes(payload, 4_000_000) == {:ok, payload_bytes}
+
+      assert {:ok, _, _} = Export.seal_bytes(state, token, payload_bytes)
+
+      for limit <- [0, snapshot_bytes - 1, payload_bytes - 1] do
+        assert {:error, {:limit, :max_retained_bytes}} = Export.seal_bytes(state, token, limit)
+      end
+
+      assert {:error, :stale_close} = Export.seal_bytes(state, make_ref(), 4_000_000)
+      assert {:error, :stale_close} = Export.seal_bytes(sealed, token, 4_000_000)
+    end
+  end
+
+  # Another target whose artifact copies the same response.
+  defp share_source(c, state, target, descriptor, bound) do
+    representation = state.manifest.targets[target].representation_id
+    job = job(c, representation_id: representation)
+    {:ok, state} = Export.admit(state, c.epoch, job)
+    descriptor = %{descriptor | public_id: public_id(99)}
+    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{})
+    {:ok, state, []} = Export.discovered(state, job.id, 1, %{}, bound, [])
+    {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(:succeeded))
+    state
+  end
+
+  test "a rendered output prepays its record, and no other write can confirm it", c do
+    {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1)
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
+    {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
+    {:done, state} = Export.prepare(state, token, nil, 16)
+    {:ok, snapshot, state} = Export.seal(state, token)
+    {:ok, plan} = StagedIO.plan_bytes(:archive, snapshot.artifacts[target].path, "output")
+    charge = &(&1.descriptor_bytes + &1.manifest.metadata_bytes)
+    render = &Export.rendered(&1, c.epoch, snapshot.seal_token, &2, &3)
+
+    {unpaid, operation, _ack} = stage(state, plan)
+    assert {:error, :unrendered_artifact} = render.(unpaid, target, operation)
+
+    {paid, operation, _ack} = stage(state, plan, target)
+    assert charge.(paid) > charge.(unpaid)
+    assert {:error, :unrendered_artifact} = render.(paid, make_ref(), operation)
+    assert {:error, :unrendered_artifact} = render.(paid, target, make_ref())
+    assert {:ok, done} = render.(paid, target, operation)
+    assert charge.(done) == charge.(paid)
+    assert done.manifest.rendered == %{target => operation}
+    assert done.prepaid == %{}
+    assert {:error, :unrendered_artifact} = render.(done, target, operation)
+
+    # The write is refused whole when its record does not fit.
+    limit = charge.(paid) - 1
+    tight = put_in(state.manifest.limits.max_manifest_bytes, limit)
+
+    assert {:error, {:limit, :max_manifest_bytes}} =
+             Export.reserve(tight, c.epoch, make_ref(), plan, target)
+
+    assert {:ok, _} = Export.reserve(tight, c.epoch, make_ref(), plan)
   end
 
   test "admission refuses a foreign run and a write plan without its digest", c do
@@ -943,9 +1054,9 @@ defmodule Crawler.Store.ExportTest do
     {state, job.id, descriptor, bound, Plan.compact_edges(collection.occurrences), metadata_plan}
   end
 
-  defp stage(state, plan) do
+  defp stage(state, plan, target \\ nil) do
     operation = make_ref()
-    {:ok, state} = Export.reserve(state, state.epoch, operation, plan)
+    {:ok, state} = Export.reserve(state, state.epoch, operation, plan, target)
     {:ok, state} = Export.written(state, operation)
     {state, operation, operation}
   end

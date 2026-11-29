@@ -407,6 +407,111 @@ defmodule Crawler.Export.RunnerTest do
     end
   end
 
+  # The write that is in the filesystem's custody finishes while the other
+  # finished render holds credit that only this executor can release. No credit
+  # is left to confirm the write with.
+  for cap <- [:global, :run] do
+    test "a finished write is confirmed while other finished renders hold the #{cap} credit", c do
+      with_cycle(c, ["a", "b"], 1_048_576, fn opts, _base, _failed ->
+        closed = close(opts)
+        renders = watch(hold_renders(self()))
+        task = Task.async(fn -> Runner.finalize(opts, closed) end)
+        first = suspend_render()
+        second = suspend_render()
+        :ok = :sys.remove(Store, renders)
+        executor = held_executor(first)
+        run = {opts.scope, opts.generation}
+        filesystem = :sys.get_state(Store).exports[run].filesystem
+        hook = hold_archive_write(filesystem)
+        watch(hold_requests(self()))
+
+        true = :erlang.resume_process(first)
+        assert_receive {:request_held, :commit, ^executor, ref, store}, 5000
+        send(store, {ref, :continue})
+        assert_receive {:archive_write_held, ^hook}, 5000
+
+        # The second render ends; its result waits in the executor's mailbox.
+        monitor = Process.monitor(second)
+        true = :erlang.resume_process(second)
+        assert_receive {:DOWN, ^monitor, :process, ^second, _}, 5000
+        true = :erlang.suspend_process(executor)
+        send(filesystem, {hook, :continue})
+        wait(fn -> assert :sys.get_state(Store).exports[run].custody == %{} end)
+        limits = exhaust_credit(run, unquote(cap))
+        true = :erlang.resume_process(executor)
+
+        assert_receive {:request_held, :written, ^executor, ref, store}, 5000
+        send(store, {ref, :continue})
+
+        # The executor goes on to the second output, which releases credit.
+        assert_receive {:request_held, :commit, ^executor, ref, store}, 5000
+        restore_credit(store, run, limits, fn -> send(store, {ref, :continue}) end)
+        continue_requests(task)
+        assert Task.await(task, 10_000) == {:ok, :committed}
+        assert length(manifest(c)["resources"]) == 2
+        assert_no_run_grants(opts)
+      end)
+    end
+  end
+
+  # A filesystem debug hook that holds the first archive file it stages.
+  defp hold_archive_write(filesystem) do
+    test = self()
+    hook = make_ref()
+
+    hold = fn
+      :armed, {:in, {:"$gen_call", _from, {:stage, _, :archive, _, _}}}, _name ->
+        send(test, {:archive_write_held, hook})
+
+        receive do
+          {^hook, :continue} -> :held
+        end
+
+      state, _event, _name ->
+        state
+    end
+
+    :ok = :sys.install(filesystem, {hook, hold, :armed})
+    hook
+  end
+
+  # Leaves no credit under one retained cap, and answers both caps.
+  defp exhaust_credit(run, cap) do
+    test = self()
+    tag = make_ref()
+
+    :sys.replace_state(Store, fn state ->
+      ledger = Crawler.Store.ResourceManager.ledger(state)
+      record = state.resources.runs[run]
+      send(test, {tag, {state.resources.limit, record.limit}})
+
+      case cap do
+        :global ->
+          put_in(state.resources.limit, ledger.used + ledger.budget.global)
+
+        :run ->
+          record = %{record | limit: record.used + ledger.budget.run.(run)}
+          put_in(state.resources.runs, Map.put(state.resources.runs, run, record))
+      end
+    end)
+
+    assert_receive {^tag, {global, _run} = limits}
+    on_exit(fn -> :sys.replace_state(Store, &put_in(&1.resources.limit, global)) end)
+    limits
+  end
+
+  defp restore_credit(store, run, {global, limit}, continue) do
+    queue_change(
+      store,
+      fn state ->
+        record = %{state.resources.runs[run] | limit: limit}
+        state = put_in(state.resources.limit, global)
+        put_in(state.resources.runs, Map.put(state.resources.runs, run, record))
+      end,
+      continue
+    )
+  end
+
   # A copy whose handle sorts after the rewrite's renders after it starts. The
   # order depends on where the Store runs, so each attempt draws new handles.
   defp stage_rewrite_before_copy(c, attempts) when attempts > 0 do
@@ -441,7 +546,7 @@ defmodule Crawler.Export.RunnerTest do
     fn
       nil, {:in, {:"$gen_call", {executor, _}, request}}, _name ->
         case request do
-          {:execution, _, {:export, _, {:write, _, _, plan, _}}} ->
+          {:execution, _, {:export, _, {:write, _, _, plan, _, _}}} ->
             send(test, {:write_sent, executor, plan.path})
 
           _ ->
@@ -512,15 +617,21 @@ defmodule Crawler.Export.RunnerTest do
   # While the Store is held, queues a change that leaves `executor`'s arena
   # `room` bytes to grow once the held request is done, then continues it.
   defp queue_room(store, executor, room, continue) do
-    task =
-      Task.async(fn ->
-        :sys.replace_state(Store, fn state ->
-          %{arena: arena} = state.executions[state.execution_workers[executor]]
-          record = state.resources.arenas[arena]
-          record = %{record | cap: record.granted + room}
-          put_in(state.resources.arenas, Map.put(state.resources.arenas, arena, record))
-        end)
-      end)
+    queue_change(
+      store,
+      fn state ->
+        %{arena: arena} = state.executions[state.execution_workers[executor]]
+        record = state.resources.arenas[arena]
+        record = %{record | cap: record.granted + room}
+        put_in(state.resources.arenas, Map.put(state.resources.arenas, arena, record))
+      end,
+      continue
+    )
+  end
+
+  # Queues a Store change while the Store is held, then continues it.
+  defp queue_change(store, change, continue) do
+    task = Task.async(fn -> :sys.replace_state(Store, change) end)
 
     wait(fn ->
       {:messages, messages} = Process.info(store, :messages)

@@ -24,6 +24,7 @@ defmodule Crawler.Export.Manifest do
   import Bitwise
 
   alias Crawler.Job.Outcome
+  alias Crawler.Store.Retained
 
   @limit_keys [
     :max_targets,
@@ -297,7 +298,10 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  def seal(state, epoch, token) do
+  @response_keys [:source_handle, :content_type, :url]
+
+  @doc "Whether `seal/3` would accept this manifest. It builds nothing."
+  def sealable(state, epoch, token) do
     with :ok <- admitting(state),
          true <- epoch === state.epoch or {:error, :stale_epoch},
          true <- handle?(token) or {:error, :invalid_seal},
@@ -307,16 +311,60 @@ defmodule Crawler.Export.Manifest do
          true <-
            Enum.all?(state.targets, fn {_, target} -> not is_nil(target.outcome) end) or
              {:error, :pending_outcomes},
-         :ok <- eligible(state) do
+         do: eligible(state)
+  end
+
+  @doc """
+  The bytes that a copy of `seal/3`'s snapshot takes, measured from the records
+  of a sealable manifest before the snapshot exists.
+  """
+  def snapshot_bytes(state, token, limit) do
+    skeleton = %Snapshot{
+      id: state.id,
+      seal_token: token,
+      artifacts: %{},
+      targets: state.targets,
+      edges: %{}
+    }
+
+    with {:ok, bytes} <- Retained.copy_bytes(skeleton, limit) do
+      Enum.reduce_while(state.targets, {:ok, bytes}, fn
+        {target, %{outcome: :succeeded} = record}, {:ok, bytes} ->
+          response = state.responses[record.representation_id]
+
+          case target_bytes(state, target, response, limit - bytes) do
+            {:ok, more} -> {:cont, {:ok, bytes + more}}
+            error -> {:halt, error}
+          end
+
+        _target, bytes ->
+          {:cont, bytes}
+      end)
+    end
+  end
+
+  # One entry of the artifacts and one of the edges, each under its own copy of
+  # the target's key.
+  defp target_bytes(state, target, response, limit) do
+    terms = [target, target, state.interpretations[target], state.edges[target]]
+    fields = for key <- @response_keys, term <- [key, response[key]], do: term
+
+    Enum.reduce_while(terms ++ fields, {:ok, 32 * (2 + length(@response_keys))}, fn
+      term, {:ok, bytes} ->
+        case Retained.copy_bytes(term, max(limit - bytes, 0)) do
+          {:ok, more} -> {:cont, {:ok, bytes + more}}
+          error -> {:halt, error}
+        end
+    end)
+  end
+
+  def seal(state, epoch, token) do
+    with :ok <- sealable(state, epoch, token) do
       artifacts =
         for {target, %{outcome: :succeeded} = record} <- state.targets, into: %{} do
           response = state.responses[record.representation_id]
 
-          {target,
-           Map.merge(
-             state.interpretations[target],
-             Map.take(response, [:source_handle, :content_type, :url])
-           )}
+          {target, Map.merge(state.interpretations[target], Map.take(response, @response_keys))}
         end
 
       snapshot = %Snapshot{
@@ -367,6 +415,9 @@ defmodule Crawler.Export.Manifest do
       error -> error
     end
   end
+
+  @doc "The charge of the record that `rendered/4` stores."
+  def rendered_bytes(target, ticket), do: charge(target, ticket)
 
   def validate_commit(state, token, manifest_ticket) do
     with :ok <- finalizing(state, token),

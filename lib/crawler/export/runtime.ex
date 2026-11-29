@@ -2,10 +2,10 @@ defmodule Crawler.Export.Runtime do
   @moduledoc """
   Funded staging steps inside one existing canonical Job execution.
 
-  Every write has three steps. `Client.write/5` reserves the Manifest slot
-  and gives the Store custody of the payload credit before any byte reaches the
-  filesystem. The executor then calls the per-export filesystem directly, bounded
-  by its deadline; the filesystem reports the result to the Store itself before
+  Every write has three steps. `Client.write/6` reserves the Manifest slot and,
+  for an artifact's output, its rendered record. It gives the Store custody of
+  the payload credit before any byte reaches the filesystem. The executor then
+  calls the per-export filesystem directly, bounded by its deadline; the filesystem reports the result to the Store itself before
   it replies. `Client.written/5` confirms the result. The Store settles the
   credit on that completion or after verified filesystem shutdown, never on a
   caller timeout or exit, so no credit is refunded while queued work can run.
@@ -99,7 +99,7 @@ defmodule Crawler.Export.Runtime do
       operation = make_ref()
       credit = StagedIO.credit_spec(funding)
 
-      with :ok <- custody(runtime, operation, plan, credit, mode) do
+      with :ok <- custody(runtime, operation, plan, credit, rendered, mode) do
         runtime.filesystem
         |> Filesystem.link(
           operation,
@@ -158,18 +158,18 @@ defmodule Crawler.Export.Runtime do
   defp write_credit(runtime, plan, bytes, credit, rendered, mode) do
     operation = make_ref()
 
-    with :ok <- custody(runtime, operation, plan, credit, mode) do
+    with :ok <- custody(runtime, operation, plan, credit, rendered, mode) do
       runtime.filesystem
       |> Filesystem.stage(operation, plan.area, plan.path, bytes, timeout(runtime))
       |> written(runtime, operation, rendered)
     end
   end
 
-  defp custody(runtime, operation, plan, credit, :wait),
-    do: Client.write(runtime.opts, runtime.epoch, operation, plan, credit)
+  defp custody(runtime, operation, plan, credit, rendered, :wait),
+    do: Client.write(runtime.opts, runtime.epoch, operation, plan, credit, rendered)
 
-  defp custody(runtime, operation, plan, credit, :try) do
-    case Client.try_write(runtime.opts, runtime.epoch, operation, plan, credit) do
+  defp custody(runtime, operation, plan, credit, rendered, :try) do
+    case Client.try_write(runtime.opts, runtime.epoch, operation, plan, credit, rendered) do
       {:error, reason} = error when reason in @short -> {:unapplied, error}
       reply -> reply
     end

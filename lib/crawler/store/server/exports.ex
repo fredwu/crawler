@@ -197,8 +197,8 @@ defmodule Crawler.Store.Server.Exports do
   defp export_transition(state, opts, _job, {:filesystem, epoch, reference, receipt}),
     do: Crawler.Store.ExportRun.filesystem(state, opts, epoch, reference, receipt)
 
-  defp export_transition(state, opts, _job, {:write, epoch, operation, plan, credit}),
-    do: Crawler.Store.ExportRun.write(state, opts, epoch, operation, plan, credit)
+  defp export_transition(state, opts, _job, {:write, epoch, operation, plan, credit, rendered}),
+    do: Crawler.Store.ExportRun.write(state, opts, epoch, operation, plan, credit, rendered)
 
   defp export_transition(state, opts, job, {:written, epoch, operation, ticket, rendered}),
     do: Crawler.Store.ExportRun.written(state, opts, job, epoch, operation, ticket, rendered)

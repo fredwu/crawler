@@ -8,6 +8,7 @@ defmodule Crawler.Export.CustodyTest do
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Store
+  alias Crawler.Store.Holds
   alias Crawler.Store.Resources
 
   @body "custody fixture body"
@@ -106,6 +107,47 @@ defmodule Crawler.Export.CustodyTest do
     wait(fn -> assert(not held?(writer.payload)) end)
   end
 
+  test "retiring a shared source defers its Store hold until the suspended write ends", c do
+    plug = fn conn ->
+      conn
+      |> Plug.Conn.put_resp_content_type("application/octet-stream")
+      |> Plug.Conn.resp(200, @body)
+    end
+
+    {task, writer} = start_writer(c, :write_source, req_options: [plug: plug])
+    filesystem = writer.filesystem
+    source = writer.payload
+    monitor = Process.monitor(filesystem)
+    assert Holds.count(:sys.get_state(Store).holds, source, :source) == 1
+    assert :erlang.suspend_process(filesystem)
+
+    try do
+      send(writer.executor, {writer.barrier, :go})
+      wait(fn -> assert(stage_queued?(filesystem, writer.executor)) end)
+      [custody] = Map.values(:sys.get_state(Store).exports[writer.run].custody)
+      assert %{created: [], shared: [^source]} = custody
+
+      kill(task, writer.executor)
+      Store.dispose_scope(c.scope)
+      wait(fn -> assert Holds.count(:sys.get_state(Store).holds, source, :source) == 0 end)
+
+      wait(fn -> refute Map.has_key?(:sys.get_state(Store).resource_monitors, writer.executor) end)
+
+      state = :sys.get_state(Store)
+      assert Process.alive?(filesystem)
+      assert Holds.custody?(state.holds, source)
+      refute Holds.held?(state.holds, source)
+      assert MapSet.member?(state.holds.deferred, source)
+      assert Map.keys(state.resources.receipts[source].holders) == [Process.whereis(Store)]
+    after
+      :erlang.resume_process(filesystem)
+    end
+
+    assert_receive {:DOWN, ^monitor, :process, ^filesystem, _}, 5000
+    wait(fn -> assert Resources.receipt(:sys.get_state(Store).resources, source) == nil end)
+    refute MapSet.member?(:sys.get_state(Store).holds.deferred, source)
+  end
+
   test "a completed write settles custody", c do
     {task, writer} = start_writer(c, :write)
     send(writer.executor, {writer.barrier, :go})
@@ -145,7 +187,7 @@ defmodule Crawler.Export.CustodyTest do
     {:ok, export} = Crawler.Export.Client.context(opts)
     {:ok, fs} = Crawler.Export.Client.filesystem(opts, export.epoch)
     runtime = Runtime.new(opts, export.epoch, export.job, fs)
-    backing = committed(opts, :source, byte_size(@body))
+    backing = backing(opts, mode)
     overlap = committed(opts, :snapshot, 0)
     credit = %{retained: [], backing: [backing], overlap: overlap, unavailable: 0}
     {:ok, funding} = Store.resource_funding(opts, credit)
@@ -168,7 +210,7 @@ defmodule Crawler.Export.CustodyTest do
     end
 
     case mode do
-      :write ->
+      mode when mode in [:write, :write_source] ->
         result =
           Runtime.stage_source(runtime, "custody.bin", @body, make_ref(), :borrowed, funding)
 
@@ -183,6 +225,13 @@ defmodule Crawler.Export.CustodyTest do
 
     :ok
   end
+
+  defp backing(opts, :write_source) do
+    {:ok, response} = Crawler.Fetcher.control_request(opts)
+    Req.Response.get_private(response, :crawler_response_receipt)
+  end
+
+  defp backing(opts, _mode), do: committed(opts, :source, byte_size(@body))
 
   defp committed(opts, kind, bytes) do
     {:ok, receipt} = Store.reserve_resource(opts, kind, bytes)

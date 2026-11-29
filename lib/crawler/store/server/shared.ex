@@ -96,16 +96,6 @@ defmodule Crawler.Store.Server.Shared do
 
   def reject_export_pregrant(state, {:export, opts, command}, worker) do
     case command do
-      {:io_custody, _, _, _, _, receipt} ->
-        release_rejected_pregrant(state, opts, worker, receipt, :source)
-
-      {:io_deliver, _, _, _, receipt, _} ->
-        release_rejected_pregrant(state, opts, worker, receipt, :response)
-
-      {:funded_command, receipt, _, {:io_start, _, _, metadata}} ->
-        state = release_rejected_pregrant(state, opts, worker, receipt, :response)
-        release_rejected_pregrant(state, opts, worker, metadata, :source)
-
       {:funded_command, receipt, _, _} ->
         release_rejected_pregrant(state, opts, worker, receipt, :response)
 

@@ -120,7 +120,7 @@ defmodule Crawler.Export.RuntimeTest do
       {:ok, empty} = Store.reserve_resource(runtime.opts, :snapshot, 0)
       foreign = %{credit | backing: [make_ref()]}
       crowded = %{credit | backing: List.duplicate(hd(credit.backing), 5)}
-      write = &{:write, export.epoch, make_ref(), &1, &2}
+      write = &{:write, export.epoch, make_ref(), &1, &2, nil}
 
       requests = [
         {opts, write.(:invalid, credit), :invalid_plan},
@@ -129,7 +129,7 @@ defmodule Crawler.Export.RuntimeTest do
         {opts, write.(plan, crowded), :unfunded},
         {opts, write.(plan, %{credit | backing: []}), {:limit, :backing_capacity}},
         {opts, write.(plan, Map.put(credit, :extra, [])), :unfunded},
-        {opts, {:write, make_ref(), make_ref(), plan, credit}, :stale_export},
+        {opts, {:write, make_ref(), make_ref(), plan, credit, nil}, :stale_export},
         # The archive area opens only once the export is sealed.
         {opts, write.(archive, credit), :closed_export},
         {opts, write.(archive, %{credit | overlap: empty}), {:limit, :receipt_capacity}},
@@ -170,6 +170,61 @@ defmodule Crawler.Export.RuntimeTest do
       Store.release_resource(wrong, store)
       Store.release_resource(wrong)
       Store.release_resource(workspace)
+    end)
+  end
+
+  test "a stale outer request returns every valid, unused Store pregrant", c do
+    with_runtime(c, fn runtime, export ->
+      store = Process.whereis(Store)
+      opts = Client.options(runtime.opts)
+      stale = %{opts | scheduler_claim: make_ref()}
+      before = :sys.get_state(Store)
+
+      commands = [
+        fn receipt, workspace ->
+          {:funded_command, receipt, workspace, {:arm, export.epoch}}
+        end,
+        fn receipt, workspace ->
+          {:funded_command, receipt, workspace,
+           {:group_versions, export.epoch, [make_ref()], make_ref()}}
+        end,
+        fn metadata, reply ->
+          {:funded_reply, reply, {:refresh_batch, export.epoch, 16, metadata}}
+        end
+      ]
+
+      for {command, kind} <- Enum.zip(commands, [:response, :response, :snapshot]) do
+        {:ok, pregrant} = Store.reserve_resource(opts, kind, 8_192, store)
+        {:ok, other} = Store.reserve_resource(opts, :scratch, 98_304)
+        if kind == :response, do: :ok = Store.commit_response_resource(pregrant, 8_192, 64)
+        assert receipt(pregrant).holders[store].status == :pending
+        request = {:export, stale, command.(pregrant, other)}
+
+        # Only the execution that granted it can return it.
+        foreign = Task.async(fn -> Store.request(request) end)
+        assert {:error, :stale} = Task.await(foreign)
+        assert held?(pregrant)
+
+        held = :sys.get_state(Store).resources
+        assert {:error, :stale} = Store.request(request)
+        returned = :sys.get_state(Store).resources
+        assert Map.keys(receipt(pregrant).holders) == [self()]
+        assert returned.used == held.used - held.receipts[pregrant].holders[store].metadata
+        assert returned.pending_grants == held.pending_grants - 1
+
+        Enum.each([pregrant, other], &Store.release_resource/1)
+        assert_same_ledger(before, :sys.get_state(Store))
+      end
+
+      # A stale write takes no custody of the credit that it names.
+      credit = credit(runtime)
+      {:ok, plan} = source_plan("stale.bin")
+      held = :sys.get_state(Store)
+      write = {:write, export.epoch, make_ref(), plan, credit, nil}
+      assert {:error, :stale} = Store.request({:export, stale, write})
+      assert_same_ledger(held, :sys.get_state(Store))
+      assert record(runtime) == held.exports[run(runtime)]
+      refute Enum.any?([credit.overlap | credit.backing], &held?/1)
     end)
   end
 
@@ -306,6 +361,91 @@ defmodule Crawler.Export.RuntimeTest do
              end)
   end
 
+  test "the output handoff refuses an unsealed, shared, stale, or over-capacity workspace and a second narrowing",
+       c do
+    opts = options(c, %{})
+
+    assert {:error, :fixture_failure} =
+             Execution.run_job(opts, fn _owned -> {:error, :fixture_failure} end)
+
+    closed = close(opts)
+
+    assert {:ok, :refused} =
+             Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
+               {:ok, export} = Client.context(owned)
+               {:ok, filesystem} = Client.filesystem(owned, export.epoch)
+               runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
+               size = byte_size(@body)
+               {:ok, plan} = StagedIO.plan_bytes(:archive, "page.html", @body)
+               rendered = {record(runtime).helper.close_proof.seal_token, runtime.job.id}
+
+               workspace = fn holder ->
+                 {:ok, overlap} = Store.reserve_resource(owned, :snapshot, 65_536, holder)
+                 overlap
+               end
+
+               stage = fn runtime, overlap ->
+                 credit = %{retained: [], backing: [], overlap: overlap, unavailable: 0}
+                 Runtime.stage_output(runtime, plan, @body, credit, rendered)
+               end
+
+               refused = fn runtime, overlap, reason ->
+                 before = :sys.get_state(Store)
+                 assert {:error, ^reason} = stage.(runtime, overlap)
+                 assert_same_ledger(before, :sys.get_state(Store))
+                 assert record(runtime) == before.exports[run(runtime)]
+                 refute File.exists?(archived_file(runtime, plan.path))
+               end
+
+               unsealed = workspace.(self())
+               refused.(runtime, unsealed, :closed_export)
+               {:ok, :done} = Client.prepare(owned, export.epoch, closed.close_token, nil)
+               refused.(runtime, unsealed, :closed_export)
+               {:ok, _payload, snapshot} = Client.seal(owned, export.epoch, closed.close_token)
+
+               refused.(%{runtime | epoch: make_ref()}, unsealed, :stale_export)
+               released = workspace.(self())
+               Store.release_resource(released)
+               refused.(runtime, released, :unfunded)
+               refused.(runtime, make_ref(), :unfunded)
+
+               # A helper that can still use the workspace shares it.
+               helper = spawn(fn -> receive do: (:stop -> :ok) end)
+               shared = workspace.(helper)
+               refused.(runtime, shared, :unfunded)
+               Store.release_resource(shared, helper)
+               retained = workspace.(self())
+               :ok = Store.retain_resource(retained, helper)
+               refused.(runtime, retained, :unfunded)
+               Process.exit(helper, :kill)
+
+               commit = &Store.resources(owned, [{:commit, &1, &2}])
+               assert {:error, {:limit, :receipt_capacity}} = commit.(shared, 65_537)
+               assert receipt(shared).actual == nil
+               assert {:ok, [:ok]} = commit.(shared, size - 1)
+               refused.(runtime, shared, {:limit, :receipt_capacity})
+
+               # A narrowed workspace keeps its size.
+               assert {:ok, [:ok]} = commit.(unsealed, size)
+
+               for bytes <- [0, size - 1, size + 1, 65_536] do
+                 before = :sys.get_state(Store)
+                 assert {:error, _reason} = commit.(unsealed, bytes)
+                 assert_same_ledger(before, :sys.get_state(Store))
+                 assert receipt(unsealed).actual == size
+               end
+
+               # The committed workspace still pays for the output that it was
+               # narrowed to. This run's only target failed, so the output is
+               # staged but belongs to no artifact.
+               assert {:error, :unrendered_artifact} = stage.(runtime, unsealed)
+               assert File.read!(archived_file(runtime, plan.path)) == @body
+               assert receipt(unsealed).actual == size
+               Store.release_resource(snapshot)
+               {:ok, :refused}
+             end)
+  end
+
   # The child-VM cases run from `Crawler.Export.IsolatedOwnerTest`.
   @doc false
   def filesystem_death_case(c) do
@@ -334,7 +474,7 @@ defmodule Crawler.Export.RuntimeTest do
 
       refute File.exists?(staged_file(runtime, "late.bin"))
       assert record(runtime).receipt == before.receipt
-      assert record(runtime).reserved_bytes == before.reserved_bytes
+      assert record(runtime).reserved_bytes == before.reserved_bytes - before.settling_bytes
       send(test, {:down, status_opts(runtime), journal})
     end)
 
@@ -506,6 +646,9 @@ defmodule Crawler.Export.RuntimeTest do
 
   defp staged_file(runtime, path),
     do: Path.join([runtime.recovery_receipt.stage, "source", path])
+
+  defp archived_file(runtime, path),
+    do: Path.join([runtime.recovery_receipt.stage, "archive", path])
 
   defp assert_same_ledger(before, current) do
     assert current.resources.used == before.resources.used

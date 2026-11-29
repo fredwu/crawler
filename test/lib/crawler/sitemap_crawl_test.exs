@@ -416,7 +416,8 @@ defmodule Crawler.SitemapCrawlTest do
     ReqTestSite.expect_once(context.site, "GET", "/once", &html(&1, "once"))
     ReqTestSite.expect_once(context.site, "GET", "/page-40", &html(&1, "page-40"))
 
-    opts = crawl("#{context.url}/start", context)
+    # Each of these requests over a whole-body adapter reserves `:max_body` first.
+    opts = crawl("#{context.url}/start", context, max_body: 262_144)
 
     assert Store.find_processed({"#{context.url}/once", opts.scope}).body == "once"
     assert Store.find_processed({"#{context.url}/page-40", opts.scope}).body == "page-40"

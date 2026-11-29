@@ -491,7 +491,12 @@ defmodule Crawler.Store.ReturnsTest do
     assert copy.actual >= :erts_debug.flat_size(page) * :erlang.system_info(:wordsize)
     Store.dispose_scope(scope)
     wait(fn -> assert StoreInspection.owned_by(:sys.get_state(Store).executions, scope) == [] end)
-    assert :sys.get_state(Store).resources.receipts[receipt].holders[self()].status == :retained
+    # The caller accepts before or after the executor's exit abandons the grant.
+    assert :sys.get_state(Store).resources.receipts[receipt].holders[self()].status in [
+             :adopted,
+             :retained
+           ]
+
     assert :ok = StoreInspection.release_page(page)
     wait(fn -> refute :sys.get_state(Store).resources.receipts[receipt] end)
     refute :sys.get_state(Store).resources.receipts[record.copy]

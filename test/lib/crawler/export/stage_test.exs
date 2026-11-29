@@ -994,193 +994,153 @@ defmodule Crawler.Export.StageTest do
   end
 
   # A first staging writes one ETF that is both its lexical and its bound
-  # version, so there is no separate lexical or bound write to interleave with.
-  test "a later claimed executor refreshes CSS metadata changed before its query without replacing its lexical checkpoint",
-       c do
-    body = ~s|<style>.x{--i:url(one.png);background:var(--i)}</style>|
+  # version. The stylesheet changes before the group query, between it and
+  # that write, or between the write or its candidate and discovery.
+  for phase <- [:before_query, :query, :staged, :candidate] do
+    test "a later claimed executor refreshes CSS metadata changed at #{phase} without replacing its lexical checkpoint",
+         c do
+      Req.Test.stub(__MODULE__, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_content_type("text/html")
+        |> Plug.Conn.resp(200, ~s|<style>.x{--i:url(one.png);background:var(--i)}</style>|)
+      end)
 
-    Req.Test.stub(__MODULE__, fn conn ->
-      conn |> Plug.Conn.put_resp_content_type("text/html") |> Plug.Conn.resp(200, body)
-    end)
+      key = make_ref()
+      {generation, target, lexical} = outdated_staging(c, key, unquote(phase))
+      # A candidate that was recorded with the old revision is recorded again.
+      version = if unquote(phase) == :candidate, do: 2, else: 1
+      assert_refreshed(c, key, {generation, target, lexical}, version)
+    end
+  end
 
+  # Stages a target whose style group changes while it is staged, so the target
+  # has a lexical candidate and no bound version.
+  defp outdated_staging(c, key, phase) do
     caller = self()
-    key = make_ref()
     settings = %{assets: ["css", "images"], max_css_work: 500, max_css_pictures: 100}
 
-    assert :ok =
-             Execution.run_job(Map.merge(options(c, "/css-refresh"), settings), fn owned ->
-               assert %Crawler.Store.Page{} =
-                        page = Fetcher.fetch(Map.put(owned, :save_to, nil))
+    consume = fn runtime, page, export ->
+      assert [group] = page.interpretation.css_collection.groups
+      assignment = export.assignment
+      prepared = page.interpretation
+      assert :ok = Stage.source(runtime, prepared, page.credit, assignment)
+      send(caller, {key, :sourced, self(), runtime.opts.generation, group.style_group})
 
-               assert [group] = page.interpretation.css_collection.groups
-               assert {:ok, export} = Crawler.Export.Client.context(owned)
-               assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
-               context = context(owned, export, filesystem)
+      receive do
+        {^key, :stage} -> :ok
+      end
 
-               change = fn ->
-                 changed = ".x{--i:url(two.png);background:var(--i)}"
-                 css = Map.merge(owned, %{mode: :stylesheet, style_group: group.style_group})
+      assert :superseded = Stage.stage(runtime, prepared, page.credit, assignment, %{})
+      assert row(runtime).bound == nil
+      assert row(runtime).version == 1
+      lexical = row(runtime).descriptor.lexical_operation
+      plan = helper(runtime).staged[lexical]
+      assert plan.path == assignment.lexical_path
+      assert read(runtime, plan) != ""
+      send(caller, {key, runtime.job.id, lexical})
+      :ok
+    end
 
-                 assert {:ok, _} =
-                          resolve_stylesheet(css, changed)
-               end
+    task = Task.async(fn -> with_page(c, "/css-refresh", consume, settings) end)
+    assert_receive {^key, :sourced, executor, generation, group}, 5000
+    change = fn -> change_css(c, generation, group, "two.png") end
+    interleave(phase, executor, fn -> send(executor, {key, :stage}) end, change)
+    assert :ok = Task.await(task, 10_000)
+    assert_receive {^key, target, lexical}
+    {generation, target, lexical}
+  end
 
-               try do
-                 with_runtime(context, fn runtime ->
-                   assert :ok =
-                            Stage.source(
-                              runtime,
-                              page.interpretation,
-                              page.credit,
-                              export.assignment
-                            )
+  defp interleave(:before_query, _executor, stage, change) do
+    change.()
+    stage.()
+  end
 
-                   change.()
+  defp interleave(phase, executor, stage, change) do
+    hook = hold_command(executor, held_command(phase))
+    stage.()
+    assert_receive {:command_held, ^hook, store}, 5000
+    true = :erlang.suspend_process(executor)
+    send(store, {hook, :continue})
+    change.()
+    true = :erlang.resume_process(executor)
+  end
 
-                   assert :superseded =
-                            Stage.stage(
-                              runtime,
-                              page.interpretation,
-                              page.credit,
-                              export.assignment,
-                              %{}
-                            )
+  # The command that ends each phase of the first staging.
+  defp held_command(:query), do: :group_versions
+  defp held_command(:staged), do: :written
+  defp held_command(:candidate), do: :candidate
 
-                   assert row(runtime).bound == nil
-                   assert row(runtime).version == 1
+  # A Store debug hook that holds one export command of `executor`.
+  defp hold_command(executor, name) do
+    test = self()
+    hook = make_ref()
 
-                   send(
-                     caller,
-                     {key, owned.generation, owned.target_handle,
-                      row(runtime).descriptor.lexical_operation}
-                   )
+    hold = fn
+      :armed, {:in, {:"$gen_call", {^executor, _}, request}}, _name ->
+        if command_name(request) == name do
+          send(test, {:command_held, hook, self()})
 
-                   :ok
-                 end)
-               after
-                 Store.release_resource(export.context_receipt)
-               end
+          receive do
+            {^hook, :continue} -> :held
+          end
+        else
+          :armed
+        end
+
+      state, _event, _name ->
+        state
+    end
+
+    :ok = :sys.install(Store, {hook, hold, :armed})
+    on_exit(fn -> :sys.remove(Store, hook) end)
+    hook
+  end
+
+  defp command_name(request) do
+    case request do
+      {:execution, _, {:export, _, {:funded_command, _, _, command}}, _} -> elem(command, 0)
+      {:execution, _, {:export, _, command}} -> elem(command, 0)
+      _ -> nil
+    end
+  end
+
+  # A later execution binds the target again from its lexical checkpoint.
+  defp assert_refreshed(c, key, {generation, target, lexical}, version) do
+    caller = self()
+
+    with_refresh_batch(c, generation, fn runtime, {:batch, [refresh], visited} = batch ->
+      owned = runtime.opts
+      assert refresh.target === target
+      assert refresh.descriptor.lexical_operation === lexical
+      original = refresh.lexical
+      before = owned_receipts()
+
+      assert {:ok, ^visited} =
+               Stage.refresh(runtime, batch, fn row, replay, credit, consume ->
+                 refresh_row(owned, key, row, replay, credit, consume)
+               end)
+
+      assert_receive {^key, :css_receipts, css_receipts}
+      assert length(css_receipts) == 2
+      resources = :sys.get_state(Store).resources.receipts
+
+      assert Enum.sort(Enum.map(css_receipts, &resources[&1].kind)) == [:css_facts, :scratch]
+
+      refute Enum.any?(resources, fn {_ref, record} ->
+               record.kind == :css_snapshot and Map.has_key?(record.holders, self())
              end)
 
-    assert_receive {^key, generation, target, lexical}
+      assert Map.drop(owned_receipts(), css_receipts) == before
+      send(caller, {key, :producer, self(), owned.execution_lease})
+      updated = export_record(runtime).helper.targets[target]
+      assert updated.dirty? == false
+      assert updated.version == version
+      assert updated.descriptor.lexical_operation === lexical
+      assert helper(runtime).staged[lexical] === original
 
-    assert :ok =
-             Execution.run_job(
-               Map.merge(options(c, "/refresh"), %{generation: generation}),
-               fn owned ->
-                 assert {:ok, export} = Crawler.Export.Client.context(owned)
-                 assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
-
-                 try do
-                   with_runtime(context(owned, export, filesystem), fn runtime ->
-                     assert {:ok, {:batch, [refresh], visited} = batch, receipt} =
-                              Crawler.Export.Client.refresh_batch(owned, export.epoch)
-
-                     assert refresh.target === target
-                     assert refresh.descriptor.lexical_operation === lexical
-                     original = refresh.lexical
-
-                     try do
-                       before = owned_receipts()
-
-                       assert {:ok, ^visited} =
-                                Stage.refresh(runtime, batch, fn row, replay, credit, consume ->
-                                  opts =
-                                    row.assignment.dispatch_context
-                                    |> Map.merge(replay.analysis.source_options)
-                                    |> Map.merge(
-                                      Map.take(owned, [
-                                        :execution_lease,
-                                        :scheduler_claim,
-                                        :crawler_deadline
-                                      ])
-                                    )
-                                    |> Map.put(:source_revision, replay.source_revision)
-
-                                  assert {:ok, addition} =
-                                           Store.reserve_resource(
-                                             owned,
-                                             :analysis,
-                                             row.lexical.read_capacity
-                                           )
-
-                                  try do
-                                    analysis = %{replay.analysis | budget: replay.bound.budget}
-
-                                    assert {:ok, groups} =
-                                             Crawler.Analysis.css_groups_result(analysis, opts)
-
-                                    before_css = owned_receipts()
-
-                                    assert {:ok, css} =
-                                             Crawler.Parser.CssSheets.resolve_groups(
-                                               opts,
-                                               groups.groups
-                                             )
-
-                                    css_receipts =
-                                      Map.keys(owned_receipts()) -- Map.keys(before_css)
-
-                                    send(self(), {key, :css_receipts, css_receipts})
-
-                                    assert {:ok, prepared} =
-                                             Parser.prepare_collection(
-                                               analysis,
-                                               opts,
-                                               css,
-                                               groups
-                                             )
-
-                                    assert prepared.analysis.revision ===
-                                             row.descriptor.analysis_revision
-
-                                    assert prepared.analysis.allocation ===
-                                             replay.analysis.allocation
-
-                                    consume.(
-                                      prepared,
-                                      %{credit | retained: credit.retained ++ [addition]},
-                                      %{}
-                                    )
-                                  after
-                                    Store.release_resource(addition)
-                                  end
-                                end)
-
-                       assert_receive {^key, :css_receipts, css_receipts}
-                       assert length(css_receipts) == 2
-                       resources = :sys.get_state(Store).resources.receipts
-
-                       assert Enum.sort(Enum.map(css_receipts, &resources[&1].kind)) ==
-                                [:css_facts, :scratch]
-
-                       refute Enum.any?(resources, fn {_ref, record} ->
-                                record.kind == :css_snapshot and
-                                  Map.has_key?(record.holders, self())
-                              end)
-
-                       assert Map.drop(owned_receipts(), css_receipts) == before
-                       send(caller, {key, :producer, self(), owned.execution_lease})
-                       updated = export_record(runtime).helper.targets[target]
-                       assert updated.dirty? == false
-                       assert updated.version == 1
-                       assert updated.descriptor.lexical_operation === lexical
-                       assert helper(runtime).staged[lexical] === original
-
-                       assert helper(runtime).staged[updated.bound.operation].path ==
-                                refresh.assignment.bound_prefix <>
-                                  Integer.to_string(updated.version) <> ".etf"
-
-                       :ok
-                     after
-                       Store.release_resource(receipt)
-                     end
-                   end)
-                 after
-                   Store.release_resource(export.context_receipt)
-                 end
-               end
-             )
+      assert helper(runtime).staged[updated.bound.operation].path ==
+               refresh.assignment.bound_prefix <> Integer.to_string(updated.version) <> ".etf"
+    end)
 
     assert_receive {^key, :producer, producer, lease}
 
@@ -1191,6 +1151,53 @@ defmodule Crawler.Export.StageTest do
         end)
       )
     end)
+  end
+
+  defp with_refresh_batch(c, generation, consume) do
+    assert :ok =
+             Execution.run_job(
+               Map.merge(options(c, "/refresh"), %{generation: generation}),
+               fn owned ->
+                 assert {:ok, export} = Crawler.Export.Client.context(owned)
+                 assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
+
+                 assert {:ok, batch, receipt} =
+                          Crawler.Export.Client.refresh_batch(owned, export.epoch)
+
+                 try do
+                   consume.(context(owned, export, filesystem), batch)
+                   :ok
+                 after
+                   Store.release_resource(receipt)
+                   Store.release_resource(export.context_receipt)
+                 end
+               end
+             )
+  end
+
+  defp refresh_row(owned, key, row, replay, credit, consume) do
+    opts =
+      row.assignment.dispatch_context
+      |> Map.merge(replay.analysis.source_options)
+      |> Map.merge(Map.take(owned, [:execution_lease, :scheduler_claim, :crawler_deadline]))
+      |> Map.put(:source_revision, replay.source_revision)
+
+    assert {:ok, addition} = Store.reserve_resource(owned, :analysis, row.lexical.read_capacity)
+
+    try do
+      analysis = %{replay.analysis | budget: replay.bound.budget}
+      assert {:ok, groups} = Crawler.Analysis.css_groups_result(analysis, opts)
+      before_css = owned_receipts()
+      assert {:ok, css} = Crawler.Parser.CssSheets.resolve_groups(opts, groups.groups)
+      css_receipts = Map.keys(owned_receipts()) -- Map.keys(before_css)
+      send(self(), {key, :css_receipts, css_receipts})
+      assert {:ok, prepared} = Parser.prepare_collection(analysis, opts, css, groups)
+      assert prepared.analysis.revision === row.descriptor.analysis_revision
+      assert prepared.analysis.allocation === replay.analysis.allocation
+      consume.(prepared, %{credit | retained: credit.retained ++ [addition]}, %{})
+    after
+      Store.release_resource(addition)
+    end
   end
 
   # The refresh loses at discovery, or because another refresh already settled

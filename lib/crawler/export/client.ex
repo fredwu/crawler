@@ -181,21 +181,24 @@ defmodule Crawler.Export.Client do
   end
 
   @doc false
-  def write(opts, epoch, operation, plan, credit),
-    do: request(opts, {:write, epoch, operation, plan, credit})
+  # `rendered` is the `{seal, target}` whose output the write stages, if any.
+  def write(opts, epoch, operation, plan, credit, rendered \\ nil),
+    do: request(opts, {:write, epoch, operation, plan, credit, rendered})
 
   @doc false
-  # Like `write/5`, without the credit wait, for a caller that holds credit it
+  # Like `write/6`, without the credit wait, for a caller that holds credit it
   # can release before it sends the write again.
-  def try_write(opts, epoch, operation, plan, credit),
-    do: Store.request({:export, options(opts), {:write, epoch, operation, plan, credit}})
+  def try_write(opts, epoch, operation, plan, credit, rendered \\ nil),
+    do:
+      Store.request({:export, options(opts), {:write, epoch, operation, plan, credit, rendered}})
 
   @doc false
+  # Confirms a write. The write prepaid it, so it never waits for credit.
   def written(opts, epoch, operation, ticket, rendered \\ nil),
-    do: request(opts, {:written, epoch, operation, ticket, rendered})
+    do: Store.request({:export, options(opts), {:written, epoch, operation, ticket, rendered}})
 
-  # A request that other work's credit blocks is not applied, or is applied
-  # so that sending it again is safe, and is sent again within the deadline.
+  # A request that other work's credit blocks is not applied and is sent again
+  # within the deadline.
   defp request(opts, command) do
     opts = options(opts)
     Store.with_credit(opts, fn _retry? -> Store.request({:export, opts, command}) end)

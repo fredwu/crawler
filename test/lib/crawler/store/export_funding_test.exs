@@ -57,7 +57,7 @@ defmodule Crawler.Store.ExportFundingTest do
                  credit = %{retained: [], backing: [backing], overlap: overlap, unavailable: 0}
                  path = "sources/" <> String.duplicate("a", 64)
                  {:ok, plan} = StagedIO.plan_source(path, @body, make_ref(), :borrowed)
-                 command = {:write, export.epoch, make_ref(), plan, credit}
+                 command = {:write, export.epoch, make_ref(), plan, credit, nil}
                  send_with_rising_credit(c, owned, unquote(cap), 512, command)
                  :ok
                end)
@@ -178,6 +178,57 @@ defmodule Crawler.Store.ExportFundingTest do
                assert current.settling_bytes == 0
                :ok
              end)
+  end
+
+  test "a refused settlement frees every settlement reservation but no write custody", c do
+    opts = Map.put(%{c.opts | url: c.opts.url <> "?writer"}, :max_interpretations, 4)
+    {opts, writer, backing, filesystem} = hold_write(opts)
+    run = {opts.scope, opts.generation}
+    true = :erlang.suspend_process(filesystem)
+
+    # The export admits one target. The second settlement is refused.
+    :sys.replace_state(
+      Store,
+      &put_in(&1.exports[run].helper.manifest.limits.max_targets, 1)
+    )
+
+    for n <- 1..2 do
+      assert {:error, :fixture_failure} =
+               Execution.run_job(%{opts | url: c.opts.url <> "?#{n}"}, fn _owned ->
+                 {:error, :fixture_failure}
+               end)
+    end
+
+    wait(fn ->
+      assert :sys.get_state(Store).exports[run].failure == {:limit, :max_targets}
+    end)
+
+    assert_only_custody_charged(run, backing)
+    charged = :sys.get_state(Store).exports[run].reserved_bytes
+    writer.()
+
+    # The writer's own settlement finds no reservation left, and grows nothing.
+    wait(fn -> assert Crawler.Store.ExportRun.quiescent?(:sys.get_state(Store), run) end)
+    assert_only_custody_charged(run, backing)
+    assert :sys.get_state(Store).exports[run].reserved_bytes == charged
+    :erlang.resume_process(filesystem)
+    wait(fn -> assert :sys.get_state(Store).exports[run].custody == %{} end)
+  end
+
+  test "retirement frees every settlement reservation but no write custody", c do
+    {opts, writer, backing, filesystem} = hold_write(c.opts)
+    run = {opts.scope, opts.generation}
+    true = :erlang.suspend_process(filesystem)
+    charged = :sys.get_state(Store).exports[run].reserved_bytes
+    reserved = :sys.get_state(Store).exports[run].settling_bytes
+    assert reserved > 0
+    Store.dispose_scope(opts.scope)
+    assert_only_custody_charged(run, backing)
+    # What the record itself retains stays charged until it is dropped.
+    assert :sys.get_state(Store).exports[run].reserved_bytes == charged - reserved
+    :erlang.resume_process(filesystem)
+    writer.()
+    wait(fn -> refute Map.has_key?(:sys.get_state(Store).exports, run) end)
   end
 
   test "arming a finalizer adds nothing to the charge", c do
@@ -387,6 +438,55 @@ defmodule Crawler.Store.ExportFundingTest do
     end
   end
 
+  # An execution whose write is in custody and whose target is not settled.
+  # The answered function ends it.
+  defp hold_write(opts) do
+    test = self()
+    opts = opts |> Crawler.Options.assign_defaults() |> Store.bind_run()
+
+    task =
+      Task.async(fn ->
+        Execution.run_job(opts, fn owned ->
+          {:ok, export} = Client.context(owned)
+          {:ok, %{filesystem: filesystem}} = Client.filesystem(owned, export.epoch)
+          backing = committed(owned, :source, byte_size(@body))
+          overlap = committed(owned, :snapshot, 0)
+          credit = %{retained: [], backing: [backing], overlap: overlap, unavailable: 0}
+          {:ok, plan} = StagedIO.plan_source("held.bin", @body, make_ref(), :borrowed)
+          :ok = Client.write(owned, export.epoch, make_ref(), plan, credit)
+          send(test, {:held, backing, filesystem})
+
+          receive do
+            :finish -> {:error, :fixture_failure}
+          end
+        end)
+      end)
+
+    assert_receive {:held, backing, filesystem}, 5_000
+    state = :sys.get_state(Store)
+    run = {opts.scope, opts.generation}
+    {_lease, execution} = Enum.find(state.executions, &match?({_, %{export_operation: _}}, &1))
+    assert map_size(state.exports[run].settling) == 1
+
+    finish = fn ->
+      send(execution.worker, :finish)
+      Task.await(task)
+    end
+
+    {opts, finish, backing, filesystem}
+  end
+
+  defp assert_only_custody_charged(run, backing) do
+    state = :sys.get_state(Store)
+    record = state.exports[run]
+    assert record.settling == %{}
+    assert record.settling_bytes == 0
+    charges = for {_run, record} <- state.exports, do: record.reserved_bytes
+    assert state.export_bytes == Enum.sum(charges)
+    assert map_size(record.custody) == 1
+    assert Map.has_key?(state.resources.receipts[backing].holders, Process.whereis(Store))
+  end
+
   defp assert_sealed(c, cap, targets, step) do
     opts = failed_targets(c.opts, targets)
     assert {:ok, closed} = StoreInspection.close_export(opts)
@@ -398,10 +498,40 @@ defmodule Crawler.Store.ExportFundingTest do
                {:ok, :done} = prepare_all(owned, closed, nil)
                {:ok, receipt} = Store.reserve_resource(owned, :snapshot, 65_536)
                command = {:funded_reply, receipt, {:seal, closed.epoch, closed.close_token}}
+               trace = trace_seals()
                {:ok, payload} = send_with_rising_credit(c, owned, cap, step, command)
                assert map_size(payload.snapshot.targets) == targets
+               # Every refused command was refused before it built the snapshot.
+               assert seals(trace) == 1
                {:ok, :sealed}
              end)
+  end
+
+  # Counts the snapshots that the Store builds.
+  defp trace_seals do
+    store = Process.whereis(Store)
+    seal = {Crawler.Export.Manifest, :seal, 3}
+    Code.ensure_loaded!(Crawler.Export.Manifest)
+    assert :erlang.trace_pattern(seal, true, [:local]) == 1
+    assert :erlang.trace(store, true, [:call, {:tracer, self()}]) == 1
+    {store, seal}
+  end
+
+  defp seals({store, seal}) do
+    ref = :erlang.trace_delivered(store)
+    assert_receive {:trace_delivered, ^store, ^ref}
+    :erlang.trace(store, false, [:call])
+    :erlang.trace_pattern(seal, false, [:local])
+    count_seals(store, 0)
+  end
+
+  defp count_seals(store, count) do
+    receive do
+      {:trace, ^store, :call, {Crawler.Export.Manifest, :seal, _}} ->
+        count_seals(store, count + 1)
+    after
+      0 -> count
+    end
   end
 
   # A disposed run returns its credit later. Returned during another test, it

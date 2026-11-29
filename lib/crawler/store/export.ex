@@ -24,6 +24,7 @@ defmodule Crawler.Store.Export do
   alias Crawler.Frontier.Ring
   alias Crawler.Job
   alias Crawler.Job.Outcome
+  alias Crawler.Store.Retained
 
   @descriptor_keys [
     :source_operation,
@@ -54,6 +55,7 @@ defmodule Crawler.Store.Export do
     :finalizer,
     :finalizer_outcome,
     pending: %{},
+    prepaid: %{},
     staged: %{},
     descriptor_bytes: 0,
     phase: :admitting,
@@ -179,8 +181,12 @@ defmodule Crawler.Store.Export do
     end
   end
 
-  @doc "Reserve one write's Manifest slot and descriptor before its bytes reach the filesystem."
-  def reserve(state, epoch, operation, %Plan{} = plan) do
+  @doc """
+  Reserve one write's Manifest slot and descriptor before its bytes reach the
+  filesystem. A write of `target`'s rendered output also reserves the record that
+  `rendered/5` stores once the write is done. `prepaid` names it until then.
+  """
+  def reserve(state, epoch, operation, %Plan{} = plan, target \\ nil) do
     with :ok <- matching_epoch(state, epoch),
          true <- is_reference(operation) or {:error, :invalid_operation},
          true <-
@@ -190,8 +196,10 @@ defmodule Crawler.Store.Export do
          {:ok, manifest} <-
            Manifest.reserve(state.manifest, operation, plan.area, plan.path, plan.bytes),
          {:ok, cost} <- plan_cost(state, operation, plan),
-         {:ok, next} <- charge(%{state | manifest: manifest}, cost) do
-      {:ok, %{next | pending: Map.put(next.pending, operation, plan)}}
+         prepaid = if(target, do: Manifest.rendered_bytes(target, operation), else: 0),
+         {:ok, next} <- charge(%{state | manifest: manifest}, cost + prepaid) do
+      prepaid = if target, do: Map.put(next.prepaid, operation, target), else: next.prepaid
+      {:ok, %{next | pending: Map.put(next.pending, operation, plan), prepaid: prepaid}}
     end
   end
 
@@ -257,7 +265,14 @@ defmodule Crawler.Store.Export do
 
   def rendered(state, epoch, seal_token, target, operation) do
     with :ok <- matching_epoch(state, epoch),
-         do: change(state, Manifest.rendered(state.manifest, seal_token, target, operation))
+         %{^operation => ^target} <- state.prepaid,
+         {:ok, next} <- charge(state, -Manifest.rendered_bytes(target, operation)) do
+      next = %{next | prepaid: Map.delete(next.prepaid, operation)}
+      change(next, Manifest.rendered(next.manifest, seal_token, target, operation))
+    else
+      %{} -> {:error, :unrendered_artifact}
+      error -> error
+    end
   end
 
   def validate_commit(state, epoch, seal_token, finalizer_id, manifest_operation) do
@@ -601,8 +616,9 @@ defmodule Crawler.Store.Export do
   def close(_state, _epoch, _proof, _finalizer), do: {:error, :invalid_finalizer}
 
   @doc """
-  Register the Manifest interpretation and edges of up to `limit` succeeded
-  targets after `cursor`, from each target's recorded bound version and edges.
+  Visit up to `limit` targets after `cursor` and register the Manifest
+  interpretation and edges of each succeeded one, from its recorded bound version
+  and edges. A target that needs no registration also counts as one visit.
   """
   def prepare(state, token, cursor, limit) when is_integer(limit) and limit > 0 do
     with :ok <- preparing(state, token),
@@ -616,12 +632,13 @@ defmodule Crawler.Store.Export do
 
   def prepare(_state, _token, _cursor, _limit), do: {:error, :invalid_batch_limit}
 
-  defp prepare_rows(state, _iterator, 0, cursor), do: {:more, cursor, state}
-
-  defp prepare_rows(state, iterator, remaining, _cursor) do
+  defp prepare_rows(state, iterator, remaining, cursor) do
     case :gb_trees.next(iterator) do
       :none ->
         {:done, state}
+
+      _next when remaining == 0 ->
+        {:more, cursor, state}
 
       {sequence, id, next} ->
         row = state.targets[id]
@@ -630,7 +647,7 @@ defmodule Crawler.Store.Export do
           with {:ok, state} <- prepare_row(state, id, row),
                do: prepare_rows(state, next, remaining - 1, sequence)
         else
-          prepare_rows(state, next, remaining, sequence)
+          prepare_rows(state, next, remaining - 1, sequence)
         end
     end
   end
@@ -649,11 +666,71 @@ defmodule Crawler.Store.Export do
 
   defp prepare_row(_state, _target, _row), do: {:error, :unstaged_metadata}
 
-  @doc "Call only inside the owner's atomic admission/quiescence transition."
-  def seal(state, token) do
+  @doc """
+  What `seal/2` of this state takes, measured from the retained records before
+  anything is built: `{:ok, snapshot, payload}`. `snapshot` bytes copy its
+  snapshot. `payload` bytes copy the finalizer's reply, the snapshot and the
+  staged plans that its artifacts name.
+  """
+  def seal_bytes(state, token, limit) do
+    with :ok <- sealable(state, token),
+         {:ok, snapshot} <-
+           Manifest.snapshot_bytes(state.manifest, state.close_proof.seal_token, limit),
+         {:ok, key} <- Retained.copy_bytes(:snapshot, limit),
+         {:ok, staged} <- Retained.copy_bytes(%{staged: %{}}, limit),
+         {:ok, payload} <- staged_bytes(state, snapshot + staged + 32 + key, limit),
+         do: {:ok, snapshot, payload}
+  end
+
+  # A source that several artifacts share is copied once.
+  defp staged_bytes(state, bytes, limit) do
+    result =
+      Enum.reduce_while(state.manifest.targets, {:ok, bytes, MapSet.new()}, fn
+        {target, %{outcome: :succeeded, representation_id: representation}},
+        {:ok, bytes, sources} ->
+          source = state.manifest.responses[representation].source_handle
+          analysis = state.manifest.interpretations[target].analysis_handle
+          handles = if MapSet.member?(sources, source), do: [analysis], else: [source, analysis]
+
+          case plan_bytes(state, handles, bytes, limit) do
+            {:ok, bytes} -> {:cont, {:ok, bytes, MapSet.put(sources, source)}}
+            error -> {:halt, error}
+          end
+
+        _target, result ->
+          {:cont, result}
+      end)
+
+    with {:ok, bytes, _sources} <- result, do: plan_bytes(state, [], bytes, limit)
+  end
+
+  defp plan_bytes(_state, _handles, bytes, limit) when bytes > limit,
+    do: {:error, {:limit, :max_retained_bytes}}
+
+  defp plan_bytes(_state, [], bytes, _limit), do: {:ok, bytes}
+
+  defp plan_bytes(state, [handle | handles], bytes, limit) do
+    case state.staged do
+      %{^handle => plan} ->
+        with {:ok, key} <- Retained.copy_bytes(handle, limit),
+             {:ok, plan} <- Retained.copy_bytes(plan, limit),
+             do: plan_bytes(state, handles, bytes + 32 + key + plan, limit)
+
+      _ ->
+        plan_bytes(state, handles, bytes, limit)
+    end
+  end
+
+  defp sealable(state, token) do
     with :ok <- preparing(state, token),
          true <- state.unprepared == 0 or {:error, :pending_preparation},
          true <- map_size(state.pending) == 0 or {:error, :pending_io},
+         do: Manifest.sealable(state.manifest, state.epoch, state.close_proof.seal_token)
+  end
+
+  @doc "Call only inside the owner's atomic admission/quiescence transition."
+  def seal(state, token) do
+    with :ok <- sealable(state, token),
          {:ok, snapshot, manifest} <-
            Manifest.seal(state.manifest, state.epoch, state.close_proof.seal_token),
          {:ok, next} <-

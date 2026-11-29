@@ -38,11 +38,7 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
     assert :sys.get_state(Store).resources.open_arenas >= @crawls + 1
     Enum.each(handlers, &send(&1, :release))
 
-    for opts <- crawls do
-      wait(fn -> refute Crawler.running?(opts) end)
-      assert %Store.Page{body: "<p>" <> _} = Store.find_processed({opts.url, opts.scope})
-      assert {:ok, %{state: :succeeded}} = Crawler.run_status(opts)
-    end
+    Enum.each(crawls, &assert_archived/1)
 
     # The server saw each page once.
     refute_received {:in_flight, _index, _handler}
@@ -61,11 +57,7 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
       ReqTestSite.expect_once(c.site, "GET", "/page-#{index}", fn conn ->
         :counters.add(in_flight, 1, 1)
         send(test, {:in_flight, index, self(), :counters.get(in_flight, 1)})
-
-        receive do
-          :release -> :ok
-        end
-
+        await_release(test)
         :counters.sub(in_flight, 1, 1)
 
         conn
@@ -89,21 +81,42 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
 
     peak = release_in_turn(@crawls, 0)
     Logger.info("whole-body crawls in flight at once: peak #{peak} of #{@crawls}")
-    assert peak in 1..@crawls
 
-    for opts <- crawls do
-      wait(fn -> refute Crawler.running?(opts) end)
-      assert %Store.Page{body: "<p>" <> _} = Store.find_processed({opts.url, opts.scope})
-      assert {:ok, %{state: :succeeded}} = Crawler.run_status(opts)
+    # The credit that the holder left pays for this many bodies at once.
+    credit = :sys.get_state(Store).resources.limit - @held
+    paid = div(credit, hd(crawls).max_body)
+    assert paid in 2..(@crawls - 1)
+    assert peak in 2..paid
+    Enum.each(crawls, &assert_archived/1)
+  end
+
+  defp assert_archived(opts) do
+    wait(fn -> refute Crawler.running?(opts) end)
+    assert %Store.Page{body: "<p>" <> _} = Store.find_processed({opts.url, opts.scope})
+    assert {:ok, %{state: :succeeded}} = Crawler.run_status(opts)
+    wait(fn -> assert {:ok, %{state: :ready, ready?: true}} = Crawler.export_status(opts) end)
+    manifest = opts.save_to |> Path.join("manifest.json") |> File.read!() |> Jason.decode!()
+    assert [%{"path" => path}] = manifest["resources"]
+    assert File.read!(Path.join(opts.save_to, path)) =~ "<p>"
+  end
+
+  # Ends with the test, so a failure before the gate opens leaves no waiter.
+  defp await_release(test) do
+    monitor = Process.monitor(test)
+
+    receive do
+      :release -> Process.demonitor(monitor, [:flush])
+      {:DOWN, ^monitor, :process, ^test, _reason} -> exit(:normal)
     end
   end
 
-  # Releases one held request whenever no other starts, until all have run.
+  # Releases one held request whenever no other starts, until all have run. The
+  # first release waits for an overlap.
   defp release_in_turn(left, peak, held \\ [])
   defp release_in_turn(0, peak, []), do: peak
 
   defp release_in_turn(left, peak, held) do
-    timeout = if held == [], do: 5_000, else: 200
+    timeout = if held == [] or peak < 2, do: 5_000, else: 200
 
     receive do
       {:in_flight, _index, handler, count} ->
@@ -148,6 +161,8 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
   defp respond(socket, test) do
     receive do
       :socket -> :ok
+    after
+      5_000 -> exit(:normal)
     end
 
     {:ok, request} = :gen_tcp.recv(socket, 0, 5_000)
@@ -158,9 +173,8 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
           {index, _rest} = Integer.parse(rest)
           send(test, {:in_flight, index, self()})
 
-          receive do
-            :release -> {"200 OK", "<p>#{index}</p>"}
-          end
+          await_release(test)
+          {"200 OK", "<p>#{index}</p>"}
 
         _ ->
           {"404 Not Found", ""}
@@ -190,10 +204,12 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
       Crawler.Execution.run(opts, fn owned ->
         {:ok, receipt} = Store.reserve_resource(owned, :source, bytes)
         :ok = Store.commit_resource(receipt, bytes)
+        monitor = Process.monitor(test)
         send(test, {:held, self()})
 
         receive do
           :drop -> :ok
+          {:DOWN, ^monitor, :process, ^test, _reason} -> :ok
         end
       end)
     end)

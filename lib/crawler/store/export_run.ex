@@ -834,10 +834,11 @@ defmodule Crawler.Store.ExportRun do
   filesystem reports the write or its shutdown is verified.
 
   The write's descriptor and Manifest charges and its custody are reserved
-  together. When current credit cannot pay both, the write is not applied, and
-  the caller may send it again.
+  together, with the rendered record that a `{seal, target}` in `rendered` names.
+  When current credit cannot pay them all, the write is not applied, and the
+  caller may send it again. Its confirmation needs no more credit.
   """
-  def write(state, opts, epoch, operation, %Plan{} = plan, credit) do
+  def write(state, opts, epoch, operation, %Plan{} = plan, credit, rendered) do
     key = {opts[:scope], opts.generation}
     execution = state.executions[opts.execution_lease]
 
@@ -846,7 +847,8 @@ defmodule Crawler.Store.ExportRun do
          true <- is_nil(execution[:export_operation]) or {:error, :operation_pending},
          execution = Map.put(execution, :lease, opts.execution_lease),
          {:ok, receipts} <- payload_receipts(state, opts, execution, plan, credit),
-         {:ok, helper} <- Export.reserve(record.helper, epoch, operation, plan),
+         {:ok, helper} <-
+           Export.reserve(record.helper, epoch, operation, plan, rendered_target(rendered)),
          record = %{record | helper: helper},
          {:ok, grown} <- grow_owner(state, opts, record),
          {:ok, custody, grown} <- take_custody(grown, execution, receipts, opts) do
@@ -872,8 +874,11 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
-  def write(state, _opts, _epoch, _operation, _plan, _credit),
+  def write(state, _opts, _epoch, _operation, _plan, _credit, _rendered),
     do: {{:error, :invalid_plan}, state}
+
+  defp rendered_target({_seal, target}) when is_reference(target), do: target
+  defp rendered_target(_rendered), do: nil
 
   @doc "Confirm a completed write; idempotent with the filesystem's own notice."
   def written(state, opts, job, epoch, operation, ticket, rendered) when is_reference(ticket) do
@@ -950,12 +955,22 @@ defmodule Crawler.Store.ExportRun do
            Funding.validate(state.resources, credit, opts.execution_lease, execution.worker),
          true <- funding.arena == execution.arena,
          true <- funding.run === {opts[:scope], opts.generation},
-         true <- map_size(funding.grants) <= @maximum_grants do
+         true <- map_size(funding.grants) <= @maximum_grants,
+         true <- exclusive?(state, funding, plan) do
       payload_refs(funding, plan)
     else
       _ -> {:error, :unfunded}
     end
   end
+
+  # An output's workspace was narrowed to it, so the workspace no longer pays
+  # for what another holder may still use.
+  defp exclusive?(state, funding, %Plan{area: :archive}) do
+    holders = Resources.receipt(state.resources, funding.overlap).holders
+    map_size(holders) == 1 and is_map_key(holders, funding.holder)
+  end
+
+  defp exclusive?(_state, _funding, _plan), do: true
 
   defp payload_refs(funding, %Plan{kind: :source, root_ownership: :borrowed} = plan) do
     if funding.backing_capacity >= plan.root_bytes,
@@ -1163,35 +1178,55 @@ defmodule Crawler.Store.ExportRun do
   end
 
   def seal(state, opts, job, receipt, epoch, token) do
-    funded_finalizer(state, opts, job, receipt, epoch, fn record, capacity ->
-      with {:ok, snapshot, helper} <- Export.seal(record.helper, token),
-           {:ok, bytes} <- Retained.copy_bytes(snapshot, capacity),
-           {:ok, helper} <- Export.charge(helper, bytes) do
-        handles =
-          Enum.flat_map(snapshot.artifacts, fn {_target, artifact} ->
-            [artifact.source_handle, artifact.analysis_handle]
-          end)
+    with {:ok, record, capacity} <- finalizer_receipt(state, opts, job, receipt, epoch),
+         {:ok, bounds, reserved} <- reserve_seal(state, opts, receipt, record, capacity, token),
+         {:ok, payload, bytes, record} <- sealed(record, token, bounds),
+         {:ok, reserved} <- grow_owner(reserved, opts, record),
+         {:ok, next} <- commit_reply(reserved, opts, receipt, bounds.payload, bytes) do
+      {{:ok, payload}, next}
+    else
+      {:unfunded, error} ->
+        {ResourceManager.shortfall_reply(state, error, opts.execution_lease), state}
 
-        {:payload, %{snapshot: snapshot, staged: Map.take(helper.staged, handles)},
-         %{record | helper: helper}}
-      end
-    end)
+      {{:error, _reason} = error, _state} ->
+        {error, state}
+
+      {:error, _reason} = error ->
+        {error, state}
+    end
   end
 
-  # `written/7` confirms the write before this growth, so a confirmation sent
-  # again after `:credit_busy` finds the write done and renders again.
+  # Charges the owner's snapshot and raises the reply receipt, both to what the
+  # retained records measure, before the snapshot is built. A refusal changes
+  # nothing, so a seal that is sent again also reserves before it builds.
+  defp reserve_seal(state, opts, receipt, record, capacity, token) do
+    with {:ok, snapshot, payload} <-
+           Export.seal_bytes(record.helper, token, reply_ceiling(opts, capacity)),
+         {:ok, helper} <- Export.charge(record.helper, snapshot),
+         {:ok, state} <- grow_owner(state, opts, %{record | helper: helper}),
+         {:ok, state} <- extend_reply(state, receipt, opts.execution_lease, capacity, payload),
+         do: {:ok, %{snapshot: snapshot, payload: max(payload, capacity)}, state}
+  end
+
+  defp sealed(record, token, bounds) do
+    with {:ok, snapshot, helper} <- Export.seal(record.helper, token),
+         {:ok, helper} <- Export.charge(helper, bounds.snapshot),
+         handles =
+           Enum.flat_map(snapshot.artifacts, fn {_target, artifact} ->
+             [artifact.source_handle, artifact.analysis_handle]
+           end),
+         payload = %{snapshot: snapshot, staged: Map.take(helper.staged, handles)},
+         {:ok, bytes} <- Retained.copy_bytes(payload, bounds.payload),
+         do: {:ok, payload, bytes, %{record | helper: helper}}
+  end
+
+  # The write reserved this record's charge, so the confirmation cannot be
+  # short of credit.
   defp rendered(state, opts, job, epoch, seal, target, operation) do
-    finalizer(
-      state,
-      opts,
-      job,
-      epoch,
-      fn record ->
-        with {:ok, helper} <- Export.rendered(record.helper, epoch, seal, target, operation),
-             do: {:reply, :ok, %{record | helper: helper}}
-      end,
-      true
-    )
+    finalizer(state, opts, job, epoch, fn record ->
+      with {:ok, helper} <- Export.rendered(record.helper, epoch, seal, target, operation),
+           do: {:reply, :ok, %{record | helper: helper}}
+    end)
   end
 
   def commit(state, opts, job, epoch, token, seal, prepared, operation) do
@@ -1255,42 +1290,18 @@ defmodule Crawler.Store.ExportRun do
     start_terminal(state, key, record, :finish)
   end
 
-  defp funded_finalizer(state, opts, job, receipt, epoch, callback) do
+  defp finalizer_receipt(state, opts, job, receipt, epoch) do
     worker = state.executions[opts.execution_lease].worker
 
     with true <- Authority.resource_current?(receipt, opts.execution_lease, worker),
          %{kind: :snapshot, actual: nil, capacity: capacity} <-
            Resources.receipt(state.resources, receipt),
-         key = {opts[:scope], opts.generation},
          %{epoch: ^epoch, failure: nil, helper: %{finalizer: %{id: target}}} = record <-
-           state.exports[key],
+           state.exports[{opts[:scope], opts.generation}],
          true <- job.kind == :finalize and job.id === target do
-      ceiling = reply_ceiling(opts, capacity)
-
-      case callback.(record, ceiling) do
-        {:payload, payload, record} ->
-          with {:ok, bytes} <- Retained.copy_bytes(payload, ceiling),
-               {:ok, grown} <- grow_owner(state, opts, record) do
-            case commit_reply(grown, opts, receipt, capacity, bytes) do
-              {:ok, grown} -> {{:ok, payload}, grown}
-              {error, _grown} -> {error, state}
-            end
-          else
-            {:unfunded, error} ->
-              {ResourceManager.shortfall_reply(state, error, opts.execution_lease), state}
-
-            error ->
-              {error, state}
-          end
-
-        {:reply, reply, _record} ->
-          {reply, state}
-
-        error ->
-          {error, state}
-      end
+      {:ok, record, capacity}
     else
-      _ -> {{:error, :stale_finalizer}, state}
+      _ -> {:error, :stale_finalizer}
     end
   end
 
@@ -2095,6 +2106,10 @@ defmodule Crawler.Store.ExportRun do
       nil ->
         {:ok, state}
 
+      # A failed export holds no reservation for the growth and no longer closes.
+      %{failure: failure} when not is_nil(failure) ->
+        {:ok, state}
+
       record ->
         with {:ok, helper} <- admit(record.helper, record.epoch, job),
              {:ok, helper} <- settle_helper(helper, record.epoch, job.id, outcome) do
@@ -2523,12 +2538,21 @@ defmodule Crawler.Store.ExportRun do
   @doc """
   Stores an export record and charges what it holds now: the owner record plus
   its manifest and descriptors, which grow on demand up to `:max_manifest_bytes`,
-  and what it reserved for settlements. A retired record keeps its whole charge
+  and what it reserved for settlements. A record that no longer admits work has
+  no settlement left to pay, so its settlement reservations end here, whatever
+  custody its writes still hold. A retired record keeps the rest of its charge
   until it is dropped.
   """
   def put(state, key, record) do
-    previous = Map.get(state.exports, key, record).reserved_bytes
-    charged = if record.retired?, do: max(charge(record), previous), else: charge(record)
+    record = end_settlements(record)
+
+    %{reserved_bytes: previous, settling_bytes: settling} =
+      Map.get(state.exports, key, record)
+
+    charged =
+      if record.retired?,
+        do: max(charge(record), previous - settling),
+        else: charge(record)
 
     %{
       state
@@ -2536,6 +2560,9 @@ defmodule Crawler.Store.ExportRun do
         export_bytes: state.export_bytes + charged - previous
     }
   end
+
+  defp end_settlements(%{failure: nil, helper: %{phase: :admitting}} = record), do: record
+  defp end_settlements(record), do: %{record | settling: %{}, settling_bytes: 0}
 
   defp charge(%{helper: helper, settling_bytes: settling}),
     do: @owner_bytes + helper.manifest.metadata_bytes + helper.descriptor_bytes + settling

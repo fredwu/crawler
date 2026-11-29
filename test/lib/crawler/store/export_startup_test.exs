@@ -396,7 +396,11 @@ defmodule Crawler.Store.ExportStartupTest do
     Store.dispose_scope(c.scope)
     retired = :sys.get_state(Store)
     assert retired.exports[run].retired?
-    assert retired.export_bytes >= record.reserved_bytes
+    # The retired record keeps its charge except what only a settlement needs.
+    assert record.settling_bytes > 0
+    charged = record.reserved_bytes - record.settling_bytes
+    assert retired.exports[run].reserved_bytes >= charged
+    assert retired.export_bytes >= charged
     assert Process.alive?(record.filesystem)
     :ok = :sys.resume(file_server)
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 5000
