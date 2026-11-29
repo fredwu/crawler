@@ -326,10 +326,12 @@ defmodule Crawler.Store.CreditWaitTest do
 
     {{younger, lease, receipt}, ledger} = open_body(ledger, 42_000_000, 50_000_000)
     {:ok, ledger, _} = Resources.extend(with_budget(ledger), receipt, lease, 31_000_000)
-    ledger = ledger |> Resources.press(younger) |> Resources.press(older)
+    ledger = Resources.press(ledger, younger)
 
     assert {{:error, {:limit, :max_retained_bytes}}, _, _} =
              Resources.extend(with_budget(ledger), receipt, lease, 38_000_000)
+
+    ledger = Resources.press(ledger, older)
 
     assert {{:ok, _receipt, capacity}, ledger, _} =
              Resources.reserve_up_to(
@@ -369,7 +371,15 @@ defmodule Crawler.Store.CreditWaitTest do
 
     {:ok, changed, _} = Resources.narrow(ledger, receipt, lease, 1_000)
     assert {0, changed} = Resources.mark(with_budget(changed), arena, external, 1_500)
-    assert {600, _} = Resources.mark(changed, arena, external, 2_100)
+    assert {600, changed} = Resources.mark(changed, arena, external, 2_100)
+    assert {0, _} = Resources.mark(Resources.unmark(changed, arena), arena, external, 2_200)
+
+    # Another arena that resumes and waits again leaves the totals as they were.
+    {{other, _, _}, ledger} = open_body(changed, 21_000_000)
+    ledger = ledger |> Resources.press(other) |> with_budget()
+    assert {0, ledger} = Resources.mark(ledger, arena, external, 3_000)
+    ledger = ledger |> Resources.granted(other) |> Resources.press(other)
+    assert {0, _} = Resources.mark(ledger, arena, external, 3_600)
   end
 
   # The execution is open and waits, but the process that it gave its grant to
@@ -505,7 +515,9 @@ defmodule Crawler.Store.CreditWaitTest do
   end
 
   defp tallies(ledger),
-    do: {ledger.tally, Map.new(ledger.runs, fn {run, record} -> {run, record.tally} end)}
+    do:
+      {Map.delete(ledger.tally, :resumed),
+       Map.new(ledger.runs, fn {run, record} -> {run, Map.delete(record.tally, :resumed)} end)}
 
   defp expected_tallies(ledger) do
     count = fn arenas ->

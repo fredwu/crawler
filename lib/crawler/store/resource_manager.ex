@@ -93,7 +93,7 @@ defmodule Crawler.Store.ResourceManager do
       reply = if time >= @stall, do: {:error, {:limit, :max_retained_bytes}}, else: :ok
       {reply, %{state | resources: %{resources | budget: nil}}}
     else
-      {:ok, state}
+      {:ok, %{state | resources: Resources.unmark(state.resources, arena)}}
     end
   end
 

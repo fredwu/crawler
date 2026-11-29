@@ -204,23 +204,6 @@ defmodule Crawler.Store.Server.Grants do
     {:reply, if(reply == :ok, do: {:ok, ref}, else: reply), state}
   end
 
-  def cast(
-        {:deliver_resource, receipt, lease, producer, holder, payload, reply_to, ref},
-        state
-      ) do
-    state =
-      case Shared.relay_resource(receipt, lease, producer, holder, payload, reply_to, ref) do
-        :ok ->
-          %{state | resource_relays: Map.put(state.resource_relays, receipt, holder)}
-
-        error ->
-          send(reply_to, {ref, error})
-          state
-      end
-
-    {:noreply, state}
-  end
-
   def info({:crawler_resource_abandon, receipt, _lease}, state) do
     if Map.has_key?(state.resource_relays, receipt) do
       {:noreply, state}

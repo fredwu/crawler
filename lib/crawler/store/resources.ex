@@ -58,8 +58,9 @@ defmodule Crawler.Store.Resources do
   # Open arenas, those that wait for credit, undelivered grants, and those of
   # them that open arenas made to the ledger's owner; kept for the Store and for
   # each run. The owner settles a grant only when its maker asks. Any other
-  # process can settle one while its maker waits.
-  @tally %{open: 0, waiting: 0, pending: 0, open_pending: 0}
+  # process can settle one while its maker waits. `resumed` counts the waits that
+  # ended, so a stall that a later one follows is not taken for the same.
+  @tally %{open: 0, waiting: 0, pending: 0, open_pending: 0, resumed: 0}
   defstruct limit: 67_108_864,
             used: 0,
             open_arenas: 0,
@@ -287,7 +288,7 @@ defmodule Crawler.Store.Resources do
         tally(
           %{state | arenas: Map.put(state.arenas, arena, record), waiters: waiters},
           record.run,
-          %{waiting: if(waiting?, do: 1, else: -1)}
+          if(waiting?, do: %{waiting: 1}, else: %{waiting: -1, resumed: 1})
         )
 
       _ ->
@@ -334,8 +335,8 @@ defmodule Crawler.Store.Resources do
 
     seen =
       if run_bound?(state, arena),
-        do: {run.used, external.run},
-        else: {state.used, external.global}
+        do: {run.used, external.run, run.tally.resumed},
+        else: {state.used, external.global, state.tally.resumed}
 
     since =
       case record.stall do
@@ -345,6 +346,14 @@ defmodule Crawler.Store.Resources do
 
     arenas = Map.put(state.arenas, arena, %{record | stall: {seen, since}})
     {now - since, %{state | arenas: arenas}}
+  end
+
+  @doc "Forgets what `arena` saw, because it is not stalled now."
+  def unmark(state, arena) do
+    case state.arenas[arena] do
+      %{stall: nil} -> state
+      record -> %{state | arenas: Map.put(state.arenas, arena, %{record | stall: nil})}
+    end
   end
 
   defp tally(state, run, changes) do

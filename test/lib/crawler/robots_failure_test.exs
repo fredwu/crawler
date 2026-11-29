@@ -84,9 +84,17 @@ defmodule Crawler.RobotsFailureTest do
     assert %{@origin => receipt} = receipts(c)
 
     # A timer that ends before the failure does waits again.
+    first = :sys.get_state(Store).robots_timers[receipt]
+    assert is_integer(Process.cancel_timer(first))
     send(Store, {:expire_robots, {c.scope, c.generation}, @origin, receipt})
     assert %{@origin => ^receipt} = receipts(c)
     assert Process.whereis(Store) == store
+
+    next = :sys.get_state(Store).robots_timers[receipt]
+    assert next != first
+    Store.dispose_scope(c.scope)
+    Crawler.TestHelpers.wait(fn -> refute :sys.get_state(Store).robots_timers[receipt] end)
+    assert Process.read_timer(next) == false
   end
 
   test "a failure that its scope's disposal ends leaves no timer", c do

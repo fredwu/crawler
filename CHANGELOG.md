@@ -36,8 +36,8 @@
 ### Changed
 
 - A response body is funded as it arrives with a streaming adapter. A request through an adapter that returns the whole body at once, such as `Req.Test`, reserves `:max_body` bytes first, so fewer of them run at once.
-- Large requests take turns when the shared budget cannot hold them together: the oldest keeps the memory that it can still need, and the others wait. When every running request waits for memory, the newest large one ends with `{:error, {:limit, :max_retained_bytes}}`.
-- A body and the copy that Crawler keeps are funded together. Under the default limits, the largest HTML page is 9,778,646 bytes.
+- Large requests take turns when the shared budget cannot hold them together: the oldest keeps the memory that it can still need, and the others wait. When every running request waits for memory, the newest large one ends with `{:error, {:limit, :max_retained_bytes}}`. A crawl whose pages do not fit the budget can take longer to report it.
+- A body and the copy that Crawler keeps are funded together, so a body close to `:max_body` can reach a memory limit slightly sooner.
 - A `robots.txt` request whose run ends returns the error of that run. An unexpected local error blocks its page but is not cached for the origin.
 - Archive staging writes one metadata file for each page, hard-links copied files to their staged source when the filesystem allows it, and no longer fsyncs. Atomicity still covers process and VM failure, not power loss.
 - Finalize a managed archive with up to `:workers` pages rendering at once, each in a workspace sized from its page.

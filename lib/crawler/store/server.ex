@@ -304,7 +304,6 @@ defmodule Crawler.Store.Server do
 
   @casts %{
     css_revision: Css,
-    deliver_resource: Grants,
     export_waiter_done: Exports
   }
 

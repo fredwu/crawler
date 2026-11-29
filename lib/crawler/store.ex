@@ -903,13 +903,6 @@ defmodule Crawler.Store do
     )
   end
 
-  def deliver_resource_async(receipt, lease, holder, payload, reply_to, delivery_ref) do
-    GenServer.cast(
-      __MODULE__,
-      {:deliver_resource, receipt, lease, self(), holder, payload, reply_to, delivery_ref}
-    )
-  end
-
   @doc false
   def begin_execution(opts, deadline, observer \\ nil) do
     request =
