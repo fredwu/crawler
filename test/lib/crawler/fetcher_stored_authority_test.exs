@@ -88,7 +88,8 @@ defmodule Crawler.FetcherStoredAuthorityTest do
 
       StoreGate.resume(gate)
       assert {:exit, :killed} = Task.yield(old, 5_000)
-      refute Process.alive?(worker)
+      # The worker is killed too, and can end after its caller.
+      wait(fn -> refute Process.alive?(worker) end)
       refute Crawler.Store.Authority.execution_current?(lease)
       assert Store.find_processed({url, scope}) == fresh
     end
