@@ -323,38 +323,45 @@ defmodule Crawler.Export.Manifest do
       id: state.id,
       seal_token: token,
       artifacts: %{},
-      targets: state.targets,
+      targets: %{},
       edges: %{}
     }
 
     with {:ok, bytes} <- Retained.copy_bytes(skeleton, limit) do
-      Enum.reduce_while(state.targets, {:ok, bytes}, fn
-        {target, %{outcome: :succeeded} = record}, {:ok, bytes} ->
-          response = state.responses[record.representation_id]
-
-          case target_bytes(state, target, response, limit - bytes) do
-            {:ok, more} -> {:cont, {:ok, bytes + more}}
-            error -> {:halt, error}
-          end
-
-        _target, bytes ->
-          {:cont, bytes}
+      Enum.reduce_while(state.targets, {:ok, bytes}, fn {target, record}, {:ok, bytes} ->
+        case target_bytes(state, target, record, limit - bytes) do
+          {:ok, more} -> {:cont, {:ok, bytes + more}}
+          error -> {:halt, error}
+        end
       end)
     end
   end
 
+  # Each target is measured alone, so the walk's own bounds hold for one target
+  # and not for the number of them.
+  defp target_bytes(state, target, record, limit) do
+    with {:ok, bytes} <- sum_bytes([target, record], 32, limit),
+         {:ok, more} <- artifact_bytes(state, target, record, limit - bytes),
+         do: {:ok, bytes + more}
+  end
+
   # One entry of the artifacts and one of the edges, each under its own copy of
   # the target's key.
-  defp target_bytes(state, target, response, limit) do
+  defp artifact_bytes(state, target, %{outcome: :succeeded} = record, limit) do
+    response = state.responses[record.representation_id]
     terms = [target, target, state.interpretations[target], state.edges[target]]
     fields = for key <- @response_keys, term <- [key, response[key]], do: term
+    sum_bytes(terms ++ fields, 32 * (2 + length(@response_keys)), limit)
+  end
 
-    Enum.reduce_while(terms ++ fields, {:ok, 32 * (2 + length(@response_keys))}, fn
-      term, {:ok, bytes} ->
-        case Retained.copy_bytes(term, max(limit - bytes, 0)) do
-          {:ok, more} -> {:cont, {:ok, bytes + more}}
-          error -> {:halt, error}
-        end
+  defp artifact_bytes(_state, _target, _record, _limit), do: {:ok, 0}
+
+  defp sum_bytes(terms, base, limit) do
+    Enum.reduce_while(terms, {:ok, base}, fn term, {:ok, bytes} ->
+      case Retained.copy_bytes(term, max(limit - bytes, 0)) do
+        {:ok, more} -> {:cont, {:ok, bytes + more}}
+        error -> {:halt, error}
+      end
     end)
   end
 

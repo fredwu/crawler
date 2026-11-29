@@ -23,7 +23,15 @@ defmodule Crawler.Store.Retained do
     end
   end
 
+  # What the walk's own pending work may take, under the callers' workspace.
   @continuation_limit 65_536
+  # A map iterator holds one batch of entries, four words each, however large
+  # the map is: the VM ends a batch when the reductions of one schedule are
+  # spent, after fewer than 1,000 entries. The rest of an entry's tariff pays
+  # the garbage that the batch leaves.
+  @iterator_batch 1_024
+  @iterator_entry 48
+  @iterator_header 512
 
   defp walk(items, bytes, work, limit, mode), do: walk(items, bytes, work, limit, mode, 0)
 
@@ -105,7 +113,7 @@ defmodule Crawler.Store.Retained do
             )
 
       is_map(term) ->
-        cost = 512 + 128 * map_size(term)
+        cost = iterator_cost(map_size(term))
 
         if space + cost > @continuation_limit,
           do: :limited,
@@ -141,6 +149,13 @@ defmodule Crawler.Store.Retained do
         walk(rest, bytes + 64, work + 1, limit, mode, space)
     end
   end
+
+  @doc """
+  The most entries of one map that the walk holds at a time.
+  """
+  def iterator_batch, do: @iterator_batch
+
+  defp iterator_cost(size), do: @iterator_header + @iterator_entry * min(size, @iterator_batch)
 
   defp previous_map_value({:known, original}, key) when is_map(original) do
     case Map.fetch(original, key) do
@@ -260,7 +275,7 @@ defmodule Crawler.Store.Retained do
             )
 
       is_map(term) ->
-        cost = 512 + 128 * map_size(term)
+        cost = iterator_cost(map_size(term))
 
         if space + cost > @continuation_limit,
           do: {:error, {:limit, :max_retained_bytes}},

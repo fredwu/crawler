@@ -1180,9 +1180,10 @@ defmodule Crawler.Store.ExportRun do
   def seal(state, opts, job, receipt, epoch, token) do
     with {:ok, record, capacity} <- finalizer_receipt(state, opts, job, receipt, epoch),
          {:ok, bounds, reserved} <- reserve_seal(state, opts, receipt, record, capacity, token),
-         {:ok, payload, bytes, record} <- sealed(record, token, bounds),
+         {:ok, payload, record} <- sealed(record, token, bounds),
          {:ok, reserved} <- grow_owner(reserved, opts, record),
-         {:ok, next} <- commit_reply(reserved, opts, receipt, bounds.payload, bytes) do
+         {:ok, next} <-
+           commit_reply(reserved, opts, receipt, max(bounds.payload, capacity), bounds.payload) do
       {{:ok, payload}, next}
     else
       {:unfunded, error} ->
@@ -1197,7 +1198,8 @@ defmodule Crawler.Store.ExportRun do
   end
 
   # Charges the owner's snapshot and raises the reply receipt, both to what the
-  # retained records measure, before the snapshot is built. A refusal changes
+  # retained records measure, before the snapshot is built. The records' measure
+  # covers the built reply, which is not walked again. A refusal changes
   # nothing, so a seal that is sent again also reserves before it builds.
   defp reserve_seal(state, opts, receipt, record, capacity, token) do
     with {:ok, snapshot, payload} <-
@@ -1205,7 +1207,7 @@ defmodule Crawler.Store.ExportRun do
          {:ok, helper} <- Export.charge(record.helper, snapshot),
          {:ok, state} <- grow_owner(state, opts, %{record | helper: helper}),
          {:ok, state} <- extend_reply(state, receipt, opts.execution_lease, capacity, payload),
-         do: {:ok, %{snapshot: snapshot, payload: max(payload, capacity)}, state}
+         do: {:ok, %{snapshot: snapshot, payload: payload}, state}
   end
 
   defp sealed(record, token, bounds) do
@@ -1216,8 +1218,7 @@ defmodule Crawler.Store.ExportRun do
              [artifact.source_handle, artifact.analysis_handle]
            end),
          payload = %{snapshot: snapshot, staged: Map.take(helper.staged, handles)},
-         {:ok, bytes} <- Retained.copy_bytes(payload, bounds.payload),
-         do: {:ok, payload, bytes, %{record | helper: helper}}
+         do: {:ok, payload, %{record | helper: helper}}
   end
 
   # The write reserved this record's charge, so the confirmation cannot be
