@@ -7,6 +7,7 @@ defmodule Crawler.HTTP.Redirect do
   alias Crawler.HTTP.CookieTrace
   alias Crawler.HTTP.Execution
   alias Crawler.HTTP.Failure
+  alias Crawler.HTTP.Transport
   alias Crawler.Site
   alias Crawler.URL
 
@@ -50,9 +51,14 @@ defmodule Crawler.HTTP.Redirect do
       |> Req.Request.put_private(:crawler_redirect_log_level, level)
       |> Req.Request.put_option(:redirect_log_level, false)
 
+    exhausted? = not hops_remaining?(request)
     {request, outcome} = Req.Steps.redirect({request, response})
-    {restore_logging(request), outcome}
+    {request |> restore_logging() |> exhausted(outcome, exhausted?), outcome}
   end
+
+  # The origin's own redirects exhausted the hops.
+  defp exhausted(request, %Req.TooManyRedirectsError{}, true), do: Transport.mark(request, true)
+  defp exhausted(request, _outcome, _exhausted?), do: request
 
   def restore_logging(request) do
     case Map.fetch(request.private, :crawler_redirect_log_level) do

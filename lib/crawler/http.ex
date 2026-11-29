@@ -14,7 +14,8 @@ defmodule Crawler.HTTP do
   the fetch layer (`:retries` and `:retrier`).
 
   `Crawler.Fetcher.Requester` is the only caller. Crawl state is reached only
-  through the port module named in the prepared context. `send/2` returns
+  through the port module named in the prepared context. `send_traced/2` also
+  tells whether the adapter produced the last hop's outcome. `send/2` returns
   `{:ok, response}` or `{:error, reason}`, where `reason` is one of:
 
     * `:stale` - the execution authority was revoked
@@ -36,6 +37,7 @@ defmodule Crawler.HTTP do
   alias Crawler.HTTP.Failure
   alias Crawler.HTTP.Prepare
   alias Crawler.HTTP.PreparedRequest
+  alias Crawler.HTTP.Transport
   alias Crawler.HTTP.UnsupportedEncoding
 
   @options [
@@ -63,6 +65,15 @@ defmodule Crawler.HTTP do
 
   @doc false
   def send(%PreparedRequest{} = prepared, execution_context \\ %{}) do
+    {result, _transported?} = send_traced(prepared, execution_context)
+    result
+  end
+
+  @doc false
+  # `{result, transported?}`. `transported?` is true for a failure that the last
+  # hop's adapter returned, or that its redirect response caused. A failure that
+  # a request or response step made says nothing about the origin.
+  def send_traced(%PreparedRequest{} = prepared, execution_context) do
     cleanup = {__MODULE__, make_ref()}
     context = prepared.context
 
@@ -78,8 +89,12 @@ defmodule Crawler.HTTP do
 
     try do
       case Execution.check(request) do
-        :ok -> request |> Req.Request.run_request() |> finish()
-        {:error, reason} -> {:error, reason}
+        :ok ->
+          {request, _outcome} = result = Req.Request.run_request(request)
+          {finish(result), Transport.ran?(request)}
+
+        {:error, reason} ->
+          {{:error, reason}, false}
       end
     after
       try do

@@ -218,8 +218,8 @@ defmodule Crawler.Robots do
           body_funded: funded
         })
 
-      case Requester.send(prepared, context) do
-        {:ok, %{status: status, body: body} = response} ->
+      case Requester.send_traced(prepared, context) do
+        {{:ok, %{status: status, body: body} = response}, _transported?} ->
           capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
 
           with {:ok, bytes} <-
@@ -233,26 +233,31 @@ defmodule Crawler.Robots do
             end
           end
 
-        {:error, {kind, _detail}} = error when kind in [:deadline, :limit] ->
+        {{:error, {kind, _detail}} = error, _transported?}
+        when kind in [:deadline, :limit] ->
           error
 
-        {:error, :stale} = error ->
+        {{:error, :stale} = error, _transported?} ->
           error
 
-        {:error, reason} ->
-          {if(remote?(reason), do: :temporary, else: :local), Rules.disallow_all()}
+        {{:error, reason}, transported?} ->
+          remote? = remote?(reason, transported?)
+          {if(remote?, do: :temporary, else: :local), Rules.disallow_all()}
       end
     end
   end
 
-  # Failures that the origin or the path to it caused.
-  defp remote?({:encoding, _name}), do: true
-  defp remote?({:redirect_rejected, _url}), do: true
+  # Failures that the origin or the path to it caused. A step can return the
+  # same exceptions as the adapter, without asking the origin.
+  defp remote?({:encoding, _name}, _transported?), do: true
+  defp remote?({:redirect_rejected, _url}, _transported?), do: true
 
-  defp remote?({:transport, %module{}}),
-    do: module in [Req.TransportError, Req.HTTPError, Req.TooManyRedirectsError]
+  defp remote?({:transport, %module{}}, transported?),
+    do:
+      transported? and
+        module in [Req.TransportError, Req.HTTPError, Req.TooManyRedirectsError]
 
-  defp remote?(_reason), do: false
+  defp remote?(_reason, _transported?), do: false
 
   defp fit_receipt(_opts, _receipt, capacity, bytes) when bytes <= capacity, do: :ok
 

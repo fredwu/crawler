@@ -119,7 +119,16 @@ defmodule Crawler.Fetcher.Requester do
   caller's current lease, else the lease frozen at preparation. Store calls
   made during the send, including redirect robots checks, use that lease.
   """
-  def send(%PreparedRequest{} = prepared, execution_context \\ %{}) do
+  def send(%PreparedRequest{} = prepared, execution_context \\ %{}),
+    do: with_lease(prepared, execution_context, &HTTP.send/2)
+
+  @doc false
+  # Like `send/2`, with whether the adapter made the failure, as the HTTP boundary
+  # tells it.
+  def send_traced(%PreparedRequest{} = prepared, execution_context),
+    do: with_lease(prepared, execution_context, &HTTP.send_traced/2)
+
+  defp with_lease(prepared, execution_context, send) do
     context = Map.new(execution_context)
 
     lease =
@@ -130,7 +139,7 @@ defmodule Crawler.Fetcher.Requester do
       )
 
     Execution.with_lease(lease, fn ->
-      HTTP.send(prepared, Map.put(context, :execution_lease, lease))
+      send.(prepared, Map.put(context, :execution_lease, lease))
     end)
   end
 

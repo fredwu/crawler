@@ -39,8 +39,10 @@ defmodule Crawler.HTTP.Exchange do
     end
   end
 
-  def finish_body({request, _response} = result) do
-    result = Body.finish(result)
+  # The adapter's part of the hop ends with its response: a failure from here on
+  # comes from a step.
+  def finish_body({request, response}) do
+    result = Body.finish({Transport.mark(request, false), response})
     Cleanup.forget(request)
     result |> Body.narrow() |> Control.account()
   end

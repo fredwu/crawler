@@ -33,9 +33,15 @@ defmodule Crawler.HTTP.Transport do
     wire_uri = %{uri | path: encode(uri.path, :path), query: encode(uri.query, :query)}
     adapter = Req.Request.get_private(request, :crawler_transport_adapter)
     {returned, response} = dispatch(adapter, %{request | url: wire_uri}, uri)
-    returned = returned |> restore_uri(wire_uri, uri) |> install()
+    returned = returned |> restore_uri(wire_uri, uri) |> install() |> mark(true)
     {returned, response}
   end
+
+  @doc "Whether the outcome that `request` carries came from its adapter."
+  def ran?(request), do: Req.Request.get_private(request, :crawler_adapter_ran, false)
+
+  @doc "Records whether the outcome that `request` carries came from its adapter."
+  def mark(request, ran?), do: Req.Request.put_private(request, :crawler_adapter_ran, ran?)
 
   defp dispatch(adapter, request, uri) when is_function(adapter, 1) do
     if adapter == (&Req.Steps.run_finch/1), do: finch(request, uri), else: adapter.(request)
