@@ -44,6 +44,15 @@ defmodule Crawler.Store.InvalidSizeTest do
     Map.take(record, [:free, :granted, :count])
   end
 
+  test "an unknown kind of resource is rejected", c do
+    owned(c, fn owned ->
+      assert Store.reserve_resource(owned, :unknown, 64) == {:error, :invalid_kind}
+      assert Store.reserve_resource_up_to(owned, :unknown, 64) == {:error, :invalid_kind}
+      ops = [{:reserve, :scratch, 64, self()}, {:reserve, :unknown, 64, self()}]
+      assert Store.resources(owned, ops) == {:error, :invalid_kind}
+    end)
+  end
+
   for size <- @invalid do
     test "single resource requests reject #{inspect(size)}", c do
       size = unquote(Macro.escape(size))
