@@ -35,6 +35,7 @@
 
 ### Changed
 
+- The memory charge of an analysis follows what a document has, instead of a flat rate per byte. Under the default limits, a script of 1 MB, a stylesheet of 500 KB, and a page of 1 MB with 2,000 links are analyzed. A page or a stylesheet with more references can reach `:max_analysis_bytes` sooner, because the charge now covers the whole process heap.
 - A response body is funded as it arrives with a streaming adapter. A request through an adapter that returns the whole body at once, such as `Req.Test`, reserves `:max_body` bytes first, so fewer of them run at once.
 - Large requests take turns when the shared budget cannot hold them together: the oldest keeps the memory that it can still need, and the others wait. When every running request waits for memory, the newest large one ends with `{:error, {:limit, :max_retained_bytes}}`. A crawl whose large files do not fit the budget can take longer to report it.
 - A body and the copy that Crawler keeps are funded together, so a body close to `:max_body` can reach a memory limit slightly sooner.

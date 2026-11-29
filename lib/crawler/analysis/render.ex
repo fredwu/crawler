@@ -3,6 +3,7 @@ defmodule Crawler.Analysis.Render do
 
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.Limits
+  alias Crawler.Analysis.SourceRegion
   alias Crawler.HTMLSpans
   alias Crawler.Parser.SourceMap
   alias Crawler.URL
@@ -181,7 +182,7 @@ defmodule Crawler.Analysis.Render do
        when quote in ["\"", "'"] do
     region = state.analysis.regions[occurrence.region]
 
-    if is_list(region.mapping) and region.metadata[:attribute] do
+    if SourceRegion.attribute?(region) do
       css_attribute_replacement(region, occurrence.span, value, quote, closed?, state)
     else
       {:ok, occurrence.span, encode(value, occurrence.encoding, region.source), state}
@@ -226,10 +227,10 @@ defmodule Crawler.Analysis.Render do
         {:ok, index, state}
 
       :error ->
-        bytes = Budget.cost(:context) + 8 * length(region.mapping)
+        bytes = Budget.cost(:context) + SourceRegion.mapping_bytes(region)
 
         with {:ok, budget} <- Budget.reserve(state.budget, bytes) do
-          index = List.to_tuple(region.mapping)
+          index = region |> SourceRegion.mapping() |> List.to_tuple()
 
           {:ok, index,
            %{
@@ -766,14 +767,17 @@ defmodule Crawler.Analysis.Render do
             %{state | budget: budget}}
   end
 
-  defp parent_edits(%{mapping: mapping}, edits, state) when is_list(mapping) do
+  defp parent_edits(%{mapping: mapping} = region, edits, state)
+       when is_list(mapping) or mapping == :attribute do
     bytes = Enum.reduce(edits, 0, fn {_span, value}, n -> n + byte_size(value) end)
 
     hold =
-      Budget.cost(:edit, length(mapping) + 4 * length(edits)) + 32 * bytes + 512 * length(edits)
+      Budget.cost(:edit, 4 * length(edits)) + SourceRegion.mapping_bytes(region) + 32 * bytes +
+        512 * length(edits)
 
     with {:ok, budget} <- Budget.reserve(state.budget, hold),
-         {:ok, mapped, state} <- mapped_edits(mapping, edits, %{state | budget: budget}) do
+         {:ok, mapped, state} <-
+           mapped_edits(SourceRegion.mapping(region), edits, %{state | budget: budget}) do
       retained =
         Enum.reduce(mapped, Budget.cost(:edit, length(mapped)), fn {_span, value}, n ->
           n + byte_size(value) + Budget.cost(:binary)

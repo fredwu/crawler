@@ -6,6 +6,7 @@ defmodule Crawler.Analysis.Interpretation do
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Occurrence
   alias Crawler.HTMLReferences
+  alias Crawler.HTMLSpans
   alias Crawler.ImportMap
   alias Crawler.Parser.ScriptReferences
   alias Crawler.Parser.SourceMap
@@ -25,7 +26,7 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   def run(analysis, context, budget) do
-    state = %{analysis: analysis, occurrences: [], count: 0, budget: budget, context: {%{}, %{}}}
+    state = %{analysis: analysis, occurrences: [], count: 0, budget: budget, contexts: []}
     context = Map.new(context)
     context = Map.put(context, :managed_css_snapshot, Map.has_key?(context, :css_tokens))
 
@@ -107,8 +108,11 @@ defmodule Crawler.Analysis.Interpretation do
                  | budget: budget
                }),
              {:ok, state} <-
-               Enum.reduce_while(prepared.entries, {:ok, state}, fn entry, {:ok, state} ->
-                 collect_entry_css_groups(entry, prepared.options, analysis, state)
+               walk_document(prepared, analysis, {:ok, state}, fn _tag,
+                                                                  children,
+                                                                  base,
+                                                                  {:ok, state} ->
+                 collect_child_css_groups(children, base, prepared.options, analysis, state)
                end),
              {:ok, budget} <- Budget.release(state.budget, prepared.scratch) do
           {:ok, %{state | budget: budget}}
@@ -127,10 +131,10 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp collect_entry_css_groups(entry, opts, analysis, state) do
-    current = entry_options(opts, entry)
+  defp collect_child_css_groups(children, base, opts, analysis, state) do
+    current = entry_options(opts, base)
 
-    Enum.reduce_while(entry.children, {:ok, state}, fn child, {:ok, state} ->
+    Enum.reduce_while(children, {:ok, state}, fn child, {:ok, state} ->
       collect_child_css_groups(child, current, analysis, state)
     end)
     |> case do
@@ -185,7 +189,7 @@ defmodule Crawler.Analysis.Interpretation do
              do: XMLSpans.resolve_bases_result(region.facts.tags, base, budget),
              else: {:ok, region.facts.tags, budget}
            ),
-         scratch = document_scratch(tags, region),
+         scratch = document_scratch(region, analysis),
          {:ok, budget} <- Budget.reserve(budget, scratch) do
       opts =
         opts
@@ -194,37 +198,71 @@ defmodule Crawler.Analysis.Interpretation do
         |> Map.put(:referrer_url, base)
         |> Map.put_new(:style_group, location)
 
-      by_tag = Enum.group_by(region.children, fn id -> analysis.regions[id].metadata.tag.span end)
+      document = %{options: opts, tags: tags, region: region, base: base, scratch: scratch}
 
-      entries =
-        tags
-        |> Enum.reject(&(&1.closing? or &1.in_template?))
-        |> Enum.map(fn tag ->
-          base = if region.kind == :xml, do: tag.effective_base, else: base
-          %{tag: tag, children: Map.get(by_tag, tag.span, []), base: base}
-        end)
-
-      ids = Enum.flat_map(entries, & &1.children)
-
-      bases =
-        Enum.reduce(entries, %{}, fn entry, bases ->
-          Enum.reduce(entry.children, bases, &Map.put(&2, &1, entry.base))
+      {styles, _state} =
+        walk_document(document, analysis, {%{}, nil}, fn _tag, children, base, {styles, nil} ->
+          {:cont, {style_bases(children, base, analysis, styles), nil}}
         end)
 
       with {:ok, sheets, budget} <-
-             CSS.sheets_result(analysis, ids, bases, budget, &css_region_enabled?(&1, opts)) do
-        {:ok, %{options: opts, tags: tags, entries: entries, sheets: sheets, scratch: scratch},
-         budget}
+             CSS.sheets_result(
+               analysis,
+               region.children,
+               styles,
+               budget,
+               &css_region_enabled?(&1, opts)
+             ) do
+        {:ok, Map.put(document, :sheets, sheets), budget}
       end
     end
   end
 
-  # The walk entries and child indexes live only while one document is
-  # interpreted: one entry per tag, and the tag, base, and id cells per child.
-  defp document_scratch(tags, region),
-    do:
-      Budget.cost(:context) +
-        Budget.cost(:map_entry, length(tags) + 3 * length(region.children))
+  defp style_bases(children, base, analysis, styles) do
+    Enum.reduce(children, styles, fn id, styles ->
+      if analysis.regions[id].kind == :css, do: Map.put(styles, id, base), else: styles
+    end)
+  end
+
+  # Reduces the tags with their children and their base. The children of a
+  # document are in the order of its tags.
+  defp walk_document(%{tags: tags, region: region} = document, analysis, acc, fun),
+    do: walk_tags(tags, region.children, document, analysis.regions, acc, fun)
+
+  defp walk_tags([], _children, _document, _regions, acc, _fun), do: acc
+
+  defp walk_tags([%{closing?: true} | tags], children, document, regions, acc, fun),
+    do: walk_tags(tags, children, document, regions, acc, fun)
+
+  defp walk_tags([%{in_template?: true} | tags], children, document, regions, acc, fun),
+    do: walk_tags(tags, children, document, regions, acc, fun)
+
+  defp walk_tags([tag | tags], children, document, regions, acc, fun) do
+    {own, children} = own_children(children, tag.span, regions, [])
+    base = if document.region.kind == :xml, do: tag.effective_base, else: document.base
+
+    case fun.(tag, own, base, acc) do
+      {:cont, acc} -> walk_tags(tags, children, document, regions, acc, fun)
+      {:halt, acc} -> acc
+    end
+  end
+
+  defp own_children([id | rest] = children, span, regions, own) do
+    case regions[id].metadata.tag.span do
+      ^span -> own_children(rest, span, regions, [id | own])
+      _other -> {Enum.reverse(own), children}
+    end
+  end
+
+  defp own_children([], _span, _regions, own), do: {Enum.reverse(own), []}
+
+  # The bases of the stylesheets live only while one document is interpreted.
+  @style_words 16
+
+  defp document_scratch(region, analysis) do
+    styles = Enum.count(region.children, &(analysis.regions[&1].kind == :css))
+    Budget.cost(:context) + Budget.heap(@style_words, styles)
+  end
 
   defp html_document_base(region, opts, base, budget) do
     tag =
@@ -232,7 +270,7 @@ defmodule Crawler.Analysis.Interpretation do
         Enum.find_value(region.facts.tags, fn tag ->
           tag.name == "base" and not tag.closing? and tag.namespace == :html and
             not tag.in_template? and not tag.in_shadow_root? and
-            List.keyfind(tag.active_attributes, "href", 0)
+            List.keyfind(HTMLSpans.policy_attributes(tag), "href", 0)
         end)
       end
 
@@ -242,8 +280,8 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp entry_options(opts, entry),
-    do: opts |> Map.put(:referrer_url, entry.base) |> Map.put(:document_base, entry.base)
+  defp entry_options(opts, base),
+    do: opts |> Map.put(:referrer_url, base) |> Map.put(:document_base, base)
 
   defp root_css_options(opts) do
     Map.put_new(opts, :style_group, opts[:document_url] || opts[:referrer_url] || opts[:url])
@@ -282,11 +320,14 @@ defmodule Crawler.Analysis.Interpretation do
          {:ok, state} <- instructions(region, opts, %{state | budget: budget}) do
       initial = %{opts: Map.put(opts, :import_map, ImportMap.empty()), manifest: false}
 
-      Enum.reduce_while(prepared.entries, {:ok, state, initial}, fn entry, {:ok, state, walk} ->
-        current = entry_options(walk.opts, entry)
+      walk_document(prepared, state.analysis, {:ok, state, initial}, fn tag,
+                                                                        children,
+                                                                        base,
+                                                                        {:ok, state, walk} ->
+        current = entry_options(walk.opts, base)
 
-        with {:ok, candidate, budget} <- manifest_result(entry.tag, state.budget) do
-          ids = if candidate and walk.manifest, do: [], else: entry.children
+        with {:ok, candidate, budget} <- manifest_result(tag, state.budget) do
+          ids = if candidate and walk.manifest, do: [], else: children
 
           case document_children(ids, current, %{state | budget: budget}) do
             {:ok, state, current} ->
@@ -436,7 +477,10 @@ defmodule Crawler.Analysis.Interpretation do
 
     with {:ok, budget} <- Budget.reserve(budget, hold) do
       manifest =
-        match?(%{fetch_kind: :manifest}, HTMLReferences.link_choice(tag.active_attributes))
+        match?(
+          %{fetch_kind: :manifest},
+          HTMLReferences.link_choice(HTMLSpans.policy_attributes(tag))
+        )
 
       with {:ok, budget} <- Budget.release(budget, hold), do: {:ok, manifest, budget}
     end
@@ -455,7 +499,7 @@ defmodule Crawler.Analysis.Interpretation do
 
   defp attribute_reserved(region, opts, state) do
     tag = region.metadata.tag
-    attrs = tag.active_attributes
+    attrs = HTMLSpans.policy_attributes(tag)
     name = region.metadata.name
 
     if name in HTMLReferences.tag_attributes(tag, attrs, opts) do
@@ -479,13 +523,19 @@ defmodule Crawler.Analysis.Interpretation do
           do: carry(context, :style_group, opts[:style_group]),
           else: context
 
-      Enum.reduce_while(region.facts, {:ok, state}, fn fact, {:ok, state} ->
+      region
+      |> attribute_facts()
+      |> Enum.reduce_while({:ok, state}, fn fact, {:ok, state} ->
         attribute_fact(region, tag, attrs, name, fact, context, opts, state)
       end)
     else
       {:ok, state}
     end
   end
+
+  # The whole value of a plain attribute is its one fact.
+  defp attribute_facts(%{facts: :value, source: source}), do: [{0, byte_size(source), source}]
+  defp attribute_facts(%{facts: facts}), do: facts
 
   defp attribute_fact(region, tag, attrs, name, {_at, _len, value} = fact, context, opts, state) do
     if same_drawing?(tag, name, value) do
@@ -640,13 +690,16 @@ defmodule Crawler.Analysis.Interpretation do
                "href",
                opts,
                %{state | budget: budget},
-               %{metadata: Map.take(ref, [:map_note])}
+               %{metadata: note_metadata(ref)}
              ),
            do: {:ok, state, state.budget}
     else
       {:ok, state, budget}
     end
   end
+
+  defp note_metadata(%{map_note: note}), do: %{map_note: note}
+  defp note_metadata(_ref), do: %{}
 
   defp source_map_options(opts, region, state) do
     regions =
@@ -686,7 +739,7 @@ defmodule Crawler.Analysis.Interpretation do
     |> Map.delete(:headers)
     |> Map.put(
       :credentials,
-      HTMLReferences.script_credentials(region.metadata.tag.active_attributes)
+      HTMLReferences.script_credentials(HTMLSpans.policy_attributes(region.metadata.tag))
     )
   end
 
@@ -876,7 +929,7 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   defp css_attribute_enabled?(%{metadata: %{name: name, tag: tag}}, opts),
-    do: name in HTMLReferences.tag_attributes(tag, tag.active_attributes, opts)
+    do: name in HTMLReferences.tag_attributes(tag, HTMLSpans.policy_attributes(tag), opts)
 
   defp css_attribute_enabled?(_region, _opts), do: true
   defp css_credentials(:font, _opts), do: :same_origin
@@ -1217,14 +1270,26 @@ defmodule Crawler.Analysis.Interpretation do
           fragment = Crawler.URL.Percent.encode(fragment, :fragment)
 
           with {:ok, budget} <-
-                 Budget.settle(budget, hold, byte_size(fragment) + Budget.cost(:binary)),
+                 Budget.settle(budget, hold, Budget.binary_bytes(byte_size(fragment))),
+               {:ok, budget} <- Budget.grow(budget, Budget.binary_words(byte_size(fragment))),
                do: {:ok, fragment, budget}
         end
     end
   end
 
-  defp occurrence(region, span, value, url, encoding, element, opts, fragment, state) do
-    {context, context_key} = state.context
+  defp occurrence(
+         region,
+         span,
+         value,
+         url,
+         {context, context_key},
+         encoding,
+         element,
+         opts,
+         fragment,
+         extras,
+         state
+       ) do
     source_role = if region.kind == :json, do: opts[:fetch_kind], else: region.kind
 
     %Occurrence{
@@ -1246,7 +1311,9 @@ defmodule Crawler.Analysis.Interpretation do
       srcdoc: opts[:srcdoc] == true,
       robots_nofollow: opts[:robots_nofollow] == true,
       source_revision: state.analysis.revision,
-      source_mode: state.analysis.mode
+      source_mode: state.analysis.mode,
+      integrity: extras[:integrity],
+      metadata: Map.get(extras, :metadata, %{})
     }
   end
 
@@ -1262,28 +1329,66 @@ defmodule Crawler.Analysis.Interpretation do
          state,
          extras \\ %{}
        ) do
-    with {:ok, budget} <-
-           Budget.charge(state.budget, Budget.cost(:occurrence) + Budget.cost(:context),
-             occurrences: 1
-           ),
-         {:ok, fragment, budget} <- fragment_result(value, budget) do
-      state = share_context(state, context)
-      occurrence = occurrence(region, span, value, url, encoding, element, opts, fragment, state)
-      occurrence = Map.merge(occurrence, extras)
+    words = occurrence_words(url, encoding, extras)
+
+    with {:ok, budget} <- Budget.grow(state.budget, words, 0, occurrences: 1),
+         {:ok, fragment, budget} <- fragment_result(value, budget),
+         {:ok, shared, state} <- share_context(%{state | budget: budget}, context) do
+      occurrence =
+        occurrence(
+          region,
+          span,
+          value,
+          url,
+          shared,
+          encoding,
+          element,
+          opts,
+          fragment,
+          extras,
+          state
+        )
 
       {:ok,
        %{
          state
-         | budget: budget,
-           count: state.count + 1,
+         | count: state.count + 1,
            occurrences: [occurrence | state.occurrences]
        }}
     end
   end
 
-  # Consecutive references often have equal contexts. They share one copy.
-  defp share_context(%{context: {context, _key}} = state, context), do: state
-  defp share_context(state, context), do: %{state | context: {context, context_key(context)}}
+  # The struct, its identity, its span, and its cells.
+  @occurrence_words 41
+
+  # The resolver charged the bytes of the URL, which pay one word of a short one.
+  defp occurrence_words(url, encoding, extras) do
+    @occurrence_words + url_words(byte_size(url)) + if(is_tuple(encoding), do: 8, else: 0) +
+      if(map_size(Map.get(extras, :metadata, %{})) > 0, do: 8, else: 0) +
+      6 * length(List.wrap(extras[:integrity]))
+  end
+
+  defp url_words(size) when size <= 64, do: Budget.binary_words(size) - 1
+  defp url_words(_size), do: 0
+
+  # References often have equal contexts. They share one copy of each recent one.
+  @recent_contexts 8
+  # A context and its key, with their key tuples, and their entry.
+  @context_words 60
+
+  defp share_context(%{contexts: contexts} = state, context) do
+    case Enum.find(contexts, fn {recent, _key} -> recent === context end) do
+      nil ->
+        with {:ok, budget} <- Budget.grow(state.budget, @context_words) do
+          shared = {context, context_key(context)}
+          contexts = [shared | Enum.take(contexts, @recent_contexts - 1)]
+          {:ok, shared, %{state | contexts: contexts, budget: budget}}
+        end
+
+      shared ->
+        {:ok, shared, state}
+    end
+  end
 
   defp reduce_result({:ok, state}), do: {:cont, {:ok, state}}
   defp reduce_result(error), do: {:halt, error}

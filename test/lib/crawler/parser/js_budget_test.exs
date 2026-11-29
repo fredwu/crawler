@@ -42,7 +42,7 @@ defmodule Crawler.Parser.JsBudgetTest do
              Scanner.scan_result(source, :module, budget(max_total_bytes: 4096))
 
     assert {:ok, {^source, [], []}, b} = Scanner.scan_result(source, :module, budget())
-    assert b.retained == 4096 + Budget.cost(:binary) + Budget.cost(:token)
+    assert b.retained == 3 * 4096 + Budget.heap(40)
     assert b.peak > b.retained
     assert b.scratch == 0
   end

@@ -19,10 +19,10 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
     assert Enum.all?(reserved, &(&1 < 300_000))
   end
 
-  # An inline script has far more tokens than the share of a page allows.
+  # A page of links only has far more references than the share of a page allows.
   test "a page that outgrows its share is analyzed again with the whole budget", c do
-    html = "<script>" <> String.duplicate("a;", 5_000) <> ~s|</script><a href="/next">next</a>|
-    assert {1, [share, lexical, whole | _]} = fetch(c, html, "text/html")
+    html = String.duplicate("<a href=x>", 300)
+    assert {300, [share, lexical, whole | _]} = fetch(c, html, "text/html")
 
     assert share == Budget.estimate(20_000_000, byte_size(html))
     assert lexical == share
@@ -40,7 +40,7 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
   end
 
   test "a limit that the whole budget does not lift is reported once it was tried", c do
-    html = "<script>" <> String.duplicate("a;", 5_000) <> "</script>"
+    html = String.duplicate("<a href=x>", 1_300)
 
     assert {{:error, {:limit, _key}}, [_decode, lexical, whole]} =
              fetch(c, html, "text/html", %{max_analysis_bytes: 6_000_000})

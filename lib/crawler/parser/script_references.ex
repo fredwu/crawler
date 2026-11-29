@@ -13,6 +13,11 @@ defmodule Crawler.Parser.ScriptReferences do
   alias Crawler.Parser.SourceMap
   alias Crawler.URL
 
+  # A descriptor, its cells in the lists that join and sort them.
+  @descriptor_words 20
+  # A reference, which lives until its occurrence exists.
+  @reference_bytes Budget.heap(40)
+
   def reduce(source, opts, scan, budget, acc, emit) when is_binary(source) do
     source_goal = goal(opts)
 
@@ -21,9 +26,7 @@ defmodule Crawler.Parser.ScriptReferences do
          {:ok, imports, budget} <-
            JsParser.specifier_spans_result(source, source_goal, scan, budget),
          {:ok, calls, budget} <- Calls.spans_result(source, source_goal, scan, budget) do
-      scratch =
-        (length(imports) + length(calls) + 1) *
-          (Budget.cost(:token) + Budget.cost(:map_entry) + Budget.cost(:list_cell, 6))
+      scratch = Budget.heap(@descriptor_words, length(imports) + length(calls) + 1)
 
       with {:ok, budget} <- Budget.reserve(budget, scratch) do
         map = active_map(opts)
@@ -48,8 +51,10 @@ defmodule Crawler.Parser.ScriptReferences do
         result =
           Enum.reduce_while(descriptors, {:ok, acc, budget}, fn {_at, descriptor},
                                                                 {:ok, acc, budget} ->
-            with {:ok, ref, budget} <- reference_result(descriptor, source, opts, map, budget),
-                 {:ok, acc, budget} <- emit_ref(ref, acc, budget, emit) do
+            with {:ok, budget} <- Budget.reserve(budget, @reference_bytes),
+                 {:ok, ref, budget} <- reference_result(descriptor, source, opts, map, budget),
+                 {:ok, acc, budget} <- emit_ref(ref, acc, budget, emit),
+                 {:ok, budget} <- Budget.release(budget, @reference_bytes) do
               {:cont, {:ok, acc, budget}}
             else
               error -> {:halt, error}
@@ -147,9 +152,8 @@ defmodule Crawler.Parser.ScriptReferences do
   end
 
   defp reference_capacity(budget) do
-    with {:ok, _hypothetical} <- Budget.count(budget, :occurrences) do
-      Budget.charge(budget, Budget.cost(:context) + Budget.cost(:token), facts: 1)
-    end
+    with {:ok, _hypothetical} <- Budget.count(budget, :occurrences),
+         do: Budget.count(budget, :facts)
   end
 
   defp module_import_ref(at, len, spec, url, opts) do

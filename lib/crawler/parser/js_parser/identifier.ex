@@ -10,38 +10,65 @@ defmodule Crawler.Parser.JsParser.Identifier do
   @other_parts [0x00B7, 0x0387, 0x19DA, 0x200C, 0x200D, 0x30FB, 0xFF65]
   @escape ~r/^\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})/
 
+  # Returns the spelling, the name without its escapes, and the text after it.
   def take(source) do
-    with {:ok, raw, rest, char} <- unit(source),
+    case span(source) do
+      {:ok, size, escaped?} ->
+        <<raw::binary-size(size), rest::binary>> = source
+        {:ok, raw, if(escaped?, do: decode(raw, <<>>), else: raw), rest}
+
+      :none ->
+        :none
+    end
+  end
+
+  # Returns the size of the spelling, and whether it has an escape.
+  def span(source) do
+    with {:ok, size, char} <- unit(source),
          true <- start?(char) do
-      take_rest(rest, [raw], [<<char::utf8>>])
+      span(skip(source, size), size, escape?(source))
     else
       _ -> :none
     end
   end
 
-  defp take_rest(source, raw_acc, name_acc) do
-    with {:ok, raw, rest, char} <- unit(source),
+  defp span(<<char, rest::binary>>, size, escaped?)
+       when char in ?a..?z or char in ?A..?Z or char in ?0..?9 or char in [?_, ?$],
+       do: span(rest, size + 1, escaped?)
+
+  defp span(source, size, escaped?) do
+    with {:ok, length, char} <- unit(source),
          true <- part?(char) do
-      take_rest(rest, [raw | raw_acc], [<<char::utf8>> | name_acc])
+      span(skip(source, length), size + length, escaped? or escape?(source))
     else
-      _ ->
-        raw = raw_acc |> Enum.reverse() |> IO.iodata_to_binary()
-        name = name_acc |> Enum.reverse() |> IO.iodata_to_binary()
-        {:ok, raw, name, source}
+      _ -> {:ok, size, escaped?}
     end
+  end
+
+  defp decode(<<>>, name), do: name
+
+  defp decode(raw, name) do
+    {:ok, size, char} = unit(raw)
+    decode(skip(raw, size), <<name::binary, char::utf8>>)
+  end
+
+  defp escape?(source), do: match?(<<?\\, _rest::binary>>, source)
+
+  defp skip(source, size) do
+    <<_::binary-size(size), rest::binary>> = source
+    rest
   end
 
   defp unit(<<"\\u", _rest::binary>> = source) do
     with [{0, length}] <- Regex.run(@escape, source, return: :index),
-         raw = binary_part(source, 0, length),
-         {:ok, <<char::utf8>>} <- StringLiteral.decode(raw) do
-      {:ok, raw, binary_part(source, length, byte_size(source) - length), char}
+         {:ok, <<char::utf8>>} <- StringLiteral.decode(binary_part(source, 0, length)) do
+      {:ok, length, char}
     else
       _ -> :none
     end
   end
 
-  defp unit(<<char::utf8, rest::binary>>), do: {:ok, <<char::utf8>>, rest, char}
+  defp unit(<<char::utf8, _rest::binary>>), do: {:ok, byte_size(<<char::utf8>>), char}
   defp unit(_source), do: :none
 
   defp start?(char) when char in ?a..?z or char in ?A..?Z or char in [?_, ?$], do: true

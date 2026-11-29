@@ -13,6 +13,8 @@ defmodule Crawler.Parser.JsParser.Specifiers do
 
   # Matches of one form do not overlap: the form resumes after its last match.
 
+  alias Crawler.Analysis.Budget
+
   @keywords ["import", "export", "from"]
 
   defguardp is_space(byte) when byte in [?\s, ?\t, ?\n, ?\r, ?\f, 0x0B]
@@ -24,22 +26,46 @@ defmodule Crawler.Parser.JsParser.Specifiers do
 
   defguardp is_quote(byte) when byte in [?", ?', ?`]
 
-  # Returns `{:static | :dynamic, at, length}` grouped in the order of the forms
-  # above, and in source order inside a form.
-  def find(masked) do
-    state = %{from: {[], 0}, side_effect: {[], 0}, dynamic: {[], 0}, statement: nil}
+  # A found specifier, and its cells in the lists that group them.
+  @specifier_words 10
 
-    state =
-      masked
-      |> :binary.matches(@keywords)
-      |> Enum.reduce(state, fn {at, len}, state ->
-        keyword(binary_part(masked, at, len), at, masked, end_statement(state, masked, at))
+  # Returns `{:static | :dynamic, at, length}` grouped in the order of the forms
+  # above, and in source order inside a form. The bytes are held for the result.
+  def find_result(masked, budget) do
+    state = %{
+      from: {[], 0},
+      side_effect: {[], 0},
+      dynamic: {[], 0},
+      statement: nil,
+      budget: budget,
+      held: 0
+    }
+
+    state = find(masked, 0, :binary.compile_pattern(@keywords), state)
+
+    found =
+      Enum.flat_map([:from, :side_effect, :dynamic], fn form ->
+        {found, _resume} = Map.fetch!(state, form)
+        Enum.reverse(found)
       end)
 
-    Enum.flat_map([:from, :side_effect, :dynamic], fn form ->
-      {found, _resume} = Map.fetch!(state, form)
-      Enum.reverse(found)
-    end)
+    {:ok, found, state.budget, state.held}
+  catch
+    {:js_specifier_budget, error} -> error
+  end
+
+  # One keyword at a time, so that no list of all keywords is built.
+  defp find(masked, from, pattern, state) do
+    case :binary.match(masked, pattern, scope: {from, byte_size(masked) - from}) do
+      {at, len} ->
+        state =
+          keyword(binary_part(masked, at, len), at, masked, end_statement(state, masked, at))
+
+        find(masked, at + len, pattern, state)
+
+      :nomatch ->
+        state
+    end
   end
 
   # `statement` is the checked end of an open `import` or `export` statement.
@@ -109,7 +135,20 @@ defmodule Crawler.Parser.JsParser.Specifiers do
 
   defp put(state, form, kind, start, stop, resume) do
     {found, _resume} = Map.fetch!(state, form)
-    %{state | form => {[{kind, start, stop - start} | found], resume}}
+    bytes = Budget.heap(@specifier_words)
+
+    case Budget.reserve(state.budget, bytes) do
+      {:ok, budget} ->
+        %{
+          state
+          | form => {[{kind, start, stop - start} | found], resume},
+            budget: budget,
+            held: state.held + bytes
+        }
+
+      error ->
+        throw({:js_specifier_budget, error})
+    end
   end
 
   # The text has no quote of any kind and is not empty.

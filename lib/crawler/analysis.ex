@@ -93,7 +93,10 @@ defmodule Crawler.Analysis do
 
   def analyze(_source, _opts, _seed), do: {:error, :invalid_source}
 
-  defp analyze_source(source, opts, limits, seed) do
+  defp analyze_source(source, opts, limits, seed),
+    do: Budget.sweeping(fn -> analyze_reserved(source, opts, limits, seed) end)
+
+  defp analyze_reserved(source, opts, limits, seed) do
     with :ok <- Limits.check(byte_size(source), limits.max_bytes, :source_bytes),
          :ok <- valid_source(source, opts),
          {:ok, root, regions, stats, budget} <- Lexical.run(source, opts, limits, seed),
@@ -101,6 +104,8 @@ defmodule Crawler.Analysis do
            revision(source, lexical_options(regions[root].kind, opts), budget),
          {:ok, key, budget} <- lexical_key_result(opts, budget),
          {:ok, budget} <- Budget.charge(budget, Budget.cost(:context)) do
+      {budget, heap} = Budget.finish_work(budget)
+
       {:ok,
        %__MODULE__{
          root: root,
@@ -111,7 +116,7 @@ defmodule Crawler.Analysis do
          limits: limits,
          stats: stats,
          lexical_key: key,
-         allocation: allocation(seed, budget),
+         allocation: allocation(seed, budget, heap),
          source_options: source_options(opts)
        }}
     end
@@ -185,17 +190,18 @@ defmodule Crawler.Analysis do
            limits: limits,
            lexical_key: key,
            source_options: source_options(opts),
-           allocation: allocation(seed, budget)
+           allocation: allocation(seed, budget, analysis.allocation.heap)
        }}
     end
   end
 
   def cached_result(_analysis, _opts, _seed), do: {:error, :invalid_cached_analysis}
 
-  defp allocation(seed, budget) do
+  defp allocation(seed, budget, heap) do
     %{
       seed: seed,
       retained: budget.retained - seed.retained,
+      heap: heap,
       counts: Map.new(budget.counts, fn {key, count} -> {key, count - seed.counts[key]} end)
     }
   end
@@ -208,7 +214,7 @@ defmodule Crawler.Analysis do
   end
 
   defp cached_allocation(%{
-         allocation: %{seed: %Budget{} = seed, retained: retained, counts: counts},
+         allocation: %{seed: %Budget{} = seed, retained: retained, heap: heap, counts: counts},
          budget: %Budget{} = budget,
          limits: limits,
          lexical_key: key
@@ -218,7 +224,7 @@ defmodule Crawler.Analysis do
          {:ok, _seed} <- validate_budget(Budget.new(limits), seed),
          {:ok, _budget} <- validate_budget(seed, budget) do
       valid =
-        retained == budget.retained - seed.retained and
+        retained == budget.retained - seed.retained and is_integer(heap) and heap >= 0 and
           Map.keys(counts) == Map.keys(budget.counts) and
           Enum.all?(counts, fn {key, count} ->
             is_integer(count) and count >= 0 and count == budget.counts[key] - seed.counts[key]
@@ -244,12 +250,18 @@ defmodule Crawler.Analysis do
         budget: analysis.budget
       })
 
-  def occurrences_result(%__MODULE__{} = analysis, context, continuation) do
+  def occurrences_result(%__MODULE__{} = analysis, context, continuation),
+    do: Budget.sweeping(fn -> interpret(analysis, context, continuation) end)
+
+  defp interpret(analysis, context, continuation) do
     with {:ok, budget} <- continuation_budget(analysis, continuation),
          {:ok, context} <- context_options(analysis, context),
+         {:ok, budget} <- Budget.begin_work(budget, live_heap(analysis, continuation)),
          {:ok, refs, budget} <-
            Interpretation.run(analysis, Map.delete(context, :analysis_budget), budget) do
-      {:ok, %{occurrences: refs, budget: budget, source_revision: analysis.revision}}
+      {budget, heap} = Budget.finish_work(budget)
+
+      {:ok, %{occurrences: refs, budget: budget, heap: heap, source_revision: analysis.revision}}
     end
   end
 
@@ -259,16 +271,31 @@ defmodule Crawler.Analysis do
 
   def css_groups_result(%__MODULE__{} = analysis, context \\ %{}) do
     with {:ok, context} <- context_options(analysis, context),
-         {:ok, groups, budget} <- Interpretation.css_groups(analysis, context, analysis.budget) do
-      {:ok, %{groups: groups, budget: budget, source_revision: analysis.revision}}
+         {:ok, budget} <- Budget.begin_work(analysis.budget, analysis.allocation.heap),
+         {:ok, groups, budget} <-
+           Budget.sweeping(fn -> Interpretation.css_groups(analysis, context, budget) end) do
+      {budget, heap} = Budget.finish_work(budget)
+      {:ok, %{groups: groups, budget: budget, heap: heap, source_revision: analysis.revision}}
     end
   end
 
+  @doc "The words of live heap data that work on a collection begins with."
+  def live_heap(_analysis, %{heap: heap}), do: heap
+  def live_heap(%__MODULE__{allocation: %{heap: heap}}, _collection), do: heap
+
   def bind(%{occurrences: refs, budget: budget} = collection, resolver)
       when is_function(resolver, 1) do
+    with {:ok, budget} <- Budget.begin_work(budget, Map.get(collection, :heap, 0)),
+         do: Budget.sweeping(fn -> bind(collection, refs, budget, resolver) end)
+  end
+
+  # The struct with its target, and its cells.
+  @bound_words 28
+
+  defp bind(collection, refs, budget, resolver) do
     refs
     |> Enum.reduce_while({:ok, [], budget}, fn ref, {:ok, bound, budget} ->
-      with {:ok, budget} <- Budget.charge(budget, Budget.cost(:occurrence)) do
+      with {:ok, budget} <- Budget.grow(budget, @bound_words) do
         {:cont, {:ok, [Occurrence.bind(ref, resolver.(ref)) | bound], budget}}
       else
         error -> {:halt, error}
@@ -276,7 +303,9 @@ defmodule Crawler.Analysis do
     end)
     |> case do
       {:ok, bound, budget} ->
-        {:ok, %{collection | occurrences: Enum.reverse(bound), budget: budget}}
+        {budget, heap} = Budget.finish_work(budget)
+        bound = %{collection | occurrences: Enum.reverse(bound), budget: budget}
+        {:ok, Map.put(bound, :heap, heap)}
 
       error ->
         error
@@ -312,14 +341,14 @@ defmodule Crawler.Analysis do
   @doc false
   def policy_scratch(tag) do
     Enum.reduce(tag.attributes, 512, fn attr, bytes ->
-      value_bytes =
-        if attr.name in ["rel", "type", "as", "crossorigin", "http-equiv"],
-          do: byte_size(attr.decoded),
-          else: 0
-
-      bytes + 128 * (byte_size(attr.name) + value_bytes)
+      bytes + 128 * byte_size(attr.name) + policy_bytes(attr.name) * byte_size(attr.decoded)
     end)
   end
+
+  # The policy folds the case of these values, and splits `rel` into its tokens.
+  defp policy_bytes("rel"), do: 640
+  defp policy_bytes(name) when name in ["type", "as", "crossorigin", "http-equiv"], do: 256
+  defp policy_bytes(_name), do: 0
 
   @doc false
   def adopt(budget, term), do: adopt_term(budget, term, 0)
@@ -423,7 +452,7 @@ defmodule Crawler.Analysis do
   end
 
   def render_with_stats(%__MODULE__{} = analysis, occurrences, resolver, opts \\ []),
-    do: Render.run(analysis, occurrences, resolver, opts)
+    do: Budget.sweeping(fn -> Render.run(analysis, occurrences, resolver, opts) end)
 
   def online_fallback(occurrence), do: {:online, occurrence.url}
 

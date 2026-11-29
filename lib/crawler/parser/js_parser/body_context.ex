@@ -1,6 +1,10 @@
 defmodule Crawler.Parser.JsParser.BodyContext do
   @moduledoc false
 
+  # No entry of a list is deeper than the current depth when it is added, and
+  # none stays deeper than it when a level closes. So the deepest entries come
+  # first, and a list without them is its own tail.
+
   def new do
     %{
       headers: [],
@@ -55,11 +59,15 @@ defmodule Crawler.Parser.JsParser.BodyContext do
   defp track_header(context, word, declaration?) do
     if word in ["function", "class"] and not context.property? do
       kind = if declaration?, do: :stmt, else: :expression_body
-      [{word, kind, context.depth} | context.headers]
+      [header(word, kind, context.depth) | context.headers]
     else
       context.headers
     end
   end
+
+  # The header does not keep a part of the source.
+  defp header("function", kind, depth), do: {"function", kind, depth}
+  defp header("class", kind, depth), do: {"class", kind, depth}
 
   defp track_case_label(context, word, declaration?) do
     if word in ["case", "default"] and declaration? and not context.property?,
@@ -75,7 +83,7 @@ defmodule Crawler.Parser.JsParser.BodyContext do
 
     headers =
       if operator in [?=, ?,, ?:, ?;] do
-        Enum.reject(context.headers, fn {_word, _kind, depth} -> depth == context.depth end)
+        Enum.drop_while(context.headers, fn {_word, _kind, depth} -> depth == context.depth end)
       else
         context.headers
       end
@@ -131,14 +139,20 @@ defmodule Crawler.Parser.JsParser.BodyContext do
     depth = max(context.depth - 1, 0)
 
     headers =
-      Enum.reject(context.headers, fn {_word, _kind, header_depth} -> header_depth > depth end)
+      Enum.drop_while(context.headers, fn {_word, _kind, header_depth} -> header_depth > depth end)
 
     %{
       reset(context)
       | depth: depth,
         headers: headers,
-        case_labels: Enum.filter(context.case_labels, &(&1 <= depth)),
-        ternaries: Enum.filter(context.ternaries, &(&1 <= depth))
+        case_labels: Enum.drop_while(context.case_labels, &(&1 > depth)),
+        ternaries: Enum.drop_while(context.ternaries, &(&1 > depth))
     }
+  end
+
+  @doc "The heap words of the lists. Each entry counts with its cell."
+  def words(context) do
+    6 * length(context.headers) + 2 * length(context.case_labels) +
+      2 * length(context.ternaries)
   end
 end

@@ -14,6 +14,10 @@ defmodule Crawler.Parser.SourceMap do
 
   @mapping ~r/\A[@#]\s*sourceMappingURL=(\S*?)\s*\z/
   @source_url ~r/\A[@#]\s*sourceURL=(\S*?)\s*\z/
+  # A note, its copy with the place of its directive, its cells, and its entries
+  # in the list and the map of the URLs.
+  @note_words 44
+
   @scheme ~r/\A[A-Za-z][A-Za-z0-9+.-]*:/
 
   def annotation_ref(%{url: url} = note, source) when is_binary(source) do
@@ -473,7 +477,8 @@ defmodule Crawler.Parser.SourceMap do
                    with {:ok, budget} <- Budget.release(budget, scratch), do: {:ok, acc, budget}
 
                  [note] ->
-                   with {:ok, budget} <- Budget.charge(budget, Budget.cost(:token), facts: 1),
+                   with {:ok, budget} <-
+                          Budget.grow(budget, @note_words, 0, facts: 1),
                         {:ok, budget} <- Budget.release(budget, scratch),
                         do: {:ok, [note | acc], budget}
                end

@@ -8,6 +8,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
   alias Crawler.HTMLSpans.CharacterReferences
   alias Crawler.HTMLSpans.Markup
 
+  @segment_words 9
   @reference {CharacterReferences, :attribute_reference, 2}
 
   test "tag and attribute quotas stop the canonical reader before later values" do
@@ -25,7 +26,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
   test "a byte limit rejects a large attribute before entity decoder allocation" do
     source = "<img src='" <> String.duplicate("&amp;", 1024) <> "'>"
-    {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(100, 4096)) end)
+    {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(100, 8192)) end)
     assert result == {:error, {:limit, :analysis_bytes}}
     assert calls[@reference] == 0
     assert calls[{Markup, :read_attribute, 3}] == 1
@@ -72,7 +73,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
   test "span decoding stops before decoding the next reference and uses no whole match list" do
     value = String.duplicate("&amp;", 128)
     capacity = Budget.cost(:binary) + CharacterReferences.decoded_capacity(byte_size(value))
-    bytes = capacity + Budget.cost(:segment, 4)
+    bytes = capacity + Budget.heap(@segment_words, 4)
 
     {result, calls} = traced(fn -> HTMLSpans.decode_result(value, budget(20, bytes)) end)
 
@@ -97,7 +98,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
     assert remaining.counts.facts == 0
     assert remaining.scratch == 0
-    assert remaining.retained == Budget.cost(:binary) + 15 + Budget.cost(:segment, 5)
+    assert remaining.retained == Budget.cost(:binary) + 15 + Budget.heap(@segment_words, 5)
     assert remaining.peak > remaining.retained
   end
 
@@ -180,7 +181,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
              HTMLSpans.reduce_tags_result(
                source,
                [attributes: false],
-               budget(20, 8192),
+               budget(20, 16_384),
                [],
                fn tag, acc, budget ->
                  assert budget.retained > 0

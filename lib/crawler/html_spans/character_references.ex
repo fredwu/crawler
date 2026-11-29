@@ -2280,9 +2280,10 @@ defmodule Crawler.HTMLSpans.CharacterReferences do
     0x9F => 0x0178
   }
 
-  # A decoded reference is at most 1.2 times its source bytes.
-  @doc "Upper bound of decoded bytes for a source of `bytes` bytes."
-  def decoded_capacity(bytes), do: 2 * bytes
+  # A decoded reference is at most 1.2 times its source bytes. The text grows by
+  # doubling, and its copy has the bytes that it needs.
+  @doc "Upper bound of the bytes that decoding a source of `bytes` bytes holds."
+  def decoded_capacity(bytes), do: 5 * bytes + 1_024
 
   @doc """
   Finds the character reference that starts with the `&` at `at` in an

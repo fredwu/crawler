@@ -6,8 +6,13 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
 
   @white_space [0x09, 0x0B, 0x0C, 0x20, 0xA0, 0x1680, 0x202F, 0x205F, 0x3000, 0xFEFF]
 
+  # `ordered?` tells that the deepest entries of each list come first, and that
+  # none is deeper than the current depth. Then a closed level shares the tail of
+  # each list. Only unbalanced text can end the order.
+
   def new(goal \\ :module) when goal in [:script, :module] do
     %{
+      ordered?: true,
       scopes: [scope(:root, 0, if(goal == :module, do: ["await"], else: []))],
       function: nil,
       method: nil,
@@ -104,7 +109,11 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
   defp enter_function(context, depth, forced) do
     member? = MethodHeader.ready?(context.method, depth) and class_container?(context, depth - 1)
     frame = Map.put(scope(:function, depth, forced), :member?, member?)
-    fields = if member?, do: ClassField.finish(context.fields, depth - 1), else: context.fields
+
+    fields =
+      if member?,
+        do: ClassField.finish(context.fields, depth - 1, context.ordered?),
+        else: context.fields
 
     %{
       context
@@ -116,13 +125,19 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
     }
   end
 
+  @doc "Whether the innermost open paren holds the parameters of a function."
+  def parameters?(%{parens: [{:function, _frame, _scopes} | _parens]}), do: true
+  def parameters?(_context), do: false
+
   def close_paren(%{parens: [{:function, frame, scopes} | parens]} = context, depth) do
-    %{
+    context = %{
       context
       | scopes: scopes,
         parens: parens,
         pending_body: %{frame | depth: depth + 1}
     }
+
+    %{context | ordered?: context.ordered? and closed?(context, max(depth, 0))}
   end
 
   def close_paren(%{parens: [candidate | parens]} = context, depth) do
@@ -130,6 +145,17 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
   end
 
   def close_paren(context, depth), do: close(context, depth)
+
+  # The parameters of a function close without a change to these lists.
+  defp closed?(context, depth) do
+    shallow?(context.scopes, depth) and shallow?(context.containers, depth) and
+      shallow?(context.computed, depth) and shallow?(context.fields, depth) and
+      shallow?(context.members, depth)
+  end
+
+  defp shallow?([%{depth: deepest} | _rest], depth), do: deepest <= depth
+  defp shallow?([deepest | _rest], depth), do: deepest <= depth
+  defp shallow?([], _depth), do: true
 
   def open_brace(%{pending_body: frame} = context, _kind, depth, _container?)
       when not is_nil(frame),
@@ -149,7 +175,7 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
         context
         | members: [depth | context.members],
           method: nil,
-          fields: ClassField.finish(context.fields, depth - 1)
+          fields: ClassField.finish(context.fields, depth - 1, context.ordered?)
       },
       else: context
   end
@@ -214,7 +240,7 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
 
     function =
       case {context.function, operator} do
-        {%{depth: ^depth} = header, ?*} -> %{header | forced: ["yield" | header.forced]}
+        {%{depth: ^depth} = header, ?*} -> MethodHeader.force_yield(header)
         {_header, op} when op in [?=, ?,, ?:, ?;] -> nil
         {header, _op} -> header
       end
@@ -222,7 +248,7 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
     %{
       context
       | function: function,
-        fields: ClassField.operator(context.fields, operator, depth),
+        fields: ClassField.operator(context.fields, operator, depth, context.ordered?),
         method:
           MethodHeader.operator(context.method, operator, depth, context.property_head == depth),
         arrow: nil,
@@ -236,14 +262,27 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
 
     %{
       context
-      | scopes: Enum.filter(context.scopes, &(&1.depth <= depth)),
-        containers: Enum.filter(context.containers, &(&1.depth <= depth)),
-        computed: Enum.filter(context.computed, &(&1.depth <= depth)),
-        fields: ClassField.close(context.fields, depth),
-        members: Enum.filter(context.members, &(&1 <= depth)),
+      | scopes: close_entries(context.scopes, depth, context.ordered?),
+        containers: close_entries(context.containers, depth, context.ordered?),
+        computed: close_entries(context.computed, depth, context.ordered?),
+        fields: ClassField.close(context.fields, depth, context.ordered?),
+        members: close_members(context.members, depth, context.ordered?),
         method: MethodHeader.close(context.method, depth),
         property_head: nil
     }
+  end
+
+  defp close_entries(entries, depth, true), do: Enum.drop_while(entries, &(&1.depth > depth))
+  defp close_entries(entries, depth, false), do: Enum.filter(entries, &(&1.depth <= depth))
+
+  defp close_members(members, depth, true), do: Enum.drop_while(members, &(&1 > depth))
+  defp close_members(members, depth, false), do: Enum.filter(members, &(&1 <= depth))
+
+  @doc "The heap words of the lists. Each entry counts with its cell and its maps."
+  def words(context) do
+    16 * length(context.scopes) + 20 * length(context.parens) +
+      6 * length(context.containers) + 8 * length(context.computed) +
+      6 * length(context.fields) + 2 * length(context.members)
   end
 
   def expression_owned?(context, depth) do
@@ -264,7 +303,7 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
 
   defp field_key(context, depth) do
     if context.property_head == depth and class_container?(context, depth),
-      do: %{context | fields: ClassField.start(context.fields, depth)},
+      do: %{context | fields: ClassField.start(context.fields, depth, context.ordered?)},
       else: context
   end
 

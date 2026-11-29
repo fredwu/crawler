@@ -24,17 +24,30 @@ defmodule Crawler.Parser.JsParser.Scanner do
   # identify specifiers. Unicode line terminators become an LF and two spaces
   # to keep original byte indexes. ECMAScript whitespace becomes equal-byte-length spaces.
 
+  # The state, the garbage of one token, and the first block of the mask.
+  @state_scratch 12_288
+  # The result with the maps that hold it, and a short mask.
+  @scan_words 40
+  # A span of a string or a comment, and the cell that the final reversal adds.
+  @span_words 6
+  @reverse_words 3
+  # The most that a token adds to the grammar lists: an open paren or brace, an
+  # interpolation with the grammar that it saves, and any other token.
+  @open_words 48
+  @template_words 80
+  @token_words 24
+  @blank String.duplicate(" ", 64)
+  @name String.duplicate("_", 64)
+
   def scan_result(source, goal, budget) when is_binary(source) and goal in [:module, :script] do
-    size = byte_size(source)
-    # The growing mask, its final copy, and scalar decoder buffers can overlap.
-    scratch =
-      size * (Budget.cost(:binary, 2) + Budget.cost(:list_cell, 4) + 2) +
-        Budget.cost(:context, 8)
+    # The mask grows by doubling, so its block holds up to twice its size, and
+    # the final copy has its size. The block lives until its next collection.
+    mask = 3 * byte_size(source)
 
     with {:ok, budget} <-
-           Budget.charge(budget, size + Budget.cost(:binary) + Budget.cost(:token)),
-         {:ok, budget} <- Budget.reserve(budget, scratch) do
-      run(source, goal, budget, scratch)
+           Budget.grow(budget, @scan_words, mask),
+         {:ok, budget} <- Budget.reserve(budget, @state_scratch) do
+      run(source, goal, budget, @state_scratch)
     end
   end
 
@@ -58,43 +71,87 @@ defmodule Crawler.Parser.JsParser.Scanner do
       string_start: nil,
       strings: [],
       comments: [],
-      no_regex: nil
+      no_regex: nil,
+      words: 0,
+      capacity: 0,
+      floor: 0,
+      floors: []
     })
   catch
     {:js_budget, error} -> error
   end
 
   defp mask(source, acc, context) do
-    context = reserve_transition(source, context)
+    context = reserve_grammar(context, grammar_words(source, context))
     scan_token(source, acc, statement_context(source, context))
   end
 
-  defp reserve_transition(<<>>, context), do: context
+  # The grammar lists grow only as text nests, so they are paid by what they
+  # hold. `words` bounds it: each token adds the most that it can push, and a
+  # count of the lists replaces the bound when it reaches the paid capacity. An
+  # open template or parameter list keeps the lists of its start alive, so
+  # `floor` is their count at that time.
+  defp reserve_grammar(context, 0), do: context
 
-  defp reserve_transition(<<char::utf8, _rest::binary>>, %{state: :code} = context)
-       when char in @white_space or char in 0x2000..0x200A or char in [10, 13, 0x2028, 0x2029],
-       do: context
+  defp reserve_grammar(%{words: words, capacity: capacity} = context, pushed)
+       when words + pushed <= capacity,
+       do: %{context | words: words + pushed}
 
-  defp reserve_transition(_source, %{state: :code} = context) do
-    # Hold grammar capacity through flattening, including saved template grammar.
-    bytes = Budget.cost(:frame, 4)
-    budget = take(Budget.reserve(context.budget, bytes))
-    %{context | budget: budget, scratch: context.scratch + bytes}
+  defp reserve_grammar(context, pushed) do
+    words = counted_words(context) + pushed
+    capacity = max(context.capacity, 2 * words)
+    bytes = Budget.heap(capacity - context.capacity)
+
+    %{
+      context
+      | words: words,
+        capacity: capacity,
+        budget: take(Budget.reserve(context.budget, bytes)),
+        scratch: context.scratch + bytes
+    }
   end
 
-  defp reserve_transition(_source, context), do: context
+  defp counted_words(context), do: min(context.words, context.floor + held_words(context))
+
+  # The lists of this time, and what the token adds, stay alive until the part
+  # that starts here ends.
+  defp raise_floor(context, pushed) do
+    words = min(context.words, counted_words(context) + pushed)
+    %{context | words: words, floor: words}
+  end
+
+  defp held_words(context) do
+    BodyContext.words(context.body) + ContextualKeywords.words(context.keywords) +
+      2 * length(context.floors) + 5 * length(context.parens) + 2 * length(context.braces) +
+      5 * length(context.for_headers) + 64 * length(context.templates)
+  end
+
+  # The most heap words that the next token can add to the grammar lists.
+  defp grammar_words(<<>>, _context), do: 0
+
+  defp grammar_words(source, %{state: :code} = context), do: code_words(source, context)
+  defp grammar_words(<<"${", _rest::binary>>, %{quote: ?`}), do: @template_words
+  defp grammar_words(_source, _context), do: 0
+
+  defp code_words(<<char, _rest::binary>>, _context)
+       when char in [?\s, ?\t, ?\n, ?\r, ?,, ?;, ?., ?:, ?!, ?+, ?-, ?/],
+       do: 0
+
+  defp code_words(<<char, _rest::binary>>, _context) when char in [?(, ?{], do: @open_words
+
+  # Text without the list order copies its lists when a level closes.
+  defp code_words(<<char, _rest::binary>>, context) when char in [?), ?], ?}],
+    do: if(context.keywords.ordered?, do: 0, else: held_words(context))
+
+  defp code_words(_source, %{keywords: %{ordered?: false}} = context),
+    do: @token_words + held_words(context)
+
+  defp code_words(_source, _context), do: @token_words
 
   defp reserve_fact(context) do
-    budget =
-      take(
-        Budget.charge(
-          context.budget,
-          Budget.cost(:token) + Budget.cost(:list_cell, 2),
-          facts: 1
-        )
-      )
-
-    %{context | budget: budget}
+    budget = take(Budget.grow(context.budget, @span_words, 0, facts: 1))
+    bytes = Budget.heap(@reverse_words)
+    %{context | budget: take(Budget.reserve(budget, bytes)), scratch: context.scratch + bytes}
   end
 
   defp take({:ok, budget}), do: budget
@@ -128,7 +185,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
        when byte_size(rest) + 2 == size do
     {line, rest} = split_line(rest)
 
-    mask(rest, blank("#!" <> line, acc), comment_context(context, line))
+    mask(rest, blank(line, <<acc::binary, "  ">>), comment_context(context, line))
   end
 
   defp scan_token(<<>>, acc, context) do
@@ -146,7 +203,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
 
   defp scan_token(<<char::utf8, rest::binary>>, acc, %{state: :code} = context)
        when char in @white_space or char in 0x2000..0x200A do
-    mask(rest, <<acc::binary, spaces(byte_size(<<char::utf8>>))::binary>>, context)
+    mask(rest, fill(acc, @blank, byte_size(<<char::utf8>>)), context)
   end
 
   defp scan_token(<<char::utf8, rest::binary>>, acc, %{state: :code} = context)
@@ -159,7 +216,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     {line, rest_after} = split_line(rest)
     at = context.size - byte_size(rest) - 2
     context = add_comment(context, {at, 2 + line_text_size(line)})
-    mask(rest_after, blank("//" <> line, acc), comment_context(context, line))
+    mask(rest_after, blank(line, <<acc::binary, "  ">>), comment_context(context, line))
   end
 
   defp scan_token(<<"/*", rest::binary>>, acc, %{state: :code} = context) do
@@ -167,14 +224,14 @@ defmodule Crawler.Parser.JsParser.Scanner do
     {block, rest_after} = split_block(rest)
     at = context.size - byte_size(rest) - 2
     context = add_comment(context, {at, 2 + byte_size(block)})
-    mask(rest_after, blank("/*" <> block, acc), comment_context(context, block))
+    mask(rest_after, blank(block, <<acc::binary, "  ">>), comment_context(context, block))
   end
 
   defp scan_token(<<?/, rest::binary>>, acc, %{state: :code, regex_allowed?: true} = context) do
     case regex_size(rest, context.no_regex) do
       {:ok, size} ->
         <<_regex::binary-size(size), rest::binary>> = rest
-        mask(rest, <<acc::binary, spaces(size + 1)::binary>>, code_context(context, false))
+        mask(rest, fill(acc, @blank, size + 1), code_context(context, false))
 
       {:no, no_regex} ->
         mask(rest, <<acc::binary, "/">>, %{code_context(context, true) | no_regex: no_regex})
@@ -253,22 +310,34 @@ defmodule Crawler.Parser.JsParser.Scanner do
     fallback = if context.statement_header, do: :stmt, else: :expr
     {kind, body} = BodyContext.open_paren(context.body, fallback)
 
+    keywords =
+      ContextualKeywords.open_paren(
+        context.keywords,
+        kind,
+        body.depth,
+        context.body.last_word
+      )
+
+    context =
+      if ContextualKeywords.parameters?(keywords),
+        do: raise_floor(%{context | floors: [context.floor | context.floors]}, @open_words),
+        else: context
+
     mask(rest, <<acc::binary, "(">>, %{
       code_context(context, true)
       | parens: [kind | parens],
         body: body,
-        keywords:
-          ContextualKeywords.open_paren(
-            context.keywords,
-            kind,
-            body.depth,
-            context.body.last_word
-          ),
+        keywords: keywords,
         for_headers: ForHeader.open(context.for_headers, context.statement_header, body.depth)
     })
   end
 
   defp scan_token(<<?), rest::binary>>, acc, %{state: :code, parens: [kind | parens]} = context) do
+    context =
+      if ContextualKeywords.parameters?(context.keywords),
+        do: %{context | floor: hd(context.floors), floors: tl(context.floors)},
+        else: context
+
     mask(rest, <<acc::binary, ")">>, %{
       code_context(context, kind == :stmt, kind == :stmt)
       | parens: parens,
@@ -419,7 +488,18 @@ defmodule Crawler.Parser.JsParser.Scanner do
          %{state: :string, quote: ?`, templates: [frame | templates]} = context
        ) do
     grammar =
-      Map.take(context, [:body, :keywords, :parens, :braces, :for_headers, :statement_header])
+      Map.take(context, [
+        :body,
+        :keywords,
+        :parens,
+        :braces,
+        :for_headers,
+        :statement_header,
+        :floor,
+        :floors
+      ])
+
+    context = raise_floor(context, @template_words)
 
     mask(rest, <<acc::binary, "${">>, %{
       code_context(context, true)
@@ -457,7 +537,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
        when char in 0x20..0x7E do
     size = 1 + plain_size(rest, 0)
     <<_run::binary-size(size - 1), rest::binary>> = rest
-    mask(rest, <<acc::binary, spaces(size)::binary>>, context)
+    mask(rest, fill(acc, @blank, size), context)
   end
 
   defp scan_token(<<char::utf8, rest::binary>>, acc, %{state: :string} = context) do
@@ -469,16 +549,17 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<char::utf8, rest::binary>> = source, acc, %{state: :code} = context) do
-    case Identifier.take(source) do
-      {:ok, raw, name, rest} ->
-        keyword? = raw == name and not context.body.property?
+    case Identifier.span(source) do
+      {:ok, size, escaped?} ->
+        <<raw::binary-size(size), rest::binary>> = source
+        keyword? = not escaped? and not context.body.property?
 
-        masked =
-          if keyword? and name in @specifier_keywords,
-            do: raw,
-            else: :binary.copy("_", byte_size(raw))
+        acc =
+          if keyword? and raw in @specifier_keywords,
+            do: <<acc::binary, raw::binary>>,
+            else: fill(acc, @name, size)
 
-        mask(rest, <<acc::binary, masked::binary>>, word_context(context, raw, keyword?, rest))
+        mask(rest, acc, word_context(context, raw, keyword?, rest))
 
       :none ->
         mask(rest, <<acc::binary, char::utf8>>, context)
@@ -656,8 +737,11 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp regex_unit(<<byte, rest::binary>>), do: {byte, rest}
   defp regex_unit(<<>>), do: nil
 
-  defp spaces(n) when n > 0, do: :binary.copy(<<?\s>>, n)
-  defp spaces(_n), do: <<>>
+  # Appends `size` bytes of a constant block without a binary of that size.
+  defp fill(acc, block, size) when size > 64,
+    do: fill(<<acc::binary, block::binary>>, block, size - 64)
+
+  defp fill(acc, block, size), do: <<acc::binary, binary_part(block, 0, size)::binary>>
 
   defp blank(<<char::utf8, rest::binary>>, acc) when char in [0x2028, 0x2029],
     do: blank(rest, <<acc::binary, "\n  ">>)

@@ -1,6 +1,7 @@
 defmodule Crawler.Parser.CssParser.Identifier do
   @moduledoc false
 
+  alias Crawler.Analysis.Budget
   alias Crawler.Parser.CssParser.Buffer
 
   defguard name_byte(byte)
@@ -9,21 +10,39 @@ defmodule Crawler.Parser.CssParser.Identifier do
 
   defguardp hex_byte(byte) when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F
 
-  def take(body, budget), do: read(body, Buffer.new(budget))
+  @doc """
+  Returns the name at the start of the text, and the rest. A name without an
+  escape is a part of the text and takes no budget. Another one is a new binary.
+  Its bytes stay charged when it is long.
+  """
+  def take(body, budget) do
+    {nil, rest, escaped?} = read(body, nil, false)
+    size = byte_size(body) - byte_size(rest)
 
-  defp read(<<byte, rest::binary>>, buffer) when name_byte(byte) do
-    read(rest, Buffer.push(buffer, byte))
+    if escaped? do
+      scratch = Buffer.escaped_bytes(size)
+      budget = take!(Budget.reserve(budget, scratch))
+      {name, _rest, true} = read(body, <<>>, false)
+      name = :binary.copy(name)
+      kept = Budget.binary_bytes(byte_size(name))
+      {name, rest, take!(Budget.settle(budget, scratch, kept))}
+    else
+      {binary_part(body, 0, size), rest, budget}
+    end
   end
 
-  defp read(<<"\\", _rest::binary>> = body, buffer) do
-    {buffer, rest} = Buffer.escaped(buffer, body)
-    read(rest, buffer)
+  defp read(<<byte, rest::binary>>, name, escaped?) when name_byte(byte),
+    do: read(rest, Buffer.put(name, byte), escaped?)
+
+  defp read(<<"\\", _rest::binary>> = body, name, _escaped?) do
+    {decoded, rest} = decode_escape(body)
+    read(rest, Buffer.put(name, decoded), true)
   end
 
-  defp read(rest, buffer) do
-    {value, budget} = Buffer.finish(buffer)
-    {value, rest, budget}
-  end
+  defp read(rest, name, escaped?), do: {name, rest, escaped?}
+
+  defp take!({:ok, budget}), do: budget
+  defp take!({:error, reason}), do: throw({:css_budget, reason})
 
   @doc false
   def decode_escape(<<"\\", rest::binary>>) do

@@ -20,9 +20,12 @@ defmodule Crawler.Parser.JsParser.ExpressionBoundary do
   defp starts_statement?(<<"!", _rest::binary>>, _field_key?), do: true
 
   defp starts_statement?(source, field_key?) do
-    case Identifier.take(source) do
-      {:ok, raw, _name, _rest} -> field_key? or raw not in ["in", "instanceof"]
-      :none -> false
+    case Identifier.span(source) do
+      {:ok, size, _escaped?} ->
+        field_key? or binary_part(source, 0, size) not in ["in", "instanceof"]
+
+      :none ->
+        false
     end
   end
 end

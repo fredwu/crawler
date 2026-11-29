@@ -1,8 +1,8 @@
 defmodule Crawler.HTMLSpans.Context do
   @moduledoc false
 
-  alias Crawler.Analysis.Budget
-
+  # A node with its name and its cell.
+  @node_words 22
   @html_void ~w(area base br col embed hr img input link meta param source track wbr)
   @svg_integration ~w(foreignobject desc title)
   @math_text ~w(mi mo mn ms mtext)
@@ -72,9 +72,9 @@ defmodule Crawler.HTMLSpans.Context do
     end
   end
 
-  @doc "Budget bytes that the live stack holds."
-  def bytes([%{held: held} | _rest]), do: held
-  def bytes([]), do: 0
+  @doc "The heap words that the live stack holds."
+  def words([%{held: held} | _rest]), do: held
+  def words([]), do: 0
 
   defp stack_node(tag, namespace, stack) do
     shadow_root? = shadow_root?(tag, namespace, stack)
@@ -86,7 +86,7 @@ defmodule Crawler.HTMLSpans.Context do
       html_children?: html_children?(tag, namespace),
       in_template?: template? or in_template?(stack),
       in_shadow_root?: shadow_root? or in_shadow_root?(stack),
-      held: bytes(stack) + Budget.cost(:context) + Budget.cost(:binary) + byte_size(tag.name)
+      held: words(stack) + @node_words
     }
   end
 

@@ -1,6 +1,7 @@
 defmodule Crawler.Parser.JavascriptMatchingTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser.CallSites
   alias Crawler.Parser.JsParser.Specifiers
   alias Crawler.Parser.JsParser.StringSpans
@@ -102,7 +103,7 @@ defmodule Crawler.Parser.JavascriptMatchingTest do
     found =
       for text <- texts(1), reduce: 0 do
         found ->
-          sites = CallSites.find(text)
+          sites = sites(text)
           assert Enum.sort(sites) == text |> expected_sites() |> Enum.sort(), inspect(text)
           found + length(sites)
       end
@@ -114,7 +115,7 @@ defmodule Crawler.Parser.JavascriptMatchingTest do
     found =
       for text <- texts(2), reduce: 0 do
         found ->
-          specifiers = Specifiers.find(text)
+          specifiers = specifiers(text)
           assert specifiers == expected_specifiers(text), inspect(text)
           found + length(specifiers)
       end
@@ -124,8 +125,8 @@ defmodule Crawler.Parser.JavascriptMatchingTest do
 
   test "a form does not match inside its own last match" do
     for text <- ["import ` ${\nimport ` `", "\nimport a from ` ${\nexport b from ` `"] do
-      assert [{:static, _at, _length}] = Specifiers.find(text)
-      assert Specifiers.find(text) == expected_specifiers(text)
+      assert [{:static, _at, _length}] = specifiers(text)
+      assert specifiers(text) == expected_specifiers(text)
     end
   end
 
@@ -173,5 +174,12 @@ defmodule Crawler.Parser.JavascriptMatchingTest do
       6 -> Enum.random(@bytes)
       n when n in 7..8 -> Enum.random(["", "\n", ";", "x", "$", "."]) <> Enum.random(@lines)
     end
+  end
+
+  defp sites(text), do: text |> CallSites.reduce([], &[&1 | &2]) |> Enum.reverse()
+
+  defp specifiers(text) do
+    {:ok, specifiers, _budget, _held} = Specifiers.find_result(text, Budget.unlimited())
+    specifiers
   end
 end

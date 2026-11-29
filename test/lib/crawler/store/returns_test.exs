@@ -388,7 +388,8 @@ defmodule Crawler.Store.ReturnsTest do
   test "amplified Analysis aliases cannot send unfunded structural Pages to held callers" do
     Req.Test.set_req_test_to_shared()
     on_exit(fn -> Req.Test.set_req_test_to_private() end)
-    attrs = Enum.map_join(1..2_000, " ", &"data-#{&1}='x'")
+    # Only attributes that reference policy reads stay on the tag.
+    attrs = String.duplicate("rel='x' ", 2_000)
 
     body =
       "<a href='/next' src='' srcset='' imagesrcset='' content='' data='' poster='' background='' " <>

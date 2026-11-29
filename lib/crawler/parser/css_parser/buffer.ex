@@ -1,56 +1,41 @@
 defmodule Crawler.Parser.CssParser.Buffer do
   @moduledoc false
 
+  # Reads the value of a token: first its size, and then its text only when an
+  # escape changes it. A text grows by doubling, and the block that it leaves can
+  # still be there. A decoded escape has at most 1.5 times its source bytes, or
+  # three bytes for one that ends the source.
+
   alias Crawler.Analysis.Budget
 
-  @overhead 512
+  @doc """
+  Runs `read` without a text, and again with a text when it met an escape. `read`
+  returns `{text, rest, escaped?, result}`. The returned value is a new binary,
+  and its bytes are reserved as scratch.
+  """
+  def read(body, budget, read) do
+    {nil, rest, escaped?, result} = read.(nil)
+    length = byte_size(body) - byte_size(rest)
 
-  def new(budget) do
-    budget = take!(Budget.reserve(budget, @overhead))
-    %{chunks: [], bytes: 0, cells: 0, scratch: @overhead, budget: budget}
+    if escaped? do
+      capacity = escaped_bytes(length)
+      budget = take!(Budget.reserve(budget, capacity))
+      {text, _rest, _escaped?, _result} = read.(<<>>)
+      value = :binary.copy(text)
+      unused = capacity - Budget.heap_binary(byte_size(value))
+      {value, rest, result, take!(Budget.release(budget, unused))}
+    else
+      budget = take!(Budget.reserve(budget, Budget.heap_binary(length)))
+      {body |> binary_part(0, length) |> :binary.copy(), rest, result, budget}
+    end
   end
 
-  def push(buffer, byte) when is_integer(byte) do
-    buffer = reserve(buffer, Budget.cost(:list_cell))
-    %{buffer | chunks: [byte | buffer.chunks], bytes: buffer.bytes + 1, cells: buffer.cells + 1}
-  end
+  @doc "Budget bytes to decode `length` bytes with escapes to a new binary."
+  def escaped_bytes(length), do: 8 * length + 512 + Budget.heap_binary(max(64, 2 * length + 3))
 
-  def escaped(buffer, source) do
-    buffer = reserve(buffer, Budget.cost(:list_cell) + Budget.cost(:binary) + 4)
-    {decoded, rest} = Crawler.Parser.CssParser.Identifier.decode_escape(source)
-
-    {%{
-       buffer
-       | chunks: [decoded | buffer.chunks],
-         bytes: buffer.bytes + byte_size(decoded),
-         cells: buffer.cells + 1
-     }, rest}
-  end
-
-  def replacement(buffer) do
-    buffer = reserve(buffer, Budget.cost(:list_cell) + Budget.cost(:binary) + 3)
-
-    %{
-      buffer
-      | chunks: [<<0xFFFD::utf8>> | buffer.chunks],
-        bytes: buffer.bytes + 3,
-        cells: buffer.cells + 1
-    }
-  end
-
-  def finish(buffer) do
-    reverse_bytes = Budget.cost(:list_cell, buffer.cells)
-    budget = take!(Budget.reserve(buffer.budget, reverse_bytes))
-    budget = take!(Budget.charge(budget, Budget.cost(:binary) + buffer.bytes))
-    value = buffer.chunks |> Enum.reverse() |> IO.iodata_to_binary()
-    budget = take!(Budget.release(budget, buffer.scratch + reverse_bytes))
-    {value, budget}
-  end
-
-  defp reserve(buffer, bytes) do
-    budget = take!(Budget.reserve(buffer.budget, bytes))
-    %{buffer | budget: budget, scratch: buffer.scratch + bytes}
-  end
+  def put(nil, _part), do: nil
+  def put(text, byte) when is_integer(byte), do: <<text::binary, byte>>
+  def put(text, part), do: <<text::binary, part::binary>>
 
   defp take!({:ok, budget}), do: budget
   defp take!({:error, reason}), do: throw({:css_budget, reason})

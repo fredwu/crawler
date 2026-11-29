@@ -7,6 +7,41 @@ defmodule Crawler.HTMLSpans do
   alias Crawler.HTMLSpans.Markup
   alias Crawler.HTMLSpans.ScriptData
 
+  # The names that reference policy reads. They share one copy each.
+  @attribute_names Map.new(
+                     ~w(href xlink:href src srcset imagesrcset content data poster background
+                        style srcdoc fill stroke filter clip-path mask marker marker-start
+                        marker-mid marker-end cursor rel type as crossorigin http-equiv name
+                        integrity disabled language crawler-from-header
+                        crawler-speculation-rules),
+                     &{&1, &1}
+                   )
+  @tag_names Map.new(
+               ~w(a area audio base body embed iframe image img input link meta object script
+                  source style table tbody td tfoot th thead tr track video use feimage
+                  lineargradient radialgradient pattern filter div span p li ul ol h1 h2 h3 h4
+                  br button form label section nav header footer main article svg path g i b
+                  em strong title head html template math),
+               &{&1, &1}
+             )
+  @names Map.merge(@tag_names, @attribute_names)
+
+  # Tags and attributes that can carry a reference, or that reference policy and
+  # callbacks read without one.
+  @reference_tags ~w(a area iframe embed object meta script link img image source table thead
+                     tbody tfoot tr td th body video audio track input style base use feimage
+                     lineargradient radialgradient pattern filter)
+  @value_attributes ~w(href xlink:href src srcset imagesrcset content data poster background
+                       style srcdoc fill stroke filter clip-path mask marker marker-start
+                       marker-mid marker-end cursor)
+
+  # A decoded part of a value, with its cells.
+  @segment_words 9
+  # A kept tag with its span and its cell, and a kept attribute with its spans, its
+  # value, and its cells.
+  @reference_words 18
+  @kept_attribute_words 18
+
   @name ~r/^<(\/?)([A-Za-z][^\t\n\f\r \/>]*)/
   @text_elements ~w(script style textarea title xmp iframe noembed noframes plaintext)
   @end_tag_stop ~c"\t\n\f\r />"
@@ -14,6 +49,87 @@ defmodule Crawler.HTMLSpans do
   def tags(body, opts \\ []), do: collect(body, 0, [], opts, [])
 
   def tags_result(body, opts, budget), do: collect_result(body, 0, [], opts, [], budget)
+
+  @doc """
+  Returns the tags that reference policy reads, in source order.
+
+  Closing tags, tags in a template, and tags that carry no reference are left
+  out, and each tag keeps only the attributes that policy reads. Every tag and
+  attribute still counts as a fact.
+  """
+  def reference_tags_result(body, budget) do
+    keep = fn tag, {tags, held}, budget ->
+      case reference_tag(tag) do
+        nil ->
+          {:cont, {tags, held}, budget}
+
+        {attributes, words, bytes} ->
+          scratch = Budget.heap(2)
+
+          with {:ok, budget} <- Budget.grow(budget, words, bytes),
+               {:ok, budget} <- Budget.reserve(budget, scratch),
+               do: {:cont, {[kept_tag(tag, attributes) | tags], held + scratch}, budget}
+      end
+    end
+
+    with {:ok, {tags, held}, budget} <-
+           reduce_tags_result(body, [], budget, {[], 0}, keep) do
+      tags = Enum.reverse(tags)
+      with {:ok, budget} <- Budget.release(budget, held), do: {:ok, tags, budget}
+    end
+  end
+
+  defp reference_tag(%{closing?: true}), do: nil
+  defp reference_tag(%{in_template?: true}), do: nil
+
+  defp reference_tag(%{name: name, attributes: attributes}) do
+    if name in @reference_tags or Enum.any?(attributes, &(&1.name in @value_attributes)) do
+      kept = Enum.filter(attributes, &is_map_key(@attribute_names, &1.name))
+
+      {words, bytes} =
+        Enum.reduce(kept, {@reference_words, 0}, fn attr, {words, bytes} ->
+          {words + attribute_words(attr), bytes + attribute_bytes(attr)}
+        end)
+
+      {kept, words, bytes}
+    end
+  end
+
+  # A decoded value is a new binary.
+  defp attribute_words(%{segments: nil}), do: @kept_attribute_words
+
+  defp attribute_words(attr) do
+    @kept_attribute_words + @segment_words * length(attr.segments) +
+      Budget.binary_words(byte_size(attr.decoded))
+  end
+
+  defp attribute_bytes(%{segments: nil}), do: 0
+  defp attribute_bytes(attr), do: Budget.binary_bytes(byte_size(attr.decoded))
+
+  defp kept_tag(tag, attributes) do
+    attributes =
+      for attr <- attributes do
+        %{
+          name: attr.name,
+          decoded: attr.decoded,
+          segments: attr.segments,
+          span: if(attr.name == "integrity" or tag.name == "base", do: attr.span),
+          value_span: attr.value_span
+        }
+      end
+
+    %{
+      name: tag.name,
+      closing?: false,
+      span: tag.span,
+      self_closing?: tag.self_closing?,
+      attributes: attributes,
+      content_span: tag.content_span,
+      namespace: tag.namespace,
+      in_template?: false,
+      in_shadow_root?: tag.in_shadow_root?
+    }
+  end
 
   def parser_source(body) do
     edits =
@@ -68,27 +184,28 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  defp reduce_tags(body, offset, opts, context, budget, acc, fun, mode, context_bytes) do
-    before = budget.retained
+  defp reduce_tags(body, offset, opts, context, budget, acc, fun, mode, context_words) do
+    before = budget
 
     case next_tag(body, offset, opts, context, budget) do
       {:ok, nil, budget} ->
-        with {:ok, budget} <- release_tag(mode, budget.retained - before, context_bytes, budget),
+        with {:ok, budget} <-
+               release_tag(mode, Budget.growth(budget, before), context_words, budget),
              do: {:ok, acc, budget}
 
       {:ok, {tag, next, context}, budget} ->
-        allocated = budget.retained - before
-        next_context_bytes = Context.bytes(context)
+        allocated = Budget.growth(budget, before)
+        next_context_words = Context.words(context)
 
-        with {:ok, budget} <- hold_context(budget, next_context_bytes - context_bytes) do
+        with {:ok, budget} <- hold_context(budget, next_context_words - context_words) do
           case fun.(tag, acc, budget) do
             {:cont, acc, budget} ->
               with {:ok, budget} <- release_tag(mode, allocated, 0, budget) do
-                reduce_tags(body, next, opts, context, budget, acc, fun, mode, next_context_bytes)
+                reduce_tags(body, next, opts, context, budget, acc, fun, mode, next_context_words)
               end
 
             {:halt, acc, budget} ->
-              with {:ok, budget} <- release_tag(mode, allocated, next_context_bytes, budget),
+              with {:ok, budget} <- release_tag(mode, allocated, next_context_words, budget),
                    do: {:ok, acc, budget}
 
             {:error, _reason} = error ->
@@ -101,14 +218,18 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  defp hold_context(budget, bytes) when bytes >= 0, do: Budget.charge(budget, bytes)
-  defp hold_context(budget, bytes), do: Budget.refund(budget, -bytes)
+  defp hold_context(budget, words) when words >= 0, do: Budget.grow(budget, words)
+  defp hold_context(budget, words), do: release_context(budget, -words)
 
-  defp release_tag(:retain, _allocated, context_bytes, budget),
-    do: Budget.refund(budget, context_bytes)
+  defp release_context(budget, words), do: Budget.shrink_heap(budget, words)
 
-  defp release_tag(:borrow, allocated, context_bytes, budget),
-    do: Budget.refund(budget, allocated + context_bytes)
+  defp release_tag(:retain, _allocated, context_words, budget),
+    do: release_context(budget, context_words)
+
+  defp release_tag(:borrow, allocated, context_words, budget) do
+    with {:ok, budget} <- Budget.shrink(budget, allocated),
+         do: release_context(budget, context_words)
+  end
 
   defp next_tag(body, offset, opts, context, budget) do
     project = fn source, attribute, name_span, budget ->
@@ -120,9 +241,7 @@ defmodule Crawler.HTMLSpans do
         source = binary_part(body, start, length)
         consumed = start + length
 
-        with {:ok, budget} <- Budget.reserve(budget, Budget.cost(:tag, 2)),
-             {:ok, tag, budget} <- tag(source, start, opts, attributes, budget),
-             {:ok, active, budget} <- active_projection(tag, opts, budget) do
+        with {:ok, tag, budget} <- tag(source, start, opts, attributes, budget) do
           namespace = Context.namespace(tag, context)
           {content, skip} = content_span(remaining(body, consumed), tag, consumed, namespace)
 
@@ -136,14 +255,12 @@ defmodule Crawler.HTMLSpans do
           tag =
             Map.merge(
               tag,
-              if(active, do: Map.put(facts, :active_attributes, active), else: facts)
+              facts
             )
 
           next_context = Context.advance(tag, namespace, context)
           tag = Map.delete(tag, :context_attributes)
-
-          with {:ok, budget} <- Budget.release(budget, Budget.cost(:tag, 2)),
-               do: {:ok, {tag, consumed + skip, next_context}, budget}
+          {:ok, {tag, consumed + skip, next_context}, budget}
         end
 
       {:ok, {start, length, kind, _attributes}, budget} ->
@@ -268,10 +385,8 @@ defmodule Crawler.HTMLSpans do
          mode,
          budget
        ) do
-    length = if value_span, do: elem(value_span, 1), else: 0
-
     with {:ok, name, budget} <- downcase_result(source, name_span, budget),
-         {:ok, budget} <- Budget.charge(budget, Budget.cost(:binary) + min(length, 64)) do
+         {:ok, budget} <- Budget.charge(budget, Budget.cost(:binary)) do
       value = if value_span, do: slice(source, value_span), else: ""
 
       decode? =
@@ -320,17 +435,23 @@ defmodule Crawler.HTMLSpans do
 
   defp terminal_slash?(_source, _span, _value, _mode), do: false
 
-  defp downcase_result(source, {_start, length} = span, budget) do
-    reservation = Budget.cost(:binary) + length * 33
+  # A name that is already lower case is a part of the source. Another one grows
+  # by doubling, and the block that it leaves can still be there.
+  defp downcase_result(source, span, budget) do
+    name = slice(source, span)
 
-    with {:ok, budget} <- Budget.reserve(budget, reservation) do
-      result = source |> slice(span) |> String.downcase(:ascii)
-
-      with {:ok, budget} <-
-             Budget.settle(budget, reservation, Budget.cost(:binary) + byte_size(result)),
-           do: {:ok, result, budget}
+    if lowercase_ascii?(name) do
+      {:ok, Map.get(@names, name, name), budget}
+    else
+      with {:ok, budget} <- Budget.charge(budget, 3 * byte_size(name) + 256) do
+        name = for <<byte <- name>>, into: <<>>, do: <<lower(byte)>>
+        {:ok, Map.get(@names, name) || :binary.copy(name), budget}
+      end
     end
   end
+
+  defp lower(byte) when byte in ?A..?Z, do: byte + 32
+  defp lower(byte), do: byte
 
   @doc """
   Decodes the HTML character references of an attribute value.
@@ -349,12 +470,13 @@ defmodule Crawler.HTMLSpans do
           Budget.cost(:binary) + CharacterReferences.decoded_capacity(byte_size(value))
 
         with {:ok, budget} <- Budget.reserve(budget, capacity),
-             {:ok, parts, segments, budget} <- decode_references(value, at, 0, 0, [], [], budget) do
+             {:ok, decoded, segments, budget} <-
+               decode_references(value, at, 0, 0, <<>>, [], budget) do
           if segments == [] do
             with {:ok, budget} <- Budget.release(budget, capacity),
                  do: {:ok, {value, nil}, budget}
           else
-            decoded = IO.iodata_to_binary(parts)
+            decoded = :binary.copy(decoded)
 
             with {:ok, budget} <-
                    Budget.settle(budget, capacity, Budget.cost(:binary) + byte_size(decoded)),
@@ -364,27 +486,28 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  defp decode_references(value, nil, literal_at, decoded_at, parts, segments, budget) do
+  defp decode_references(value, nil, literal_at, decoded_at, decoded, segments, budget) do
     if segments == [] do
-      {:ok, parts, [], budget}
+      {:ok, decoded, [], budget}
     else
       length = byte_size(value) - literal_at
 
-      with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment)) do
+      with {:ok, budget} <- Budget.grow(budget, @segment_words) do
         segments = [{decoded_at, length, literal_at, length} | segments]
-        {:ok, [parts, binary_part(value, literal_at, length)], Enum.reverse(segments), budget}
+        decoded = <<decoded::binary, binary_part(value, literal_at, length)::binary>>
+        {:ok, decoded, Enum.reverse(segments), budget}
       end
     end
   end
 
-  defp decode_references(value, at, literal_at, decoded_at, parts, segments, budget) do
+  defp decode_references(value, at, literal_at, decoded_at, decoded, segments, budget) do
     case CharacterReferences.attribute_reference(value, at) do
       nil ->
         next = next_reference(value, at + 1)
-        decode_references(value, next, literal_at, decoded_at, parts, segments, budget)
+        decode_references(value, next, literal_at, decoded_at, decoded, segments, budget)
 
       {replacement, length} ->
-        with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment, 2)) do
+        with {:ok, budget} <- Budget.grow(budget, 2 * @segment_words) do
           literal = at - literal_at
           reference_at = decoded_at + literal
           finish = at + length
@@ -394,14 +517,16 @@ defmodule Crawler.HTMLSpans do
             {decoded_at, literal, literal_at, literal} | segments
           ]
 
-          parts = [parts, binary_part(value, literal_at, literal), replacement]
+          decoded =
+            <<decoded::binary, binary_part(value, literal_at, literal)::binary,
+              replacement::binary>>
 
           decode_references(
             value,
             next_reference(value, finish),
             finish,
             reference_at + byte_size(replacement),
-            parts,
+            decoded,
             segments,
             budget
           )
@@ -416,21 +541,12 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  # Analysis keeps the active `{name, decoded}` projection on each tag, so
-  # reference policy reads it without recomputing.
-  defp active_projection(tag, opts, budget) do
-    cond do
-      not Keyword.get(opts, :active_attributes, false) ->
-        {:ok, nil, budget}
-
-      tag.closing? ->
-        {:ok, [], budget}
-
-      true ->
-        with {:ok, budget} <- Budget.charge(budget, projection_cost(tag.attributes)),
-             do: {:ok, attribute_projection(tag.attributes, :html), budget}
-    end
-  end
+  @doc """
+  The `{name, decoded}` pairs of a tag that reference policy reads. A tag of an
+  XML document or a response header keeps them.
+  """
+  def policy_attributes(%{active_attributes: attributes}), do: attributes
+  def policy_attributes(%{attributes: attributes}), do: attribute_projection(attributes, :html)
 
   @doc false
   def projection_cost(attributes), do: Budget.cost(:list_cell, 3 * length(attributes))

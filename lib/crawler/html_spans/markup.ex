@@ -6,6 +6,11 @@ defmodule Crawler.HTMLSpans.Markup do
 
   alias Crawler.Analysis.Budget
 
+  # A tag record with its span, its name, and its keys. An attribute record with
+  # its spans, its name, its value, its projection, and the cells of their lists.
+  @tag_words 40
+  @attribute_words 40
+
   def next_result(body, offset, foreign?, project, budget) do
     tail = binary_part(body, offset, byte_size(body) - offset)
 
@@ -46,7 +51,7 @@ defmodule Crawler.HTMLSpans.Markup do
         {:ok, {start, terminated(body, start + 2, ">") - start, :declaration, []}, budget}
 
       true ->
-        with {:ok, budget} <- Budget.charge(budget, Budget.cost(:tag), facts: 1),
+        with {:ok, budget} <- Budget.grow(budget, @tag_words, 0, facts: 1),
              {:ok, {finish, complete?, attributes}, budget} <-
                read_result(body, start, project, budget) do
           result = if complete?, do: {start, finish - start, :tag, attributes}
@@ -78,28 +83,17 @@ defmodule Crawler.HTMLSpans.Markup do
         read_attributes(body, finish, acc, project, name_span, budget)
 
       true ->
-        with {:ok, budget} <- Budget.charge(budget, Budget.cost(:attribute), facts: 1),
-             {:ok, budget} <- Budget.reserve(budget, Budget.cost(:attribute)) do
+        with {:ok, budget} <- Budget.grow(budget, @attribute_words, 0, facts: 1) do
           {attribute, finish} = read_attribute(body, offset, start)
 
           with {:ok, attribute, budget} <- project.(body, attribute, name_span, budget),
-               {:ok, budget} <- Budget.release(budget, Budget.cost(:attribute)) do
-            read_attributes(body, finish, [attribute | acc], project, name_span, budget)
-          end
+               do: read_attributes(body, finish, [attribute | acc], project, name_span, budget)
         end
     end
   end
 
-  defp finish_attributes(finish, complete?, acc, budget) do
-    scratch = Budget.cost(:list_cell, length(acc))
-
-    with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      attributes = Enum.reverse(acc)
-
-      with {:ok, budget} <- Budget.release(budget, scratch),
-           do: {:ok, {finish, complete?, attributes}, budget}
-    end
-  end
+  defp finish_attributes(finish, complete?, acc, budget),
+    do: {:ok, {finish, complete?, Enum.reverse(acc)}, budget}
 
   defp read_attribute(body, offset, start) do
     name_end = take_name(body, start + 1)

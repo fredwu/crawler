@@ -17,6 +17,12 @@ defmodule Crawler.Analysis.Lexical do
   alias Crawler.Parser.Srcset
   alias Crawler.XMLSpans
 
+  # A region with its metadata, its spans, its place in the map of the regions, and
+  # its cell in the children of its parent.
+  @region_words 26
+  # The decoded URL of a fact, its span, and its cell.
+  @fact_words 12
+
   def run(source, opts, limits, budget) do
     state = %{
       regions: %{},
@@ -29,6 +35,7 @@ defmodule Crawler.Analysis.Lexical do
     }
 
     with {:ok, budget} <- metadata_budget(opts, limits, state.budget),
+         {:ok, budget} <- Budget.begin_work(budget, 0),
          {:ok, root, state} <-
            region(source, kind(opts), nil, nil, nil, %{}, 0, %{state | budget: budget}) do
       {:ok, root, state.regions, %{scans: state.scans, regions: state.next, bytes: state.bytes},
@@ -74,7 +81,7 @@ defmodule Crawler.Analysis.Lexical do
 
   defp region(source, kind, parent, span, mapping, metadata, depth, state) do
     with :ok <- Limits.check(byte_size(source), state.limits.max_bytes, :source_bytes),
-         {:ok, budget} <- Budget.charge(state.budget, Budget.cost(:region), regions: 1),
+         {:ok, budget} <- Budget.grow(state.budget, @region_words, 0, regions: 1),
          :ok <- Limits.check(state.next + 1, state.limits.max_regions, :source_regions),
          :ok <- Limits.check(depth, state.limits.max_depth, :source_depth),
          {:ok, facts, budget} <-
@@ -108,7 +115,7 @@ defmodule Crawler.Analysis.Lexical do
       end
     else
       {:error, :invalid_json, budget} ->
-        with {:ok, budget} <- Budget.refund(budget, budget.retained - state.budget.retained),
+        with {:ok, budget} <- Budget.shrink(budget, Budget.growth(budget, state.budget)),
              do: {:error, :invalid_json, budget}
 
       {:error, reason, _budget} ->
@@ -121,7 +128,7 @@ defmodule Crawler.Analysis.Lexical do
 
   defp scan(source, :html, metadata, state) do
     with {:ok, headers, budget} <- header_tags(metadata, state),
-         {:ok, tags, budget} <- HTMLSpans.tags_result(source, [active_attributes: true], budget),
+         {:ok, tags, budget} <- HTMLSpans.reference_tags_result(source, budget),
          {:ok, budget} <- Budget.charge(budget, Budget.cost(:list_cell, length(headers))) do
       {:ok, %{tags: headers ++ tags, instructions: []}, budget}
     end
@@ -204,14 +211,13 @@ defmodule Crawler.Analysis.Lexical do
             end
 
           with {:ok, budget} <-
-                 Budget.charge(budget, Budget.cost(:token, length(facts)), facts: length(facts)),
+                 Budget.grow(budget, @fact_words * length(facts), 0, facts: length(facts)),
                {:ok, budget} <- Budget.release(budget, scratch),
                do: {:ok, facts, budget}
         end
 
       _name ->
-        with {:ok, budget} <- Budget.charge(state.budget, Budget.cost(:token), facts: 1),
-             do: {:ok, [{0, byte_size(source), source}], budget}
+        with {:ok, budget} <- Budget.count(state.budget, :facts), do: {:ok, :value, budget}
     end
   end
 
@@ -289,20 +295,22 @@ defmodule Crawler.Analysis.Lexical do
   defp header_tags(_metadata, state), do: {:ok, [], state.budget}
 
   defp children(%{kind: kind} = item, depth, state) when kind in [:html, :xml] do
-    tags = Enum.reject(item.facts.tags, &(&1.closing? or &1.in_template?))
+    Enum.reduce_while(item.facts.tags, {:ok, [], state}, fn
+      %{closing?: true}, result ->
+        {:cont, result}
 
-    Enum.reduce_while(tags, {:ok, item, state}, fn tag, {:ok, item, state} ->
-      case tag_children(item, tag, depth, state) do
-        {:ok, ids, state} -> {:cont, {:ok, %{item | children: [ids | item.children]}, state}}
-        {:error, _reason} = error -> {:halt, error}
-      end
+      %{in_template?: true}, result ->
+        {:cont, result}
+
+      tag, {:ok, children, state} ->
+        case tag_children(item, tag, depth, state) do
+          {:ok, ids, state} -> {:cont, {:ok, Enum.reverse(ids, children), state}}
+          {:error, _reason} = error -> {:halt, error}
+        end
     end)
     |> case do
-      {:ok, item, state} ->
-        {:ok, %{item | children: item.children |> Enum.reverse() |> List.flatten()}, state}
-
-      error ->
-        error
+      {:ok, children, state} -> {:ok, %{item | children: Enum.reverse(children)}, state}
+      error -> error
     end
   end
 
@@ -347,7 +355,7 @@ defmodule Crawler.Analysis.Lexical do
           {:cont, {:ok, %{item | children: item.children ++ [id]}, state}}
 
         {:error, :invalid_json, budget} ->
-          with {:ok, budget} <- Budget.refund(budget, budget.retained - state.budget.retained) do
+          with {:ok, budget} <- Budget.shrink(budget, Budget.growth(budget, state.budget)) do
             {:cont, {:ok, item, %{state | budget: budget}}}
           else
             error -> {:halt, error}
@@ -422,7 +430,7 @@ defmodule Crawler.Analysis.Lexical do
     with {:ok, _check} <- Budget.count(state.budget, :regions),
          {:ok, source, mapping, budget} <- attribute_source(item, attr, state.budget) do
       state = %{state | budget: budget}
-      metadata = %{tag: tag, name: attr.name, attribute: attr, css_mode: :declarations}
+      metadata = attribute_metadata(kind, tag, attr)
 
       case region(source, kind, item.id, attr.value_span, mapping, metadata, depth + 1, state) do
         {:ok, id, state} -> {:cont, {:ok, [id | ids], state}}
@@ -432,6 +440,11 @@ defmodule Crawler.Analysis.Lexical do
       error -> {:halt, error}
     end
   end
+
+  defp attribute_metadata(:css, tag, attr),
+    do: %{tag: tag, name: attr.name, attribute: attr, css_mode: :declarations}
+
+  defp attribute_metadata(_kind, tag, attr), do: %{tag: tag, name: attr.name, attribute: attr}
 
   defp attribute_kind(tag, %{name: "srcdoc"}) do
     if tag.name == "iframe" and tag.namespace == :html, do: :html, else: :attribute
@@ -450,21 +463,14 @@ defmodule Crawler.Analysis.Lexical do
     end
   end
 
-  defp attribute_source(_item, %{span: nil} = attr, budget), do: {:ok, attr.decoded, nil, budget}
+  defp attribute_source(_item, %{value_span: nil} = attr, budget),
+    do: {:ok, attr.decoded, nil, budget}
 
   defp attribute_source(%{kind: :html}, attr, budget) do
-    {start, length} = attr.value_span
-    segments = attr.segments || [{0, length, 0, length}]
-    count = length(segments)
+    count = length(attr.segments || [nil])
 
-    with {:ok, budget} <- Budget.charge(budget, Budget.cost(:segment, count), facts: count) do
-      mapping =
-        Enum.map(segments, fn {at, len, source_at, source_len} ->
-          %{decoded_span: {at, len}, span: {start + source_at, source_len}, kind: :attribute}
-        end)
-
-      {:ok, attr.decoded, mapping, budget}
-    end
+    with {:ok, budget} <- Budget.count(budget, :facts, count),
+         do: {:ok, attr.decoded, :attribute, budget}
   end
 
   defp attribute_source(%{kind: :xml}, attr, budget) do
@@ -501,7 +507,7 @@ defmodule Crawler.Analysis.Lexical do
   end
 
   defp text_kind(%{namespace: namespace} = tag) when namespace in [:html, :svg] do
-    attrs = tag.active_attributes
+    attrs = HTMLSpans.policy_attributes(tag)
 
     cond do
       tag.name == "style" and HTMLReferences.css_style_element?(attrs) ->

@@ -26,10 +26,23 @@ defmodule Crawler.Parser.CssParser.Value do
     end
   end
 
+  # The map of a token, its cells, and its entry in a set of the tokens.
+  @token_words 24
+
+  def token_words, do: @token_words
+
+  @doc "Budget bytes of a token with its value."
+  def token_bytes(%{value: value}),
+    do: Budget.heap(@token_words) + Budget.heap_binary(byte_size(value))
+
+  # A reader counts a fact, and returns its token with its bytes reserved. The
+  # caller releases them when it has kept or dropped the token.
   def quoted(body, offset, budget) do
     budget = token_budget(budget)
     {char, length, normalized} = quote_info(body)
-    {value, tail, closed?, budget} = string(drop(body, length), char, Buffer.new(budget))
+    content = drop(body, length)
+    {value, rest, closed?, budget} = Buffer.read(content, budget, &string(content, char, &1))
+    tail = if closed?, do: drop(rest, length), else: rest
     consumed = byte_size(body) - byte_size(tail)
     token = Map.put(token(offset, consumed, value, normalized), :closed?, closed?)
     {token, tail, offset + consumed, closed? or tail == "", budget}
@@ -37,7 +50,7 @@ defmodule Crawler.Parser.CssParser.Value do
 
   def bare(body, offset, budget) do
     budget = token_budget(budget)
-    {value, tail, _valid?, budget} = unquoted(body, :candidate, Buffer.new(budget))
+    {value, tail, _valid?, budget} = Buffer.read(body, budget, &unquoted(body, :candidate, &1))
     consumed = byte_size(body) - byte_size(tail)
     {token(offset, consumed, value, ""), tail, offset + consumed, budget}
   end
@@ -51,7 +64,7 @@ defmodule Crawler.Parser.CssParser.Value do
         quoted(body, offset, budget)
       else
         budget = token_budget(budget)
-        {value, tail, valid?, budget} = unquoted(body, :url, Buffer.new(budget))
+        {value, tail, valid?, budget} = Buffer.read(body, budget, &unquoted(body, :url, &1))
         length = byte_size(body) - byte_size(tail)
         {token(offset, length, value, ""), tail, offset + length, valid?, budget}
       end
@@ -76,26 +89,26 @@ defmodule Crawler.Parser.CssParser.Value do
         {token, "", finish, comments, budget}
 
       _ ->
-        discard_url(tail, finish, comments, budget)
+        discard_url(token, tail, finish, comments, budget)
     end
   end
 
-  defp complete_url(_token, tail, finish, false, _quoted?, comments, budget),
-    do: discard_url(tail, finish, comments, budget)
+  defp complete_url(token, tail, finish, false, _quoted?, comments, budget),
+    do: discard_url(token, tail, finish, comments, budget)
 
-  defp discard_url(tail, finish, comments, budget) do
-    bytes = Budget.cost(:frame, 2)
-    budget = take!(Budget.reserve(budget, bytes))
+  defp discard_url(token, tail, finish, comments, budget) do
     rest = bad_url(tail)
-    budget = take!(Budget.release(budget, bytes))
+    budget = take!(Budget.release(budget, token_bytes(token)))
     {nil, rest, finish + byte_size(tail) - byte_size(rest), comments, budget}
   end
+
+  # The span of a comment with its cell.
+  @comment_words 8
 
   def trivia(body, offset, budget, comments \\ [])
 
   def trivia(<<"/*", rest::binary>>, offset, budget, comments) do
-    budget =
-      take!(Budget.charge(budget, Budget.cost(:segment) + Budget.cost(:list_cell), facts: 1))
+    budget = take!(Budget.grow(budget, @comment_words, 0, facts: 1))
 
     length = comment_length(rest) + 2
     trivia(drop(rest, length - 2), offset + length, budget, [{offset, length} | comments])
@@ -114,59 +127,62 @@ defmodule Crawler.Parser.CssParser.Value do
 
   defp whitespace(body, offset), do: {body, offset}
 
-  defp string(<<>>, _quote, buffer), do: finish(buffer, "", false)
-  defp string(<<"\\">>, _quote, buffer), do: finish(buffer, "", false)
+  defp string(body, quote, text, escaped? \\ false)
 
-  defp string(<<"\\\r\n", rest::binary>>, quote, buffer), do: string(rest, quote, buffer)
+  defp string(<<>>, _quote, text, escaped?), do: {text, "", escaped?, false}
+  defp string(<<"\\">>, _quote, text, _escaped?), do: {text, "", true, false}
 
-  defp string(<<"\\", byte, rest::binary>>, quote, buffer) when byte in [?\n, ?\r, ?\f] do
-    string(rest, quote, buffer)
+  defp string(<<"\\\r\n", rest::binary>>, quote, text, _escaped?),
+    do: string(rest, quote, text, true)
+
+  defp string(<<"\\", byte, rest::binary>>, quote, text, _escaped?) when byte in [?\n, ?\r, ?\f],
+    do: string(rest, quote, text, true)
+
+  defp string(<<"\\", _rest::binary>> = body, quote, text, _escaped?) do
+    {decoded, rest} = Identifier.decode_escape(body)
+    string(rest, quote, Buffer.put(text, decoded), true)
   end
 
-  defp string(<<"\\", _rest::binary>> = body, quote, buffer) do
-    {buffer, rest} = Buffer.escaped(buffer, body)
-    string(rest, quote, buffer)
-  end
-
-  defp string(<<byte, _rest::binary>> = body, _quote, buffer) when byte in [?\n, ?\r, ?\f],
-    do: finish(buffer, body, false)
-
-  defp string(body, expected, buffer) do
-    case quote_info(body) do
-      {^expected, length, _normalized} ->
-        finish(buffer, drop(body, length), true)
-
-      _ ->
-        <<byte, rest::binary>> = body
-        string(rest, expected, Buffer.push(buffer, byte))
-    end
-  end
-
-  defp unquoted(<<>>, _kind, buffer), do: finish(buffer, "", true)
-  defp unquoted(<<"\\">>, :url, buffer), do: finish(Buffer.replacement(buffer), "", true)
-
-  defp unquoted(<<"\\", byte, _rest::binary>> = body, :url, buffer)
+  defp string(<<byte, _rest::binary>> = body, _quote, text, escaped?)
        when byte in [?\n, ?\r, ?\f],
-       do: finish(buffer, body, false)
+       do: {text, body, escaped?, false}
 
-  defp unquoted(<<byte, _rest::binary>> = body, :url, buffer)
+  defp string(<<quote, _rest::binary>> = body, quote, text, escaped?),
+    do: {text, body, escaped?, true}
+
+  defp string(<<byte, rest::binary>>, quote, text, escaped?),
+    do: string(rest, quote, Buffer.put(text, byte), escaped?)
+
+  defp unquoted(body, kind, text, escaped? \\ false)
+
+  defp unquoted(<<>>, _kind, text, escaped?), do: {text, "", escaped?, true}
+
+  defp unquoted(<<"\\">>, :url, text, _escaped?),
+    do: {Buffer.put(text, <<0xFFFD::utf8>>), "", true, true}
+
+  defp unquoted(<<"\\", byte, _rest::binary>> = body, :url, text, escaped?)
+       when byte in [?\n, ?\r, ?\f],
+       do: {text, body, escaped?, false}
+
+  defp unquoted(<<byte, _rest::binary>> = body, :url, text, escaped?)
        when byte in [?", ?', ?(] or non_printable(byte),
-       do: finish(buffer, body, false)
+       do: {text, body, escaped?, false}
 
-  defp unquoted(<<"\\", _rest::binary>> = body, kind, buffer) do
-    {buffer, rest} = Buffer.escaped(buffer, body)
-    unquoted(rest, kind, buffer)
+  defp unquoted(<<"\\", _rest::binary>> = body, kind, text, _escaped?) do
+    {decoded, rest} = Identifier.decode_escape(body)
+    unquoted(rest, kind, Buffer.put(text, decoded), true)
   end
 
-  defp unquoted(<<byte, _rest::binary>> = body, _kind, buffer)
+  defp unquoted(<<byte, _rest::binary>> = body, _kind, text, escaped?)
        when byte in [?\s, ?\t, ?\n, ?\r, ?\f, ?)],
-       do: finish(buffer, body, true)
+       do: {text, body, escaped?, true}
 
-  defp unquoted(<<byte, _rest::binary>> = body, :candidate, buffer) when byte in [?\,, ?(],
-    do: finish(buffer, body, true)
+  defp unquoted(<<byte, _rest::binary>> = body, :candidate, text, escaped?)
+       when byte in [?\,, ?(],
+       do: {text, body, escaped?, true}
 
-  defp unquoted(<<byte, rest::binary>>, kind, buffer),
-    do: unquoted(rest, kind, Buffer.push(buffer, byte))
+  defp unquoted(<<byte, rest::binary>>, kind, text, escaped?),
+    do: unquoted(rest, kind, Buffer.put(text, byte), escaped?)
 
   defp bad_url(<<>>), do: ""
   defp bad_url(<<")", rest::binary>>), do: rest
@@ -205,12 +221,11 @@ defmodule Crawler.Parser.CssParser.Value do
     end
   end
 
-  defp finish(buffer, tail, valid?) do
-    {value, budget} = Buffer.finish(buffer)
-    {value, tail, valid?, budget}
+  defp token_budget(budget) do
+    budget = take!(Budget.count(budget, :facts))
+    take!(Budget.reserve(budget, Budget.heap(@token_words)))
   end
 
-  defp token_budget(budget), do: take!(Budget.charge(budget, Budget.cost(:token), facts: 1))
   defp take!({:ok, budget}), do: budget
   defp take!({:error, reason}), do: throw({:css_budget, reason})
   defp drop(body, length), do: binary_part(body, length, byte_size(body) - length)

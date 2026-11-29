@@ -11,43 +11,45 @@ defmodule Crawler.Parser.JsParser do
   alias Crawler.Parser.JsParser.StringLiteral
   alias Crawler.Parser.JsParser.StringSpans
 
+  # A decoded specifier and its cells, and the pattern and state of the search.
+  @span_words 10
+  @search_scratch 32_768
+
   # Scanner masks literal contents. Only its completed string tokens can be specifiers.
   def specifier_spans_result(body, _goal, {masked, strings, _comments}, budget)
       when is_binary(body) do
-    scratch = byte_size(body) * Budget.cost(:token) + Budget.cost(:context, 8)
+    scratch = @search_scratch + Budget.heap(length(strings) + 1)
 
-    with {:ok, budget} <- Budget.reserve(budget, scratch) do
+    with {:ok, budget} <- Budget.reserve(budget, scratch),
+         {:ok, found, budget, held} <- Specifiers.find_result(masked, budget) do
       strings = StringSpans.new(strings)
 
       result =
-        masked
-        |> Specifiers.find()
-        |> Enum.reduce_while({:ok, [], budget, 0}, fn {kind, at, len},
-                                                      {:ok, acc, budget, bytes} ->
+        Enum.reduce_while(found, {:ok, [], budget}, fn {kind, at, len}, {:ok, acc, budget} ->
           if StringSpans.member?(strings, at, at + len),
-            do: decode_span(body, kind, at, len, acc, budget, bytes),
-            else: {:cont, {:ok, acc, budget, bytes}}
+            do: decode_span(body, kind, at, len, acc, budget),
+            else: {:cont, {:ok, acc, budget}}
         end)
 
-      with {:ok, spans, budget, retained} <- result,
-           {:ok, budget} <- Budget.settle(budget, scratch, retained) do
+      with {:ok, spans, budget} <- result,
+           {:ok, budget} <- Budget.release(budget, scratch + held) do
         {:ok, Enum.reverse(spans), budget}
       end
     end
   end
 
-  defp decode_span(body, kind, at, len, acc, budget, retained) do
-    with {:ok, budget} <- Budget.count(budget, :facts) do
-      case StringLiteral.decode(binary_part(body, at, len)) do
-        {:ok, spec} ->
-          bytes =
-            Budget.cost(:token) + Budget.cost(:binary) +
-              Budget.cost(:list_cell, 2) + byte_size(spec)
+  defp decode_span(body, kind, at, len, acc, budget) do
+    words = @span_words + Budget.binary_words(len)
+    scratch = StringLiteral.scratch(len)
 
-          {:cont, {:ok, [{kind, at, len, spec} | acc], budget, retained + bytes}}
-
-        :error ->
-          {:cont, {:ok, acc, budget, retained}}
+    with {:ok, budget} <- Budget.count(budget, :facts),
+         {:ok, budget} <- Budget.grow(budget, words, Budget.binary_bytes(len)),
+         {:ok, budget} <- Budget.reserve(budget, scratch),
+         result = StringLiteral.decode(binary_part(body, at, len)),
+         {:ok, budget} <- Budget.release(budget, scratch) do
+      case result do
+        {:ok, spec} -> {:cont, {:ok, [{kind, at, len, spec} | acc], budget}}
+        :error -> {:cont, {:ok, acc, budget}}
       end
     else
       error -> {:halt, error}

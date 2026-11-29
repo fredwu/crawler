@@ -34,7 +34,7 @@ defmodule Crawler.Parser.JsParser.MethodHeader do
   def operator(header, ?*, depth, start?) do
     cond do
       start? -> new(depth, ["yield"], :prefix)
-      prefix?(header, depth) -> %{header | forced: ["yield" | header.forced], phase: :prefix}
+      prefix?(header, depth) -> %{force_yield(header) | phase: :prefix}
       true -> header
     end
   end
@@ -43,6 +43,13 @@ defmodule Crawler.Parser.JsParser.MethodHeader do
     do: nil
 
   def operator(header, _operator, _depth, _start?), do: header
+
+  # A list with `yield` stays as it is, so repeated `*` does not make it grow.
+  def force_yield(header) do
+    if "yield" in header.forced,
+      do: header,
+      else: %{header | forced: ["yield" | header.forced]}
+  end
 
   def line_break(%{depth: depth, phase: :prefix, forced: ["await"]}, depth), do: nil
   def line_break(header, _depth), do: header

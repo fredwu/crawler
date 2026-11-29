@@ -3,6 +3,9 @@ defmodule Crawler.Parser.Srcset do
 
   alias Crawler.Analysis.Budget
 
+  # A candidate with its URL and its cells.
+  @candidate_words 16
+
   @candidate ~r/^[\t\n\f\r ,]*([^\t\n\f\r ]+)/
 
   def spans_result(value, budget), do: collect(value, 0, [], budget)
@@ -10,7 +13,7 @@ defmodule Crawler.Parser.Srcset do
   defp collect(value, offset, acc, budget) do
     case Regex.run(@candidate, value, return: :index) do
       [{0, consumed}, {start, length}] ->
-        with {:ok, budget} <- Budget.charge(budget, Budget.cost(:token), facts: 1),
+        with {:ok, budget} <- Budget.grow(budget, @candidate_words, 0, facts: 1),
              {:ok, budget} <- Budget.reserve(budget, length + Budget.cost(:binary)) do
           raw = binary_part(value, start, length)
           url = String.trim_trailing(raw, ",")

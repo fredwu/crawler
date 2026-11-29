@@ -33,36 +33,62 @@ defmodule Crawler.Parser.JsParser.Calls do
   # these calls are matched on the original source. Paren depth still uses the
   # mask, where string and comment contents are spaces.
 
+  # The pattern and the state of the search.
+  @search_scratch 32_768
+  # A site, its entries in the lists that pair its parens, and their sort.
+  @site_words 40
+  # A call, its cells, and its span in the set of the spans. A short decoded URL.
+  @call_words 24
+  @text_words 10
+
   def spans_result(source, goal, {masked, strings, _comments}, budget)
       when is_binary(source) and goal in [:script, :module] do
-    scratch =
-      byte_size(source) * (Budget.cost(:token) + Budget.cost(:frame)) +
-        Budget.cost(:context, 8)
+    scratch = @search_scratch + Budget.heap(length(strings) + 1)
+    budget = reserve(budget, scratch)
+    scan = %{source: source, masked: masked, strings: StringSpans.new(strings), goal: goal}
+    {sites, {budget, held}} = sites(scan, {budget, scratch})
+    decoded = if sites == [], do: 0, else: decoded_bytes(strings)
+    state = %{budget: reserve(budget, decoded), held: held + decoded, words: 0, bytes: 0}
+    {calls, state} = calls(sites, scan, state)
 
-    with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      strings = StringSpans.new(strings)
-      scan = %{source: source, masked: masked, strings: strings, goal: goal}
-      {calls, {budget, retained}} = scan |> sites() |> calls(scan, {budget, 0})
-
-      with {:ok, budget} <- Budget.settle(budget, scratch, retained) do
-        {:ok, calls, budget}
-      end
-    end
+    with {:ok, budget} <- Budget.release(state.budget, state.held),
+         {:ok, budget} <- Budget.grow(budget, state.words, state.bytes),
+         do: {:ok, calls, budget}
   catch
     {:js_calls_budget, error} -> error
   end
 
+  # A literal is decoded at most once as a call and once as a `new URL`, beside
+  # the block in which the decoded text of one literal grows.
+  defp decoded_bytes(strings) do
+    bytes = Enum.reduce(strings, 0, fn {at, stop}, bytes -> bytes + stop - at end)
+    bytes + StringLiteral.scratch(bytes)
+  end
+
   # A site is `{kind, paren, close}`. A site that is not a call has no paren, and
   # still counts as a fact. A call without an end has no close.
-  defp sites(%{source: source, masked: masked, strings: strings, goal: goal}) do
-    sites =
-      for {kind, start, paren} <- CallSites.find(source), kind != :url or goal == :module do
-        {kind, if(call?(masked, strings, start, paren), do: paren)}
-      end
+  defp sites(%{source: source, masked: masked, strings: strings, goal: goal}, state) do
+    {sites, state} =
+      CallSites.reduce(source, {[], state}, fn
+        {:url, _start, _paren}, found when goal != :module ->
+          found
 
+        {kind, start, paren}, {sites, {budget, held}} ->
+          bytes = Budget.heap(@site_words)
+          budget = reserve(budget, bytes)
+          paren = if call?(masked, strings, start, paren), do: paren
+          {[{kind, paren} | sites], {budget, held + bytes}}
+      end)
+
+    sites = Enum.reverse(sites)
     parens = for {kind, paren} <- sites, kind != :url and paren != nil, do: paren
-    put_ends(sites, masked |> call_ends(parens, []) |> Enum.sort())
+    {put_ends(sites, masked |> call_ends(parens, []) |> Enum.sort()), state}
   end
+
+  defp reserve(budget, bytes), do: take_budget(Budget.reserve(budget, bytes))
+
+  defp take_budget({:ok, budget}), do: budget
+  defp take_budget({:error, _reason} = error), do: throw({:js_calls_budget, error})
 
   defp put_ends([{kind, paren} | sites], [{paren, close} | ends]),
     do: [{kind, paren, close} | put_ends(sites, ends)]
@@ -117,9 +143,9 @@ defmodule Crawler.Parser.JsParser.Calls do
     end
   end
 
-  defp put_call(call, group, found, taken, {budget, retained}) do
+  defp put_call(call, group, found, taken, state) do
     found = Map.update(found, group, [call], &[call | &1])
-    {found, take(call, taken), {budget, retained + call_bytes(call)}}
+    {found, take(call, taken), keep_call(state, byte_size(elem(call, 3)))}
   end
 
   # Only a call that constructs its URL shares a span with a `new URL`.
@@ -733,17 +759,18 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp identifier_boundary?(_masked, 0), do: true
   defp identifier_boundary?(masked, at), do: :binary.at(masked, at - 1) != ?_
 
-  defp count({budget, retained}, facts) do
-    case Budget.count(budget, :facts, facts) do
-      {:ok, budget} -> {budget, retained}
-      error -> throw({:js_calls_budget, error})
-    end
+  # Each fact that is counted can become a call.
+  defp count(state, facts) do
+    bytes = Budget.heap(@call_words + @text_words)
+    budget = take_budget(Budget.count(state.budget, :facts, facts))
+    %{state | budget: reserve(budget, bytes), held: state.held + bytes}
   end
 
-  defp call_bytes(call),
-    do:
-      Budget.cost(:token) + Budget.cost(:binary) +
-        Budget.cost(:list_cell, 4) + byte_size(elem(call, 3))
+  # The reservations for the call and for the decoded text paid this before.
+  defp keep_call(state, size) do
+    words = state.words + @call_words + Budget.binary_words(size)
+    %{state | words: words, bytes: state.bytes + Budget.binary_bytes(size)}
+  end
 
   # Pairs each call's opening paren with its closing paren in one pass. Text
   # between the calls is not read.

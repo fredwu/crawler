@@ -17,17 +17,25 @@ defmodule Crawler.Parser.JsParser.CallSites do
             when is_name_start(byte) or is_digit(byte) or byte in [0xAA, 0xB5, 0xBA] or
                    (byte >= 0xC0 and byte not in [0xD7, 0xF7])
 
-  # Returns `{kind, start, paren}` in source order.
-  def find(source) do
-    source
-    |> :binary.matches(@anchors)
-    |> Enum.reduce([], fn {at, len}, sites ->
-      case site(source, at, at + len, binary_part(source, at, len)) do
-        {_kind, _start, _paren} = site -> [site | sites]
-        nil -> sites
-      end
-    end)
-    |> Enum.reverse()
+  # Reduces `{kind, start, paren}` in source order. One anchor is searched at a
+  # time, so that no list of all anchors is built.
+  def reduce(source, acc, fun),
+    do: reduce(source, 0, :binary.compile_pattern(@anchors), acc, fun)
+
+  defp reduce(source, from, pattern, acc, fun) do
+    case :binary.match(source, pattern, scope: {from, byte_size(source) - from}) do
+      {at, len} ->
+        acc =
+          case site(source, at, at + len, binary_part(source, at, len)) do
+            {_kind, _start, _paren} = site -> fun.(site, acc)
+            nil -> acc
+          end
+
+        reduce(source, at + len, pattern, acc, fun)
+
+      :nomatch ->
+        acc
+    end
   end
 
   # Returns the index after the tokens. Each token can follow a gap.

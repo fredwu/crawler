@@ -64,20 +64,21 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
   end
 
   test "a large scalar with no resource output still consumes bytes" do
-    assert {:ok, _, _} = Scanner.analyze_result("x", [], budget(max_total_bytes: 8_192))
+    assert {:ok, _, _} = Scanner.analyze_result("x", [], budget(max_total_bytes: 16_384))
 
-    for source <- [String.duplicate("x", 8_192), "\"" <> String.duplicate("x", 8_192) <> "\""] do
+    # A name without an escape is a part of the source, and takes no bytes.
+    for source <- [String.duplicate("\\x", 4_096), "\"" <> String.duplicate("x", 8_192) <> "\""] do
       assert {:error, {:limit, :analysis_bytes}} =
-               Scanner.analyze_result(source, [], budget(max_total_bytes: 8_192))
+               Scanner.analyze_result(source, [], budget(max_total_bytes: 16_384))
     end
   end
 
   test "function and rule stacks consume bytes without output facts" do
-    assert {:ok, _, _} = Scanner.analyze_result("f(x){}", [], budget(max_total_bytes: 8_192))
+    assert {:ok, _, _} = Scanner.analyze_result("f(x){}", [], budget(max_total_bytes: 16_384))
 
     for source <- [String.duplicate("f(", 256), String.duplicate("{", 256)] do
       assert {:error, {:limit, :analysis_bytes}} =
-               Scanner.analyze_result(source, [], budget(max_total_bytes: 8_192))
+               Scanner.analyze_result(source, [], budget(max_total_bytes: 16_384))
     end
   end
 

@@ -3,6 +3,11 @@ defmodule Crawler.Analysis.Budget do
   Pure allocation authority for one analysis pipeline. The input body backing is
   owned by the caller; additional retained values and overlapping scratch share
   `max_total_bytes`. Counters are cumulative and are never refunded.
+
+  Data on the process heap is charged by `grow/4`, in words, with the garbage and
+  the room for a collection that the heap has while work runs. `begin_work/2` and
+  `finish_work/1` enclose the work of one phase. After it, the retained bytes are
+  only those of the data, and the next phase pays the rest again.
   """
 
   @enforce_keys [:limit, :caps]
@@ -32,7 +37,6 @@ defmodule Crawler.Analysis.Budget do
     edits: :edits
   }
   @tariffs %{
-    region: 512,
     tag: 512,
     attribute: 320,
     segment: 128,
@@ -41,8 +45,6 @@ defmodule Crawler.Analysis.Budget do
     json_container: 128,
     json_pair: 128,
     binding: 512,
-    use: 512,
-    registration: 512,
     context: 512,
     occurrence: 1024,
     edit: 192,
@@ -73,6 +75,92 @@ defmodule Crawler.Analysis.Budget do
   @doc "Structure tariff; variable payload backing bytes must be charged separately."
   def cost(kind, count \\ 1) when is_integer(count) and count >= 0,
     do: Map.fetch!(@tariffs, kind) * count
+
+  # A heap holds garbage beside its live data until a collection, the VM sizes
+  # heaps ahead of their need, and a collection needs a second heap. With full
+  # sweeps (see `sweeping/1`), the scanners reach at most 9.6 times the live data
+  # that they charge, measured over a size range of 1 to 100 for each kind of text.
+  # Without them, they reach 12.5 times. The memory charge test holds the texts.
+  @heap_word 80
+
+  # A heap that is not collected again has up to about twice its live data.
+  @kept_word 2 * 8
+  @work_word @heap_word - @kept_word
+
+  @doc """
+  Runs `work` with full sweeps only in this process. A process that keeps an old
+  heap holds the garbage of that heap, and allocates a third heap beside it.
+  """
+  def sweeping(work) do
+    previous = Process.flag(:fullsweep_after, 0)
+
+    try do
+      work.()
+    after
+      Process.flag(:fullsweep_after, previous)
+    end
+  end
+
+  # What a process takes to analyze an empty source, with the smallest heaps.
+  @phase_bytes 65_536
+
+  @doc "Starts a phase that begins with live heap data of `words` words."
+  @spec begin_work(t(), non_neg_integer()) :: result()
+  def begin_work(%__MODULE__{} = budget, words) do
+    with {:ok, budget} <- charge(budget, @phase_bytes + @work_word * words),
+         do: {:ok, %{budget | counts: Map.put(budget.counts, :heap, words)}}
+  end
+
+  @doc "Ends a phase. Returns the budget and the words of its live heap data."
+  @spec finish_work(t()) :: {t(), non_neg_integer()}
+  def finish_work(%__MODULE__{} = budget) do
+    {words, counts} = Map.pop!(budget.counts, :heap)
+    retained = budget.retained - @phase_bytes - @work_word * words
+    {%{budget | counts: counts, retained: retained}, words}
+  end
+
+  @doc """
+  Bytes of process heap for live data of `words` words, with its garbage and the
+  room that a collection takes. It includes no off-heap binary.
+  """
+  def heap(words, count \\ 1) when is_integer(words) and words >= 0,
+    do: @heap_word * words * count
+
+  @doc "Bytes for one new binary: up to 64 bytes are on the process heap."
+  def heap_binary(bytes), do: heap(binary_words(bytes)) + binary_bytes(bytes)
+
+  @doc "The heap words of one new binary."
+  def binary_words(bytes) when bytes <= 64, do: 2 + div(bytes + 7, 8)
+  def binary_words(_bytes), do: 6
+
+  @doc "The bytes of one new binary that are not on the heap."
+  def binary_bytes(bytes) when bytes <= 64, do: 0
+  def binary_bytes(bytes), do: bytes
+
+  @doc "Charge permanent heap data of `words` words, and `bytes` beside the heap."
+  @spec grow(t(), non_neg_integer(), non_neg_integer(), keyword(non_neg_integer())) :: result()
+  def grow(%__MODULE__{} = budget, words, bytes \\ 0, counters \\ []) do
+    with {:ok, budget} <- charge(budget, heap(words) + bytes, counters),
+         do: {:ok, add_heap(budget, words)}
+  end
+
+  @doc "What `later` has charged beyond `budget`."
+  def growth(%__MODULE__{} = later, %__MODULE__{} = budget),
+    do: {later.retained - budget.retained, words(later) - words(budget)}
+
+  @doc "Release a growth once its values cease to be live."
+  def shrink(%__MODULE__{} = budget, {bytes, words}),
+    do: refund(add_heap(budget, -words), bytes)
+
+  @doc "Release heap data of `words` words once it ceases to be live."
+  def shrink_heap(budget, words), do: shrink(budget, {heap(words), words})
+
+  defp add_heap(%{counts: %{heap: held}} = budget, words),
+    do: %{budget | counts: %{budget.counts | heap: held + words}}
+
+  defp add_heap(budget, _words), do: budget
+
+  defp words(%{counts: counts}), do: Map.get(counts, :heap, 0)
 
   @doc "Reserve permanent allocation and cumulative counters before constructing it."
   @spec charge(t(), non_neg_integer(), keyword(non_neg_integer())) :: result()
