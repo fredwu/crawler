@@ -40,8 +40,7 @@ defmodule Crawler.Store.CookieOutcomeIntegrationTest do
       assert {:ok, prepared} = Requester.prepare(opts)
       assert {:ok, _} = Requester.send(prepared)
 
-      before =
-        :sys.get_state(Store) |> Map.take([:scopes, :cookies, :cookie_outcomes, :cookie_bytes])
+      before = records(scope)
 
       assert {:ok, %{status: :limited, limits: limits} = outcome} = Crawler.cookie_outcome(opts)
       assert key in limits
@@ -49,9 +48,7 @@ defmodule Crawler.Store.CookieOutcomeIntegrationTest do
       assert {:ok, ^outcome} = Crawler.cookie_outcome(opts)
       assert {:ok, ^outcome} = Crawler.cookie_outcome(Map.put(opts, :execution_lease, make_ref()))
 
-      assert before ==
-               :sys.get_state(Store)
-               |> Map.take([:scopes, :cookies, :cookie_outcomes, :cookie_bytes])
+      assert records(scope) == before
 
       assert :sys.get_state(Store).scopes[scope].reported_limit == {:limit, hd(limits)}
 
@@ -71,6 +68,13 @@ defmodule Crawler.Store.CookieOutcomeIntegrationTest do
       assert Crawler.cookie_outcome(opts) == {:error, :stale}
       assert Crawler.cookie_outcome(%{scope: scope}) == {:ok, nil}
     end
+  end
+
+  # What the Store has for the scope. A scope of another test can end meanwhile.
+  defp records(scope) do
+    state = :sys.get_state(Store)
+    maps = Map.take(state, [:scopes, :cookies, :cookie_outcomes])
+    {state.cookie_bytes, Map.new(maps, fn {name, map} -> {name, Map.fetch!(map, scope)} end)}
   end
 
   for entry <- [:direct, :queued] do
