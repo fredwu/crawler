@@ -27,13 +27,21 @@ defmodule Crawler.URL.Host do
     end
   end
 
+  # UTS46 maps one UTF-8 byte to at most six codepoints: U+FDFA has three bytes
+  # and maps to eighteen. The mapped and NFC lists, the label records, the bidi
+  # and context lists, and the Punycode buffers together take less than this for
+  # each byte, with the second heap that a collection of them needs.
+  @scratch_per_byte 2_048
+  @scratch_base 16_384
+
+  @doc "The most that the IDNA processing of a host with `bytes` decoded bytes takes."
+  def idna_scratch(bytes), do: @scratch_base + @scratch_per_byte * bytes
+
   @doc false
   def domain_result(host, budget) when is_binary(host) do
     decoded = URI.decode(host)
-    scratch = if ascii?(decoded), do: 0, else: 32_768 * (byte_size(decoded) + 1)
+    scratch = if ascii?(decoded), do: 0, else: idna_scratch(byte_size(decoded))
 
-    # UTS46 maps at most 18 codepoints per input codepoint. This hold covers
-    # mapped/NFC lists, label records, bidi/context lists and Punycode buffers.
     with {:ok, reserved} <- Budget.reserve(budget, scratch) do
       result =
         with true <- String.valid?(decoded),

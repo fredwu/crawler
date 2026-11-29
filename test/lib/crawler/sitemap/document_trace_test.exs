@@ -207,9 +207,11 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
   end
 
   test "Unicode host conversion uses the same residual document allowance" do
-    body = ~s(<feed><entry><link href="https://bücher.example/a"/></entry></feed>)
+    host = String.duplicate("bücher.", 20) <> "example"
+    body = ~s(<feed><entry><link href="https://#{host}/a"/></entry></feed>)
     assert {:ok, %{entries: [entry], stats: stats}} = parse(body)
-    assert entry.url == "https://xn--bcher-kva.example/a"
+    ascii = String.duplicate("xn--bcher-kva.", 20) <> "example"
+    assert entry.url == "https://#{ascii}/a"
     assert stats.working_bytes == 0
     assert stats.peak_analysis_bytes > 200_000
     assert {:ok, _} = parse(body, %{max_analysis_bytes: stats.peak_analysis_bytes})
