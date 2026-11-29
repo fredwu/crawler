@@ -103,22 +103,29 @@ defmodule Crawler.ExecutionTest do
   end
 
   test "expiry charges only active control transports, including nested intervals" do
-    for active <- 0..2 do
-      scope = make_ref()
-      on_exit(fn -> Store.dispose_scope(scope) end)
+    runs =
+      for active <- 0..2 do
+        scope = make_ref()
+        on_exit(fn -> Store.dispose_scope(scope) end)
+        {active, scope, Task.async(fn -> expire_transports(scope, active) end)}
+      end
 
-      assert Execution.run(%{scope: scope, attempt_timeout: @expiry, max_body: 100}, fn bound ->
-               assert :ok = Store.account_control_entity(bound, 1, 7)
-
-               for _ <- 1..active//1, active > 0 do
-                 assert :ok = Store.control_transport_started(bound)
-               end
-
-               receive do: (:never -> :ok)
-             end) == {:error, {:deadline, :attempt}}
-
+    for {active, scope, task} <- runs do
+      assert Task.await(task) == {:error, {:deadline, :attempt}}
       assert :sys.get_state(Store).scopes[scope].control_bytes == 7 + 100 * active
     end
+  end
+
+  defp expire_transports(scope, active) do
+    Execution.run(%{scope: scope, attempt_timeout: @expiry, max_body: 100}, fn bound ->
+      assert :ok = Store.account_control_entity(bound, 1, 7)
+
+      for _ <- 1..active//1 do
+        assert :ok = Store.control_transport_started(bound)
+      end
+
+      receive do: (:never -> :ok)
+    end)
   end
 
   test "a closed transport is not charged again during later executor work" do

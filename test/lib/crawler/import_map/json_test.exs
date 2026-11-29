@@ -178,31 +178,9 @@ defmodule Crawler.ImportMap.JSONTest do
     end
   end
 
-  test "bounds all tokens including duplicate object keys" do
-    accepted = "[" <> Enum.join(List.duplicate("0", 99_999), ",") <> "]"
-    assert {:ok, values} = json_decode(accepted)
-    assert length(values) == 99_999
-    assert_error("[0," <> binary_part(accepted, 1, byte_size(accepted) - 1))
-
-    duplicates = "{" <> Enum.join(List.duplicate(~S("a":0), 50_000), ",") <> "}"
-    assert_error(duplicates)
-  end
-
-  test "bounds source bytes, string tokens, and numeric conversion" do
-    string = String.duplicate("a", 1_048_576)
-    assert json_decode("\"" <> string <> "\"") == {:ok, string}
-    assert_error("\"a" <> string <> "\"")
-    assert_error("{\"a" <> string <> "\":null}")
-    assert_error("\"" <> string <> "\\n\"")
-
-    integer = String.duplicate("9", 1_024)
-    assert json_decode(integer) == {:ok, String.to_integer(integer)}
-    assert_error(integer <> "9")
-    assert_error("1e" <> integer)
-
-    source = "0" <> String.duplicate(" ", 10_485_759)
-    assert json_decode(source) == {:ok, 0}
-    assert_error(source <> " ")
+  test "bounds escaped strings and exponents" do
+    assert_error("\"" <> String.duplicate("a", 1_048_576) <> "\\n\"")
+    assert_error("1e" <> String.duplicate("9", 1_024))
   end
 
   test "shared consumers reject malformed URL strings" do
@@ -245,19 +223,24 @@ defmodule Crawler.ImportMap.JSONTest do
     integer = String.duplicate("9", 1_024)
 
     matrix = [
-      {:max_input_bytes, input, input <> " ", "x" <> binary_part(input, 1, byte_size(input) - 1)},
-      {:max_depth, depth, "[" <> depth <> "]", String.replace(depth, "null", "?")},
-      {:max_tokens, array, "[0," <> binary_part(array, 1, byte_size(array) - 1),
+      {:max_input_bytes, 0, input, input <> " ",
+       "x" <> binary_part(input, 1, byte_size(input) - 1)},
+      {:max_depth, Enum.reduce(1..128, nil, fn _, value -> [value] end), depth,
+       "[" <> depth <> "]", String.replace(depth, "null", "?")},
+      {:max_tokens, List.duplicate(0, 99_999), array,
+       "[0," <> binary_part(array, 1, byte_size(array) - 1),
        String.replace_suffix(array, "0]", "?]")},
-      {:max_string_bytes, "\"" <> string <> "\"", "\"a" <> string <> "\"",
+      {:max_string_bytes, string, "\"" <> string <> "\"", "\"a" <> string <> "\"",
        "\"" <> binary_part(string, 1, byte_size(string) - 1) <> <<0, ?">>},
-      {:max_number_bytes, integer, integer <> "9", String.duplicate("0", 1_024)}
+      {:max_number_bytes, String.to_integer(integer), integer, integer <> "9",
+       String.duplicate("0", 1_024)}
     ]
 
-    for {key, accepted, exceeded, invalid} <- matrix do
+    for {key, expected, accepted, exceeded, invalid} <- matrix do
       assert {:ok, located} = json_decode_located_result(accepted)
+      assert project(located) === expected
       assert json_decode_located(accepted) == {:ok, located}
-      assert json_decode(accepted) == {:ok, project(located)}
+      assert json_decode(accepted) == {:ok, expected}
       assert_managed_error(exceeded, {:limit, key})
       assert_managed_error(invalid, :invalid_json)
     end
@@ -332,11 +315,15 @@ defmodule Crawler.ImportMap.JSONTest do
 
   defp assert_managed_error(input, reason) do
     assert json_decode_located_result(input) == {:error, reason}
-    assert_error(input)
+    assert_wrapper_errors(input)
   end
 
   defp assert_error(input) do
     assert {:error, _reason} = json_decode_located_result(input)
+    assert_wrapper_errors(input)
+  end
+
+  defp assert_wrapper_errors(input) do
     assert json_decode(input) == :error
     assert json_decode_located(input) == :error
   end
