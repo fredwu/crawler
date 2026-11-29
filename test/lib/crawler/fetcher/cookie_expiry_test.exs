@@ -38,23 +38,18 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
 
     {:ok, calls} = Agent.start_link(fn -> [] end)
 
-    adapter = fn request ->
-      cookie = List.first(request.headers["cookie"] || [])
-      Agent.update(calls, &[{request.url.path, cookie} | &1])
+    plug =
+      Crawler.StubPlug.new(fn conn ->
+        cookie = List.first(Plug.Conn.get_req_header(conn, "cookie"))
+        Agent.update(calls, &[{conn.request_path, cookie} | &1])
+        conn = Plug.Conn.put_resp_header(conn, "content-type", "text/plain")
 
-      response =
-        if request.url.path == "/expiry-start" do
-          Req.Response.new(status: 302, headers: [{"location", "/private"}], body: "")
+        if conn.request_path == "/expiry-start" do
+          conn |> Plug.Conn.put_resp_header("location", "/private") |> Plug.Conn.resp(302, "")
         else
-          Req.Response.new(
-            status: if(cookie, do: 401, else: 200),
-            body: cookie || "expired",
-            headers: [{"content-type", "text/plain"}]
-          )
+          Plug.Conn.resp(conn, if(cookie, do: 401, else: 200), cookie || "expired")
         end
-
-      {request, response}
-    end
+      end)
 
     opts =
       Crawler.Options.assign_defaults(%{
@@ -68,7 +63,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
         html_tag: "script",
         javascript_goal: :script,
         representation_observer: self(),
-        req_options: [adapter: adapter]
+        req_options: [plug: plug]
       })
 
     assert :ok = Crawler.QueueTickets.attach(queue, opts.max_queue_tickets)

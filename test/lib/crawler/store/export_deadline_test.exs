@@ -33,14 +33,16 @@ defmodule Crawler.Store.ExportDeadlineTest do
   setup :lifecycle_fixture
 
   test "paused queued publication keeps its pause flags across expiry and actual cleanup", c do
-    adapter = fn request ->
-      headers = [{"content-type", "text/html"}]
-      {request, Req.Response.new(status: 200, headers: headers, body: "queued publication")}
-    end
+    plug =
+      Crawler.StubPlug.new(fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("content-type", "text/html")
+        |> Plug.Conn.resp(200, "queued publication")
+      end)
 
     supplied =
       Map.merge(c.opts, %{
-        req_options: [adapter: adapter, retry: false],
+        req_options: [plug: plug, retry: false],
         parser: QueuedPublicationParser,
         publication_observer: self(),
         respect_robots: false,
