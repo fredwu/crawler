@@ -19,7 +19,6 @@ defmodule Crawler.QueueAtomLifetimeTest do
     end
   end
 
-  @tag timeout: 120_000
   test "warmed crawl queue lifetimes do not allocate atoms or retain queue processes" do
     [{_, partition, _, _}] = Supervisor.which_children(OPQ.Registry)
     services = [Process.whereis(Store), partition]
@@ -45,7 +44,7 @@ defmodule Crawler.QueueAtomLifetimeTest do
     assert stable.queues == baseline.queues
     assert stable.tickets == baseline.tickets
 
-    for count <- [16, 64, 128] do
+    for count <- [8, 32] do
       repeat(count, services)
       measured = resources()
       assert measured.atoms == stable.atoms

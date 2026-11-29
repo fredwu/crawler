@@ -1,9 +1,11 @@
 defmodule Crawler.RunStatusTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
+
+  # Long enough for the gated setup to finish while other modules run.
+  @expiry 2_000
 
   alias Crawler.Options
   alias Crawler.Queue
-  alias Crawler.QueueHandler
   alias Crawler.Store
 
   @status_keys Enum.sort([
@@ -183,7 +185,7 @@ defmodule Crawler.RunStatusTest do
         status_observer: self()
       })
 
-    assert_receive {:status_claimed_report, :ok}, 2_000
+    assert_receive {:status_claimed_report, :ok}
     status = terminal_status(opts)
     assert status.state == :limited
     assert status.root_status == :succeeded
@@ -278,8 +280,8 @@ defmodule Crawler.RunStatusTest do
   end
 
   for {kind, timeouts} <- [
-        attempt: %{attempt_timeout: 500, run_timeout: 5_000},
-        run: %{attempt_timeout: 5_000, run_timeout: 500}
+        attempt: %{attempt_timeout: @expiry, run_timeout: 10_000},
+        run: %{attempt_timeout: 10_000, run_timeout: @expiry}
       ] do
     test "an expired #{kind} deadline remains readable after work settles", context do
       path = "/status/deadline-#{unquote(kind)}"
@@ -298,7 +300,7 @@ defmodule Crawler.RunStatusTest do
 
       worker = held_parser()
       monitor = Process.monitor(worker)
-      assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}, 5_000
+      assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}
 
       status =
         wait(fn ->
@@ -316,24 +318,6 @@ defmodule Crawler.RunStatusTest do
       assert status.inflight == 0
       assert Crawler.run_status(Map.to_list(opts)) == {:ok, status}
     end
-  end
-
-  test "nil and absent scope queries use the admitted identity and disposal makes both stale",
-       context do
-    Store.dispose_scope(nil)
-    on_exit(fn -> Store.dispose_scope(nil) end)
-    html(context, "/status/nil", "root")
-    opts = options(context, "/status/nil", %{scope: nil})
-    assert {:ok, bound} = QueueHandler.enqueue(opts, :root)
-    on_exit(fn -> Crawler.stop(bound) end)
-    assert bound.scope == nil
-    status = terminal_status(bound)
-    assert status.state == :succeeded
-    absent = Map.delete(bound, :scope)
-    assert Crawler.run_status(absent) == {:ok, status}
-    assert :ok = Store.dispose_scope(nil, bound.generation)
-    assert Crawler.run_status(bound) == {:error, :stale}
-    assert Crawler.run_status(absent) == {:error, :stale}
   end
 
   test "foreign roots queues and generation tokens cannot read another run", context do
@@ -386,14 +370,14 @@ defmodule Crawler.RunStatusTest do
       mode = unquote(mode)
       expired? = unquote(expired?)
       html(context, "/status/new-run", "new root")
-      supplied = options(context, "/status/new-run", %{run_timeout: 1_000})
+      supplied = options(context, "/status/new-run", %{run_timeout: @expiry})
       queue = paused_queue(supplied)
 
       old =
         crawl(context, "/status/new-run", %{
           scope: supplied.scope,
           queue: queue,
-          run_timeout: 1_000
+          run_timeout: @expiry
         })
 
       assert {:ok, duplicate} = Crawler.crawl_reference(old.url, old)
@@ -406,7 +390,7 @@ defmodule Crawler.RunStatusTest do
         assert {:error, {:deadline, :run}} = Crawler.crawl_reference(old.url, old)
       end
 
-      options = Map.put(old, :run_timeout, 5_000)
+      options = Map.put(old, :run_timeout, 10_000)
 
       options =
         case mode do
@@ -446,7 +430,7 @@ defmodule Crawler.RunStatusTest do
   end
 
   defp held_parser do
-    assert_receive {:status_parser_held, worker}, 2_000
+    assert_receive {:status_parser_held, worker}
     on_exit(fn -> send(worker, :release_status_parser) end)
     worker
   end

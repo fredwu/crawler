@@ -1,8 +1,12 @@
 defmodule Crawler.Store.DeadlineIntegrationTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
+
+  # Long enough for the gated setup to finish while other modules run.
+  @expiry 1_500
 
   import Crawler.TestHelpers, only: [wait: 1]
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   defmodule PassParser do
     def parse(page), do: {:ok, page}
@@ -34,7 +38,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
         interval: 0,
         retries: 0,
         respect_robots: false,
-        attempt_timeout: 1_000,
+        attempt_timeout: 10_000,
         run_timeout: 10_000,
         req_options: [
           adapter: fn request ->
@@ -70,15 +74,19 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
       Task.async(fn ->
         Crawler.crawl(
           "https://deadline-preparation.test/second",
-          Map.merge(bound, %{modifier: HeldModifier, test_owner: observer, attempt_timeout: 200})
+          Map.merge(bound, %{
+            modifier: HeldModifier,
+            test_owner: observer,
+            attempt_timeout: @expiry
+          })
         )
       end)
 
     on_exit(fn -> if Process.alive?(task.pid), do: Process.exit(task.pid, :kill) end)
-    assert_receive {:preparation_held, executor}, 1_000
+    assert_receive {:preparation_held, executor}
     monitor = Process.monitor(executor)
-    assert Task.await(task, 2_000) == {:error, {:deadline, :attempt}}
-    assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}, 1_000
+    assert Task.await(task) == {:error, {:deadline, :attempt}}
+    assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}
     assert Crawler.Deadline.check(bound.run_deadline) == :ok
     assert admission_state(bound) == before
     assert {:paused, %OPQ.Queue{data: ^queued}, _} = OPQ.info(queue)
@@ -104,8 +112,8 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
       retries: 0,
       respect_robots: false,
       parser: PassParser,
-      attempt_timeout: 1_000,
-      run_timeout: 1_500,
+      attempt_timeout: 10_000,
+      run_timeout: 2_000,
       max_body: 262_144,
       max_analysis_bytes: 1_048_576,
       req_options: [adapter: adapter]
@@ -145,7 +153,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     assert {:ok, replacement} =
              Crawler.crawl(
                "https://deadline-rotation.test/replacement",
-               Map.merge(options, %{queue: queue, run_timeout: 10_000, attempt_timeout: 10_000})
+               Map.merge(options, %{queue: queue, run_timeout: 10_000})
              )
 
     assert replacement.generation !== first.generation
@@ -189,7 +197,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
         workers: 1,
         retries: 0,
         respect_robots: false,
-        run_timeout: 5_000,
+        run_timeout: 10_000,
         req_options: [
           adapter: fn request ->
             send(observer, :unexpected_paused_request)
@@ -263,8 +271,8 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
 
       limits =
         if unquote(kind) == :attempt,
-          do: [attempt_timeout: 150, run_timeout: 2_000],
-          else: [attempt_timeout: 2_000, run_timeout: 150]
+          do: [attempt_timeout: @expiry, run_timeout: 10_000],
+          else: [attempt_timeout: 10_000, run_timeout: @expiry]
 
       assert {:ok, opts} =
                Crawler.crawl(
@@ -272,7 +280,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
                  [scope: scope, respect_robots: false, retries: 0, parser: PassParser] ++ limits
                )
 
-      assert_receive :trickle_started, 1_000
+      assert_receive :trickle_started
 
       assert {:ok, live} =
                Crawler.crawl("https://deadline-sibling.test/",
@@ -298,8 +306,8 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
 
         assert %{status: :succeeded} = Store.target_outcome(live.target_handle)
         assert Store.pending_count(scope) == 0
-        assert :sys.get_state(Store).scheduler.claims == %{}
-        assert :sys.get_state(Store).execution_claims == %{}
+        assert_no_claims(scope)
+        assert_no_claims(sibling)
       end)
 
       Crawler.stop(opts)
@@ -334,10 +342,22 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     wait(fn ->
       assert %{status: :failed} = Store.target_outcome(opts.target_handle)
       assert Store.pending_count(scope) == 0
-      assert :sys.get_state(Store).scheduler.claims == %{}
+      assert_no_claims(scope)
     end)
 
     Crawler.stop(opts)
+  end
+
+  # Other modules' claims share the Store while this module runs.
+  defp assert_no_claims(scope) do
+    state = :sys.get_state(Store)
+    assert StoreInspection.owned_by(state.scheduler.claims, scope) == []
+    assert StoreInspection.owned_by(state.executions, scope) == []
+
+    # An execution claim names a lease, so no claim of this scope is left.
+    assert Enum.all?(state.execution_claims, fn {_claim, lease} ->
+             Map.has_key?(state.executions, lease)
+           end)
   end
 
   defp admission_state(opts) do
@@ -369,7 +389,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     server =
       spawn(fn ->
         {:ok, first} = :gen_tcp.accept(listener)
-        {:ok, _} = :gen_tcp.recv(first, 0, 1_000)
+        {:ok, _} = :gen_tcp.recv(first, 0, 5_000)
 
         :ok =
           :gen_tcp.send(
@@ -379,7 +399,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
 
         :gen_tcp.close(first)
         {:ok, socket} = :gen_tcp.accept(listener)
-        {:ok, _} = :gen_tcp.recv(socket, 0, 1_000)
+        {:ok, _} = :gen_tcp.recv(socket, 0, 5_000)
 
         :ok =
           :gen_tcp.send(

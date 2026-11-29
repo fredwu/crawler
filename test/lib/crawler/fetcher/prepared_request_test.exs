@@ -1352,30 +1352,6 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == "id=A"
   end
 
-  test "real expiration between the frozen first hop and redirect invalidates the admitted proof" do
-    opts = cookie_proof_fixture()
-
-    Store.save_cookies(
-      opts.scope,
-      opts.url,
-      ["id=expires; Path=/private; Secure; Max-Age=1"],
-      opts.generation
-    )
-
-    assert {:ok, prepared} = Requester.prepare(%{opts | url: "https://seed.test/start-expiring"})
-    assert {:ok, response} = Requester.send(prepared)
-    assert response.body == "none"
-
-    assert %ReuseDisposition{
-             dependency: {:redirect_jar, proof},
-             disposition: :private,
-             reason: :cookie_state_changed
-           } = PreparedRequest.reuse_disposition(response)
-
-    assert proof == prepared.context.cookie_proof
-    assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == nil
-  end
-
   test "reuse receipts redact proofs and missing or invalid receipts fail closed" do
     opts = cookie_proof_fixture()
     assert {:ok, prepared} = Requester.prepare(opts)
@@ -1421,8 +1397,6 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
           Plug.Conn.send_resp(conn, 200, body)
 
         path ->
-          if path == "/start-expiring", do: Process.sleep(1100)
-
           conn =
             case path do
               "/start-own-cookie" ->

@@ -1,9 +1,8 @@
 defmodule Crawler.Store.DirectIntegrationTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  # Long enough for the gated setup to finish under load, short enough that
-  # waiting it out stays cheap.
-  @expiry 750
+  # Long enough for the gated setup to finish while other modules run.
+  @expiry 1_500
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -47,7 +46,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
 
     opts = options(scope, plug: {Req.Test, name})
     script = Task.async(fn -> Fetcher.fetch(Map.put(opts, :javascript_goal, :script)) end)
-    assert_receive {:direct_transport, executor}, 5_000
+    assert_receive {:direct_transport, executor}
     module = Task.async(fn -> Fetcher.fetch(Map.put(opts, :javascript_goal, :module)) end)
 
     wait(fn ->
@@ -86,7 +85,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
 
     opts = options(scope, plug: {Req.Test, name})
     first = Task.async(fn -> Fetcher.fetch(opts) end)
-    assert_receive {:direct_transport, executor}, 5_000
+    assert_receive {:direct_transport, executor}
     duplicate = Task.async(fn -> Fetcher.fetch(%{opts | attempt_timeout: 60}) end)
     assert {:error, {:deadline, :attempt}} = Task.await(duplicate)
     assert Process.alive?(executor)
@@ -94,7 +93,10 @@ defmodule Crawler.Store.DirectIntegrationTest do
     send(executor, :continue)
     assert %Page{body: "one"} = Task.await(first)
     assert Store.ops_count(scope) == 1
-    wait(fn -> assert :sys.get_state(Store).direct_waiters == %{} end)
+
+    wait(fn ->
+      assert StoreInspection.owned_by(:sys.get_state(Store).direct_waiters, scope) == []
+    end)
   end
 
   test "a direct cookie retry keeps its claim until the same executor can retry", %{scope: scope} do
@@ -102,7 +104,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
     {opts, calls} = direct_retry_fixture(scope, 10_000)
     store = Process.whereis(Store)
     retry = start_direct_retry(opts)
-    assert_receive {:direct_retry_held, executor, owned}, 5_000
+    assert_receive {:direct_retry_held, executor, owned}
     target = owned.target_handle
     claim = owned.scheduler_claim
 
@@ -138,7 +140,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
 
     send(executor, :continue_retry)
     assert %Page{body: "id=B", opts: %{target_handle: ^target}} = Task.await(retry)
-    assert_receive {:direct_retry_claimed, ^executor, retried, monitors}, 5_000
+    assert_receive {:direct_retry_claimed, ^executor, retried, monitors}
     assert retried.target_handle == target
     refute retried.scheduler_claim == claim
     assert retried.crawler_deadline == owned.crawler_deadline
@@ -157,9 +159,10 @@ defmodule Crawler.Store.DirectIntegrationTest do
 
   for ending <- [:kill, :raise, :attempt_expiry] do
     test "a deferred direct retry terminates its target after #{ending}", %{scope: scope} do
-      {opts, calls} = direct_retry_fixture(scope)
+      expiry = if unquote(ending) == :attempt_expiry, do: @expiry, else: 10_000
+      {opts, calls} = direct_retry_fixture(scope, expiry)
       retry = start_direct_retry(opts)
-      assert_receive {:direct_retry_held, executor, owned}, 5_000
+      assert_receive {:direct_retry_held, executor, owned}
       target = owned.target_handle
       claim = owned.scheduler_claim
       assert :sys.get_state(Store).scheduler.frontier.jobs[target].status == {:running, claim}
@@ -199,17 +202,17 @@ defmodule Crawler.Store.DirectIntegrationTest do
   end
 
   test "a suspended observer cannot leave a deferred direct retry unowned", %{scope: scope} do
-    {opts, _calls} = direct_retry_fixture(scope)
+    {opts, _calls} = direct_retry_fixture(scope, @expiry)
     retry = start_direct_retry(opts)
-    assert_receive {:direct_retry_held, executor, owned}, 5_000
+    assert_receive {:direct_retry_held, executor, owned}
     monitor = Process.monitor(executor)
     assert :erlang.suspend_process(retry.pid)
 
     try do
       send(executor, :continue_retry)
-      assert_receive {:direct_retry_claimed, ^executor, retried, _monitors}, 5_000
+      assert_receive {:direct_retry_claimed, ^executor, retried, _monitors}
       assert retried.target_handle == owned.target_handle
-      assert_receive {:DOWN, ^monitor, :process, ^executor, :normal}, 5_000
+      assert_receive {:DOWN, ^monitor, :process, ^executor, :normal}
       assert %{status: :succeeded} = Store.target_outcome(owned.target_handle)
 
       receive do
@@ -269,7 +272,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
       |> Plug.Conn.send_resp(200, "one")
     end)
 
-    opts = options(scope, plug: {Req.Test, name}) |> Map.put(:run_timeout, 120)
+    opts = options(scope, plug: {Req.Test, name}) |> Map.put(:run_timeout, @expiry)
     assert %Page{} = Fetcher.fetch(opts)
     assert {:error, {:deadline, :run}} = Fetcher.fetch(%{opts | url: "https://direct.test/held"})
     assert_receive {:run_transport, executor}
@@ -293,7 +296,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
     assert StoreInspection.owned_by(state.direct_waiters, scope) == []
   end
 
-  defp direct_retry_fixture(scope, attempt_timeout \\ @expiry) do
+  defp direct_retry_fixture(scope, attempt_timeout) do
     generation = Store.generation(scope)
 
     Store.save_cookies(
@@ -407,7 +410,11 @@ defmodule Crawler.Store.DirectIntegrationTest do
     wait(fn ->
       state = :sys.get_state(Store)
       assert StoreInspection.owned_by(state.direct_waiters, scope) == []
-      assert state.direct_owners == %{}
+      # An owner record names a waiter, so no waiter of this scope is an owner.
+      assert Enum.all?(state.direct_owners, fn {_target, reference} ->
+               Map.has_key?(state.direct_waiters, reference)
+             end)
+
       assert StoreInspection.owned_by(state.scheduler.claims, scope) == []
       assert StoreInspection.owned_by(state.scheduler_workers, scope) == []
       assert StoreInspection.owned_by(state.executions, scope) == []

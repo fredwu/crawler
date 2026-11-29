@@ -111,21 +111,29 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
   end
 
   # Releases one held request whenever no other starts, until all have run. The
-  # first release waits for an overlap.
-  defp release_in_turn(left, peak, held \\ [])
-  defp release_in_turn(0, peak, []), do: peak
+  # first release waits for an overlap and then 200 ms in which no request that
+  # the Store should refuse may start. Once every request has started, nothing is
+  # left to wait for.
+  defp release_in_turn(left, peak, started \\ 0, held \\ [])
+  defp release_in_turn(0, peak, _started, []), do: peak
 
-  defp release_in_turn(left, peak, held) do
-    timeout = if held == [] or peak < 2, do: 5_000, else: 200
+  defp release_in_turn(left, peak, started, held) do
+    timeout =
+      cond do
+        held == [] or peak < 2 -> 5_000
+        started == @crawls -> 0
+        left == @crawls -> 200
+        true -> 50
+      end
 
     receive do
       {:in_flight, _index, handler, count} ->
-        release_in_turn(left, max(peak, count), held ++ [handler])
+        release_in_turn(left, max(peak, count), started + 1, held ++ [handler])
     after
       timeout ->
         assert [handler | rest] = held
         send(handler, :release)
-        release_in_turn(left - 1, peak, rest)
+        release_in_turn(left - 1, peak, started, rest)
     end
   end
 

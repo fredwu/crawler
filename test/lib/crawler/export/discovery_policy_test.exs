@@ -130,7 +130,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(parsed.opts) end)
       assert_separate_artifacts(c, direct, parsed)
       refute_receive {:requested, _, _}
-      refute_receive {:parser_called, _, _, _}
+      refute_received {:parser_called, _, _, _}
 
       for caller <- [direct_caller, parsed_caller], do: send(caller, :release_page)
       assert :ok = Task.await(first_task)
@@ -228,7 +228,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
 
     assert_receive {:parser_called, "https://discovery-policy.test/tokens.css", _, _}
     refute_receive {:requested, _, _}
-    refute_receive {:parser_called, _, _, _}
+    refute_received {:parser_called, _, _, _}
 
     for caller <- [direct_caller, parsed_caller], do: send(caller, :release_page)
     assert :ok = Task.await(direct_task)

@@ -1,67 +1,20 @@
 defmodule Crawler.Store.ExportLifecycleTest do
   use ExUnit.Case, async: false
 
-  # Long enough for the gated setup to finish under load, short enough that
-  # waiting it out stays cheap.
-  @expiry 750
-
   import Crawler.TestHelpers, only: [wait: 1]
+
+  import Crawler.ExportLifecycleHelpers
 
   import Crawler.FilesystemHelpers
 
   alias Crawler.Execution
   alias Crawler.Export.Filesystem
-  alias Crawler.Export.Runtime
   alias Crawler.Store
   alias Crawler.Store.Authority
   alias Crawler.Store.ExportRun
   alias Crawler.StoreInspection
 
-  defmodule QueuedPublicationParser do
-    @moduledoc false
-    @behaviour Crawler.Parser.Spec
-
-    def parse(%{opts: opts} = page) do
-      result = Crawler.Parser.parse(page)
-      send(opts.publication_observer, {:queued_publication_parsed, self()})
-
-      receive do
-        :publish_queued_export -> result
-      end
-    end
-
-    def parse(other), do: Crawler.Parser.parse(other)
-  end
-
-  setup do
-    root =
-      Path.join(
-        Crawler.TestHelpers.physical_tmp(),
-        "crawler-close-" <> Base.encode16(:crypto.strong_rand_bytes(8))
-      )
-
-    File.mkdir!(root)
-    File.chmod!(root, 0o700)
-    scope = make_ref()
-
-    on_exit(fn ->
-      Store.dispose_scope(scope)
-
-      wait(fn ->
-        assert(
-          not Enum.any?(:sys.get_state(Store).exports, fn {{owner, _}, _} ->
-            owner === scope
-          end)
-        )
-      end)
-
-      File.rm_rf!(root)
-    end)
-
-    opts = lifecycle_options(root, scope)
-
-    %{root: root, opts: opts, scope: scope}
-  end
+  setup :lifecycle_fixture
 
   test "close parks one canonical finalizer and refuses late admission without revoking its run",
        c do
@@ -264,246 +217,6 @@ defmodule Crawler.Store.ExportLifecycleTest do
     end)
 
     assert Store.target_outcome(closed.target_handle).status == :succeeded
-  end
-
-  test "paused queued publication keeps its pause flags across expiry and actual cleanup", c do
-    Req.Test.set_req_test_to_shared()
-    on_exit(fn -> Req.Test.set_req_test_to_private() end)
-
-    Req.Test.stub(__MODULE__, fn conn ->
-      conn
-      |> Plug.Conn.put_resp_header("content-type", "text/html")
-      |> Plug.Conn.resp(200, "queued publication")
-    end)
-
-    supplied =
-      Map.merge(c.opts, %{
-        req_options: [plug: {Req.Test, __MODULE__}, retry: false],
-        parser: QueuedPublicationParser,
-        publication_observer: self(),
-        respect_robots: false,
-        retries: 0,
-        workers: 1,
-        interval: 0,
-        max_body: 1_048_576,
-        max_analysis_bytes: 16_777_216,
-        max_manifest_bytes: 1_048_576,
-        run_timeout: 1_000
-      })
-
-    assert {:ok, opts} = Crawler.crawl(supplied.url, supplied)
-    on_exit(fn -> Crawler.stop(opts) end)
-
-    assert_receive {:queued_publication_parsed, parser}, 5000
-
-    key = {opts.scope, opts.generation}
-    filesystem = :sys.get_state(Store).exports[key].filesystem
-    assert is_pid(filesystem)
-    monitor = Process.monitor(filesystem)
-    hook = hold_queued_cleanup(filesystem)
-
-    on_exit(fn ->
-      send(parser, :publish_queued_export)
-      send(filesystem, {:release_queued_cleanup, hook})
-    end)
-
-    try do
-      send(parser, :publish_queued_export)
-      assert_receive {:queued_cleanup_held, ^filesystem, nonce}, 5000
-      state = :sys.get_state(Store)
-      assert state.exports[key].phase == :finishing
-      assert state.exports[key].terminal.nonce === nonce
-      assert state.exports[key].terminal.pid === filesystem
-      assert Store.target_outcome(opts.target_handle).status == :succeeded
-      assert Crawler.Deadline.check(opts.run_deadline) == :ok
-      archive = published_files(opts)
-
-      assert {:ok, %{state: :finalizing, ready?: false, paused?: false, running?: true}} =
-               Crawler.export_status(opts)
-
-      assert :ok = Crawler.pause(opts)
-      assert {:paused, _, _} = OPQ.info(opts.queue)
-      assert_paused_publication(opts, :finalizing)
-
-      assert {:ok,
-              %{
-                state: :paused,
-                root_status: :succeeded,
-                paused?: true,
-                running?: false,
-                terminal?: false,
-                reported_limit: nil
-              }} = Crawler.run_status(opts)
-
-      wait(fn ->
-        assert(
-          match?(
-            %{outcome: {:limited, {:deadline, :run}}, run_timer: nil},
-            :sys.get_state(Store).scopes[opts.scope]
-          )
-        )
-      end)
-
-      expired = :sys.get_state(Store)
-      assert Crawler.Store.State.generation(expired, opts.scope) === opts.generation
-      assert expired.exports[key].terminal === state.exports[key].terminal
-      assert Process.alive?(filesystem)
-      assert_paused_publication(opts, :finalizing)
-
-      assert {:ok,
-              %{
-                state: :limited,
-                root_status: :succeeded,
-                reported_limit: {:deadline, :run},
-                paused?: true,
-                running?: false,
-                terminal?: false
-              }} = Crawler.run_status(opts)
-
-      refute Authority.current?(opts.scope, opts.generation, opts.queue)
-      refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
-      assert published_files(opts) === archive
-      send(filesystem, {:release_queued_cleanup, hook})
-      assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
-
-      wait(fn ->
-        assert(match?({:ok, %{state: :ready, ready?: true}}, Crawler.export_status(opts)))
-      end)
-
-      assert_paused_publication(opts, :ready)
-
-      assert {:ok,
-              %{
-                state: :limited,
-                root_status: :succeeded,
-                reported_limit: {:deadline, :run},
-                paused?: true,
-                running?: false,
-                terminal?: true,
-                pending: 0,
-                inflight: 0
-              }} = Crawler.run_status(opts)
-
-      complete = :sys.get_state(Store)
-      assert complete.exports[key].filesystem == nil
-      assert complete.exports[key].terminal.down?
-      assert complete.exports[key].terminal.result == {:ok, :promoted}
-      assert filesystem_actors_for_run(complete, key) == %{}
-      assert Store.target_outcome(opts.target_handle).status == :succeeded
-      assert published_files(opts) === archive
-      refute Authority.current?(opts.scope, opts.generation, opts.queue)
-      refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
-    after
-      send(parser, :publish_queued_export)
-      send(filesystem, {:release_queued_cleanup, hook})
-    end
-  end
-
-  for kind <- [:attempt, :run] do
-    test "published cleanup survives the original #{kind} deadline without renewed authority",
-         c do
-      kind = unquote(kind)
-
-      timeouts =
-        if kind == :attempt,
-          do: %{attempt_timeout: @expiry, run_timeout: 5000},
-          else: %{attempt_timeout: 5000, run_timeout: @expiry}
-
-      opts = failed_target(Map.merge(c.opts, timeouts))
-      assert {:ok, closed} = StoreInspection.close_export(opts)
-      parent = self()
-
-      task =
-        Task.async(fn ->
-          finalize(opts, closed, fn filesystem, owned ->
-            send(parent, {:deadline_cleanup_held, filesystem.filesystem, owned, self()})
-
-            receive do
-              :start_commit -> :ok
-            end
-          end)
-        end)
-
-      assert_receive {:deadline_cleanup_held, filesystem, owned, executor}, 5000
-      assert owned.crawler_deadline.kind == kind
-      assert :erlang.suspend_process(filesystem)
-      send(executor, :start_commit)
-
-      try do
-        assert Task.await(task, 5000) == {:ok, :committed}
-        assert Store.target_outcome(closed.target_handle).status == :succeeded
-        key = {opts.scope, opts.generation}
-        state = :sys.get_state(Store)
-        record = state.exports[key]
-        assert record.phase == :finishing
-        assert record.helper.manifest.state == :ready
-        assert record.helper.finalizer_outcome.status == :succeeded
-        assert record.terminal.pid == filesystem
-        assert map_size(filesystem_actors_for_run(state, key)) == 1
-        manifest_path = Path.join([c.root, "archive", "manifest.json"])
-        manifest = File.read!(manifest_path)
-        assert Jason.decode!(manifest)["resources"] == []
-
-        assert {:ok, %{state: :finalizing, ready?: false, running?: true}} =
-                 Crawler.Export.Client.status(opts)
-
-        assert Crawler.running?(opts)
-        wait(fn -> assert(not Authority.execution_current?(owned.execution_lease)) end)
-
-        wait(fn ->
-          assert(Crawler.Deadline.check(owned.crawler_deadline) == {:error, {:deadline, kind}})
-        end)
-
-        if kind == :run do
-          wait(fn ->
-            assert(
-              match?(
-                %{outcome: {:limited, {:deadline, :run}}, run_timer: nil},
-                :sys.get_state(Store).scopes[opts.scope]
-              )
-            )
-          end)
-
-          assert {:ok, %{state: :limited, reported_limit: {:deadline, :run}}} =
-                   Crawler.run_status(opts)
-        end
-
-        expired = :sys.get_state(Store)
-        assert Crawler.Store.State.generation(expired, opts.scope) == opts.generation
-        assert expired.exports[key].helper.manifest.state == :ready
-        assert expired.exports[key].terminal.nonce == record.terminal.nonce
-        assert expired.exports[key].terminal.pid == record.terminal.pid
-        assert filesystem_actors_for_run(expired, key) == filesystem_actors_for_run(state, key)
-        assert Process.alive?(filesystem)
-        assert Store.target_outcome(closed.target_handle).status == :succeeded
-        refute Authority.execution_current?(owned.execution_lease)
-        refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
-        assert File.read!(manifest_path) == manifest
-
-        assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(opts)
-        assert :erlang.resume_process(filesystem)
-
-        wait(fn ->
-          assert(
-            match?({:ok, %{state: :ready, ready?: true}}, Crawler.Export.Client.status(opts))
-          )
-        end)
-
-        assert File.read!(manifest_path) == manifest
-        assert Enum.sort(File.ls!(c.root)) == [".crawler-fs-claims", "archive"]
-        complete = :sys.get_state(Store)
-        assert complete.exports[key].filesystem == nil
-        assert complete.exports[key].terminal.result == {:ok, :promoted}
-        assert complete.exports[key].terminal.down?
-        assert filesystem_actors_for_run(complete, key) == %{}
-        assert Store.target_outcome(closed.target_handle).status == :succeeded
-        refute Authority.execution_current?(owned.execution_lease)
-        refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
-      after
-        if Process.info(filesystem, :status) == {:status, :suspended},
-          do: :erlang.resume_process(filesystem)
-      end
-    end
   end
 
   # Runs in a child VM from `Crawler.Export.IsolatedOwnerTest`.
@@ -828,106 +541,6 @@ defmodule Crawler.Store.ExportLifecycleTest do
     end
   end
 
-  test "the exact publication acknowledgment survives disposal before its observer resumes", c do
-    opts = failed_target(Map.merge(c.opts, %{attempt_timeout: 1000, run_timeout: 5000}))
-    assert {:ok, closed} = StoreInspection.close_export(opts)
-    parent = self()
-
-    task =
-      Task.async(fn ->
-        result =
-          finalize(opts, closed, fn filesystem, owned ->
-            send(parent, {:publication_observer_held, filesystem.filesystem, owned, self()})
-
-            receive do
-              :start_commit -> :ok
-            end
-          end)
-
-        {:messages, messages} = Process.info(self(), :messages)
-        {result, messages}
-      end)
-
-    assert_receive {:publication_observer_held, filesystem, owned, executor}, 5000
-    assert :erlang.suspend_process(filesystem)
-
-    try do
-      assert :erlang.suspend_process(task.pid)
-      send(executor, :start_commit)
-
-      wait(fn ->
-        assert(match?(%{status: :succeeded}, Store.target_outcome(closed.target_handle)))
-      end)
-
-      key = {opts.scope, opts.generation}
-      state = :sys.get_state(Store)
-      assert state.exports[key].phase == :finishing
-      assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(opts)
-      assert Crawler.running?(opts)
-      manifest_path = Path.join([c.root, "archive", "manifest.json"])
-      manifest = File.read!(manifest_path)
-      owner = Process.whereis(Store)
-
-      publication =
-        {:crawler_export_published, owner, closed.target_handle, closed.epoch, closed.close_token}
-
-      assert {:messages, messages} = Process.info(task.pid, :messages)
-      assert publication in messages
-
-      other_close =
-        {:crawler_export_published, owner, closed.target_handle, closed.epoch, make_ref()}
-
-      send(task.pid, other_close)
-
-      wait(fn ->
-        assert(Crawler.Deadline.check(owned.crawler_deadline) == {:error, {:deadline, :attempt}})
-      end)
-
-      assert :ok = Store.dispose_scope(opts.scope, opts.generation)
-
-      replacement =
-        failed_target(%{c.opts | save_to: Path.join(c.root, "replacement")})
-
-      refute replacement.generation == opts.generation
-      replacement_key = {replacement.scope, replacement.generation}
-      replacement_record = :sys.get_state(Store).exports[replacement_key]
-      assert {:ok, %{state: :admitting}} = Crawler.Export.Client.status(replacement)
-      assert {:error, :stale} = Crawler.Export.Client.status(opts)
-      assert :erlang.resume_process(filesystem)
-
-      wait(fn ->
-        current = :sys.get_state(Store)
-
-        not Map.has_key?(current.exports, key) and
-          assert(
-            not Map.has_key?(current.scheduler.frontier.jobs, closed.target_handle) and
-              filesystem_actors_for_run(current, key) == %{}
-          )
-      end)
-
-      assert Store.target_outcome(closed.target_handle) == nil
-      assert Process.info(task.pid, :status) == {:status, :suspended}
-      assert File.read!(manifest_path) == manifest
-      assert :sys.get_state(Store).exports[replacement_key] == replacement_record
-      assert :erlang.resume_process(task.pid)
-      assert {{:ok, :committed}, remaining} = Task.await(task, 5000)
-      assert other_close in remaining
-      refute publication in remaining
-      assert Store.target_outcome(closed.target_handle) == nil
-      assert {:error, :stale} = Crawler.Export.Client.status(opts)
-      assert {:ok, %{state: :admitting}} = Crawler.Export.Client.status(replacement)
-      assert :sys.get_state(Store).exports[replacement_key] == replacement_record
-      assert File.read!(manifest_path) == manifest
-      refute Authority.execution_current?(owned.execution_lease)
-    after
-      if Process.info(filesystem, :status) == {:status, :suspended},
-        do: :erlang.resume_process(filesystem)
-
-      if Process.info(task.pid, :status) == {:status, :suspended},
-        do: :erlang.resume_process(task.pid)
-    end
-  end
-
   test "publication acknowledgment survives disposal of the returned executor before result delivery",
        c do
     opts = failed_target(c.opts)
@@ -1230,68 +843,6 @@ defmodule Crawler.Store.ExportLifecycleTest do
     end
   end
 
-  defp finalize(opts, closed, before_commit \\ fn _, _ -> :ok end) do
-    Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
-      assert owned.target_handle == closed.target_handle
-      assert owned.scheduler_kind == :finalize
-      assert {:ok, export} = Crawler.Export.Client.context(owned)
-      assert export.job.id == closed.target_handle
-
-      assert {:error, :stale_close} =
-               Crawler.Export.Client.prepare(owned, export.epoch, make_ref(), nil)
-
-      assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, export.epoch)
-
-      assert {:ok, :done} =
-               Crawler.Export.Client.prepare(owned, export.epoch, closed.close_token, nil)
-
-      assert {:ok, %{snapshot: snapshot, staged: %{}}, snapshot_receipt} =
-               Crawler.Export.Client.seal(owned, export.epoch, closed.close_token)
-
-      assert snapshot.artifacts == %{}
-      assert snapshot.targets[opts.target_handle].outcome == :failed
-      assert Authority.resource_current?(snapshot_receipt, owned.execution_lease, self())
-
-      assert {:ok, overlap} =
-               Store.reserve_resource(owned, :snapshot, owned.max_manifest_bytes)
-
-      credit = %{retained: [], backing: [], overlap: overlap, unavailable: 0}
-      assert {:ok, funding} = Store.resource_funding(owned, credit)
-
-      runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
-
-      assert {:ok, operation} =
-               Runtime.public_manifest(
-                 runtime,
-                 snapshot,
-                 owned.max_manifest_bytes,
-                 funding
-               )
-
-      assert %{path: "manifest.json"} =
-               :sys.get_state(Store).exports[filesystem.run].helper.staged[operation]
-
-      assert {:ok, prepared} = Runtime.prepare(runtime)
-      before_commit.(filesystem, owned)
-      assert Filesystem.prepared_for?(prepared, filesystem.receipt) == false
-      assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(owned)
-
-      assert {:ok, :committed} =
-               Crawler.Export.Client.commit(
-                 owned,
-                 export.epoch,
-                 closed.close_token,
-                 snapshot.seal_token,
-                 prepared,
-                 operation
-               )
-
-      Store.release_resource(snapshot_receipt)
-      Store.release_resource(overlap)
-      {:ok, :committed}
-    end)
-  end
-
   defp write_credit(owned) do
     {:ok, backing} = Store.reserve_resource(owned, :source, 1)
     :ok = Store.commit_resource(backing, 1)
@@ -1314,18 +865,6 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert {:ok, export} = Crawler.Export.Client.context(owned)
       Crawler.Export.Client.filesystem(owned, export.epoch)
     end)
-  end
-
-  defp lifecycle_options(root, scope) do
-    %{
-      url: "https://example.test/root",
-      scope: scope,
-      save_to: Path.join(root, "archive"),
-      max_body: 1024,
-      max_analysis_bytes: 1_048_576,
-      max_manifest_bytes: 262_144,
-      attempt_timeout: 5000
-    }
   end
 
   defp assert_capacity_refusal(target, reason) do
@@ -1382,19 +921,6 @@ defmodule Crawler.Store.ExportLifecycleTest do
     assert Process.alive?(Process.whereis(Store))
   end
 
-  defp failed_target(opts) do
-    parent = self()
-
-    assert Execution.run_job(opts, fn owned ->
-             send(parent, {:admitted, owned})
-             {:error, :fixture_failure}
-           end) == {:error, :fixture_failure}
-
-    assert_receive {:admitted, owned}, 5000
-    wait(fn -> assert(idle?(owned)) end)
-    Map.drop(owned, [:execution_lease, :crawler_deadline, :scheduler_claim])
-  end
-
   defp apply_queued_unclaimed(owner, filesystem, nonce) do
     :sys.replace_state(owner, fn state ->
       receive do
@@ -1445,48 +971,6 @@ defmodule Crawler.Store.ExportLifecycleTest do
     hook
   end
 
-  defp hold_queued_cleanup(filesystem) do
-    parent = self()
-    hook = make_ref()
-
-    callback = fn
-      :armed, {:in, {:crawler_filesystem_terminate, _owner, nonce, :finish}}, _ ->
-        send(parent, {:queued_cleanup_held, self(), nonce})
-
-        receive do
-          {:release_queued_cleanup, ^hook} -> :held
-        end
-
-      state, _event, _name ->
-        state
-    end
-
-    assert :ok = :sys.install(filesystem, {hook, callback, :armed})
-    hook
-  end
-
-  defp assert_paused_publication(opts, phase) do
-    assert {:paused, _, _} = OPQ.info(opts.queue)
-
-    for status <- [Crawler.export_status(opts), Crawler.Export.Client.status(opts, true)] do
-      assert {:ok, %{state: ^phase, paused?: true, running?: false} = public} = status
-      assert public.ready? == (phase == :ready)
-    end
-
-    refute Crawler.running?(opts)
-  end
-
-  defp published_files(opts) do
-    manifest = File.read!(Path.join(opts.save_to, "manifest.json"))
-
-    resources =
-      Enum.map(Jason.decode!(manifest)["resources"], fn resource ->
-        {resource["path"], File.read!(Path.join(opts.save_to, resource["path"]))}
-      end)
-
-    Map.new([{"manifest.json", manifest} | resources])
-  end
-
   defp acquired_filesystem(opts) do
     parent = self()
 
@@ -1500,14 +984,5 @@ defmodule Crawler.Store.ExportLifecycleTest do
     assert_receive {:acquired_filesystem, owned, filesystem}, 5000
     wait(fn -> assert(idle?(owned)) end)
     {Map.drop(owned, [:execution_lease, :crawler_deadline, :scheduler_claim]), filesystem}
-  end
-
-  defp filesystem_actors_for_run(state, key) do
-    Map.filter(state.export_actors, fn {_pid, run} -> run == key end)
-  end
-
-  defp idle?(opts) do
-    state = :sys.get_state(Store)
-    Crawler.Store.ExportRun.quiescent?(state, {opts.scope, opts.generation})
   end
 end

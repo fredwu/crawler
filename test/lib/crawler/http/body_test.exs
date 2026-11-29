@@ -490,7 +490,7 @@ defmodule Crawler.HTTP.BodyTest do
         send(parent, :done)
       end)
 
-    assert_receive :done, 5_000
+    assert_receive :done
     close_count(pid)
   end
 
@@ -498,11 +498,18 @@ defmodule Crawler.HTTP.BodyTest do
     Req.Response.new(status: 200, body: "ok", headers: [{"content-encoding", "identity"}])
   end
 
+  # The process has ended its work, so every call it made is delivered first.
   defp close_count(pid) do
+    delivered = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^delivered}
+    count_close_calls(pid)
+  end
+
+  defp count_close_calls(pid) do
     receive do
-      {:trace, ^pid, :call, {:zlib, :close, _args}} -> 1 + close_count(pid)
+      {:trace, ^pid, :call, {:zlib, :close, _args}} -> 1 + count_close_calls(pid)
     after
-      200 -> 0
+      0 -> 0
     end
   end
 

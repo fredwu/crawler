@@ -284,7 +284,7 @@ defmodule Crawler.Export.StageTest do
 
     assert_receive {^key, :producer, producer}
     refute_receive {:trace, ^producer, :call, {Crawler.Store.Retained, _function, _args}}
-    refute_receive {^key, :invoked}
+    refute_received {^key, :invoked}
   end
 
   test "source substitution with the real revision fails the first-source witness", c do
