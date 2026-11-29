@@ -290,7 +290,7 @@ defmodule Crawler.FetcherAuthorityTest do
         end
 
       refute fresh_generation == generation
-      assert {:ok, {:error, :stale}} = Task.yield(old, 2_000)
+      assert {:ok, {:error, :stale}} = Task.yield(old, 5_000)
       assert_retired_execution(retired)
       assert_receive {:DOWN, ^filesystem_monitor, :process, ^filesystem, _}
       assert {:ok, fresh} = ManagedSnapshotHelpers.stage_copy(opts)
@@ -337,7 +337,7 @@ defmodule Crawler.FetcherAuthorityTest do
   end
 
   defp assert_cancelled_fetch(task, retired) do
-    assert {:ok, {:warn, :stale}} = Task.yield(task, 2_000)
+    assert {:ok, {:warn, :stale}} = Task.yield(task, 5_000)
     assert_retired_execution(retired)
   end
 

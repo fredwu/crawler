@@ -111,7 +111,7 @@ defmodule Crawler.ExecutionTest do
       end
 
     for {active, scope, task} <- runs do
-      assert Task.await(task) == {:error, {:deadline, :attempt}}
+      assert Task.await(task, :infinity) == {:error, {:deadline, :attempt}}
       assert :sys.get_state(Store).scopes[scope].control_bytes == 7 + 100 * active
     end
   end

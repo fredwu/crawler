@@ -168,7 +168,7 @@ defmodule Crawler.Fetcher.RetrierTest do
           )
         end)
 
-      outcome = Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+      outcome = Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
       assert outcome == {:ok, {:error, failure}}
       assert :counters.get(attempts, 1) == 1
     end

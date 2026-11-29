@@ -738,7 +738,7 @@ defmodule Crawler.RobotsCrawlTest do
     assert_receive {:claimed, :owner}
 
     waiter = Task.async(fn -> Store.claim_robots(scope, origin, generation) end)
-    wait(2_000, fn -> assert waiting_robots?(scope, origin) end)
+    wait(fn -> assert waiting_robots?(scope, origin) end)
     Process.exit(owner, :kill)
 
     assert {:ready, rules} = Task.await(waiter)

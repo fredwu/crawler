@@ -33,6 +33,13 @@ spawn(fn ->
   end)
 end)
 
+# Async tests start while the other test files still compile, which keeps the
+# code server busy. A test that loads the modules it calls would queue behind
+# that work, for seconds on a loaded machine, and its waits would expire.
+for {app, _description, _version} <- Application.loaded_applications() do
+  :code.ensure_modules_loaded(Application.spec(app, :modules) || [])
+end
+
 # An assert_receive without a timeout waits this long; a loaded runner can take
 # seconds to schedule the sender. refute_receive keeps its short default.
 #

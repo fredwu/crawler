@@ -134,7 +134,7 @@ defmodule Crawler.RedirectAliasRecoveryTest do
       fn task ->
         assert_receive {:retiring_alias, executor, lease}
         assert is_reference(lease)
-        assert {:exit, :killed} = Task.yield(task, 2_000)
+        assert {:exit, :killed} = Task.yield(task, 5_000)
         wait(fn -> refute Process.alive?(executor) end)
         refute Crawler.Store.Authority.execution_current?(lease)
       end

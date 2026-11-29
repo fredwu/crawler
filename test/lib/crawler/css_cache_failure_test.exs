@@ -55,7 +55,7 @@ defmodule Crawler.CssCacheFailureTest do
           end
         end)
 
-      wait(2_000, fn -> refute Authority.current?(scope, generation, opts.queue) end)
+      wait(fn -> refute Authority.current?(scope, generation, opts.queue) end)
       assert Process.alive?(css)
       assert :ok = Supervisor.terminate_child(Crawler, CssSheets)
       assert_receive {:DOWN, ^monitor, :process, ^css, :shutdown}

@@ -215,7 +215,7 @@ defmodule Crawler.CssSettlementTest do
       assert {:superseded, latest} = Task.await(task)
       refute latest == first_revision
       cache_key = {opts.scope, opts.generation, opts.style_group}
-      wait(2_000, fn -> refute Map.has_key?(:sys.get_state(CssSheets).jobs, cache_key) end)
+      wait(fn -> refute Map.has_key?(:sys.get_state(CssSheets).jobs, cache_key) end)
       assert_receive {:trace, ^runners, :spawn, _runner, _}
     after
       :erlang.trace(runners, false, [:all])
@@ -249,7 +249,7 @@ defmodule Crawler.CssSettlementTest do
     refute Authority.current?(opts.scope, opts.generation, nil)
     assert Task.await(task) == {:error, :stale}
     assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}
-    wait(2_000, fn -> assert receipt_record(receipt) == nil end)
+    wait(fn -> assert receipt_record(receipt) == nil end)
   end
 
   test "queued registration backing remains charged after producer death until the cache consumes it" do
@@ -297,9 +297,9 @@ defmodule Crawler.CssSettlementTest do
 
     assert_receive {:queued_registration, executor, receipt, delivery}
     Process.exit(caller, :kill)
-    wait(2_000, fn -> refute Process.alive?(executor) end)
+    wait(fn -> refute Process.alive?(executor) end)
 
-    wait(2_000, fn ->
+    wait(fn ->
       record = receipt_record(receipt)
       assert record != nil
       assert record.holders[cache].status == :abandoned
@@ -323,7 +323,7 @@ defmodule Crawler.CssSettlementTest do
     assert is_integer(abandon_index)
     assert delivery_index < abandon_index
     :sys.resume(cache)
-    wait(2_000, fn -> assert receipt_record(receipt) == nil end)
+    wait(fn -> assert receipt_record(receipt) == nil end)
     refute Map.has_key?(:sys.get_state(CssSheets).scopes, {opts.scope, opts.generation})
 
     refute Map.has_key?(
@@ -356,7 +356,7 @@ defmodule Crawler.CssSettlementTest do
     refute cache == restarted
     send(executor, :release)
     assert Task.await(task) == :ok
-    wait(2_000, fn -> assert receipt_record(receipt) == nil end)
+    wait(fn -> assert receipt_record(receipt) == nil end)
   end
 
   test "absolute expiry revokes a held snapshot executor before it can commit" do
@@ -375,7 +375,7 @@ defmodule Crawler.CssSettlementTest do
     assert_receive {:held_snapshot, executor, _revision, receipt}
     assert Task.await(task) == {:error, {:deadline, :attempt}}
     refute Process.alive?(executor)
-    wait(2_000, fn -> assert receipt_record(receipt) == nil end)
+    wait(fn -> assert receipt_record(receipt) == nil end)
     assert Process.alive?(Process.whereis(Store))
     assert Process.alive?(Process.whereis(CssSheets))
   end

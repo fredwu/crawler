@@ -87,7 +87,7 @@ defmodule Crawler.CrawlFailureRecoveryTest do
         req_options: req_options
       )
 
-    wait(2_000, fn ->
+    wait(fn ->
       refute Crawler.running?(opts)
       assert Agent.get(hits, & &1) == 1
       refute Store.find({"#{entry}/gone", scope})
@@ -152,7 +152,7 @@ defmodule Crawler.CrawlFailureRecoveryTest do
         req_options: req_options
       )
 
-    wait(2_000, fn ->
+    wait(fn ->
       refute Crawler.running?(opts)
       assert Agent.get(hits, & &1) == 3
       refute Store.find({"#{entry}/down", scope})
@@ -166,7 +166,7 @@ defmodule Crawler.CrawlFailureRecoveryTest do
         req_options: req_options
       )
 
-    wait(2_000, fn ->
+    wait(fn ->
       refute Crawler.running?(again)
       assert Agent.get(hits, & &1) == 6
     end)
