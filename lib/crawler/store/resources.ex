@@ -555,6 +555,11 @@ defmodule Crawler.Store.Resources do
   end
 
   def reserve(state, arena, lease, kind, capacity, holder \\ nil)
+
+  def reserve(state, _arena, _lease, kind, _capacity, _holder) when kind not in @kinds,
+    do: error(state, :invalid_kind)
+
+  def reserve(state, arena, lease, kind, capacity, holder)
       when kind in @kinds and is_integer(capacity) and capacity >= 0 do
     case live_arena(state, arena, lease) do
       nil -> error(state, :stale)
@@ -562,10 +567,12 @@ defmodule Crawler.Store.Resources do
     end
   end
 
-  def reserve(state, _arena, _lease, kind, _capacity, _holder) when kind not in @kinds,
+  def reserve_up_to(state, arena, lease, kind, maximum, holder \\ nil)
+
+  def reserve_up_to(state, _arena, _lease, kind, _maximum, _holder) when kind not in @kinds,
     do: error(state, :invalid_kind)
 
-  def reserve_up_to(state, arena, lease, kind, maximum, holder \\ nil)
+  def reserve_up_to(state, arena, lease, kind, maximum, holder)
       when kind in @kinds and is_integer(maximum) and maximum >= 0 do
     case live_arena(state, arena, lease) do
       nil ->
@@ -593,9 +600,6 @@ defmodule Crawler.Store.Resources do
         end
     end
   end
-
-  def reserve_up_to(state, _arena, _lease, kind, _maximum, _holder) when kind not in @kinds,
-    do: error(state, :invalid_kind)
 
   @doc """
   Raises an uncommitted receipt's capacity to `capacity`, funding the increase
