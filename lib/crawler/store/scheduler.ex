@@ -35,6 +35,14 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
+  @doc "Counts the pages `logical` and `landing` of a run as one."
+  def count_once(scheduler, key, logical, landing) do
+    case Frontier.count_once(scheduler.frontier, key, logical, landing) do
+      frontier when frontier === scheduler.frontier -> scheduler
+      frontier -> schedule(%{scheduler | frontier: frontier}, key)
+    end
+  end
+
   def reset_completed(scheduler) do
     frontier = Frontier.reset_completed(scheduler.frontier)
 

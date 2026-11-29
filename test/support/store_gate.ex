@@ -46,5 +46,8 @@ defmodule Crawler.StoreGate do
       do: :erlang.resume_process(worker)
 
     state
+  rescue
+    # A worker that is being killed can end after it was seen suspended.
+    ArgumentError -> state
   end
 end

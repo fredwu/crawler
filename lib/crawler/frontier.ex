@@ -296,10 +296,39 @@ defmodule Crawler.Frontier do
     end
   end
 
+  @doc """
+  Counts two pages of a run as one: a redirect, and the page that it ended at. A
+  page that is not counted yet is taken as counted.
+  """
+  def count_once(state, key, logical, landing) do
+    case state.runs[key] do
+      %{retired?: false, count: count, groups: %{^logical => %{counted: count} = group}} = run ->
+        groups = run.groups
+
+        case groups[landing] do
+          %{counted: ^count} ->
+            groups = Map.put(groups, logical, %{group | counted: nil})
+            run = %{run | groups: groups, completed: max(run.completed - 1, 0)}
+            refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
+
+          %{succeeded?: false} ->
+            seed(state, key, landing, true)
+
+          _ ->
+            state
+        end
+
+      _ ->
+        state
+    end
+  end
+
   def reset_completed(state, key) do
     case state.runs[key] do
       %{retired?: false} = run ->
-        refresh_run(%{state | runs: Map.put(state.runs, key, %{run | completed: 0})}, key)
+        # What was counted before is counted no more.
+        run = %{run | completed: 0, count: run.count + 1}
+        refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
 
       _ ->
         state
@@ -1021,7 +1050,14 @@ defmodule Crawler.Frontier do
         (outcome.status == :succeeded and not Outcome.uncounted?(outcome))
 
     extra = if not group.succeeded? and succeeded?, do: 1, else: 0
-    group = %{group | active: MapSet.delete(group.active, claim), succeeded?: succeeded?}
+
+    group = %{
+      group
+      | active: MapSet.delete(group.active, claim),
+        succeeded?: succeeded?,
+        counted: if(extra == 1, do: run.count, else: group.counted)
+    }
+
     reserved? = not group.succeeded? and MapSet.size(group.active) > 0
     difference = bool(reserved?) - bool(previously_reserved?)
 
@@ -1287,6 +1323,7 @@ defmodule Crawler.Frontier do
       group_tasks: Ring.new(),
       full_groups: Index.new(),
       completed: 0,
+      count: 0,
       reserved: 0,
       controls: 0,
       retired?: false,
@@ -1299,6 +1336,8 @@ defmodule Crawler.Frontier do
     do: %{
       active: MapSet.new(),
       succeeded?: false,
+      # The page count that has this page.
+      counted: nil,
       queues: Ring.new(),
       cursor: nil,
       target: :fresh,

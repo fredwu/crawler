@@ -42,6 +42,8 @@ defmodule Crawler.Export.FilesystemTest do
     on_exit(fn -> Process.exit(owner, :kill) end)
     assert_receive {:dormant_filesystem, ^owner, filesystem}
     monitor = Process.monitor(filesystem)
+    # The answer proves that the monitor arrived, before the owner's death can.
+    assert Process.alive?(filesystem) and Process.info(filesystem, :status) != nil
     Process.exit(owner, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
     assert File.ls!(root) == []

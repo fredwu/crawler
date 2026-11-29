@@ -102,6 +102,7 @@ defmodule Crawler.Store.Server.Completion do
     end
 
     state = PageCandidates.complete(state, claim, job)
+    state = Pages.count_landing(state, claim, job)
     state = Pages.consume_completed_alias(state, claim, job)
     state = Pages.cleanup_terminal_page(state, job)
     state = Settlements.claim_finished(state, claim)

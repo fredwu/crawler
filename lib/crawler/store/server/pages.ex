@@ -226,6 +226,8 @@ defmodule Crawler.Store.Server.Pages do
       ) do
     with true <- Shared.current_work?(state, lease, scope, generation, queue),
          {:ok, state} <- retain_completed_alias(state, key, alias_key, receipt, worker) do
+      state = note_landing(state, lease, key, alias_key)
+
       state =
         case DB.update(key, &%{&1 | processed: true}) do
           {_page, %Page{processed: true}} ->
@@ -363,6 +365,45 @@ defmodule Crawler.Store.Server.Pages do
          true <-
            Settlements.running?(state, token, claim.primary_key, claim.generation, claim.queue) do
       Shared.stop_at_limit(state, claim.scope, claim.generation, reason)
+    else
+      _ -> state
+    end
+  end
+
+  # The page that the redirects of a claim ended at.
+  defp note_landing(state, _lease, _key, nil), do: state
+  defp note_landing(state, _lease, key, key), do: state
+
+  defp note_landing(state, lease, {url, scope}, {landing, scope}) do
+    claim = get_in(state.executions, [lease, :opts, :scheduler_claim])
+
+    case state.scheduler_workers[claim] do
+      %{job: %{logical_key: ^url}} = record ->
+        workers = Map.put(state.scheduler_workers, claim, Map.put(record, :landing, landing))
+        %{state | scheduler_workers: workers}
+
+      _ ->
+        state
+    end
+  end
+
+  defp note_landing(state, _lease, _key, _alias_key), do: state
+
+  @doc """
+  Counts a page once that a redirect and a request of its own both completed. The
+  one that completes last finds that the other has counted it.
+  """
+  def count_landing(state, claim, %{authority: {scope, generation, _queue}} = job) do
+    with %{landing: landing} <- state.scheduler_workers[claim],
+         %{status: :succeeded} <-
+           Crawler.Frontier.outcome(state.scheduler.frontier, job.id) do
+      run = {scope, generation}
+      logical = job.logical_key
+
+      %{
+        state
+        | scheduler: Crawler.Store.Scheduler.count_once(state.scheduler, run, logical, landing)
+      }
     else
       _ -> state
     end

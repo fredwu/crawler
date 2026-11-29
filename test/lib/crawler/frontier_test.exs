@@ -593,6 +593,53 @@ defmodule Crawler.FrontierTest do
     assert Frontier.bytes(state).payload == 0
   end
 
+  describe "count_once/4" do
+    defp redirected(context, order) do
+      {from, state} = admit(Frontier.new(), context, :from, :anonymous, :module)
+      {page, state} = admit(state, context, :page, :anonymous, :module)
+      jobs = %{from: from, page: page}
+      key = Frontier.run_key(from)
+
+      {claims, state} =
+        Enum.map_reduce(order, state, fn name, state ->
+          {:ok, claim, _, state} = Frontier.claim_target(state, jobs[name].id)
+          {{name, claim}, state}
+        end)
+
+      state =
+        Enum.reduce(claims, state, fn {name, claim}, state ->
+          {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
+
+          if name == :from,
+            do: Frontier.count_once(state, key, from.logical_key, page.logical_key),
+            else: state
+        end)
+
+      {Frontier.completed(state, key), state, jobs}
+    end
+
+    test "a redirect and its page count once, whichever completes first", context do
+      assert {1, state, _} = redirected(context, [:page, :from])
+      assert {1, _, jobs} = redirected(context, [:from, :page])
+      assert {1, _, _} = redirected(context, [:from])
+
+      # Without its page, or after a failure, it counts as it did.
+      key = Frontier.run_key(jobs.from)
+      assert Frontier.count_once(state, key, :other, jobs.page.logical_key) == state
+      assert Frontier.completed(Frontier.reset_completed(state, key), key) == 0
+    end
+
+    test "a page that was counted before a reset is counted no more", context do
+      {1, state, jobs} = redirected(context, [:page])
+      key = Frontier.run_key(jobs.page)
+      state = Frontier.reset_completed(state, key)
+      {:ok, claim, _, state} = Frontier.claim_target(state, jobs.from.id)
+      {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
+      state = Frontier.count_once(state, key, jobs.from.logical_key, jobs.page.logical_key)
+      assert Frontier.completed(state, key) == 1
+    end
+  end
+
   describe "claim_target/2" do
     test "claims only the canonical target and preserves unrelated checkout order", context do
       {first, state} = admit(Frontier.new(), context, :same, :anonymous, :module)
