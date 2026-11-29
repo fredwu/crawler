@@ -29,7 +29,7 @@ defmodule Crawler.Store.Server.Robots do
           {:reply, :owner, drop_receipt(state, {scope, generation}, origin)}
 
         {{:noreply, :wait}, state} ->
-          {:noreply, state}
+          {:noreply, ResourceManager.blocked(state, pid, true)}
       end
     else
       {:reply, {:error, :stale}, state}
@@ -222,9 +222,12 @@ defmodule Crawler.Store.Server.Robots do
 
   def reply_robots(waiters, reply) do
     Enum.each(waiters, fn {from, _queue, user_agent} ->
+      unblock(from)
       GenServer.reply(from, agent_reply(reply, user_agent))
     end)
   end
+
+  defp unblock({worker, _tag}), do: send(self(), {:credit_unblocked, worker})
 
   defp agent_reply({:ready, rules}, user_agent),
     do: {:ready, Rules.agent_rules(rules, user_agent)}
@@ -245,6 +248,7 @@ defmodule Crawler.Store.Server.Robots do
         {worker, _} = from
         {reply, state} = fund_robots_reader(state, scope, origin, worker)
         ready = {:ready, Rules.agent_rules(rules, user_agent)}
+        unblock(from)
         GenServer.reply(from, if(reply == :ok, do: ready, else: reply))
         state
       end)

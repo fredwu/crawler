@@ -9,8 +9,11 @@ defmodule Crawler.Store.ResourceManager do
   alias Crawler.Store.Resources
   alias Crawler.Store.State
 
-  # How long a stalled ledger must stay the same, in milliseconds.
-  @stall 500
+  # How long a stalled ledger must stay the same, in milliseconds, and how long
+  # when an earlier stall has just ended and left this one.
+  @stall 250
+  @next_stall 100
+  @stall_memory 1_000
 
   @doc """
   The most one execution may hold: its arena's cap. An execution starts with no
@@ -64,9 +67,27 @@ defmodule Crawler.Store.ResourceManager do
   arena, nothing it can wait for frees that cap.
   """
   def credit_waits?(state, lease \\ nil) do
-    (state.resources.open_arenas > 1 or state.resources.pending_grants > 0 or
+    (state.resources.open_arenas > 1 or settling?(state.resources.tally) or
+       MapSet.size(state.draining_holders) > 0 or
        Crawler.Frontier.Ring.size(state.retiring_runs) > 0) and
       not alone_at_run_cap?(state, lease)
+  end
+
+  # Grants that a process other than the Store can settle.
+  defp settling?(tally), do: tally.pending > tally.open_pending
+
+  @doc """
+  Marks the execution of `worker` while it waits for the result of other work, so
+  that a stall which holds both is noticed, or ends the mark.
+  """
+  def blocked(state, worker, blocked?) do
+    with lease when not is_nil(lease) <- state.execution_workers[worker],
+         %{arena: arena} <- state.executions[lease] do
+      change = if blocked?, do: &Resources.block/2, else: &Resources.unblock/2
+      %{state | resources: change.(state.resources, arena)}
+    else
+      _ -> state
+    end
   end
 
   @doc """
@@ -80,22 +101,45 @@ defmodule Crawler.Store.ResourceManager do
     %{arena: arena} = state.executions[lease]
     ledger = ledger(state)
 
-    if Crawler.Frontier.Ring.size(state.retiring_runs) == 0 and
-         Resources.stalled?(ledger, arena) do
-      external = %{
-        global: ledger.budget.global,
-        run: ledger.budget.run.(ledger.arenas[arena].run)
-      }
+    cond do
+      Resources.gives_way?(ledger, arena) ->
+        {{:error, {:limit, :max_retained_bytes}}, state}
 
-      {time, resources} =
-        Resources.mark(ledger, arena, external, System.monotonic_time(:millisecond))
+      Crawler.Frontier.Ring.size(state.retiring_runs) == 0 and Resources.stalled?(ledger, arena) ->
+        mark_stall(state, ledger, arena)
 
-      reply = if time >= @stall, do: {:error, {:limit, :max_retained_bytes}}, else: :ok
-      {reply, %{state | resources: %{resources | budget: nil}}}
-    else
-      {:ok, %{state | resources: Resources.unmark(state.resources, arena)}}
+      true ->
+        {:ok, %{state | resources: Resources.unmark(state.resources, arena)}}
     end
   end
+
+  defp mark_stall(state, ledger, arena) do
+    external = %{
+      global: ledger.budget.global,
+      run: ledger.budget.run.(ledger.arenas[arena].run)
+    }
+
+    now = System.monotonic_time(:millisecond)
+    {time, ledger} = Resources.mark(ledger, arena, external, now)
+
+    if time >= patience(state, now) do
+      ledger = Resources.give_way(ledger, arena)
+
+      reply =
+        if Resources.gives_way?(ledger, arena),
+          do: {:error, {:limit, :max_retained_bytes}},
+          else: :ok
+
+      {reply, %{state | resources: %{ledger | budget: nil}, stalled_at: now}}
+    else
+      {:ok, %{state | resources: %{ledger | budget: nil}}}
+    end
+  end
+
+  defp patience(%{stalled_at: at}, now) when is_integer(at) and now - at < @stall_memory,
+    do: @next_stall
+
+  defp patience(_state, _now), do: @stall
 
   defp alone_at_run_cap?(state, lease) do
     with %{arena: arena} <- state.executions[lease],
@@ -231,8 +275,13 @@ defmodule Crawler.Store.ResourceManager do
 
   def holder_down(state, pid) do
     {result, state} = transition(state, Resources.holder_down(state.resources, pid, 32))
-    if match?({:more, _}, result), do: send(self(), {:release_resource_holder, pid})
-    state
+
+    if match?({:more, _}, result) do
+      send(self(), {:release_resource_holder, pid})
+      %{state | draining_holders: MapSet.put(state.draining_holders, pid)}
+    else
+      %{state | draining_holders: MapSet.delete(state.draining_holders, pid)}
+    end
   end
 
   defp effect({:monitor, pid}, state) do

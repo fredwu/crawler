@@ -30,6 +30,7 @@ defmodule Crawler.Export.Renders do
   alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
   alias Crawler.Store
+  alias Crawler.Store.ResourceManager
 
   @short [:credit_busy, {:limit, :arena_capacity}, {:limit, :max_retained_bytes}]
   @retry [{:limit, :analysis_bytes}, {:limit, :receipt_capacity}]
@@ -132,6 +133,7 @@ defmodule Crawler.Export.Renders do
 
     with {:ok, sized, full} <- Finalizer.workspace(metadata, edges),
          {:ok, copy} <- slice_bytes(state, target, artifact, edges) do
+      full = max(sized, min(full, room(state, copy)))
       bytes = if attempt == :sized, do: sized, else: full
       executor = self()
       receipt = state.runtime.recovery_receipt
@@ -175,6 +177,10 @@ defmodule Crawler.Export.Renders do
       end
     end
   end
+
+  # What the execution can hold for one render beside its slice and the
+  # finalizer's own receipts.
+  defp room(state, copy), do: div(7 * ResourceManager.envelope(state.owned), 8) - copy
 
   defp reserve(%{running: running} = state, ops) when map_size(running) == 0,
     do: Store.resources(state.owned, ops)

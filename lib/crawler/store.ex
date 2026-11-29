@@ -1091,6 +1091,11 @@ defmodule Crawler.Store do
 
   defp press(press), do: {:ok, press}
 
+  @doc false
+  # Tells the Store that the caller's execution waits, or no longer waits, for the
+  # result of other work.
+  def credit_blocked(blocked?), do: GenServer.call(__MODULE__, {:credit_blocked, blocked?})
+
   defp credit_lease(opts), do: opts[:execution_lease] || resource_lease()
 
   @doc false

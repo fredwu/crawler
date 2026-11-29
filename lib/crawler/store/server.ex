@@ -271,6 +271,7 @@ defmodule Crawler.Store.Server do
     prepare_control: Jobs,
     press_credit: Grants,
     credit_granted: Grants,
+    credit_blocked: Grants,
     prepare_execution_return: Executions,
     processed: Pages,
     publish_source: Jobs,
@@ -310,6 +311,7 @@ defmodule Crawler.Store.Server do
   @infos %{
     activate_export_filesystem: Exports,
     crawler_export_finalized: Exports,
+    credit_unblocked: Grants,
     crawler_filesystem_acquired: Exports,
     crawler_filesystem_staged: Exports,
     crawler_filesystem_terminal: Exports,

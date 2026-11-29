@@ -22,6 +22,28 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     end
   end
 
+  defmodule LengthPort do
+    @moduledoc false
+
+    def fund_body(%{test: test}, capacity) do
+      send(test, {:fund, capacity})
+      :ok
+    end
+
+    def request(test) do
+      Req.new(url: "https://funding.test/")
+      |> Req.Request.register_options([:crawler_max_body])
+      |> Req.Request.merge_options(crawler_max_body: 1_000_000)
+      |> Req.Request.put_private(:crawler_execution_context, %{
+        body_receipt: make_ref(),
+        body_funded: 65_536,
+        port: __MODULE__,
+        streams?: true,
+        test: test
+      })
+    end
+  end
+
   setup do
     scope = make_ref()
     on_exit(fn -> Store.dispose_scope(scope) end)
@@ -311,6 +333,39 @@ defmodule Crawler.Fetcher.BodyFundingTest do
       # The flattened copy is funded beside the chunks.
       if 2 * size > @initial, do: assert(Enum.max(received(:extended)) >= 2 * size + @overhead)
     end
+  end
+
+  test "a streamed body is funded by the length that it names, before the rest arrives", c do
+    size = 1_500_000
+    test = self()
+    body = :crypto.strong_rand_bytes(size)
+    url = serve(fn -> {"", body} end)
+    grown = watch_growth(test)
+
+    run(c, url, [], fn owned ->
+      assert %Store.Page{body: ^body} = Fetcher.fetch(owned)
+      :ok
+    end)
+
+    :ok = :sys.remove(Store, grown)
+    # One growth pays the body and the copy that flattens it.
+    assert received(:extended) == [2 * size + @overhead]
+  end
+
+  for {name, value} <- [negative: "-5", text: "many", two: "5, 6"] do
+    test "a length that names no size (#{name}) leaves growth to the chunks" do
+      request = LengthPort.request(self())
+      response = Req.Response.new(headers: [{"content-length", unquote(value)}])
+      assert {:cont, _} = Crawler.HTTP.Body.stream({:data, "chunk"}, {request, response})
+      refute_received {:fund, _}
+    end
+  end
+
+  test "a length above the body bound is left to the bound" do
+    request = LengthPort.request(self())
+    response = Req.Response.new(headers: [{"content-length", "999999999"}])
+    assert {:cont, _} = Crawler.HTTP.Body.stream({:data, "chunk"}, {request, response})
+    refute_received {:fund, _}
   end
 
   defp watch_growth(test) do

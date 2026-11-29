@@ -137,6 +137,7 @@ defmodule Crawler.Export.Producer do
       opts,
       credit,
       replay.bound.budget,
+      source_bytes(replay),
       fn budget ->
         with {:ok, groups} <-
                Analysis.css_groups_result(%{replay.analysis | budget: budget}, opts),
@@ -155,6 +156,7 @@ defmodule Crawler.Export.Producer do
       opts,
       credit,
       groups.budget,
+      source_bytes(replay),
       fn budget ->
         with {:ok, prepared} <-
                Parser.prepare_collection(replay.analysis, opts, css, %{groups | budget: budget}),
@@ -167,32 +169,61 @@ defmodule Crawler.Export.Producer do
     )
   end
 
+  defp source_bytes(%{analysis: analysis}),
+    do: byte_size(analysis.regions[analysis.root].source)
+
   defp control_result(prepared, %{control_document: result}) when is_boolean(result),
     do: %{prepared | collection: Map.put(prepared.collection, :control_document, result)}
 
   defp control_result(prepared, _previous), do: prepared
 
-  defp with_continuation(opts, credit, budget, build, consume) do
-    available = Budget.available(budget)
+  defp with_continuation(opts, credit, budget, bytes, build, consume) do
+    built =
+      Budget.with_estimate(budget, bytes, fn budget, _attempt, restore ->
+        build_share(opts, budget, restore, build)
+      end)
 
-    with {:ok, receipt, capacity} <- Store.reserve_resource_up_to(opts, :analysis, available) do
+    with {:ok, receipt, value, shortfall} <- built do
       try do
-        with {:ok, seed} <- Budget.charge(budget, available - capacity),
-             {:ok, value, updated} <- build.(seed),
-             :ok <- Store.commit_resource(receipt, updated.retained - seed.retained) do
-          credit = %{
-            credit
-            | retained: credit.retained ++ [receipt],
-              unavailable: credit.unavailable + available - capacity
-          }
+        credit = %{
+          credit
+          | retained: credit.retained ++ [receipt],
+            unavailable: credit.unavailable + shortfall
+        }
 
-          consume.(value, credit)
-        end
+        consume.(value, credit)
       after
         Store.release_resource(receipt)
       end
     end
   end
+
+  defp build_share(opts, budget, restore, build) do
+    available = Budget.available(budget)
+
+    with {:ok, receipt, capacity} <- Store.reserve_resource_up_to(opts, :analysis, available) do
+      with {:ok, seed} <- Budget.charge(budget, available - capacity),
+           {:ok, value, updated} <- build.(seed),
+           :ok <- Store.commit_resource(receipt, updated.retained - seed.retained) do
+        {:ok, receipt, restore_budget(value, restore), available - capacity}
+      else
+        error ->
+          Store.release_resource(receipt)
+          error
+      end
+    end
+  end
+
+  defp restore_budget(%{collection: collection, css_collection: css} = prepared, restore) do
+    %{
+      prepared
+      | collection: restore_budget(collection, restore),
+        css_collection: restore_budget(css, restore)
+    }
+  end
+
+  defp restore_budget(%{budget: budget} = groups, restore),
+    do: %{groups | budget: restore.(budget)}
 
   defp stage_current(runtime, prepared, credit, mode) do
     with_context(prepared.opts, fn export ->

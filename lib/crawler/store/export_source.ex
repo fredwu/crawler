@@ -95,7 +95,7 @@ defmodule Crawler.Store.ExportSource do
         state =
           associate(put(state, key, record), lease, key, job, epoch, {:waiter, from, receipt})
 
-        {:noreply, state}
+        {:noreply, ResourceManager.blocked(state, elem(from, 0), true)}
 
       refused ->
         refuse(state, opts, key, refused)
@@ -197,7 +197,7 @@ defmodule Crawler.Store.ExportSource do
       %{export_source: %{role: {:waiter, from, receipt}} = source} = execution ->
         {reply, state} = waiter_reply(state, lease, execution, source, receipt)
         GenServer.reply(from, reply)
-        clear(state, lease)
+        state |> clear(lease) |> ResourceManager.blocked(elem(from, 0), false)
 
       _ ->
         state

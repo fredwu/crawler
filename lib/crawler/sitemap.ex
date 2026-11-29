@@ -54,10 +54,8 @@ defmodule Crawler.Sitemap do
          {:ok, response} <-
            Retryable.unwrap(retrier.perform(fn -> request(opts, prepared) end, opts)),
          {:ok, body} <- inflate_response(response.body, opts),
-         {:ok, _analysis, available} <-
-           Store.reserve_resource_up_to(opts, :analysis, opts.max_analysis_bytes),
          :ok <- Store.account_control_bytes(account_opts(opts, response), byte_size(body)),
-         {:ok, document} <- parse(body, final_url(response, opts.url), opts, available) do
+         {:ok, document} <- parse(body, final_url(response, opts.url), opts) do
       admit_entries(opts, document.entries)
     else
       {:warn, reason} -> {:error, reason}
@@ -65,16 +63,37 @@ defmodule Crawler.Sitemap do
     end
   end
 
-  # The document parses within the analysis credit reserved for it. When the
-  # Store could not pay the whole `:max_analysis_bytes`, running out of the
-  # reserved share is a retained-budget limit, not the analysis limit.
-  defp parse(body, url, opts, available) do
-    case Document.parse(body, url, %{opts | max_analysis_bytes: available}) do
-      {:error, {:limit, :max_analysis_bytes}} when available < opts.max_analysis_bytes ->
-        {:error, {:limit, :max_retained_bytes}}
+  # The document parses in a share of the analysis budget that usually suffices,
+  # and again in the whole budget when the share was too small.
+  defp parse(body, url, opts) do
+    whole = opts.max_analysis_bytes
+    share = Budget.estimate(whole, byte_size(body))
+
+    case parse_share(body, url, opts, share) do
+      {:error, {:limit, :max_analysis_bytes}} when share < whole ->
+        parse_share(body, url, opts, whole)
 
       result ->
         result
+    end
+  end
+
+  # When the Store could not pay the whole share, running out of what it paid is
+  # a retained-budget limit, not the analysis limit. A parsed document keeps its
+  # share until its entries are admitted.
+  defp parse_share(body, url, opts, share) do
+    with {:ok, receipt, paid} <- Store.reserve_resource_up_to(opts, :analysis, share) do
+      case Document.parse(body, url, %{opts | max_analysis_bytes: paid}) do
+        {:ok, _document} = parsed ->
+          parsed
+
+        error ->
+          Store.release_resource(receipt)
+
+          if error == {:error, {:limit, :max_analysis_bytes}} and paid < share,
+            do: {:error, {:limit, :max_retained_bytes}},
+            else: error
+      end
     end
   end
 
@@ -107,18 +126,19 @@ defmodule Crawler.Sitemap do
          %{} = credit
        ) do
     opts = document_opts(prepared.opts)
-    available = Budget.available(budget)
 
     with :ok <- check_deadline(opts),
-         {:ok, receipt, capacity} <- Store.reserve_resource_up_to(opts, :analysis, available) do
+         {:ok, document, continued, shortfall, receipt} <- read_document(prepared, opts, budget) do
       try do
-        with {:ok, seed} <- Budget.charge(budget, available - capacity),
-             {:ok, advanced, result} <- ingest_document(prepared, opts, seed, receipt),
-             {:ok, updated} <- Budget.refund(advanced, advanced.retained - seed.retained) do
+        result = document.kind in @catalogs
+
+        with :ok <- ingest_entries(opts, document, result),
+             {:ok, updated} <-
+               Budget.refund(continued, continued.retained - budget.retained - shortfall) do
           collection =
             Map.merge(prepared.collection, %{budget: updated, control_document: result})
 
-          credit = %{credit | unavailable: credit.unavailable + available - capacity}
+          credit = %{credit | unavailable: credit.unavailable + shortfall}
           {:ok, %{prepared | collection: collection}, credit, result}
         end
       after
@@ -129,38 +149,69 @@ defmodule Crawler.Sitemap do
 
   defp ingest_collection(_prepared, _credit), do: {:error, :unfunded_control_document}
 
-  defp ingest_document(prepared, opts, seed, receipt) do
-    with {:ok, document, collection} <-
-           Document.from_analysis(prepared.analysis, %{prepared.collection | budget: seed}, opts),
-         :ok <- Store.commit_resource(receipt, collection.budget.retained - seed.retained),
-         result = document.kind in @catalogs,
-         :ok <- ingest_entries(opts, document, result) do
-      {:ok, collection.budget, result}
-    end
+  # Reads the prepared analysis as a control document, in a share of the budget
+  # that usually suffices. The receipt holds what the document takes.
+  defp read_document(prepared, opts, budget) do
+    bytes = byte_size(prepared.source)
+
+    Budget.with_estimate(budget, bytes, fn budget, _attempt, restore ->
+      available = Budget.available(budget)
+
+      with {:ok, receipt, capacity} <- Store.reserve_resource_up_to(opts, :analysis, available) do
+        with {:ok, seed} <- Budget.charge(budget, available - capacity),
+             {:ok, document, collection} <-
+               Document.from_analysis(
+                 prepared.analysis,
+                 %{prepared.collection | budget: seed},
+                 opts
+               ),
+             :ok <- Store.commit_resource(receipt, collection.budget.retained - seed.retained) do
+          {:ok, document, restore.(collection.budget), available - capacity, receipt}
+        else
+          error ->
+            Store.release_resource(receipt)
+            error
+        end
+      end
+    end)
   end
 
   defp ingest_binary(opts, input) do
     with :ok <- check_deadline(opts),
          {:ok, body} <- inflate_input(input, opts),
-         {:ok, receipt, available} <-
-           Store.reserve_resource_up_to(opts, :analysis, opts.max_analysis_bytes),
-         {:ok, seed} <-
-           Budget.charge(Budget.new(Limits.analysis(opts)), opts.max_analysis_bytes - available),
-         {:ok, decoded, budget} <- Charset.decode_result(body, opts, seed),
-         {:ok, analysis} <-
-           Analysis.analyze(decoded, Map.merge(opts, Limits.analysis(opts)), budget),
-         {:ok, document, collection} <-
-           Document.from_analysis(
-             analysis,
-             %{source_revision: analysis.revision, budget: analysis.budget},
-             opts
-           ),
-         :ok <- Store.commit_resource(receipt, collection.budget.retained - seed.retained),
+         {:ok, document} <- analyze_binary(opts, body),
          result = document.kind in @catalogs,
          :ok <-
            ingest_entries(Map.put(opts, :source_entity_bytes, byte_size(body)), document, result) do
       result
     end
+  end
+
+  defp analyze_binary(opts, body) do
+    limits = Limits.analysis(opts)
+
+    Budget.with_estimate(Budget.new(limits), byte_size(body), fn budget, _attempt, _restore ->
+      available = Budget.available(budget)
+
+      with {:ok, receipt, capacity} <- Store.reserve_resource_up_to(opts, :analysis, available) do
+        with {:ok, seed} <- Budget.charge(budget, available - capacity),
+             {:ok, decoded, budget} <- Charset.decode_result(body, opts, seed),
+             {:ok, analysis} <- Analysis.analyze(decoded, Map.merge(opts, limits), budget),
+             {:ok, document, collection} <-
+               Document.from_analysis(
+                 analysis,
+                 %{source_revision: analysis.revision, budget: analysis.budget},
+                 opts
+               ),
+             :ok <- Store.commit_resource(receipt, collection.budget.retained - seed.retained) do
+          {:ok, document}
+        else
+          error ->
+            Store.release_resource(receipt)
+            error
+        end
+      end
+    end)
   end
 
   defp ingest_entries(opts, document, true) do

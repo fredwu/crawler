@@ -1290,7 +1290,9 @@ defmodule Crawler.Export.StageTest do
           )
 
         ledger = Crawler.Store.ResourceManager.ledger(state)
+        # Other work that could release credit leaves the refusal unapplied.
         spent = put_in(state.resources.limit, ledger.used + ledger.budget.global)
+        spent = put_in(spent.resources.open_arenas, 2)
         assert {{:error, _reason}, _state} = discover.(spent)
         refute_received {:"$gen_cast", {:discard, _area, _path}}
 

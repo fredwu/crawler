@@ -122,6 +122,54 @@ defmodule Crawler.Analysis.Budget do
 
   def refund(_budget, _bytes), do: {:error, :invalid_budget_charge}
 
+  # Few documents need more than this for their bytes; one that does is analyzed
+  # again with its whole budget. Scripts have the most tokens for their bytes.
+  @estimate_base 262_144
+  @estimate_rates %{markup: 384, script: 1_280}
+
+  @doc """
+  Runs `work` with a share of the budget that usually suffices for `bytes` of
+  source, and again with the whole budget when the share was too small. `work`
+  must be safe to repeat. It receives the budget, with the rest held as if it
+  were charged, the attempt (1 or 2), and a function that removes the held bytes
+  from a budget that continues this one.
+  """
+  def with_estimate(budget, bytes, kind \\ :markup, work)
+
+  def with_estimate(%__MODULE__{limit: :infinity} = budget, _bytes, _kind, work),
+    do: work.(budget, 1, & &1)
+
+  def with_estimate(%__MODULE__{} = budget, bytes, kind, work) do
+    available = available(budget)
+    held = available - estimate(available, bytes, kind)
+    restore = &unhold(&1, budget, held)
+
+    case work.(hold(budget, held), 1, restore) do
+      {:error, {:limit, _key}} when held > 0 -> work.(budget, 2, & &1)
+      result -> result
+    end
+  end
+
+  @doc "The share of `available` that usually suffices for `bytes` of source."
+  def estimate(available, bytes, kind \\ :markup),
+    do: min(available, @estimate_base + Map.fetch!(@estimate_rates, kind) * bytes)
+
+  defp hold(budget, held) do
+    retained = budget.retained + held
+    %{budget | retained: retained, peak: max(budget.peak, retained + budget.scratch)}
+  end
+
+  # The work's own peak is above the held bytes.
+  defp unhold(%__MODULE__{} = budget, from, held) do
+    retained = budget.retained - held
+
+    %{
+      budget
+      | retained: retained,
+        peak: max(from.peak, max(budget.peak - held, retained + budget.scratch))
+    }
+  end
+
   def available(%__MODULE__{limit: :infinity}), do: :infinity
   def available(%__MODULE__{} = budget), do: budget.limit - budget.retained - budget.scratch
 

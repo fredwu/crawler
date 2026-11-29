@@ -305,20 +305,63 @@ defmodule Crawler.Fetcher do
   defp prepare_analysis(body, opts, nil, pipeline),
     do: {:ok, Parser.opaque(body, opts), page_credit(opts, pipeline)}
 
-  defp prepare_analysis(_body, opts, analysis, pipeline) do
-    with {:ok, receipt, budget, pipeline} <- reserve_analysis(opts, analysis.budget, pipeline),
-         {:ok, groups} <- Analysis.css_groups_result(%{analysis | budget: budget}, opts),
-         commit = {:commit, receipt, groups.budget.retained - budget.retained},
+  defp prepare_analysis(body, opts, analysis, pipeline) do
+    bytes = byte_size(body)
+
+    with {:ok, receipt, seed, groups, pipeline} <-
+           collect(opts, analysis.budget, pipeline, [], bytes, fn budget ->
+             Analysis.css_groups_result(%{analysis | budget: budget}, opts)
+           end),
+         commit = {:commit, receipt, groups.budget.retained - seed.retained},
          pipeline = %{pipeline | retained: pipeline.retained ++ [receipt]},
          {:ok, context, prefix} <- stylesheet_context(groups.groups, opts, commit),
-         {:ok, receipt, budget, pipeline} <-
-           reserve_analysis(opts, groups.budget, pipeline, prefix),
-         {:ok, prepared} <-
-           Parser.prepare_collection(analysis, opts, context, %{groups | budget: budget}),
+         {:ok, receipt, seed, prepared, pipeline} <-
+           collect(opts, groups.budget, pipeline, prefix, bytes, fn budget ->
+             Parser.prepare_collection(analysis, opts, context, %{groups | budget: budget})
+           end),
          :ok <-
-           Store.commit_resource(receipt, prepared.collection.budget.retained - budget.retained) do
+           Store.commit_resource(receipt, prepared.collection.budget.retained - seed.retained) do
       {:ok, prepared, page_credit(opts, %{pipeline | retained: pipeline.retained ++ [receipt]})}
     end
+  end
+
+  # Runs one collection step on a share of the budget that usually suffices.
+  # `prefix` belongs to the first reservation only.
+  defp collect(opts, whole, pipeline, prefix, bytes, build) do
+    Budget.with_estimate(whole, bytes, kind(opts), fn budget, attempt, restore ->
+      prefix = if attempt == 1, do: prefix, else: []
+
+      with {:ok, receipt, seed, pipeline} <- reserve_analysis(opts, budget, pipeline, prefix) do
+        case build.(seed) do
+          {:ok, result} ->
+            {:ok, receipt, restore.(seed), restore_result(result, restore), pipeline}
+
+          error ->
+            Store.release_resources(opts, reservation(receipt))
+            error
+        end
+      end
+    end)
+  end
+
+  defp kind(opts),
+    do: if(Crawler.MediaType.javascript?(opts[:content_type]), do: :script, else: :markup)
+
+  defp restore_result(%{collection: collection, css_collection: css} = prepared, restore) do
+    %{
+      prepared
+      | collection: restore_result(collection, restore),
+        css_collection: restore_result(css, restore)
+    }
+  end
+
+  defp restore_result(%{budget: budget} = result, restore),
+    do: %{result | budget: restore.(budget)}
+
+  # The analysis keeps the budget that it started from, for its cached copies.
+  defp restore_analysis(%{allocation: allocation} = analysis, restore) do
+    allocation = %{allocation | seed: restore.(allocation.seed)}
+    %{analysis | budget: restore.(analysis.budget), allocation: allocation}
   end
 
   defp analysis_required?(opts) do
@@ -419,6 +462,22 @@ defmodule Crawler.Fetcher do
     end
   end
 
+  defp decode_share(body, opts, pipeline, restore) do
+    available = Budget.available(pipeline.budget)
+
+    with {:ok, receipt, capacity} <- reserve_staged(opts, pipeline, :response, available, false),
+         {:ok, seed} <- Budget.charge(pipeline.budget, available - capacity) do
+      case Charset.decode_owned_result(body, opts, seed) do
+        {:ok, decoded, budget, ownership} ->
+          {:ok, receipt, restore.(seed), {decoded, restore.(budget), ownership}}
+
+        error ->
+          Store.release_resources(opts, reservation(receipt))
+          error
+      end
+    end
+  end
+
   defp key_acquire_frame(opts, budget, held) do
     with :ok <- Deadline.check(opts.crawler_deadline),
          {:ok, key, budget} <- Analysis.lexical_key_result(opts, budget),
@@ -473,11 +532,12 @@ defmodule Crawler.Fetcher do
   end
 
   defp decode_source(body, opts, pipeline, token) do
-    available = Budget.available(pipeline.budget)
+    decoded =
+      Budget.with_estimate(pipeline.budget, byte_size(body), fn budget, _attempt, restore ->
+        decode_share(body, opts, %{pipeline | budget: budget}, restore)
+      end)
 
-    with {:ok, receipt, capacity} <- reserve_staged(opts, pipeline, :response, available, false),
-         {:ok, seed} <- Budget.charge(pipeline.budget, available - capacity),
-         {:ok, decoded, budget, ownership} <- Charset.decode_owned_result(body, opts, seed) do
+    with {:ok, receipt, seed, {decoded, budget, ownership}} <- decoded do
       copy = if ownership == :retained, do: 128 + min(byte_size(decoded), 64), else: 0
       commit = {:commit_response, receipt, max(budget.retained - seed.retained, copy), copy}
       backing = if ownership == :borrowed, do: opts.body_resource, else: receipt
@@ -552,19 +612,26 @@ defmodule Crawler.Fetcher do
   end
 
   defp lexical_candidate(body, opts, pipeline) do
-    with {:ok, receipt, seed, pipeline} <- reserve_analysis(opts, pipeline.budget, pipeline) do
-      case Analysis.analyze(body, opts, seed) do
-        {:error, :invalid_json} when opts.fetch_kind == :source_map ->
-          Store.release_resources(opts, reservation(receipt))
-          :copy
-
-        {:ok, analysis} ->
-          {:ok, receipt, seed, analysis, pipeline}
-
-        error ->
-          error
+    Budget.with_estimate(pipeline.budget, byte_size(body), kind(opts), fn budget,
+                                                                          _attempt,
+                                                                          restore ->
+      with {:ok, receipt, seed, pipeline} <- reserve_analysis(opts, budget, pipeline) do
+        body
+        |> Analysis.analyze(opts, seed)
+        |> candidate(opts, receipt, seed, pipeline, restore)
       end
-    end
+    end)
+  end
+
+  defp candidate({:ok, analysis}, _opts, receipt, seed, pipeline, restore),
+    do: {:ok, receipt, restore.(seed), restore_analysis(analysis, restore), pipeline}
+
+  defp candidate(error, opts, receipt, _seed, _pipeline, _restore) do
+    Store.release_resources(opts, reservation(receipt))
+
+    if error == {:error, :invalid_json} and opts.fetch_kind == :source_map,
+      do: :copy,
+      else: error
   end
 
   defp publish_analysis(opts, token, receipt, seed, analysis, pipeline) do
@@ -703,22 +770,41 @@ defmodule Crawler.Fetcher do
     }
   end
 
+  # A wait that lasts is told to the Store, for it to notice when this execution
+  # and the one that it waits for hold each other up.
+  @source_patience 250
+
   defp await_source(opts, kind) do
+    with :ok <- Deadline.check(opts.crawler_deadline) do
+      case receive_source(opts, kind, @source_patience) do
+        :none ->
+          :ok = Store.credit_blocked(true)
+          result = receive_source(opts, kind, Deadline.remaining(opts.crawler_deadline))
+          :ok = Store.credit_blocked(false)
+
+          if result == :none,
+            do: {:error, {:deadline, opts.crawler_deadline.kind}},
+            else: result
+
+        result ->
+          result
+      end
+    end
+  end
+
+  defp receive_source(opts, kind, time) do
     source = opts.source_revision
     target = opts.target_handle
     lease = opts.execution_lease
 
-    with :ok <- Deadline.check(opts.crawler_deadline) do
-      receive do
-        {^kind, ^source, ^target, ^lease, reason} when reason in [:ready, :retry] ->
-          Deadline.check(opts.crawler_deadline)
+    receive do
+      {^kind, ^source, ^target, ^lease, reason} when reason in [:ready, :retry] ->
+        Deadline.check(opts.crawler_deadline)
 
-        {^kind, ^source, ^target, ^lease, :retired} ->
-          {:error, :source_retired}
-      after
-        Deadline.remaining(opts.crawler_deadline) ->
-          {:error, {:deadline, opts.crawler_deadline.kind}}
-      end
+      {^kind, ^source, ^target, ^lease, :retired} ->
+        {:error, :source_retired}
+    after
+      min(time, Deadline.remaining(opts.crawler_deadline)) -> :none
     end
   end
 

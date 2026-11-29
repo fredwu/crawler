@@ -92,16 +92,35 @@ defmodule Crawler.HTTP.Body do
 
   defp stream_data(data, request, response) do
     data = iodata(data)
-    state = state(response) || request |> open_body(response) |> fund_with(request)
 
-    case consume(state, data) do
-      {:ok, state} ->
-        {:cont, {request, put(response, state)}}
-
-      {:stop, state} ->
-        {:halt, {request, put(response, close(state))}}
+    with {:ok, state} <- stream_state(request, response),
+         {:ok, state} <- consume(state, data) do
+      {:cont, {request, put(response, state)}}
+    else
+      {:stop, state} -> {:halt, {request, put(response, close(state))}}
     end
   end
+
+  defp stream_state(request, response) do
+    case state(response) do
+      nil -> request |> open_body(response) |> fund_with(request) |> fund_length(response)
+      state -> {:ok, state}
+    end
+  end
+
+  # A body that names its length is funded, with the copy that flattens it, before
+  # the rest arrives. It then waits for credit while it holds almost none.
+  defp fund_length(%{layers: [], fund: fund, max: max} = state, response)
+       when is_function(fund, 1) do
+    with [value] <- Req.Response.get_header(response, "content-length"),
+         {length, ""} when length >= 0 and length <= max <- Integer.parse(value) do
+      ensure(state, 2 * length)
+    else
+      _ -> {:ok, state}
+    end
+  end
+
+  defp fund_length(state, _response), do: {:ok, state}
 
   def finish({request, %Req.Response{} = response}) do
     case state(response) do

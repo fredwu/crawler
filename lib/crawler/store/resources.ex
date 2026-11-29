@@ -175,6 +175,7 @@ defmodule Crawler.Store.Resources do
       pressed?: false,
       waiting?: false,
       stall: nil,
+      gives_way?: false,
       pending: 0,
       order: state.arena_next,
       body: nil,
@@ -275,13 +276,20 @@ defmodule Crawler.Store.Resources do
   @doc "Ends the wait that `press/2` started."
   def granted(state, arena), do: waiting(state, arena, false)
 
-  defp waiting(state, arena, waiting?) do
+  @doc """
+  Marks an arena that waits for the result of other work, or ends that. It cannot
+  release credit before that work does, but it is not the one to give way.
+  """
+  def block(state, arena), do: waiting(state, arena, true, :work)
+  def unblock(state, arena), do: waiting(state, arena, false)
+
+  defp waiting(state, arena, waiting?, reason \\ :credit) do
     case state.arenas[arena] do
       %{open?: true, waiting?: before} = record when before != waiting? ->
-        record = %{record | waiting?: waiting?, stall: nil}
+        record = %{record | waiting?: waiting?, stall: nil, gives_way?: false}
 
         waiters =
-          if waiting?,
+          if waiting? and reason == :credit,
             do: Map.put(state.waiters, arena, record.order),
             else: Map.delete(state.waiters, arena)
 
@@ -299,30 +307,60 @@ defmodule Crawler.Store.Resources do
   @doc """
   Whether `arena`, which waits, can only be helped by other waits: every open
   arena that could release what it needs waits too, and no grant that another
-  process can still settle is left. The arena that became large last then has
-  to give way, or the youngest when none is large, and `mark/3` must find the ledger unchanged since its last call.
+  process can still settle is left.
   """
   def stalled?(state, arena) do
     run = state.arenas[arena].run
-    run_bound? = run_bound?(state, arena)
-    tally = if run_bound?, do: state.runs[run].tally, else: state.tally
-
-    tally.waiting == tally.open and tally.pending == tally.open_pending and
-      arena == last(state, run, run_bound?)
+    tally = if run_bound?(state, arena), do: state.runs[run].tally, else: state.tally
+    tally.waiting == tally.open and tally.pending == tally.open_pending
   end
 
-  # Arenas that hold little fail only when no large one is left: their failure
-  # would release little.
-  defp last(state, run, run_bound?),
-    do:
-      last_of(state, state.large, run, run_bound?) ||
-        last_of(state, state.waiters, run, run_bound?)
+  @doc """
+  Ends a stall that holds `arena`: marks the waits that have to give way. Large
+  ones keep their turn in the order in which they became large, as far as the
+  credit that all of them hold or could get pays what they still need. The last
+  always gives way. Arenas that hold little give way one at a time, the youngest
+  first, and only when no large one waits: their failure would release little.
+  """
+  def give_way(state, arena) do
+    case waits(state, arena, state.large) do
+      [] -> state |> waits(arena, state.waiters) |> Enum.take(-1) |> mark_waits(state)
+      large -> large |> excess(state) |> mark_waits(state)
+    end
+  end
 
-  defp last_of(state, orders, run, run_bound?) do
-    orders
-    |> Enum.filter(fn {arena, _order} -> not run_bound? or state.arenas[arena].run == run end)
-    |> Enum.max_by(&elem(&1, 1), fn -> {nil, nil} end)
-    |> elem(0)
+  def gives_way?(state, arena), do: state.arenas[arena].gives_way?
+
+  # The credit waits among `orders` that the same cap limits, the oldest first.
+  defp waits(state, arena, orders) do
+    run = state.arenas[arena].run
+    run_bound? = run_bound?(state, arena)
+
+    for {other, _order} <- Enum.sort_by(orders, &elem(&1, 1)),
+        is_map_key(state.waiters, other),
+        not run_bound? or state.arenas[other].run == run,
+        do: other
+  end
+
+  defp excess(waits, state) do
+    free = state.limit - state.used - state.budget.global
+    held = &state.arenas[&1].granted
+    credit = free + Enum.sum(Enum.map(waits, held))
+
+    {kept, _credit} =
+      Enum.reduce_while(waits, {0, credit}, fn arena, {kept, credit} ->
+        credit = credit - held.(arena) - (need(state, arena) || 0)
+        if credit >= 0, do: {:cont, {kept + 1, credit}}, else: {:halt, {kept, credit}}
+      end)
+
+    Enum.drop(waits, min(kept, length(waits) - 1))
+  end
+
+  defp mark_waits(waits, state) do
+    Enum.reduce(waits, state, fn arena, state ->
+      record = %{state.arenas[arena] | gives_way?: true}
+      %{state | arenas: Map.put(state.arenas, arena, record)}
+    end)
   end
 
   @doc """

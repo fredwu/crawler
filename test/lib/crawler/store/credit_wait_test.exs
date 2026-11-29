@@ -134,8 +134,81 @@ defmodule Crawler.Store.CreditWaitTest do
   test "a lone execution that the budget cannot pay fails before its deadline" do
     filler = start_filler(free_credit() - 4_000_000, Process.whereis(Store))
     send(filler, {:grow, 8_000_000})
+    assert_receive {:grown, ^filler, {:error, {:limit, :max_retained_bytes}}}, 200
+    send(filler, :done)
+  end
+
+  test "a lone execution waits while a dead holder's credit is still being released" do
+    filler = start_filler(free_credit() - 4_000_000)
+    :sys.replace_state(Store, &%{&1 | draining_holders: MapSet.new([self()])})
+    send(filler, {:grow, 8_000_000})
+    refute_receive {:grown, ^filler, _}, 100
+    :sys.replace_state(Store, &%{&1 | draining_holders: MapSet.new()})
     assert_receive {:grown, ^filler, {:error, {:limit, :max_retained_bytes}}}, 3_000
     send(filler, :done)
+  end
+
+  # The first waits for the second's robots file, and the second for credit that
+  # only the first could release.
+  test "an execution that waits for another's result counts as waiting" do
+    test = self()
+    scope = make_ref()
+    generation = Store.generation(scope)
+    on_exit(fn -> Store.dispose_scope(scope) end)
+    share = div(free_credit(), 2) - 4_000_000
+    opts = %{scope: scope, generation: generation, attempt_timeout: 30_000}
+    origin = "https://blocked.test"
+
+    owner =
+      start_holder(opts, share, fn owned ->
+        :owner = Store.claim_robots(scope, origin, generation, nil, "Crawler", owned)
+        send(test, {:owns, self()})
+
+        receive do
+          :grow -> send(test, {:grown, Store.reserve_resource(owned, :scratch, 12_000_000)})
+        end
+      end)
+
+    assert_receive {:owns, ^owner}
+
+    dependent =
+      start_holder(opts, share, fn owned ->
+        send(test, {:waits, self()})
+
+        send(
+          test,
+          {:answered, Store.claim_robots(scope, origin, generation, nil, "Crawler", owned)}
+        )
+      end)
+
+    assert_receive {:waits, ^dependent}
+    Crawler.TestHelpers.wait(fn -> assert :sys.get_state(Store).resources.tally.waiting == 1 end)
+    send(owner, :grow)
+    assert_receive {:grown, {:error, {:limit, :max_retained_bytes}}}, 3_000
+
+    # The owner's end answers the dependent, which no longer waits.
+    assert_receive {:answered, _answer}, 3_000
+    Crawler.TestHelpers.wait(fn -> assert :sys.get_state(Store).resources.tally.waiting == 0 end)
+  end
+
+  defp start_holder(opts, bytes, callback) do
+    test = self()
+
+    spawn_link(fn ->
+      Crawler.Execution.run(Map.put(opts, :max_analysis_bytes, 67_108_864), fn owned ->
+        for _ <- 1..16 do
+          {:ok, receipt} = Store.reserve_resource(owned, :scratch, div(bytes, 16))
+          :ok = Store.commit_resource(receipt, div(bytes, 16))
+        end
+
+        send(test, {:held, self()})
+        callback.(owned)
+        :ok
+      end)
+    end)
+
+    assert_receive {:held, executor}
+    executor
   end
 
   test "an execution that still works is waited for", _c do
@@ -355,7 +428,12 @@ defmodule Crawler.Store.CreditWaitTest do
     {{second, _, _}, ledger} = open_body(ledger, 21_000_000)
     ledger = ledger |> Resources.press(first) |> Resources.press(second) |> with_budget()
 
-    assert Enum.filter([first, second], &Resources.stalled?(ledger, &1)) == [second]
+    assert Enum.all?([first, second], &Resources.stalled?(ledger, &1))
+
+    for seen_by <- [first, second] do
+      ledger = Resources.give_way(ledger, seen_by)
+      assert Enum.filter([first, second], &Resources.gives_way?(ledger, &1)) == [second]
+    end
   end
 
   # A process that has ended its work can need a moment to release what it holds.
@@ -380,6 +458,44 @@ defmodule Crawler.Store.CreditWaitTest do
     assert {0, ledger} = Resources.mark(ledger, arena, external, 3_000)
     ledger = ledger |> Resources.granted(other) |> Resources.press(other)
     assert {0, _} = Resources.mark(ledger, arena, external, 3_600)
+  end
+
+  # 64 MB pay three whole bodies of 21 MB, so the three oldest keep their turn.
+  test "every large wait that cannot fit gives way at once" do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+
+    {bodies, ledger} =
+      Enum.map_reduce(1..5, ledger, fn _, ledger ->
+        {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+
+        grown =
+          Resources.extend(
+            %{with_budget(ledger) | limit: 640_000_000},
+            receipt,
+            lease,
+            12_000_000
+          )
+
+        {:ok, ledger, _} = grown
+        {arena, Resources.press(%{ledger | limit: 64_000_000}, arena)}
+      end)
+
+    ledger = Resources.give_way(with_budget(ledger), hd(bodies))
+
+    assert Enum.map(bodies, &Resources.gives_way?(ledger, &1)) ==
+             [false, false, false, true, true]
+
+    # One that was granted credit after all goes on.
+    granted = Resources.granted(ledger, List.last(bodies))
+    refute Resources.gives_way?(granted, List.last(bodies))
+  end
+
+  test "a lone large wait gives way even when its need would fit" do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+    {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+    {:ok, ledger, _} = Resources.extend(with_budget(ledger), receipt, lease, 12_000_000)
+    ledger = ledger |> Resources.press(arena) |> with_budget() |> Resources.give_way(arena)
+    assert Resources.gives_way?(ledger, arena)
   end
 
   # The execution is open and waits, but the process that it gave its grant to

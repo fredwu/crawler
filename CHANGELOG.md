@@ -36,7 +36,7 @@
 ### Changed
 
 - A response body is funded as it arrives with a streaming adapter. A request through an adapter that returns the whole body at once, such as `Req.Test`, reserves `:max_body` bytes first, so fewer of them run at once.
-- Large requests take turns when the shared budget cannot hold them together: the oldest keeps the memory that it can still need, and the others wait. When every running request waits for memory, the newest large one ends with `{:error, {:limit, :max_retained_bytes}}`. A crawl whose pages do not fit the budget can take longer to report it.
+- Large requests take turns when the shared budget cannot hold them together: the oldest keeps the memory that it can still need, and the others wait. When every running request waits for memory, the newest large one ends with `{:error, {:limit, :max_retained_bytes}}`. A crawl whose large files do not fit the budget can take longer to report it.
 - A body and the copy that Crawler keeps are funded together, so a body close to `:max_body` can reach a memory limit slightly sooner.
 - A `robots.txt` request whose run ends returns the error of that run. An unexpected local error blocks its page but is not cached for the origin.
 - Archive staging writes one metadata file for each page, hard-links copied files to their staged source when the filesystem allows it, and no longer fsyncs. Atomicity still covers process and VM failure, not power loss.
@@ -48,6 +48,7 @@
 - Cache a temporary `robots.txt` failure as a disallow for its origin for `:robots_failure_ttl` milliseconds, so one failure is fetched once per origin.
 - Refuse a redirect to a URL that its `robots.txt` disallows, and do not download a disallowed sitemap.
 - Run up to `:workers` fetches at once under the default limits; an execution now draws memory credit as it needs it instead of reserving its worst case first.
+- Reserve analysis memory by the size of a page, stylesheet, script, or sitemap, so many more of them are analyzed at once. A document that needs more is analyzed again with the whole `:max_analysis_bytes`.
 - Check archive directories without the Erlang file server, so concurrent archive writes do not wait for one process.
 - Admit concurrent crawls and archives while other crawls hold memory credit. Work that the Store funds waits within its deadline instead of failing with `{:limit, :max_retained_bytes}`.
 - Measure a direct fetch against both the shared budget and its own run's `:max_retained_bytes`.

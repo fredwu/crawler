@@ -80,6 +80,9 @@ defmodule Crawler.Store.Server.Grants do
     end
   end
 
+  def handle({:credit_blocked, blocked?}, {worker, _}, state, _execution),
+    do: {:reply, :ok, ResourceManager.blocked(state, worker, blocked?)}
+
   def handle({:credit_granted, lease}, {worker, _}, state, _execution) do
     case state.executions[lease] do
       %{worker: ^worker, arena: arena} ->
@@ -203,6 +206,9 @@ defmodule Crawler.Store.Server.Grants do
 
     {:reply, if(reply == :ok, do: {:ok, ref}, else: reply), state}
   end
+
+  def info({:credit_unblocked, worker}, state),
+    do: {:noreply, ResourceManager.blocked(state, worker, false)}
 
   def info({:crawler_resource_abandon, receipt, _lease}, state) do
     if Map.has_key?(state.resource_relays, receipt) do
