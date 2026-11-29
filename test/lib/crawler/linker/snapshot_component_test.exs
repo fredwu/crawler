@@ -1,16 +1,11 @@
 defmodule Crawler.Linker.SnapshotComponentTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
   import Crawler.TestHelpers
 
   alias Crawler.ManagedSnapshotHelpers, as: Managed
   alias Crawler.Snapper
-
-  setup do
-    Req.Test.set_req_test_to_shared()
-    on_exit(fn -> Req.Test.set_req_test_to_private() end)
-  end
 
   test "long queries, directory names, case and Unicode retain distinct identities" do
     directory = String.duplicate("A", 80)
@@ -235,14 +230,13 @@ defmodule Crawler.Linker.SnapshotComponentTest do
         {route_key.(url), {body, type}}
       end)
 
-    name = {__MODULE__, make_ref()}
-
-    Req.Test.stub(name, fn conn ->
-      key = conn |> Plug.Conn.request_url() |> route_key.()
-      Crawler.RequestLog.record(requests, key)
-      {body, type} = Map.fetch!(routes, key)
-      conn |> Plug.Conn.put_resp_header("content-type", type) |> Plug.Conn.resp(200, body)
-    end)
+    plug =
+      Crawler.StubPlug.new(fn conn ->
+        key = conn |> Plug.Conn.request_url() |> route_key.()
+        Crawler.RequestLog.record(requests, key)
+        {body, type} = Map.fetch!(routes, key)
+        conn |> Plug.Conn.put_resp_header("content-type", type) |> Plug.Conn.resp(200, body)
+      end)
 
     assert {:ok, opts} =
              Crawler.crawl(page,
@@ -257,7 +251,7 @@ defmodule Crawler.Linker.SnapshotComponentTest do
                max_manifest_bytes: 16 * 1024 * 1024,
                max_depths: 3,
                respect_robots: false,
-               req_options: [plug: {Req.Test, name}, retry: false]
+               req_options: [plug: plug, retry: false]
              )
 
     on_exit(fn ->

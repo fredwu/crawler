@@ -1,16 +1,11 @@
 defmodule Crawler.IPv4SpellingCrawlTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.RequestLog
   alias Crawler.Store
   alias Crawler.URL
 
   import Crawler.ManagedSnapshotHelpers
-
-  setup do
-    Req.Test.set_req_test_to_shared()
-    on_exit(fn -> Req.Test.set_req_test_to_private() end)
-  end
 
   test "IPv4 roots and links fetch each address once and open the saved files" do
     root_url = "http://127.0.0.1/hub"
@@ -105,26 +100,25 @@ defmodule Crawler.IPv4SpellingCrawlTest do
   end
 
   defp plug_options(adapter) do
-    name = {__MODULE__, make_ref()}
+    plug =
+      Crawler.StubPlug.new(fn conn ->
+        request =
+          Req.new(
+            url: %URI{
+              scheme: Atom.to_string(conn.scheme),
+              host: conn.host,
+              port: conn.port,
+              path: conn.request_path,
+              query: if(conn.query_string == "", do: nil, else: conn.query_string)
+            },
+            headers: conn.req_headers
+          )
 
-    Req.Test.stub(name, fn conn ->
-      request =
-        Req.new(
-          url: %URI{
-            scheme: Atom.to_string(conn.scheme),
-            host: conn.host,
-            port: conn.port,
-            path: conn.request_path,
-            query: if(conn.query_string == "", do: nil, else: conn.query_string)
-          },
-          headers: conn.req_headers
-        )
+        {_request, response} = adapter.(request)
+        conn = %{conn | resp_headers: Req.get_headers_list(response)}
+        Plug.Conn.send_resp(conn, response.status, response.body || "")
+      end)
 
-      {_request, response} = adapter.(request)
-      conn = %{conn | resp_headers: Req.get_headers_list(response)}
-      Plug.Conn.send_resp(conn, response.status, response.body || "")
-    end)
-
-    [plug: {Req.Test, name}, retry: false]
+    [plug: plug, retry: false]
   end
 end

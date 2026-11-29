@@ -1,5 +1,5 @@
 defmodule Crawler.Linker.SnapshotTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
   import Crawler.TestHelpers
@@ -8,11 +8,6 @@ defmodule Crawler.Linker.SnapshotTest do
   alias Crawler.ManagedSnapshotHelpers, as: Managed
   alias Crawler.Snapper
   alias Crawler.URL
-
-  setup do
-    Req.Test.set_req_test_to_shared()
-    on_exit(fn -> Req.Test.set_req_test_to_private() end)
-  end
 
   @utf8_bom <<0xEF, 0xBB, 0xBF>>
 
@@ -452,15 +447,14 @@ defmodule Crawler.Linker.SnapshotTest do
         {Crawler.URL.canonical(url), {body, type}}
       end)
 
-    name = {__MODULE__, make_ref()}
+    plug =
+      Crawler.StubPlug.new(fn conn ->
+        key = fixture_route_key(conn, routes)
 
-    Req.Test.stub(name, fn conn ->
-      key = fixture_route_key(conn, routes)
-
-      Crawler.RequestLog.record(requests, key)
-      {body, type} = Map.fetch!(routes, key)
-      conn |> Plug.Conn.put_resp_header("content-type", type) |> Plug.Conn.resp(200, body)
-    end)
+        Crawler.RequestLog.record(requests, key)
+        {body, type} = Map.fetch!(routes, key)
+        conn |> Plug.Conn.put_resp_header("content-type", type) |> Plug.Conn.resp(200, body)
+      end)
 
     scope = Crawler.TestHelpers.unique_scope("managed-snapshot")
 
@@ -489,7 +483,7 @@ defmodule Crawler.Linker.SnapshotTest do
                respect_robots: false,
                url_filter: Crawler.AllowFilter,
                req_options: [
-                 plug: {Req.Test, name},
+                 plug: plug,
                  plugins: [&fixture_transport/1],
                  retry: false
                ]

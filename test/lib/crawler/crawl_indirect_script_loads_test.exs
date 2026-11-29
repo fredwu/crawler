@@ -1,5 +1,5 @@
 defmodule Crawler.CrawlIndirectScriptLoadsTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   import Crawler.ManagedSnapshotHelpers
 
@@ -22,11 +22,6 @@ defmodule Crawler.CrawlIndirectScriptLoadsTest do
   @open %{"open" => "1"}
   @none %{}
   @secret "Bearer secret"
-
-  setup do
-    Req.Test.set_req_test_to_shared()
-    on_exit(fn -> Req.Test.set_req_test_to_private() end)
-  end
 
   test "new URL bases use the script, the opened page, or the document base" do
     scope = unique_scope("indirect-bases")
@@ -580,28 +575,27 @@ defmodule Crawler.CrawlIndirectScriptLoadsTest do
   end
 
   defp serve(hits, routes) do
-    name = {__MODULE__, make_ref()}
+    plug =
+      Crawler.StubPlug.new(fn conn ->
+        request =
+          Req.new(
+            url: %URI{
+              scheme: Atom.to_string(conn.scheme),
+              host: conn.host,
+              port: conn.port,
+              path: conn.request_path,
+              query: if(conn.query_string == "", do: nil, else: conn.query_string)
+            },
+            headers: conn.req_headers
+          )
 
-    Req.Test.stub(name, fn conn ->
-      request =
-        Req.new(
-          url: %URI{
-            scheme: Atom.to_string(conn.scheme),
-            host: conn.host,
-            port: conn.port,
-            path: conn.request_path,
-            query: if(conn.query_string == "", do: nil, else: conn.query_string)
-          },
-          headers: conn.req_headers
-        )
+        record(hits, request)
+        response = route_response(request, routes)
+        conn = %{conn | resp_headers: Req.get_headers_list(response)}
+        Plug.Conn.send_resp(conn, response.status, response.body || "")
+      end)
 
-      record(hits, request)
-      response = route_response(request, routes)
-      conn = %{conn | resp_headers: Req.get_headers_list(response)}
-      Plug.Conn.send_resp(conn, response.status, response.body || "")
-    end)
-
-    [plug: {Req.Test, name}, retry: false]
+    [plug: plug, retry: false]
   end
 
   defp route_response(request, routes) do

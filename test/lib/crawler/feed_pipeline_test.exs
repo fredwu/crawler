@@ -1,5 +1,5 @@
 defmodule Crawler.FeedPipelineTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -7,12 +7,6 @@ defmodule Crawler.FeedPipelineTest do
 
   alias Crawler.Store.Page
   alias Crawler.StoreInspection
-
-  setup do
-    Req.Test.set_req_test_to_shared()
-    on_exit(fn -> Req.Test.set_req_test_to_private() end)
-    :ok
-  end
 
   test "UTF16 feeds and XML keep decode, lexical facts and control output on one ledger" do
     for {type, element, control?} <- [
@@ -26,11 +20,13 @@ defmodule Crawler.FeedPipelineTest do
       on_exit(fn -> Store.dispose_scope(scope) end)
       source = "<?xml version=\"1.0\"?><#{element}><title>界</title></#{element}>"
       wire = :unicode.characters_to_binary(source, :utf8, {:utf16, :little})
-      name = {__MODULE__, make_ref()}
 
-      Req.Test.stub(name, fn conn ->
-        conn |> Plug.Conn.put_resp_header("content-type", type) |> Plug.Conn.send_resp(200, wire)
-      end)
+      plug =
+        Crawler.StubPlug.new(fn conn ->
+          conn
+          |> Plug.Conn.put_resp_header("content-type", type)
+          |> Plug.Conn.send_resp(200, wire)
+        end)
 
       assert %Page{} =
                page =
@@ -39,7 +35,7 @@ defmodule Crawler.FeedPipelineTest do
                  url: "https://feed-pipeline.test/document",
                  respect_robots: false,
                  store: Store,
-                 req_options: [plug: {Req.Test, name}]
+                 req_options: [plug: plug]
                })
 
       assert String.valid?(page.body)
@@ -67,24 +63,24 @@ defmodule Crawler.FeedPipelineTest do
     scope = make_ref()
     parent = self()
     on_exit(fn -> Store.dispose_scope(scope) end)
-    name = {__MODULE__, make_ref()}
 
     feed =
       "<rss><channel><item><link>https://feed-pipeline.test/child</link></item></channel></rss>"
 
-    Req.Test.stub(name, fn conn ->
-      if conn.request_path == "/feed" do
-        conn
-        |> Plug.Conn.put_resp_header("content-type", "application/rss+xml")
-        |> Plug.Conn.send_resp(200, feed)
-      else
-        send(parent, :feed_child_requested)
+    plug =
+      Crawler.StubPlug.new(fn conn ->
+        if conn.request_path == "/feed" do
+          conn
+          |> Plug.Conn.put_resp_header("content-type", "application/rss+xml")
+          |> Plug.Conn.send_resp(200, feed)
+        else
+          send(parent, :feed_child_requested)
 
-        conn
-        |> Plug.Conn.put_resp_header("content-type", "text/plain")
-        |> Plug.Conn.send_resp(200, "child")
-      end
-    end)
+          conn
+          |> Plug.Conn.put_resp_header("content-type", "text/plain")
+          |> Plug.Conn.send_resp(200, "child")
+        end
+      end)
 
     assert {:ok, opts} =
              Crawler.crawl("https://feed-pipeline.test/feed",
@@ -93,7 +89,7 @@ defmodule Crawler.FeedPipelineTest do
                workers: 1,
                max_pages: 1,
                respect_robots: false,
-               req_options: [plug: {Req.Test, name}]
+               req_options: [plug: plug]
              )
 
     on_exit(fn -> Crawler.stop(opts) end)
