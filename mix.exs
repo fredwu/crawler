@@ -45,7 +45,7 @@ defmodule Crawler.Mixfile do
       {:recode, "~> 0.8", only: :dev},
       {:ex_doc, ">= 0.0.0", only: :dev},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:plug, "~> 1.19.5", only: :test}
+      {:plug, "~> 1.20.4", only: :test}
     ]
   end
 
