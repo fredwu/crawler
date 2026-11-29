@@ -17,7 +17,8 @@ defmodule Crawler.HTTP.Transport do
   @doc """
   Whether the request's adapter delivers the body in chunks as it arrives. Only
   the Finch adapter with this boundary's own stream function does; any other
-  adapter may deliver the whole body at once.
+  adapter may deliver the whole body at once. Ask before the transport runs:
+  it wraps the stream function that this answer reads.
   """
   def streams?(request) do
     adapter = Req.Request.get_private(request, :crawler_transport_adapter)

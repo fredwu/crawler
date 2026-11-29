@@ -115,6 +115,15 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
+  @doc "The charge of the record that `admit/4` stores."
+  def admission_bytes(target, representation_id, interpretation_id) do
+    charge(target, %{
+      representation_id: representation_id,
+      interpretation_id: interpretation_id,
+      outcome: nil
+    })
+  end
+
   def reserve(state, ticket, area, path, bytes) do
     with :ok <- writable(state, area),
          true <- handle?(ticket) or {:error, :invalid_handle},

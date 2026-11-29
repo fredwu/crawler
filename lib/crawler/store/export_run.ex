@@ -17,6 +17,8 @@ defmodule Crawler.Store.ExportRun do
   @owner_bytes 131_072
   @driver_bytes 16_384
   @close_retry 10
+  # A settlement reservation's entry in its record.
+  @settling_bytes 192
   @refresh_bytes 8_192
 
   def refresh_bytes, do: @refresh_bytes
@@ -115,13 +117,14 @@ defmodule Crawler.Store.ExportRun do
              quiescent?: true
            },
            {:ok, token, helper} <- Export.close(record.helper, record.epoch, proof, job),
-           {:ok, frontier} <- Frontier.wait(scheduler.frontier, target, :finalizer_driver) do
-        record = %{record | helper: helper}
-        state = put(%{state | scheduler: %{scheduler | frontier: frontier}}, record.run, record)
+           {:ok, frontier} <- Frontier.wait(scheduler.frontier, target, :finalizer_driver),
+           candidate = %{state | scheduler: %{scheduler | frontier: frontier}},
+           {:ok, state} <- grow_owner(candidate, opts, %{record | helper: helper}) do
         Authority.put_export_writer(opts[:scope], opts.generation, record.epoch, :closed)
         {{:ok, %{epoch: record.epoch, close_token: token, target_handle: target}}, state}
       else
         {:busy, _helper} -> {:busy, state}
+        {:unfunded, error} -> {ResourceManager.unheld_credit_reply(state, error), state}
         {:limited, key, _scheduler} -> {{:error, {:limit, key}}, state}
         {:error, reason, _scheduler} -> {{:error, reason}, state}
         {:error, reason} -> {{:error, reason}, state}
@@ -176,17 +179,22 @@ defmodule Crawler.Store.ExportRun do
       Map.get(state.css_unsettled, key, 0) == 0
   end
 
-  def css_revision(state, key, group, revision) do
+  @doc """
+  Applies a stylesheet revision that its cache has committed, so it cannot be
+  refused. `receipt` is the Store's hold that carries the credit for it; see
+  `Export.invalidation_bytes/2`.
+  """
+  def css_revision(state, key, group, revision, receipt) do
     case state.exports[key] do
       %{helper: %{phase: :admitting}, failure: nil} = record ->
-        invalidate_css(state, key, group, revision, record)
+        invalidate_css(state, key, group, revision, receipt, record)
 
       _ ->
         state
     end
   end
 
-  defp invalidate_css(state, key, group, revision, record) do
+  defp invalidate_css(state, key, group, revision, receipt, record) do
     current = record.helper.groups[group]
 
     if current && current.version.revision === revision do
@@ -195,10 +203,53 @@ defmodule Crawler.Store.ExportRun do
       serial = record.css_epoch + 1
 
       case Export.invalidate(record.helper, group, %{serial: serial, revision: revision}) do
-        {:ok, helper} -> put(state, key, %{record | helper: helper, css_epoch: serial})
-        {:error, reason} -> fail(state, key, reason)
+        {:ok, helper} ->
+          prepaid(state, key, %{record | helper: helper, css_epoch: serial}, receipt)
+
+        {:error, reason} ->
+          fail(state, key, reason)
       end
     end
+  end
+
+  # Moves the record's growth out of the hold that prepaid it.
+  defp prepaid(state, key, record, receipt) do
+    growth = max(charge(record) - record.reserved_bytes, 0)
+    moved = Resources.transfer_hold(state.resources, receipt, self(), growth)
+
+    case ResourceManager.transition(state, moved) do
+      {:ok, state} -> put(state, key, record)
+      {{:error, _}, state} -> fail(state, key, {:limit, :max_retained_bytes})
+    end
+  end
+
+  @doc """
+  Reserves the charge that settling `target` adds to its export. Job admission
+  can still be refused; the settlement cannot.
+  """
+  def reserve_settlement(state, run, target) do
+    with %{failure: nil, helper: %{phase: :admitting} = helper} = record <- state.exports[run],
+         %{job: %{kind: kind} = job} when kind in [:fetch, :interpret] <-
+           state.scheduler.frontier.jobs[target],
+         false <- Map.has_key?(helper.targets, target) or Map.has_key?(record.settling, target),
+         {:ok, bytes} <- Export.admission_bytes(helper, job) do
+      # The reservation keeps its own map entry.
+      bytes = bytes + @settling_bytes
+      settling = Map.put(record.settling, target, bytes)
+
+      put(state, run, %{
+        record
+        | settling: settling,
+          settling_bytes: record.settling_bytes + bytes
+      })
+    else
+      _ -> state
+    end
+  end
+
+  defp settling(record, target) do
+    {bytes, settling} = Map.pop(record.settling, target, 0)
+    %{record | settling: settling, settling_bytes: record.settling_bytes - bytes}
   end
 
   def ensure(state, opts) do
@@ -1451,7 +1502,8 @@ defmodule Crawler.Store.ExportRun do
              {:ok, helper} <- admit(record.helper, epoch, job),
              {:ok, helper} <-
                register_response(helper, epoch, job, operation, content_type, final_url),
-             {:ok, record} <- remember_context(%{record | helper: helper}, job, final_url) do
+             record = settling(%{record | helper: helper}, job.id),
+             {:ok, record} <- remember_context(record, job, final_url) do
           {:reply, :ok, record}
         else
           {:error, _} = error -> error
@@ -1605,7 +1657,7 @@ defmodule Crawler.Store.ExportRun do
          true <- is_nil(state.executions[opts.execution_lease][:export_refresh]),
          %{kind: :snapshot, actual: nil, capacity: capacity} <-
            Resources.receipt(state.resources, receipt) do
-      refresh_reply(state, opts, key, record, receipt, capacity, limit, metadata)
+      refresh_reply(state, opts, record, receipt, capacity, limit, metadata)
     else
       _ -> {{:error, :stale_export}, state}
     end
@@ -1660,11 +1712,11 @@ defmodule Crawler.Store.ExportRun do
   defp selected_group_versions(_helper, _ids, _remaining, _count, _versions),
     do: {:error, {:limit, :max_retained_bytes}}
 
-  defp refresh_reply(state, opts, key, record, receipt, capacity, limit, metadata) do
+  defp refresh_reply(state, opts, record, receipt, capacity, limit, metadata) do
     case reserve_refresh(state, opts, metadata) do
       {:ok, metadata, state} ->
         {reply, state} =
-          select_refresh(state, opts, key, record, receipt, capacity, limit, metadata)
+          select_refresh(state, opts, record, receipt, capacity, limit, metadata)
 
         if state.executions[opts.execution_lease][:export_refresh],
           do: {reply, state},
@@ -1716,7 +1768,7 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
-  defp select_refresh(state, opts, key, record, receipt, capacity, limit, metadata) do
+  defp select_refresh(state, opts, record, receipt, capacity, limit, metadata) do
     eligible = fn target ->
       match?(%{status: :succeeded}, Frontier.outcome(state.scheduler.frontier, target))
     end
@@ -1729,21 +1781,26 @@ defmodule Crawler.Store.ExportRun do
 
         with {:ok, rows} <- refresh_rows(record, helper, ids, ceiling),
              payload = {:batch, rows, visited},
-             {:ok, bytes} <- Retained.copy_bytes(payload, ceiling) do
-          case commit_reply(state, opts, receipt, capacity, bytes) do
+             {:ok, bytes} <- Retained.copy_bytes(payload, ceiling),
+             {:ok, grown} <- grow_owner(state, opts, %{record | helper: helper}) do
+          case commit_reply(grown, opts, receipt, capacity, bytes) do
             {:ok, state} ->
-              state = put(state, key, %{record | helper: helper})
               remember_refresh(state, opts, receipt, metadata, owner, ids, helper, payload)
 
-            {error, state} ->
+            {error, _grown} ->
               {error, state}
           end
         else
-          error -> {error, state}
+          {:unfunded, error} ->
+            {ResourceManager.shortfall_reply(state, error, opts.execution_lease), state}
+
+          error ->
+            {error, state}
         end
 
-      {status, helper} when status in [:waiting, :done] ->
-        {status, put(state, key, %{record | helper: helper})}
+      # Nothing was visited, so nothing changed.
+      {status, _helper} when status in [:waiting, :done] ->
+        {status, state}
 
       error ->
         {error, state}
@@ -2041,7 +2098,8 @@ defmodule Crawler.Store.ExportRun do
       record ->
         with {:ok, helper} <- admit(record.helper, record.epoch, job),
              {:ok, helper} <- settle_helper(helper, record.epoch, job.id, outcome) do
-          {:ok, progress(put(state, key, %{record | helper: helper}), key)}
+          record = settling(%{record | helper: helper}, job.id)
+          {:ok, progress(put(state, key, record), key)}
         else
           error -> error
         end
@@ -2109,7 +2167,7 @@ defmodule Crawler.Store.ExportRun do
          id = Base.encode16(:crypto.strong_rand_bytes(12), case: :lower),
          epoch = make_ref(),
          {:ok, helper} <- Export.new(id, key, epoch, limits),
-         bytes = charge(helper),
+         bytes = charge(%{helper: helper, settling_bytes: 0}),
          :ok <- export_admission(state, key, bytes, opts),
          {:ok, automatic} <- automatic_options(opts) do
       record = %{
@@ -2129,6 +2187,8 @@ defmodule Crawler.Store.ExportRun do
         cleanup_failure: nil,
         waiters: %{},
         css_epoch: 0,
+        settling: %{},
+        settling_bytes: 0,
         custody: %{},
         dispatch_base: nil,
         target_contexts: %{},
@@ -2462,11 +2522,13 @@ defmodule Crawler.Store.ExportRun do
 
   @doc """
   Stores an export record and charges what it holds now: the owner record plus
-  its manifest and descriptors, which grow on demand up to `:max_manifest_bytes`.
+  its manifest and descriptors, which grow on demand up to `:max_manifest_bytes`,
+  and what it reserved for settlements. A retired record keeps its whole charge
+  until it is dropped.
   """
   def put(state, key, record) do
-    charged = charge(record.helper)
     previous = Map.get(state.exports, key, record).reserved_bytes
+    charged = if record.retired?, do: max(charge(record), previous), else: charge(record)
 
     %{
       state
@@ -2475,12 +2537,15 @@ defmodule Crawler.Store.ExportRun do
     }
   end
 
-  defp charge(helper),
-    do: @owner_bytes + helper.manifest.metadata_bytes + helper.descriptor_bytes
+  defp charge(%{helper: helper, settling_bytes: settling}),
+    do: @owner_bytes + helper.manifest.metadata_bytes + helper.descriptor_bytes + settling
 
-  # Charges the record's growth before a reservation that depends on it, so the
-  # ledger that funds the reservation already counts the growth.
-  defp grow_owner(state, opts, record) do
+  @doc """
+  Charges the record's growth, or answers `{:unfunded, error}`. A reservation
+  that depends on the growth follows it, so the ledger that funds the
+  reservation already counts the growth.
+  """
+  def grow_owner(state, opts, record) do
     with {:reply, :ok, record} <-
            funded({:reply, :ok, record}, state, opts, state.exports[record.run]),
          do: {:ok, put(state, record.run, record)}
@@ -2490,7 +2555,7 @@ defmodule Crawler.Store.ExportRun do
   # Store-wide and the run's retained budget. Without it the command is not
   # applied; `change/5` then ends the export at that limit.
   defp funded({:reply, _reply, next} = result, state, opts, record) do
-    growth = charge(next.helper) - record.reserved_bytes
+    growth = charge(next) - record.reserved_bytes
 
     if growth <= 0 do
       result

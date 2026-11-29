@@ -5,6 +5,7 @@ defmodule Crawler.Store.CreditWaitTest do
   alias Crawler.Deadline
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
+  alias Crawler.Store.Resources
 
   @copy 1_048_576
 
@@ -60,6 +61,73 @@ defmodule Crawler.Store.CreditWaitTest do
 
     refute_receive {:retained, _}, 100
     assert_receive {:retained, {:error, {:limit, :max_retained_bytes}}}, 2_000
+  end
+
+  # Each execution holds a small charge and waits for large growth; none releases
+  # before it gets that growth, and no other work holds credit.
+  test "executions that only wait for each other's small charges all progress" do
+    test = self()
+    count = 8
+    hold = div(free_credit() - 14_000_000, count)
+
+    executions =
+      for index <- 1..count do
+        spawn(fn ->
+          opts = %{scope: make_ref(), attempt_timeout: 10_000}
+
+          Crawler.Execution.run(opts, fn owned ->
+            for _ <- 1..4 do
+              {:ok, receipt} = Store.reserve_resource(owned, :scratch, div(hold, 4))
+              :ok = Store.commit_resource(receipt, div(hold, 4))
+            end
+
+            send(test, {:held, self()})
+
+            receive do
+              :grow -> :ok
+            end
+
+            send(
+              test,
+              {:grown, index, Store.reserve_resource_up_to(owned, :analysis, 20_000_000)}
+            )
+          end)
+        end)
+      end
+
+    executors =
+      for _ <- executions do
+        assert_receive {:held, executor}
+        executor
+      end
+
+    Enum.each(executors, &send(&1, :grow))
+
+    for index <- 1..count do
+      assert_receive {:grown, ^index, {:ok, _receipt, capacity}}, 8_000
+      assert capacity >= 8_000_000
+    end
+  end
+
+  # Growth that has not waited still leaves the margin for small reservations.
+  test "a pressed arena draws into the margin and keeps a quarter of it" do
+    run = {make_ref(), make_ref()}
+    lease = make_ref()
+    budget = %{global: 0, run: fn _ -> 0 end}
+    ledger = %{Resources.new(%{max_retained_bytes: 64_000_000}) | budget: budget}
+
+    {{:ok, arena}, ledger, _} =
+      Resources.acquire(ledger, run, lease, self(), 0, %{arena_cap: 100_000_000})
+
+    large = 60_000_000
+    assert {:error, {:limit, :max_retained_bytes}} = Resources.grow(ledger, arena, large)
+
+    pressed = Resources.press(ledger, arena)
+    assert {:ok, %{used: used}} = Resources.grow(pressed, arena, large)
+    assert used >= large
+
+    over = 64_000_000 - 1_999_999
+    assert {:error, {:limit, :max_retained_bytes}} = Resources.grow(pressed, arena, over)
   end
 
   # An execution in its own run that holds a committed copy and retains it for

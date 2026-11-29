@@ -1044,6 +1044,7 @@ defmodule Crawler.Store do
 
   @credit_backoff 2
   @credit_wait 5_000
+  @credit_press 250
 
   @doc false
   # A reservation that current credit cannot pay waits, within the caller's
@@ -1056,16 +1057,17 @@ defmodule Crawler.Store do
         _ -> Crawler.Deadline.after_ms(@credit_wait, :attempt)
       end
 
-    with_credit(request, deadline, false, @credit_backoff)
+    press = {System.monotonic_time(:millisecond) + @credit_press, credit_lease(opts)}
+    with_credit(request, deadline, false, @credit_backoff, press)
   end
 
-  defp with_credit(request, deadline, retry?, delay) do
+  defp with_credit(request, deadline, retry?, delay, press) do
     case request.(retry?) do
       {:error, :credit_busy} ->
         Process.sleep(min(delay + :rand.uniform(delay), Crawler.Deadline.remaining(deadline)))
 
         case Crawler.Deadline.check(deadline) do
-          :ok -> with_credit(request, deadline, true, min(delay * 2, 50))
+          :ok -> with_credit(request, deadline, true, min(delay * 2, 50), press(press))
           _ -> {:error, {:limit, :max_retained_bytes}}
         end
 
@@ -1073,6 +1075,22 @@ defmodule Crawler.Store do
         reply
     end
   end
+
+  # Executions that each hold small charges can all wait for growth that only
+  # the others' release would allow. One that has waited this long may draw into
+  # the margin that large growth otherwise leaves.
+  defp press({at, lease}) when is_reference(lease) do
+    if System.monotonic_time(:millisecond) >= at do
+      GenServer.call(__MODULE__, {:press_credit, lease})
+      nil
+    else
+      {at, lease}
+    end
+  end
+
+  defp press(_press), do: nil
+
+  defp credit_lease(opts), do: opts[:execution_lease] || resource_lease()
 
   @doc false
   def reserve_resources(opts, specs, release \\ []) do

@@ -1250,7 +1250,7 @@ defmodule Crawler.Export.Filesystem do
 
   defp ancestry(path) do
     Enum.reduce_while(ancestors(path), :ok, fn part, :ok ->
-      case File.lstat(part) do
+      case lstat(part) do
         {:ok, %{type: :directory}} -> {:cont, :ok}
         {:ok, _} -> {:halt, {:error, :unsafe_path}}
         error -> {:halt, error}
@@ -1294,7 +1294,7 @@ defmodule Crawler.Export.Filesystem do
   defp directory_stats([], stats), do: {:ok, Enum.reverse(stats)}
 
   defp directory_stats([path | rest], stats) do
-    case File.lstat(path) do
+    case lstat(path) do
       {:ok, %{type: :directory} = stat} -> directory_stats(rest, [stat | stats])
       {:ok, _} -> {:error, :unsafe_path}
       error -> error
@@ -1338,6 +1338,15 @@ defmodule Crawler.Export.Filesystem do
   end
 
   defp private_stat(_stat, _uid), do: {:error, :unsafe_root}
+
+  @doc """
+  `File.lstat/1` without the file server. Every write checks each ancestor of the
+  root, and one process would run those checks for all exports in turn.
+  """
+  def lstat(path) do
+    with {:ok, info} <- :file.read_link_info(path, [:raw]),
+         do: {:ok, File.Stat.from_record(info)}
+  end
 
   defp identity(path) do
     with {:ok, stat} <- File.lstat(path), do: {:ok, stat_identity(stat)}

@@ -75,6 +75,55 @@ defmodule Crawler.SitemapAccountingTest do
     end)
   end
 
+  for path <- [:execute, :ingest] do
+    test "#{path} funds a gzip file's output and its copy before they exist", %{opts: opts} do
+      comment = fn _ -> "<!--" <> Base.encode16(:crypto.strong_rand_bytes(10_000)) <> "-->" end
+      body = "<urlset>" <> Enum.map_join(1..10, comment) <> "</urlset>"
+      compressed = :zlib.gzip(body)
+      opts = Map.put(opts, :content_type, "application/xml")
+      test = self()
+      scope = opts.scope
+
+      watch = fn
+        nil, {:in, {:"$gen_call", {executor, _}, {:extend_resource, _, receipt, capacity}}}, _ ->
+          # Other modules extend their own receipts beside this one.
+          case :ets.lookup(Crawler.Store.Resources, {:grant, receipt, executor}) do
+            [{_grant, _lease, {^scope, _generation}, _arena}] -> send(test, {:extended, capacity})
+            _ -> :ok
+          end
+
+          nil
+
+        nil, _event, _name ->
+          nil
+      end
+
+      :ok = :sys.install(Store, {watch, nil})
+      on_exit(fn -> :sys.remove(Store, watch) end)
+
+      execute_owned(opts, fn owned ->
+        result =
+          if unquote(path) == :execute,
+            do: execute(owned, response(compressed)),
+            else: Sitemap.ingest(owned, compressed)
+
+        assert result in [:ok, true]
+      end)
+
+      :ok = :sys.remove(Store, watch)
+      paid = if unquote(path) == :ingest, do: byte_size(compressed), else: 0
+      assert Enum.max(extensions()) >= paid + 2 * byte_size(body)
+    end
+  end
+
+  defp extensions do
+    receive do
+      {:extended, capacity} -> [capacity | extensions()]
+    after
+      0 -> [0]
+    end
+  end
+
   test "HTTP gzip decoding and Sitemap do not double charge the entity", %{opts: opts} do
     body = "<urlset/>"
     compressed = :zlib.gzip(body)

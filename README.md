@@ -129,7 +129,7 @@ A crawl that reaches a limit stops that work with `{:error, {:limit, key}}`. A p
 
 All crawls share one retained-memory budget of 64 MiB in `Crawler.Store`. A crawl's `:max_retained_bytes` limits that crawl inside the shared budget and cannot enlarge it. Work that needs memory while other crawls hold it waits within its deadline. The queue-ticket service reads `:max_queue_tickets` and `:max_tracked_queues` from the application environment when it starts; a crawl can lower these values but not raise them.
 
-A response body is funded as it arrives with a streaming adapter, such as the default Finch adapter. An adapter that delivers the whole body at once, such as `Req.Test` or a custom `:adapter` in `:req_options`, allocates the whole body before Crawler funds it; `:max_body` still limits what Crawler keeps.
+A response body is funded as it arrives with a streaming adapter, such as the default Finch adapter. An adapter that delivers the whole body at once, such as `Req.Test` or a custom `:adapter` in `:req_options`, has `:max_body` bytes reserved before each request. About five such requests run at once under the default limits, and the others wait; a lower `:max_body` lets more run.
 
 ## Managed archives
 

@@ -69,6 +69,15 @@ defmodule Crawler.Store.Server.Grants do
     end
   end
 
+  def handle({:press_credit, lease}, {worker, _}, state, _execution) do
+    with true <- Shared.resource_execution_current?(state, lease, worker),
+         %{arena: arena} <- state.executions[lease] do
+      {:reply, :ok, %{state | resources: Resources.press(state.resources, arena)}}
+    else
+      _ -> {:reply, {:error, :stale}, state}
+    end
+  end
+
   def handle({:extend_resource, lease, receipt, capacity}, {worker, _}, state, _execution) do
     if Shared.resource_execution_current?(state, lease, worker) do
       {reply, state} =

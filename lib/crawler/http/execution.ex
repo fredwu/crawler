@@ -5,6 +5,7 @@ defmodule Crawler.HTTP.Execution do
 
   alias Crawler.Deadline
   alias Crawler.HTTP.Failure
+  alias Crawler.HTTP.Transport
 
   @authority_options [
     scope: :crawler_scope,
@@ -30,7 +31,12 @@ defmodule Crawler.HTTP.Execution do
 
     live =
       authority
-      |> Map.merge(%{deadline: deadline, crawler_deadline: deadline, port: port})
+      |> Map.merge(%{
+        deadline: deadline,
+        crawler_deadline: deadline,
+        port: port,
+        streams?: Transport.streams?(request)
+      })
       |> Map.merge(
         Map.take(context, [:control_accounting, :max_body, :body_receipt, :body_funded])
       )

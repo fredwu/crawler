@@ -2,10 +2,10 @@ defmodule Crawler.HTTP.Exchange do
   @moduledoc false
 
   # The adapter, body callback, and body step installed on every prepared request.
-  # Streamed chunks reach `Crawler.HTTP.Body` through the body callback and are
-  # funded before they are kept. A whole body that an adapter delivers at once
-  # reaches the body step already allocated; `max_body` still bounds it. Each hop
-  # returns the credit that its outcome does not need before the next step runs.
+  # An adapter that delivers the whole body at once has the body bound reserved
+  # before its hop runs. Streamed chunks reach `Crawler.HTTP.Body` through the
+  # body callback and are funded before they are kept. Each hop returns the
+  # credit that its outcome does not need before the next step runs.
 
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.Cleanup
@@ -49,6 +49,7 @@ defmodule Crawler.HTTP.Exchange do
     request = Redirect.restore_logging(request)
 
     with :ok <- Execution.check(request),
+         :ok <- Body.reserve(request) |> funded(),
          :ok <- Control.start(request) do
       {returned, response} = run(request)
 
@@ -73,9 +74,13 @@ defmodule Crawler.HTTP.Exchange do
           {returned, Failure.new(reason)} |> Body.narrow() |> Control.account()
       end
     else
+      {:unfunded, reason} -> Req.Request.halt(request, Failure.new(reason))
       {:error, reason} -> Req.Request.halt(request, Control.error(reason))
     end
   end
+
+  defp funded(:ok), do: :ok
+  defp funded({:error, reason}), do: {:unfunded, reason}
 
   defp run(request) do
     Transport.run(%{request | adapter: &Transport.run/1})

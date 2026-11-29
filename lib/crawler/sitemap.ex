@@ -18,8 +18,11 @@ defmodule Crawler.Sitemap do
   alias Crawler.Site
   alias Crawler.Sitemap.Document
   alias Crawler.Store
+  alias Crawler.Store.Retained
   alias Crawler.URL
 
+  # The body's structure beside its bytes.
+  @source_overhead 16_384
   @catalogs [:urlset, :sitemapindex, :rss, :atom, :rdf]
 
   def follow(opts, origin, rules) when is_map(rules) do
@@ -50,9 +53,9 @@ defmodule Crawler.Sitemap do
     with :ok <- check_deadline(opts),
          {:ok, response} <-
            Retryable.unwrap(retrier.perform(fn -> request(opts, prepared) end, opts)),
+         {:ok, body} <- inflate_response(response.body, opts),
          {:ok, _analysis, available} <-
            Store.reserve_resource_up_to(opts, :analysis, opts.max_analysis_bytes),
-         {:ok, body} <- inflate(response.body, opts),
          :ok <- Store.account_control_bytes(account_opts(opts, response), byte_size(body)),
          {:ok, document} <- parse(body, final_url(response, opts.url), opts, available) do
       admit_entries(opts, document.entries)
@@ -137,17 +140,8 @@ defmodule Crawler.Sitemap do
   end
 
   defp ingest_binary(opts, input) do
-    capacity =
-      if match?(<<31, 139, _::binary>>, input),
-        do: 2 * opts.max_body + 65_536,
-        else: :binary.referenced_byte_size(input) + 128
-
     with :ok <- check_deadline(opts),
-         {:ok, body_receipt, funded} <- reserve_source(opts, input, capacity),
-         {:ok, body} <- inflate_funded(input, opts, capacity, funded),
-         retained = if(:erts_debug.same(input, body), do: input, else: {input, body}),
-         {:ok, bytes} <- Crawler.Store.Retained.bytes(retained, funded),
-         :ok <- Store.commit_resource(body_receipt, bytes),
+         {:ok, body} <- inflate_input(input, opts),
          {:ok, receipt, available} <-
            Store.reserve_resource_up_to(opts, :analysis, opts.max_analysis_bytes),
          {:ok, seed} <-
@@ -366,45 +360,42 @@ defmodule Crawler.Sitemap do
     end
   end
 
-  # A gzip body's inflated size is unknown until it inflates, so its worst case
-  # is reserved up to what the Store can pay now. A plain body needs exactly
-  # its own bytes.
-  defp reserve_source(opts, <<31, 139, _::binary>>, capacity),
-    do: Store.reserve_resource_up_to(opts, :source, capacity)
+  # The response receipt pays for a fetched body, so only its inflated copy is
+  # funded here.
+  defp inflate_response(body, opts), do: inflate(body, opts, 0)
 
-  defp reserve_source(opts, _input, capacity) do
-    with {:ok, receipt} <- Store.reserve_resource(opts, :source, capacity),
-         do: {:ok, receipt, capacity}
-  end
+  # A submitted body has no receipt yet, so its copy is funded here too.
+  defp inflate_input(input, opts), do: inflate(input, opts, :binary.referenced_byte_size(input))
 
-  # A gzip body inflates within the source credit reserved for it. When the
-  # Store paid less than the worst case, a body that outgrows that share is a
-  # retained-budget limit, not the body limit.
-  defp inflate_funded(input, opts, capacity, funded) when funded < capacity do
-    max_body = min(opts.max_body, funded - :binary.referenced_byte_size(input) - 65_536)
-
-    case max_body > 0 && inflate(input, %{opts | max_body: max_body}) do
-      {:error, {:limit, :max_body}} when byte_size(input) <= opts.max_body ->
-        {:error, {:limit, :max_retained_bytes}}
-
-      false ->
-        {:error, {:limit, :max_retained_bytes}}
-
-      result ->
-        result
-    end
-  end
-
-  defp inflate_funded(input, opts, _capacity, _funded), do: inflate(input, opts)
-
-  defp inflate(body, opts) when byte_size(body) > opts.max_body,
+  defp inflate(body, opts, _unpaid) when byte_size(body) > opts.max_body,
     do: {:error, {:limit, :max_body}}
 
-  defp inflate(<<31, 139, _rest::binary>> = body, opts) do
-    with :ok <- check_deadline(opts), do: Body.gunzip(body, opts.max_body, opts[:deadline])
+  defp inflate(<<31, 139, _rest::binary>> = body, opts, unpaid) do
+    with {:ok, receipt} <- reserve_source(opts, unpaid),
+         credit = %{input: unpaid, funded: unpaid, fund: &extend_source(opts, receipt, &1)},
+         {:ok, inflated} <- Body.gunzip(body, opts.max_body, opts[:deadline], credit),
+         {:ok, bytes} <- Retained.bytes(inflated, opts.max_retained_bytes),
+         :ok <- Store.commit_resource(receipt, unpaid + bytes),
+         do: {:ok, inflated}
   end
 
-  defp inflate(body, opts) do
-    with :ok <- check_deadline(opts), do: {:ok, body}
+  defp inflate(body, _opts, 0), do: {:ok, body}
+
+  defp inflate(body, opts, unpaid) do
+    with {:ok, receipt} <- reserve_source(opts, unpaid),
+         :ok <- Store.commit_resource(receipt, unpaid),
+         do: {:ok, body}
+  end
+
+  defp reserve_source(opts, bytes),
+    do: Store.reserve_resource(opts, :source, bytes + @source_overhead)
+
+  # Output that the execution or the Store cannot pay for is a retained-budget
+  # limit, not the body limit.
+  defp extend_source(opts, receipt, capacity) do
+    case Store.extend_resource(opts, receipt, capacity) do
+      {:error, {:limit, :arena_capacity}} -> {:error, {:limit, :max_retained_bytes}}
+      reply -> reply
+    end
   end
 end

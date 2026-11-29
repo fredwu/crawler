@@ -108,7 +108,13 @@ defmodule Crawler.Store.Server.Jobs do
 
       case Crawler.Store.Scheduler.admit(tentative.scheduler, opts, prepared, kind, ingress) do
         {status, handle, scheduler} when status in [:accepted, :existing] ->
-          candidate = %{tentative | scheduler: scheduler}
+          candidate =
+            Crawler.Store.ExportRun.reserve_settlement(
+              %{tentative | scheduler: scheduler},
+              {scope, generation},
+              handle
+            )
+
           options = ResourceManager.options(candidate, opts)
 
           admission =

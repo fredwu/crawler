@@ -14,7 +14,9 @@ defmodule Crawler.Store.Export do
   existing file and staged-byte caps. A superseded bound version is released
   when a newer one replaces it. Record tariffs are the structural walk of
   the export plan measure (Crawler.Export.Plan), which overcharges the measured heap of these records;
-  they include prepaid ordered-index and optional ring slots.
+  they include prepaid ordered-index and optional ring slots. Counters are charged
+  at a fixed width, so a transition that only counts, settles, requeues, or
+  refunds never grows the charge.
   """
 
   alias Crawler.Export.Manifest
@@ -33,6 +35,10 @@ defmodule Crawler.Store.Export do
   ]
   @bound_keys [:operation, :source_revision, :analysis_revision, :css_stamp, :edges_digest]
   @row_overhead 256
+  # Counters are measured as this value, the widest that they can reach.
+  @counter 1_152_921_504_606_846_975
+  # A group's record, beside its id, with a cursor and the two versions it names.
+  @group_bytes 1_536
   @derive {Inspect,
            only: [:phase, :mutation_version, :dirty_count, :pending_fanouts, :unprepared]}
   @enforce_keys [:manifest, :run, :epoch, :dirty, :fanouts, :order]
@@ -90,20 +96,7 @@ defmodule Crawler.Store.Export do
           {:existing, state}
 
         {:ok, manifest} ->
-          row = %{
-            version: 0,
-            descriptor: nil,
-            bound: nil,
-            memberships: %{},
-            dirty?: true,
-            refreshing?: false,
-            refresh_owner: nil,
-            prepared: nil,
-            edges: nil,
-            stale_bound: nil,
-            sequence: state.sequence,
-            membership_charge: 0
-          }
+          row = new_row(state.sequence)
 
           with {:ok, cost} <- row_cost(job.id, row, state),
                {:ok, next} <-
@@ -131,6 +124,45 @@ defmodule Crawler.Store.Export do
           error
       end
     end
+  end
+
+  defp new_row(sequence) do
+    %{
+      version: 0,
+      descriptor: nil,
+      bound: nil,
+      memberships: %{},
+      dirty?: true,
+      refreshing?: false,
+      refresh_owner: nil,
+      prepared: nil,
+      edges: nil,
+      stale_bound: nil,
+      sequence: sequence,
+      membership_charge: 0
+    }
+  end
+
+  @doc """
+  The most that `admit/3` and a later `settle/4` of `job` can add to the charge.
+  The owner reserves it while it can still refuse the job, because the job's
+  settlement cannot be refused.
+  """
+  def admission_bytes(state, %Job{} = job) do
+    with {:ok, row} <- row_cost(job.id, new_row(@counter), state),
+         do:
+           {:ok,
+            row + Manifest.admission_bytes(job.id, job.representation_id, job.interpretation_id)}
+  end
+
+  @doc """
+  The most that one `invalidate/3` of `group` can add to the charge. The CSS
+  revision that invalidates it carries this credit, because the owner cannot
+  refuse a revision that the stylesheet cache has committed.
+  """
+  def invalidation_bytes(group, limit) do
+    with {:ok, bytes} <- Plan.measure(group, limit),
+         do: {:ok, @row_overhead + bytes + @group_bytes}
   end
 
   defp admit_manifest(state, job) do
@@ -1264,7 +1296,7 @@ defmodule Crawler.Store.Export do
     finalizer = Map.get(fields, :finalizer, state.finalizer)
     job_cost = if finalizer, do: 8 * :erlang.external_size(finalizer), else: 0
 
-    with {:ok, base} <- measured(scalars, state, 4096),
+    with {:ok, base} <- measured(counters(scalars), state, 4096),
          base = base + job_cost,
          charge = state.charged_bytes + record_delta + base - state.base_charge,
          next = %{
@@ -1276,6 +1308,13 @@ defmodule Crawler.Store.Export do
          :ok <- aggregate_bound(next) do
       {:ok, struct!(next, fields)}
     end
+  end
+
+  defp counters(scalars) do
+    Map.new(scalars, fn
+      {key, value} when is_integer(value) -> {key, @counter}
+      pair -> pair
+    end)
   end
 
   defp ring_growth(ring, id), do: if(Map.has_key?(ring.members, id), do: 0, else: 1)

@@ -22,22 +22,22 @@ defmodule Crawler.HTTP.Body do
   # Decodes and bounds a response body. A response with a receipt asks the
   # port to fund more credit before it allocates past what is funded:
   #
+  #   * an adapter that delivers the whole body at once has the body bound
+  #     (`max_body`) reserved before its request runs, on every hop;
   #   * a streaming adapter (the default Finch) is funded per chunk, before the
   #     chunk is kept;
   #   * a decoder is funded for its next output before it produces it, beside
   #     the encoded input it reads;
   #   * the flattened body is funded beside the chunks it copies.
   #
-  # An adapter that delivers the whole body at once has allocated it before this
-  # step runs; `max_body` still bounds what is kept. Once the chunk state is
-  # dropped, `narrow/1` returns the credit that the finished body does not need.
+  # Once the chunk state is dropped, `narrow/1` returns the credit that the
+  # finished body does not need.
 
   alias Crawler.Deadline
   alias Crawler.HTTP.BodyLimitExceeded
   alias Crawler.HTTP.DeadlineExceeded
   alias Crawler.HTTP.Execution
   alias Crawler.HTTP.Failure
-  alias Crawler.HTTP.Transport
 
   @default_max 10_485_760
   # The response structure beyond its body bytes, as the fetch layer reserves it.
@@ -47,6 +47,20 @@ defmodule Crawler.HTTP.Body do
   # These caps bound header tokenization and native decoder allocation before body decoding.
   @max_content_encoding_bytes 8192
   @max_content_encoding_layers 8
+
+  @doc """
+  Reserves the body bound before a request whose adapter delivers the whole
+  body at once. A streaming adapter needs no reservation.
+  """
+  def reserve(request) do
+    case funding(request) do
+      %{streams?: false, port: port} = context ->
+        port.fund_body(context, bound(request, context) + @receipt_overhead)
+
+      _ ->
+        :ok
+    end
+  end
 
   @doc """
   Returns the credit that the hop's outcome does not need, after the chunk
@@ -110,20 +124,34 @@ defmodule Crawler.HTTP.Body do
   Inflates one gzip payload that arrived without `Content-Encoding`.
 
   Output is bounded by `max` bytes and by `deadline`, like a streamed body.
+  `credit` funds it before it is allocated: `:input` bytes and `:funded` bytes
+  are paid already, and `:fund` raises the paid capacity.
   """
-  def gunzip(data, max, deadline) do
-    state = %{blank(max, deadline) | layers: [init_layer(:gzip, deadline)], encoding: :gzip}
+  def gunzip(data, max, deadline, %{input: input, funded: funded, fund: fund}) do
+    state = %{
+      blank(max, deadline)
+      | layers: [init_layer(:gzip, deadline)],
+        encoding: :gzip,
+        whole?: true,
+        input: input,
+        funded: funded,
+        fund: fund
+    }
 
     result =
-      case consume(state, data) do
+      case pull(state, data) do
         {:ok, state} -> flush(state)
         stop -> stop
       end
 
+    result =
+      case result do
+        {:ok, state} -> state |> close() |> flatten()
+        stop -> stop
+      end
+
     case result do
-      {:ok, state} ->
-        close(state)
-        {:ok, body, _state} = flatten(state)
+      {:ok, body, _state} ->
         {:ok, body}
 
       {:stop, state} ->
@@ -134,6 +162,7 @@ defmodule Crawler.HTTP.Body do
 
   defp gunzip_error(%{overflow: true}), do: {:limit, :max_body}
   defp gunzip_error(%{error: {:deadline, _kind} = reason}), do: reason
+  defp gunzip_error(%{error: {:funding, reason}}), do: reason
   defp gunzip_error(_state), do: :invalid_gzip
 
   def check_deadline(request, response) do
@@ -188,8 +217,9 @@ defmodule Crawler.HTTP.Body do
 
   defp release_state(_state), do: :ok
 
+  # The transport has returned, so the encoded input is no longer live.
   defp finish_stream(request, response, state) do
-    case flush(state) do
+    case flush(%{state | input: 0}) do
       {:ok, state} ->
         state = close(state)
 
@@ -265,20 +295,17 @@ defmodule Crawler.HTTP.Body do
 
   defp open_body(request, response), do: open(response, max_body(request), deadline(request))
 
-  # A response with a receipt holds credit for `body_funded` bytes; the body
-  # asks the port for more before it allocates past that.
+  # A response with a receipt holds credit for `body_funded` bytes, or for the
+  # body bound once `reserve/1` raised it.
   defp fund_with(state, request) do
     case funding(request) do
       nil ->
         state
 
       %{port: port} = context ->
-        %{
-          state
-          | whole?: not Transport.streams?(request),
-            funded: context.body_funded,
-            fund: &port.fund_body(context, &1)
-        }
+        whole? = not context.streams?
+        funded = if whole?, do: bound(request, context), else: context.body_funded
+        %{state | whole?: whole?, funded: funded, fund: &port.fund_body(context, &1)}
     end
   end
 
@@ -292,6 +319,8 @@ defmodule Crawler.HTTP.Body do
         nil
     end
   end
+
+  defp bound(request, context), do: max(max_body(request), context.body_funded)
 
   defp open(response, max, deadline) do
     case codings(response) do

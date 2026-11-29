@@ -13,6 +13,7 @@ defmodule Crawler.Parser.CssSheets do
   alias Crawler.Parser.CssParser.Variables
   alias Crawler.Store
   alias Crawler.Store.Authority
+  alias Crawler.Store.Export
   alias Crawler.Store.Retained
   alias Crawler.URL
 
@@ -335,9 +336,11 @@ defmodule Crawler.Parser.CssSheets do
          {:ok, raw_bytes} <- paired_bytes(raw, options_bytes, opts.max_analysis_bytes),
          facts_capacity = 2 * raw_bytes + @metadata_bytes,
          key = group_key(opts, raw.style_group),
+         {:ok, invalidation} <- invalidation_bytes(opts, elem(key, 2)),
          {:ok, descriptor} <- call({:describe, authority_options(opts), key}),
          snapshot_capacity = descriptor.bytes + 2 * facts_capacity,
-         {:ok, facts} <- Store.reserve_resource(opts, :css_facts, facts_capacity, cache),
+         {:ok, facts} <-
+           Store.reserve_resource(opts, :css_facts, facts_capacity + invalidation, cache),
          {:ok, snapshot} <- Store.reserve_resource(opts, :css_snapshot, snapshot_capacity, cache) do
       try do
         with {:ok, output, output_capacity} <- reserve_output(opts, snapshot_capacity, cache),
@@ -345,7 +348,7 @@ defmodule Crawler.Parser.CssSheets do
              {:ok, size} <-
                paired_bytes(prepared, options_bytes, facts_capacity - @metadata_bytes),
              actual = size + @metadata_bytes,
-             :ok <- Store.commit_resource(facts, actual),
+             :ok <- Store.commit_resource(facts, actual + invalidation),
              :ok <- Store.retain_resource(facts, Process.whereis(Store), opts),
              opts = Map.put(opts, :css_obligation_receipt, facts),
              prepared =
@@ -368,6 +371,14 @@ defmodule Crawler.Parser.CssSheets do
       false -> {:error, :css_cache_unavailable}
       error -> error
     end
+  end
+
+  # The Store's hold on the facts of a managed group also pays for the export's
+  # record of their revision, which cannot be refused once it is committed.
+  defp invalidation_bytes(opts, group) do
+    if Authority.export_managed?(opts[:scope], opts[:generation]),
+      do: Export.invalidation_bytes(group, opts.max_analysis_bytes),
+      else: {:ok, 0}
   end
 
   # The resolved output holds the snapshot plus at most 128 bytes per unit of

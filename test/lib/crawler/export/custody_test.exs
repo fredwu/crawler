@@ -191,6 +191,8 @@ defmodule Crawler.Export.CustodyTest do
   end
 
   defp kill(task, executor) do
+    # The task can exit with the executor's reason before it is shut down.
+    Process.unlink(task.pid)
     monitor = Process.monitor(executor)
     Process.exit(executor, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^executor, :killed}, 2000

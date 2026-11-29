@@ -2,10 +2,12 @@ defmodule Crawler.Store.ExportFundingTest do
   # Sync because the tests narrow the Store-wide retained budget.
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers, only: [resolve_stylesheet: 2]
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Execution
   alias Crawler.Export.Client
+  alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
@@ -27,7 +29,7 @@ defmodule Crawler.Store.ExportFundingTest do
 
     on_exit(fn ->
       :sys.replace_state(Store, &put_in(&1.resources.limit, limit))
-      Store.dispose_scope(scope)
+      dispose(scope)
       File.rm_rf!(root)
     end)
 
@@ -36,7 +38,9 @@ defmodule Crawler.Store.ExportFundingTest do
       scope: scope,
       save_to: Path.join(root, "archive"),
       respect_robots: false,
-      attempt_timeout: 20_000
+      attempt_timeout: 20_000,
+      retries: 0,
+      req_options: [plug: &plug/1]
     }
 
     %{opts: opts, limit: limit}
@@ -70,6 +74,319 @@ defmodule Crawler.Store.ExportFundingTest do
     end
   end
 
+  for cap <- [:global, :run] do
+    test "closing reserves the finalizer that it records under the #{cap} cap", c do
+      # The finalizer's charge follows the scope, so a wide scope makes it large.
+      # The run's published response keeps the run's own record paid, so closing
+      # checks no other room that could hide the finalizer.
+      scope = {:wide, make_ref(), String.duplicate("s", 3_000)}
+      on_exit(fn -> dispose(scope) end)
+      opts = %{c.opts | scope: scope}
+
+      assert {:error, :fixture_failure} =
+               run(opts, fn owned ->
+                 {:ok, _response} = Crawler.Fetcher.control_request(owned)
+                 {:error, :fixture_failure}
+               end)
+
+      opts = failed_targets(opts, 1)
+      assert Map.has_key?(:sys.get_state(Store).resources.runs, {scope, opts.generation})
+      assert {:ok, %{close_token: _}} = close_with_rising_credit(c, opts, unquote(cap))
+    end
+
+    test "a source role is reserved before it is recorded under the #{cap} cap", c do
+      assert :ok =
+               run(c.opts, fn owned ->
+                 {:ok, export} = Client.context(owned)
+                 {:ok, _response} = Crawler.Fetcher.control_request(owned)
+                 {:ok, receipt} = Store.reserve_resource(owned, :snapshot, 65_536)
+                 command = {:target_reply, receipt, {:source_info, export.epoch}}
+                 assert {:ok, nil} = send_with_rising_credit(c, owned, unquote(cap), 512, command)
+                 :ok
+               end)
+    end
+
+    test "a refresh selection is reserved before it is recorded under the #{cap} cap", c do
+      assert :ok = run(c.opts, &stage_dirty_copy/1)
+
+      assert :ok =
+               run(%{c.opts | url: c.opts.url <> "?refresh"}, fn owned ->
+                 {:ok, export} = Client.context(owned)
+                 run = {owned.scope, owned.generation}
+
+                 {command, [metadata, _receipt] = receipts} =
+                   refresh_command(owned, export.epoch)
+
+                 # The Store takes the metadata hold over, which frees the
+                 # executor's share. Nothing else is left for the row to grow.
+                 share = :sys.get_state(Store).resources.receipts[metadata].holders[self()]
+                 before = narrow(run, unquote(cap), -share.metadata)
+                 reply = Store.request({:export, Client.options(owned), command})
+                 state = :sys.get_state(Store)
+                 widen(c, run)
+                 assert reply in [{:error, {:limit, :max_retained_bytes}}, {:error, :credit_busy}]
+                 assert state.exports[run] == before.exports[run]
+                 assert state.export_bytes == before.export_bytes
+                 Enum.each(receipts, &Store.release_resource/1)
+
+                 {command, _receipts} = refresh_command(owned, export.epoch)
+
+                 assert {:ok, {:batch, [_row], _visited}} =
+                          Store.request({:export, Client.options(owned), command})
+
+                 assert :sys.get_state(Store).export_bytes > before.export_bytes
+                 :ok
+               end)
+    end
+  end
+
+  for result <- [{:error, :fixture_failure}, {:warn, :fixture_rejection}, :ok] do
+    test "settling #{inspect(result)} adds nothing to the charge that admission reserved", c do
+      test = self()
+      result = unquote(Macro.escape(result))
+
+      assert run(c.opts, fn owned ->
+               run = {owned.scope, owned.generation}
+
+               send(
+                 test,
+                 {:admitted, run, owned.target_handle, :sys.get_state(Store).exports[run]}
+               )
+
+               result
+             end) == result
+
+      assert_receive {:admitted, run, target, admitted}
+      wait(fn -> assert Crawler.Store.ExportRun.quiescent?(:sys.get_state(Store), run) end)
+      settled = :sys.get_state(Store).exports[run]
+      refute Map.has_key?(admitted.helper.targets, target)
+      assert Map.has_key?(settled.helper.targets, target)
+      assert settled.reserved_bytes <= admitted.reserved_bytes
+    end
+  end
+
+  test "an admitted target's reservation is spent when its source admits it", c do
+    assert :ok =
+             run(c.opts, fn owned ->
+               run = {owned.scope, owned.generation}
+               before = :sys.get_state(Store).exports[run]
+               assert Map.keys(before.settling) == [owned.target_handle]
+               stage_dirty_copy(owned)
+               current = :sys.get_state(Store).exports[run]
+               assert Map.has_key?(current.helper.targets, owned.target_handle)
+               assert current.settling == %{}
+               assert current.settling_bytes == 0
+               :ok
+             end)
+  end
+
+  test "arming a finalizer adds nothing to the charge", c do
+    assert :ok =
+             run(c.opts, fn owned ->
+               {:ok, export} = Client.context(owned)
+               stage_dirty_copy(owned)
+               run = {owned.scope, owned.generation}
+               before = :sys.get_state(Store)
+               assert :ok = Client.arm(owned, export.epoch)
+               state = :sys.get_state(Store)
+               assert state.exports[run].automatic
+               assert state.exports[run].reserved_bytes == before.exports[run].reserved_bytes
+               assert state.export_bytes == before.export_bytes
+               :ok
+             end)
+  end
+
+  for known? <- [false, true] do
+    test "a CSS revision pays its own growth from the credit it carries (known: #{known?})", c do
+      group = {"style", make_ref(), String.duplicate("g", 400)}
+
+      assert :ok =
+               run(c.opts, fn owned ->
+                 css = Map.merge(owned, %{mode: :stylesheet, style_group: group})
+                 run = {owned.scope, owned.generation}
+
+                 if unquote(known?) do
+                   assert {:ok, _} = resolve_stylesheet(css, css_body(1))
+                   wait(fn -> assert :sys.get_state(Store).exports[run].css_epoch == 1 end)
+                   drain_fanouts(owned)
+                 end
+
+                 {before, state} = css_cast(fn -> resolve_stylesheet(css, css_body(2)) end)
+                 released = replaced_hold(before, {run, group})
+                 record = state.exports[run]
+                 assert record.failure == nil
+                 assert record.css_epoch == before.exports[run].css_epoch + 1
+                 assert record.helper.pending_fanouts == 1
+                 assert record.reserved_bytes > before.exports[run].reserved_bytes
+
+                 for cap <- [:global, :run] do
+                   assert headroom(state, run, cap) >= headroom(before, run, cap) + released
+                 end
+
+                 :ok
+               end)
+    end
+  end
+
+  defp plug(conn),
+    do: conn |> Plug.Conn.put_resp_content_type("image/png") |> Plug.Conn.resp(200, @body)
+
+  defp css_body(n), do: ".x{--i:url(image-#{n}.png);background:var(--i)}"
+
+  # The charge of the Store's hold that a new revision of the group replaces.
+  defp replaced_hold(state, key) do
+    with %{receipt: receipt} when not is_nil(receipt) <- state.css_jobs[key],
+         %{holders: holders} <- state.resources.receipts[receipt],
+         %{metadata: bytes} <- holders[Process.whereis(Store)] do
+      bytes
+    else
+      _ -> 0
+    end
+  end
+
+  # Runs `resolve` in this execution, and applies the revision that it casts to
+  # the Store by itself, between two states that differ only by that message.
+  defp css_cast(resolve) do
+    store = Process.whereis(Store)
+    cache = Process.whereis(Crawler.Parser.CssSheets)
+    hook = make_ref()
+    helper = Task.async(fn -> apply_css_cast(store, cache, hook) end)
+
+    hold = fn
+      :armed, {:in, {:crawler_resource_delivery, _, _, _, _, payload}}, _name
+      when elem(payload, 0) == :register ->
+        send(helper.pid, {hook, :registering})
+
+        receive do
+          {^hook, :register} -> :done
+        end
+
+      state, _event, _name ->
+        state
+    end
+
+    :ok = :sys.install(cache, {hook, hold, :armed})
+    assert {:ok, _} = resolve.()
+    Task.await(helper)
+  end
+
+  defp apply_css_cast(store, cache, hook) do
+    receive do
+      {^hook, :registering} -> :ok = :sys.suspend(store)
+    end
+
+    send(cache, {hook, :register})
+
+    wait(fn ->
+      {:messages, messages} = Process.info(store, :messages)
+      assert Enum.any?(messages, &match?({:"$gen_cast", {:css_revision, _, _, _, _, _}}, &1))
+    end)
+
+    helper = self()
+
+    :sys.replace_state(store, fn before ->
+      receive do
+        {:"$gen_cast", {:css_revision, _, _, _, _, _} = message} ->
+          {:noreply, state} = Crawler.Store.Server.Css.cast(message, before)
+          send(helper, {hook, :states, before, state})
+          state
+      end
+    end)
+
+    :ok = :sys.resume(store)
+    assert_receive {^hook, :states, before, state}
+    {before, state}
+  end
+
+  defp drain_fanouts(owned) do
+    {:ok, export} = Client.context(owned)
+
+    case Client.refresh_batch(owned, export.epoch) do
+      {:ok, {:batch, [], _visited}, receipt} ->
+        Store.release_resource(receipt)
+        drain_fanouts(owned)
+
+      status when status in [:waiting, :done] ->
+        status
+    end
+  end
+
+  # Stages this execution's copied target with a candidate that awaits discovery.
+  defp stage_dirty_copy(owned) do
+    {:ok, export} = Client.context(owned)
+    {:ok, filesystem} = Client.filesystem(owned, export.epoch)
+    runtime = Runtime.new(owned, export.epoch, export.job, filesystem)
+    {:ok, response} = Crawler.Fetcher.control_request(owned)
+    revision = Req.Response.get_private(response, :crawler_source_revision)
+    backing = Req.Response.get_private(response, :crawler_response_receipt)
+    overlap = committed(owned, :snapshot, 0)
+    credit = %{retained: [], backing: [backing], overlap: overlap, unavailable: 0}
+    {:ok, funding} = Store.resource_funding(owned, credit)
+    path = export.assignment.source_path
+
+    {:ok, operation} =
+      Runtime.stage_source(runtime, path, response.body, revision, :borrowed, funding)
+
+    :ok = Client.source(owned, export.epoch, operation, "image/png", owned.url)
+
+    descriptor = %{
+      source_operation: operation,
+      source_revision: revision,
+      lexical_operation: nil,
+      analysis_revision: nil,
+      public_id: export.assignment.public_id,
+      render_mode: :copy
+    }
+
+    {:ok, 1} = Client.candidate(owned, export.epoch, 0, descriptor, %{})
+    :ok
+  end
+
+  defp refresh_command(owned, epoch) do
+    store = Process.whereis(Store)
+    {:ok, metadata} = Store.reserve_resource(owned, :snapshot, 8_192, store)
+    {:ok, receipt} = Store.reserve_resource(owned, :snapshot, 65_536)
+    {{:funded_reply, receipt, {:refresh_batch, epoch, 16, metadata}}, [metadata, receipt]}
+  end
+
+  defp run_charge(state, run),
+    do: state.resources.runs[run].used + ResourceManager.ledger(state).budget.run.(run)
+
+  # A finalizer has no execution yet, so its run's own cap is an option.
+  defp close_with_rising_credit(c, opts, cap, headroom \\ 0) do
+    run = {opts.scope, opts.generation}
+    state = :sys.get_state(Store)
+    charged = fn state -> run_charge(state, run) end
+    limit = charged.(state) + headroom
+
+    {before, opts} =
+      case cap do
+        :global -> {narrow(run, :global, headroom), opts}
+        :run -> {state, %{opts | max_retained_bytes: limit}}
+      end
+
+    reply = StoreInspection.close_export(opts)
+    state = :sys.get_state(Store)
+    :sys.replace_state(Store, &put_in(&1.resources.limit, c.limit))
+
+    case cap do
+      :global -> assert headroom(state, run, :global) >= 0
+      :run -> assert charged.(state) <= limit
+    end
+
+    case reply do
+      {:error, _reason} ->
+        assert headroom < 2_097_152
+        assert state.exports[run] == before.exports[run]
+        assert state.export_bytes == before.export_bytes
+        assert state.scheduler.frontier == before.scheduler.frontier
+        close_with_rising_credit(c, opts, cap, headroom + 1_024)
+
+      applied ->
+        applied
+    end
+  end
+
   defp assert_sealed(c, cap, targets, step) do
     opts = failed_targets(c.opts, targets)
     assert {:ok, closed} = StoreInspection.close_export(opts)
@@ -85,6 +402,17 @@ defmodule Crawler.Store.ExportFundingTest do
                assert map_size(payload.snapshot.targets) == targets
                {:ok, :sealed}
              end)
+  end
+
+  # A disposed run returns its credit later. Returned during another test, it
+  # would move the ledger between the states that the test compares.
+  defp dispose(scope) do
+    Store.dispose_scope(scope)
+
+    wait(fn ->
+      state = :sys.get_state(Store)
+      refute Enum.any?(state.resources.runs, &match?({{^scope, _generation}, _record}, &1))
+    end)
   end
 
   # Sends `command` with credit rising from none until it applies. Until then

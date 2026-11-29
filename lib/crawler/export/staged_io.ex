@@ -31,6 +31,7 @@ defmodule Crawler.Export.StagedIO do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
+  alias Crawler.Export.Filesystem
   alias Crawler.Export.Paths
   alias Crawler.Export.Plan
   alias Crawler.Store.Funding
@@ -347,7 +348,7 @@ defmodule Crawler.Export.StagedIO do
          :ok <- unchanged_directory(receipt.stage, receipt.stage_id),
          path = Path.join([receipt.stage, Atom.to_string(plan.area), plan.path]),
          :ok <- directories(Path.dirname(path), receipt.stage),
-         {:ok, %{type: :regular, size: size}} <- File.lstat(path),
+         {:ok, %{type: :regular, size: size}} <- Filesystem.lstat(path),
          true <- size == plan.bytes or {:error, :size_mismatch} do
       case File.open(path, [:read, :binary, :raw], &read_bytes(&1, plan)) do
         {:ok, result} -> result
@@ -380,12 +381,12 @@ defmodule Crawler.Export.StagedIO do
   defp directories(path, stop) when path == stop, do: :ok
 
   defp directories(path, stop) do
-    with {:ok, %{type: :directory}} <- File.lstat(path),
+    with {:ok, %{type: :directory}} <- Filesystem.lstat(path),
          do: directories(Path.dirname(path), stop)
   end
 
   defp unchanged_directory(path, expected) do
-    with {:ok, info} <- File.lstat(path),
+    with {:ok, info} <- Filesystem.lstat(path),
          true <- {info.type, info.major_device, info.minor_device, info.inode} == expected do
       :ok
     else

@@ -11,6 +11,7 @@ defmodule Crawler.Store.ExportSource do
   alias Crawler.Store.Authority
   alias Crawler.Store.Export
   alias Crawler.Store.ExportRun
+  alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
 
   @metadata 4_096
@@ -59,8 +60,8 @@ defmodule Crawler.Store.ExportSource do
   defp claim(state, opts, job, receipt, epoch) do
     key = {opts.scope, opts.generation}
 
-    case charge(state.exports[key]) do
-      {:ok, record} ->
+    case charge(state, opts, key) do
+      {:ok, state, record} ->
         owner = %{lease: opts.execution_lease, waiters: Ring.new()}
 
         record = %{
@@ -72,8 +73,8 @@ defmodule Crawler.Store.ExportSource do
         state = associate(state, opts.execution_lease, key, job, epoch, :owner)
         immediate(state, opts, job, receipt, epoch)
 
-      error ->
-        {:reply, error, ExportRun.export_limit(state, key, error)}
+      refused ->
+        refuse(state, opts, key, refused)
     end
   end
 
@@ -81,8 +82,8 @@ defmodule Crawler.Store.ExportSource do
     key = {opts.scope, opts.generation}
     lease = opts.execution_lease
 
-    case charge(state.exports[key]) do
-      {:ok, record} ->
+    case charge(state, opts, key) do
+      {:ok, state, record} ->
         owner = %{owner | waiters: Ring.put(owner.waiters, lease)}
 
         record = %{
@@ -96,10 +97,18 @@ defmodule Crawler.Store.ExportSource do
 
         {:noreply, state}
 
-      error ->
-        {:reply, error, ExportRun.export_limit(state, key, error)}
+      refused ->
+        refuse(state, opts, key, refused)
     end
   end
+
+  # A role that other work's credit blocks answers `{:error, :credit_busy}`, and
+  # the caller asks again.
+  defp refuse(state, opts, _key, {:unfunded, error}),
+    do: {:reply, ResourceManager.credit_reply(state, error, opts.execution_lease), state}
+
+  defp refuse(state, _opts, key, error),
+    do: {:reply, error, ExportRun.export_limit(state, key, error)}
 
   defp associate(state, lease, key, job, epoch, role) do
     source = %{
@@ -117,9 +126,12 @@ defmodule Crawler.Store.ExportSource do
     }
   end
 
-  defp charge(record) do
+  defp charge(state, opts, key) do
+    record = state.exports[key]
+
     with {:ok, helper} <- Export.charge(record.helper, @metadata),
-         do: {:ok, %{record | helper: helper}}
+         {:ok, state} <- ExportRun.grow_owner(state, opts, %{record | helper: helper}),
+         do: {:ok, state, state.exports[key]}
   end
 
   def registered(state, opts, representation) do

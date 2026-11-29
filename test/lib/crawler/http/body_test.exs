@@ -271,17 +271,52 @@ defmodule Crawler.HTTP.BodyTest do
       end)
 
     assert Enum.count(events, &(&1 == :inflate)) > byte_size(body) / 16_384
-    assert funded >= byte_size(gzip) + 2 * byte_size(body)
+    assert funded >= 2 * byte_size(body)
+  end
+
+  test "a gzip payload is funded for its input, its output, and its flattened copy" do
+    body = random(200_000)
+    gzip = :zlib.gzip(body)
+    test = self()
+
+    fund = fn capacity ->
+      send(test, {:fund, capacity})
+      :ok
+    end
+
+    credit = %{input: byte_size(gzip), funded: byte_size(gzip), fund: fund}
+
+    events =
+      trace_inflates(fn ->
+        assert {:ok, ^body} = Body.gunzip(gzip, 1_000_000, nil, credit)
+      end)
+
+    assert {:fund, first} = hd(events)
+    assert first >= byte_size(gzip) + 16_384 + @overhead
+    assert Enum.max(requests(:fund)) >= byte_size(gzip) + 2 * byte_size(body) + @overhead
+  end
+
+  test "a gzip payload that cannot be funded produces no output" do
+    gzip = :zlib.gzip(:binary.copy("output", 100_000))
+    refusal = {:limit, :max_retained_bytes}
+    credit = %{input: 0, funded: 0, fund: fn _capacity -> {:error, refusal} end}
+
+    events =
+      trace_inflates(fn ->
+        assert Body.gunzip(gzip, 1_000_000, nil, credit) == {:error, refusal}
+      end)
+
+    assert events == []
   end
 
   defp streaming(max, allowed, funded) do
     max
     |> request()
-    |> Req.Request.put_private(:crawler_transport_adapter, &Req.Steps.run_finch/1)
     |> Req.Request.put_private(:crawler_execution_context, %{
       body_receipt: make_ref(),
       body_funded: funded,
       port: Port,
+      streams?: true,
       allowed: allowed,
       test: self()
     })

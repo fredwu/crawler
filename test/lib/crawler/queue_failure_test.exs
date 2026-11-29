@@ -1,5 +1,7 @@
 defmodule Crawler.QueueFailureTest do
-  use Crawler.TestCase, async: true
+  # A request held open here keeps its body bound reserved while another crawl
+  # needs credit, so concurrent modules could leave neither able to proceed.
+  use Crawler.TestCase, async: false
 
   alias Crawler.Store
 

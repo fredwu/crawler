@@ -19,6 +19,7 @@
 - Remove Crawler.Snapper.LinkReplacer.replace_links/2. Use `Crawler.Snapper.snap/2`, or bind and render through `Crawler.Analysis`.
 - Remove Crawler.Fetcher.Policer.police/1 and Crawler.Fetcher.Recorder.record/1; `Crawler.Fetcher.fetch/1` runs these checks itself.
 - `Crawler.Store.DB` is an ETS page table that the Store owns, not a `Registry`. Read pages with `Crawler.Store.find/1`, `find_processed/1`, and `all_urls/0`. Store calls report a revoked run as `{:error, :stale}`.
+- `Crawler.Fetcher.Requester.make/1` returns a tagged error, such as `{:error, {:transport, exception}}`, `{:error, {:limit, key}}`, `{:error, {:encoding, name}}`, or `{:error, {:redirect_rejected, url}}`, instead of a bare exception.
 
 ### Added
 
@@ -34,7 +35,7 @@
 
 ### Changed
 
-- A response body is funded as it arrives with a streaming adapter. An adapter that returns the whole body at once, such as `Req.Test`, allocates that body before Crawler funds it; `:max_body` still limits what Crawler keeps.
+- A response body is funded as it arrives with a streaming adapter. A request through an adapter that returns the whole body at once, such as `Req.Test`, reserves `:max_body` bytes first, so fewer of them run at once.
 - Archive staging writes one metadata file for each page, hard-links copied files to their staged source when the filesystem allows it, and no longer fsyncs. Atomicity still covers process and VM failure, not power loss.
 - Finalize a managed archive with up to `:workers` pages rendering at once, each in a workspace sized from its page.
 - The Google Search example accepts only the exact Google Search and GitHub hosts, rejects URL credentials, and waits with a bound.
@@ -44,6 +45,7 @@
 - Cache a temporary `robots.txt` failure as a disallow for its origin for `:robots_failure_ttl` milliseconds, so one failure is fetched once per origin.
 - Refuse a redirect to a URL that its `robots.txt` disallows, and do not download a disallowed sitemap.
 - Run up to `:workers` fetches at once under the default limits; an execution now draws memory credit as it needs it instead of reserving its worst case first.
+- Check archive directories without the Erlang file server, so concurrent archive writes do not wait for one process.
 - Admit concurrent crawls and archives while other crawls hold memory credit. Work that the Store funds waits within its deadline instead of failing with `{:limit, :max_retained_bytes}`.
 - Measure a direct fetch against both the shared budget and its own run's `:max_retained_bytes`.
 - Publish a managed archive of many small pages under the default limits; about 12 pages used to fail with `{:limit, :max_manifest_bytes}` or `{:limit, :max_retained_bytes}`.

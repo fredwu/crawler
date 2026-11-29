@@ -131,7 +131,7 @@ defmodule Crawler.Store.Server.Css do
         end
 
       state = put_css_record(state, key, record)
-      state = Crawler.Store.ExportRun.css_revision(state, run, group, revision)
+      state = Crawler.Store.ExportRun.css_revision(state, run, group, revision, receipt)
 
       state = %{
         state

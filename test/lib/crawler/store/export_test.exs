@@ -749,6 +749,54 @@ defmodule Crawler.Store.ExportTest do
     assert Export.status(limited).reason == :limited
   end
 
+  test "counting, requeueing, and settling never grow the charge, however often they run", c do
+    {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1)
+    owner = {make_ref(), make_ref()}
+    charge = fn state -> state.descriptor_bytes + state.manifest.metadata_bytes end
+    before = charge.(state)
+
+    # Enough rounds for every counter to need more digits.
+    state =
+      Enum.reduce(1..300, state, fn _, state ->
+        {:ok, [^target], 1, state} = Export.refresh_batch(state, 1, fn _ -> true end, owner)
+        {:ok, state} = Export.release_refresh(state, owner, [{target, 1}])
+        assert charge.(state) <= before
+        state
+      end)
+
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    discovered = charge.(state)
+    {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
+    assert charge.(state) <= discovered
+  end
+
+  test "the bytes reserved for an admission and an invalidation cover them", c do
+    charge = fn state -> state.descriptor_bytes + state.manifest.metadata_bytes end
+    job = job(c)
+    {:ok, reserved} = Export.admission_bytes(c.state, job)
+
+    for status <- [:succeeded, :failed, :rejected, :limited, :cancelled] do
+      {:ok, state} = Export.admit(c.state, c.epoch, job)
+      {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(status))
+      assert charge.(state) - charge.(c.state) <= reserved
+    end
+
+    for group <- [make_ref(), "style", {make_ref(), String.duplicate("g", 2_000)}] do
+      {:ok, reserved} = Export.invalidation_bytes(group, 1_000_000)
+      revision = &{make_ref(), &1}
+
+      state =
+        Enum.reduce([1, 2, 300, 1_000_000_000_000], c.state, fn serial, state ->
+          version = %{serial: serial, revision: revision.(serial)}
+          {:ok, next} = Export.invalidate(state, group, version)
+          assert charge.(next) - charge.(state) <= reserved
+          next
+        end)
+
+      assert state.pending_fanouts == 1
+    end
+  end
+
   test "invalid batch limits and cursors cannot persist an iterator or reopen state", c do
     assert {:error, :invalid_batch_limit} = Export.refresh_batch(c.state, 0)
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)

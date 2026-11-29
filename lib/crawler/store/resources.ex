@@ -159,7 +159,8 @@ defmodule Crawler.Store.Resources do
       elastic?: Map.get(Map.new(opts), :arena_cap, envelope) > envelope,
       metadata: metadata,
       count: 0,
-      open?: true
+      open?: true,
+      pressed?: false
     }
 
     run_record =
@@ -221,7 +222,7 @@ defmodule Crawler.Store.Resources do
     cond do
       needed <= 0 -> {:ok, state}
       record.granted + needed > record.cap -> {:error, {:limit, :arena_capacity}}
-      needed > headroom(state, record.run, needed) -> {:error, {:limit, :max_retained_bytes}}
+      needed > headroom(state, record, needed) -> {:error, {:limit, :max_retained_bytes}}
       true -> {:ok, draw(state, arena, needed)}
     end
   end
@@ -237,7 +238,7 @@ defmodule Crawler.Store.Resources do
 
     case grow(state, arena, target) do
       {:error, {:limit, :max_retained_bytes}} = error ->
-        room = headroom(state, record.run, target - record.free)
+        room = headroom(state, record, target - record.free)
 
         if room >= partial_floor(state, record.run),
           do: grow(state, arena, record.free + room),
@@ -256,18 +257,34 @@ defmodule Crawler.Store.Resources do
     account(%{state | arenas: Map.put(state.arenas, arena, record)}, record.run, bytes)
   end
 
-  defp headroom(%{budget: nil}, _run, _needed), do: 0
+  @doc """
+  Lets an arena that has waited for credit draw into the margin that large
+  growth leaves, down to a quarter of it, until the arena closes. Small charges
+  that waiting arenas hold otherwise keep every large growth refused.
+  """
+  def press(state, arena) do
+    case state.arenas[arena] do
+      %{open?: true} = record ->
+        %{state | arenas: Map.put(state.arenas, arena, %{record | pressed?: true})}
+
+      _ ->
+        state
+    end
+  end
+
+  defp headroom(%{budget: nil}, _arena, _needed), do: 0
 
   # A large growth leaves an eighth of each budget for small reservations, so
   # a few large transient reservations cannot starve the small steps that
   # other executions need to finish and release credit.
-  defp headroom(%{budget: budget} = state, run, needed) do
+  defp headroom(%{budget: budget} = state, %{run: run, pressed?: pressed?}, needed) do
     record = state.runs[run]
     global = state.limit - state.used - budget.global
     run_room = record.limit - record.used - budget.run.(run)
     margin = div(min(state.limit, record.limit), 8)
     room = min(global, run_room)
-    if needed > margin, do: room - margin, else: room
+    reserve = if pressed?, do: div(margin, 4), else: margin
+    if needed > margin, do: room - reserve, else: room
   end
 
   def reserve(state, arena, lease, kind, capacity, holder \\ nil)
@@ -351,6 +368,26 @@ defmodule Crawler.Store.Resources do
       end
     else
       _ -> error(state, :stale)
+    end
+  end
+
+  @doc """
+  Moves `bytes` out of `holder`'s charge for its copy of a receipt to a
+  persistent owner that charges them from now on. The hold must have paid them
+  beyond what it holds, so the total charge does not change.
+  """
+  def transfer_hold(state, _ref, _holder, 0), do: {:ok, state, []}
+
+  def transfer_hold(state, ref, holder, bytes) when is_integer(bytes) and bytes > 0 do
+    case state.receipts[ref] do
+      %{holders: %{^holder => %{metadata: paid} = grant} = holders} = record when paid >= bytes ->
+        state = refund(state, grant.arena, bytes)
+        holders = Map.put(holders, holder, %{grant | metadata: paid - bytes})
+        receipts = Map.put(state.receipts, ref, %{record | holders: holders})
+        {:ok, %{state | receipts: receipts}, []}
+
+      _ ->
+        error(state, {:limit, :receipt_capacity})
     end
   end
 

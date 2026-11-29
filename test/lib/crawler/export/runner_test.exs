@@ -329,10 +329,8 @@ defmodule Crawler.Export.RunnerTest do
   end
 
   test "a copy whose custody does not fit beside a render in flight waits for that render", c do
-    opts = Map.put(c.opts, :workers, 2)
-    stage(opts, "/document", "text/html", @html, :rewrite)
-    [rewrite] = export_targets(opts)
-    stage_copy_after(opts, rewrite, 1)
+    c = stage_rewrite_before_copy(c, 8)
+    opts = c.opts
     closed = close(opts)
     watch(hold_renders(self()))
     watch(watch_writes(self()))
@@ -409,13 +407,25 @@ defmodule Crawler.Export.RunnerTest do
     end
   end
 
-  # Copies whose handle sorts after the rewrite render after it starts.
-  defp stage_copy_after(opts, rewrite, number) do
-    assert number < 32
-    stage(opts, "/copy#{number}", "image/png", "png", :copy)
+  # A copy whose handle sorts after the rewrite's renders after it starts. The
+  # order depends on where the Store runs, so each attempt draws new handles.
+  defp stage_rewrite_before_copy(c, attempts) when attempts > 0 do
+    root = Path.join(c.root, "attempt#{attempts}")
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+    scope = make_ref()
+    on_exit(fn -> Store.dispose_scope(scope) end)
 
-    unless List.last(export_targets(opts)) != rewrite,
-      do: stage_copy_after(opts, rewrite, number + 1)
+    opts = root |> options(scope) |> Map.put(:workers, 2)
+    stage(opts, "/document", "text/html", @html, :rewrite)
+    [rewrite] = export_targets(opts)
+
+    if Enum.any?(1..4, fn number ->
+         stage(opts, "/copy#{number}", "image/png", "png", :copy)
+         List.last(export_targets(opts)) != rewrite
+       end),
+       do: %{c | root: root, opts: opts},
+       else: stage_rewrite_before_copy(c, attempts - 1)
   end
 
   defp export_targets(opts),

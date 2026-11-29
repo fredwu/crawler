@@ -269,6 +269,7 @@ defmodule Crawler.Store.Server do
     ops_reset: Scopes,
     pending_count: Scopes,
     prepare_control: Jobs,
+    press_credit: Grants,
     prepare_execution_return: Executions,
     processed: Pages,
     publish_source: Jobs,
