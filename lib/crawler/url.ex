@@ -4,6 +4,7 @@ defmodule Crawler.URL do
   alias Crawler.Analysis.Budget
   alias Crawler.URL.Authority
   alias Crawler.URL.Percent
+  alias Crawler.URL.Plain
 
   @schemes ["http", "https"]
 
@@ -43,7 +44,14 @@ defmodule Crawler.URL do
 
   @doc false
   def resolve_result(link, base, budget) when is_binary(link) do
-    with_scratch(budget, resolution_scratch(link, base), &resolve_reserved(link, base, &1))
+    scratch = resolution_scratch(link, base)
+
+    with {:ok, _hypothetical} <- Budget.reserve(budget, scratch) do
+      case Plain.join(link, base) do
+        {:ok, url, parts} -> format(parts, scratch, budget, fn -> url end)
+        :error -> with_scratch(budget, scratch, &resolve_reserved(link, base, &1))
+      end
+    end
   end
 
   def resolve_result(_link, _base, budget), do: {:skip, budget}
@@ -277,21 +285,25 @@ defmodule Crawler.URL do
 
   defp crawlable(%URI{scheme: scheme} = uri, budget) when scheme in @schemes do
     uri = fold_uri(uri)
-    capacity = formatted_capacity(uri) + Budget.cost(:binary)
 
-    with {:ok, budget} <- Budget.reserve(budget, capacity),
-         url = URI.to_string(uri),
-         {:ok, budget} <- Budget.settle(budget, capacity, byte_size(url) + Budget.cost(:binary)) do
-      {:ok, url, budget}
-    end
+    parts =
+      binary_size(uri.scheme) + binary_size(uri.userinfo) + binary_size(uri.host) +
+        binary_size(uri.path) + binary_size(uri.query)
+
+    format(parts, 0, budget, fn -> URI.to_string(uri) end)
   end
 
   defp crawlable(_uri, budget), do: {:skip, budget}
 
   # Delimiters, IPv6 brackets and a validated decimal port fit in 32 bytes.
-  defp formatted_capacity(uri) do
-    32 + binary_size(uri.scheme) + binary_size(uri.userinfo) + binary_size(uri.host) +
-      binary_size(uri.path) + binary_size(uri.query)
+  defp format(parts, scratch, budget, build) do
+    capacity = 32 + parts + Budget.cost(:binary) + scratch
+
+    with {:ok, budget} <- Budget.reserve(budget, capacity),
+         url = build.(),
+         {:ok, budget} <- Budget.settle(budget, capacity, byte_size(url) + Budget.cost(:binary)) do
+      {:ok, url, budget}
+    end
   end
 
   defp binary_size(value) when is_binary(value), do: byte_size(value)
@@ -317,14 +329,8 @@ defmodule Crawler.URL do
   defp drop_default_port(%URI{scheme: "https", port: 443} = uri), do: %{uri | port: nil}
   defp drop_default_port(uri), do: uri
 
-  defp strip_breaks(url), do: strip_bytes(url, [?\t, ?\n, ?\r], [])
-
-  defp strip_bytes(<<byte, rest::binary>>, dropped, acc) do
-    acc = if byte in dropped, do: acc, else: [acc, byte]
-    strip_bytes(rest, dropped, acc)
-  end
-
-  defp strip_bytes(<<>>, _dropped, acc), do: IO.iodata_to_binary(acc)
+  defp strip_breaks(url),
+    do: url |> :binary.replace(["\t", "\n", "\r"], "", [:global]) |> :binary.copy()
 
   defp trim_c0(url) do
     url
@@ -348,15 +354,10 @@ defmodule Crawler.URL do
   end
 
   defp http_scheme?(url) do
-    size = min(byte_size(url), 6)
-    prefix = ascii_lower(binary_part(url, 0, size))
-    String.starts_with?(prefix, "http:") or String.starts_with?(prefix, "https:")
-  end
-
-  defp ascii_lower(binary) do
-    for <<byte <- binary>>, into: <<>> do
-      if byte in ?A..?Z, do: <<byte + 32>>, else: <<byte>>
-    end
+    url
+    |> binary_part(0, min(byte_size(url), 6))
+    |> String.downcase(:ascii)
+    |> String.starts_with?(["http:", "https:"])
   end
 
   defp slash_before_query(url) do

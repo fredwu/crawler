@@ -21,7 +21,7 @@ defmodule Crawler.URLBudgetTest do
   end
 
   test "keeps merge scratch and final output live together" do
-    raw = "../child?"
+    raw = "../c%68ild?"
     base = "http://host/a/b/page"
     {:ok, _url, ample} = URL.resolve_result(raw, base, Budget.unlimited())
     {result, calls} = traced(fn -> URL.resolve_result(raw, base, budget(ample.peak - 1)) end)
@@ -33,13 +33,23 @@ defmodule Crawler.URLBudgetTest do
   test "parses each reference and base once through the canonical resolver" do
     {result, calls} =
       traced(fn ->
-        URL.resolve_result("../child?", "http://host/a/page", budget(1_000_000))
+        URL.resolve_result("../c%68ild?", "http://host/a/page", budget(1_000_000))
       end)
 
     assert {:ok, "http://host/child?", %{scratch: 0}} = result
     assert Enum.count(calls, &(&1 == {URI, :parse, 1})) == 2
     assert Enum.count(calls, &(&1 == {URI, :merge, 2})) == 1
     assert Enum.count(calls, &(&1 == {String.Chars.URI, :to_string, 1})) == 1
+  end
+
+  test "a plain reference needs no parse, merge, or formatter" do
+    {result, calls} =
+      traced(fn ->
+        URL.resolve_result("../child?", "http://host/a/page", budget(1_000_000))
+      end)
+
+    assert {:ok, "http://host/child?", %{scratch: 0}} = result
+    assert calls == []
   end
 
   test "settles only the owned result and preserves outer holds and counters" do
