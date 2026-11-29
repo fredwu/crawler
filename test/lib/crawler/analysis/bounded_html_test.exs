@@ -215,6 +215,36 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     assert calls[{Markup, :read_result, 4}] == 1
   end
 
+  test "the copy of an upper case name stays charged while its element is open or its tag kept" do
+    size = 10_000
+    open = fn letter -> "<" <> String.duplicate(letter, size) <> ">" end
+
+    [part, copy] =
+      for letter <- ["a", "A"] do
+        assert {:ok, retained, _budget} =
+                 HTMLSpans.reduce_tags_result(
+                   open.(letter) <> "<i>",
+                   [],
+                   budget(10),
+                   nil,
+                   fn _tag, _retained, budget -> {:cont, budget.retained, budget} end
+                 )
+
+        retained
+      end
+
+    assert copy - part >= size
+
+    [part, copy] =
+      for letter <- ["a", "A"] do
+        source = "<" <> String.duplicate(letter, size) <> " href=x></a>"
+        assert {:ok, [_tag], budget} = HTMLSpans.reference_tags_result(source, budget(10))
+        budget.retained
+      end
+
+    assert copy - part >= size
+  end
+
   test "an unchanged large source requires no whole source or tag list reservation" do
     assert {:ok, :unchanged, remaining} =
              HTMLSpans.reduce_tags_result(

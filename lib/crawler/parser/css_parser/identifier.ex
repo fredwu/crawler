@@ -11,9 +11,9 @@ defmodule Crawler.Parser.CssParser.Identifier do
   defguardp hex_byte(byte) when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F
 
   @doc """
-  Returns the name at the start of the text, and the rest. A name without an
-  escape is a part of the text and takes no budget. Another one is a new binary.
-  Its bytes stay charged when it is long.
+  Returns the name at the start of the text, the rest, and the bytes of a name that
+  is beside the heap. Those bytes are charged, and the caller refunds them. A name
+  without an escape is a part of the text.
   """
   def take(body, budget) do
     {nil, rest, escaped?} = read(body, nil, false)
@@ -25,9 +25,9 @@ defmodule Crawler.Parser.CssParser.Identifier do
       {name, _rest, true} = read(body, <<>>, false)
       name = :binary.copy(name)
       kept = Budget.binary_bytes(byte_size(name))
-      {name, rest, take!(Budget.settle(budget, scratch, kept))}
+      {name, rest, kept, take!(Budget.settle(budget, scratch, kept))}
     else
-      {binary_part(body, 0, size), rest, budget}
+      {binary_part(body, 0, size), rest, 0, budget}
     end
   end
 

@@ -53,7 +53,7 @@ defmodule Crawler.ParseHelpers do
   end
 
   def css_identifier(body) do
-    {word, rest, _budget} = CssParser.Identifier.take(body, Budget.unlimited())
+    {word, rest, _bytes, _budget} = CssParser.Identifier.take(body, Budget.unlimited())
     {word, rest}
   end
 

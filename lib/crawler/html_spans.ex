@@ -82,12 +82,14 @@ defmodule Crawler.HTMLSpans do
   defp reference_tag(%{closing?: true}), do: nil
   defp reference_tag(%{in_template?: true}), do: nil
 
-  defp reference_tag(%{name: name, attributes: attributes}) do
+  defp reference_tag(%{name: name, attributes: attributes} = tag) do
     if name in @reference_tags or Enum.any?(attributes, &(&1.name in @value_attributes)) do
       kept = Enum.filter(attributes, &is_map_key(@attribute_names, &1.name))
 
+      {name_words, name_bytes} = copied_name(tag)
+
       {words, bytes} =
-        Enum.reduce(kept, {@reference_words, 0}, fn attr, {words, bytes} ->
+        Enum.reduce(kept, {@reference_words + name_words, name_bytes}, fn attr, {words, bytes} ->
           {words + attribute_words(attr), bytes + attribute_bytes(attr)}
         end)
 
@@ -167,14 +169,14 @@ defmodule Crawler.HTMLSpans do
   in both modes.
   """
   def reduce_tags_result(body, opts, budget, acc, fun) do
-    reduce_tags(body, 0, opts, [], budget, acc, fun, :borrow, 0)
+    reduce_tags(body, 0, opts, [], budget, acc, fun, :borrow, {0, 0})
   end
 
   defp collect_result(body, offset, acc, opts, context, budget) do
     collect = fn tag, tags, budget -> {:cont, [tag | tags], budget} end
 
     with {:ok, acc, budget} <-
-           reduce_tags(body, offset, opts, context, budget, acc, collect, :retain, 0) do
+           reduce_tags(body, offset, opts, context, budget, acc, collect, :retain, {0, 0}) do
       scratch = Budget.cost(:list_cell, length(acc))
 
       with {:ok, budget} <- Budget.reserve(budget, scratch) do
@@ -184,28 +186,28 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  defp reduce_tags(body, offset, opts, context, budget, acc, fun, mode, context_words) do
+  defp reduce_tags(body, offset, opts, context, budget, acc, fun, mode, held) do
     before = budget
 
     case next_tag(body, offset, opts, context, budget) do
       {:ok, nil, budget} ->
         with {:ok, budget} <-
-               release_tag(mode, Budget.growth(budget, before), context_words, budget),
+               release_tag(mode, Budget.growth(budget, before), held, budget),
              do: {:ok, acc, budget}
 
       {:ok, {tag, next, context}, budget} ->
         allocated = Budget.growth(budget, before)
-        next_context_words = Context.words(context)
+        next_held = Context.held(context)
 
-        with {:ok, budget} <- hold_context(budget, next_context_words - context_words) do
+        with {:ok, budget} <- hold_context(budget, next_held, held) do
           case fun.(tag, acc, budget) do
             {:cont, acc, budget} ->
-              with {:ok, budget} <- release_tag(mode, allocated, 0, budget) do
-                reduce_tags(body, next, opts, context, budget, acc, fun, mode, next_context_words)
+              with {:ok, budget} <- release_tag(mode, allocated, {0, 0}, budget) do
+                reduce_tags(body, next, opts, context, budget, acc, fun, mode, next_held)
               end
 
             {:halt, acc, budget} ->
-              with {:ok, budget} <- release_tag(mode, allocated, next_context_words, budget),
+              with {:ok, budget} <- release_tag(mode, allocated, next_held, budget),
                    do: {:ok, acc, budget}
 
             {:error, _reason} = error ->
@@ -218,17 +220,22 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  defp hold_context(budget, words) when words >= 0, do: Budget.grow(budget, words)
-  defp hold_context(budget, words), do: release_context(budget, -words)
+  # A tag can open one element and close others.
+  defp hold_context(budget, {words, bytes}, {held_words, held_bytes}) do
+    {words, bytes} = {words - held_words, bytes - held_bytes}
 
-  defp release_context(budget, words), do: Budget.shrink_heap(budget, words)
+    with {:ok, budget} <- Budget.grow(budget, max(words, 0), max(bytes, 0)),
+         do: release_context(budget, {max(-words, 0), max(-bytes, 0)})
+  end
 
-  defp release_tag(:retain, _allocated, context_words, budget),
-    do: release_context(budget, context_words)
+  defp release_context(budget, {words, bytes}),
+    do: Budget.shrink(budget, {Budget.heap(words) + bytes, words})
 
-  defp release_tag(:borrow, allocated, context_words, budget) do
+  defp release_tag(:retain, _allocated, held, budget), do: release_context(budget, held)
+
+  defp release_tag(:borrow, allocated, held, budget) do
     with {:ok, budget} <- Budget.shrink(budget, allocated),
-         do: release_context(budget, context_words)
+         do: release_context(budget, held)
   end
 
   defp next_tag(body, offset, opts, context, budget) do
@@ -448,6 +455,19 @@ defmodule Crawler.HTMLSpans do
         {:ok, Map.get(@names, name) || :binary.copy(name), budget}
       end
     end
+  end
+
+  @doc """
+  The heap words, and the bytes beside the heap, of the name of a read tag that is
+  neither a part of the source nor one that policy reads.
+  """
+  def copied_name(%{name: name, source: source, closing?: closing?}) do
+    size = byte_size(name)
+    start = if closing?, do: 2, else: 1
+
+    if is_map_key(@names, name) or binary_part(source, start, size) == name,
+      do: {0, 0},
+      else: {Budget.binary_words(size), Budget.binary_bytes(size)}
   end
 
   defp lower(byte) when byte in ?A..?Z, do: byte + 32

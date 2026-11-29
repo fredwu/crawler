@@ -31,6 +31,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   def analyze_result(body, opts, budget) when is_binary(body) do
     budget = take!(Budget.reserve(budget, @scan_scratch))
     state = walk(body, 0, initial(Keyword.get(opts, :mode, :stylesheet), budget))
+    state = drop_name(state, state.decl_bytes + state.property_bytes)
 
     budget = take!(Budget.grow(state.budget, @facts_words))
 
@@ -78,12 +79,14 @@ defmodule Crawler.Parser.CssParser.Scanner do
       suppress_depth: nil,
       condition_depth: nil,
       decl_name: nil,
+      decl_bytes: 0,
       value?: false,
       binding: nil,
       bindings: [],
       uses: [],
       property: nil,
       property_name: nil,
+      property_bytes: 0,
       registrations: [],
       rule_id: 0,
       next_rule: 0,
@@ -99,9 +102,10 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp step(<<>>, _offset, state), do: state |> finish_import() |> commit_value()
 
   defp step(<<"@", body::binary>>, offset, state) do
-    {word, tail, budget} = Identifier.take(body, state.budget)
+    {word, tail, bytes, budget} = Identifier.take(body, state.budget)
     finish = offset + 1 + byte_size(body) - byte_size(tail)
     state = %{state | budget: budget} |> drop_import() |> begin_at(fold(word))
+    state = drop_name(state, bytes)
     walk(tail, finish, %{state | src_pending?: false})
   end
 
@@ -122,8 +126,8 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp step(<<"#", body::binary>>, offset, state) do
-    {_name, tail, budget} = Identifier.take(body, state.budget)
-    state = %{state | budget: budget}
+    {_name, tail, bytes, budget} = Identifier.take(body, state.budget)
+    state = drop_name(%{state | budget: budget}, bytes)
     finish = offset + 1 + byte_size(body) - byte_size(tail)
     state = hash_import(state)
     walk(tail, finish, finish_token(state, %{stack: consume_hash(state.stack)}))
@@ -160,16 +164,16 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp code(<<byte, _rest::binary>> = body, offset, state)
        when Identifier.name_byte(byte) or byte == ?\\ do
-    {word, tail, budget} = Identifier.take(body, state.budget)
+    {word, tail, bytes, budget} = Identifier.take(body, state.budget)
     state = %{state | budget: budget}
     finish = offset + byte_size(body) - byte_size(tail)
 
     case tail do
       <<"(", inner::binary>> ->
-        function(fold(word), inner, finish + 1, state)
+        function(fold(word), inner, finish + 1, drop_name(state, bytes))
 
       _other ->
-        atom(body, tail, offset, finish, state, word)
+        atom(body, tail, offset, finish, state |> note_word(word) |> own_name(word, bytes))
     end
   end
 
@@ -180,7 +184,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp code(body, offset, state) do
     <<_byte, tail::binary>> = body
-    atom(body, tail, offset, offset + 1, state, nil)
+    atom(body, tail, offset, offset + 1, %{state | src_pending?: false})
   end
 
   defp function("url", body, offset, state) do
@@ -219,9 +223,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp function_frame("image"), do: {:image, true}
   defp function_frame(_name), do: :other
 
-  defp atom(body, tail, offset, finish, state, word) do
-    state = note_word(state, word)
-
+  defp atom(body, tail, offset, finish, state) do
     if image_set_candidate?(state.stack) and is_nil(state.import_rule) do
       {token, bare_tail, bare_finish, budget} = Value.bare(body, offset, state.budget)
       state = %{state | budget: budget}
@@ -620,7 +622,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp font_face?(_state), do: false
 
-  defp note_word(state, word) when is_binary(word) do
+  defp note_word(state, word) do
     state
     |> put_src(word)
     |> put_decl(word)
@@ -628,8 +630,6 @@ defmodule Crawler.Parser.CssParser.Scanner do
     |> feed_var_name(word)
     |> feed_import_ident(word)
   end
-
-  defp note_word(state, _word), do: %{state | src_pending?: false}
 
   defp put_src(state, word),
     do: %{state | src_pending?: font_face?(state) and fold(word) == "src"}
@@ -914,8 +914,32 @@ defmodule Crawler.Parser.CssParser.Scanner do
     do: %{start: start, length: length, value: value, quote: quote, kind: kind}
 
   # A kept name does not keep the source.
-  defp keep_name(state, name),
-    do: {:binary.copy(name), keep(state, 0, name)}
+  defp keep_name(state, name) do
+    state = keep(state, 0, name)
+    {:binary.copy(name), state}
+  end
+
+  # The bytes of a name that the reader made stay charged for the fields that have
+  # it, until another name takes their place.
+  defp own_name(state, word, bytes) do
+    state = if state.decl_name === word, do: own_field(state, :decl_bytes, bytes), else: state
+
+    state =
+      if state.property_name === word,
+        do: own_field(state, :property_bytes, bytes),
+        else: state
+
+    drop_name(state, bytes)
+  end
+
+  defp own_field(state, field, bytes) do
+    held = Map.fetch!(state, field)
+    budget = take!(Budget.charge(state.budget, bytes))
+    Map.put(drop_name(%{state | budget: budget}, held), field, bytes)
+  end
+
+  defp drop_name(state, 0), do: state
+  defp drop_name(state, bytes), do: %{state | budget: take!(Budget.refund(state.budget, bytes))}
 
   defp keep_property_name(%{rule: :property, property_name: name} = state) when is_binary(name) do
     {name, state} = keep_name(state, name)

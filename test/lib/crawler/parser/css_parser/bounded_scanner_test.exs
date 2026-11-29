@@ -134,6 +134,40 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
     assert next.retained > 0
   end
 
+  test "a name that nothing keeps gives back its bytes" do
+    name = "\\61" <> String.duplicate("a", 1_000)
+
+    for wrap <- [&"##{&1}", &"@#{&1};", &"#{&1}(b)", &"c #{&1} d", &"c{#{&1}:e}"] do
+      assert {:ok, _facts, short} = Scanner.analyze_result(wrap.("a"), [], budget())
+      assert {:ok, _facts, long} = Scanner.analyze_result(wrap.(name), [], budget())
+      assert long.retained == short.retained
+      assert long.scratch == 0
+    end
+  end
+
+  test "names that fields keep stay charged until another name replaces them" do
+    name = "--\\61" <> String.duplicate("a", 1_000)
+
+    [one, many] =
+      for count <- [1, 50] do
+        source = "c{" <> String.duplicate(name <> " ", count) <> "}"
+        assert {:ok, _facts, budget} = Scanner.analyze_result(source, [], budget())
+        assert budget.retained < 5_000
+        budget.peak
+      end
+
+    assert many - one <= 2 * 1_003
+  end
+
+  test "a name that is kept is charged before it is copied" do
+    source = "c{d:var(--" <> String.duplicate("a", 100_000)
+
+    assert {{:error, {:limit, :analysis_bytes}}, 0} =
+             traced({:binary, :copy, 1}, fn ->
+               Scanner.analyze_result(source, [], budget(max_total_bytes: 50_000))
+             end)
+  end
+
   test "a successful peak fits exactly and rejects one byte less" do
     source = ".x{--a:url(a) url(b);background:var(--a,var(--b,url(c)))}"
     assert {:ok, expected, measured} = Scanner.analyze_result(source, [], budget())

@@ -1,7 +1,9 @@
 defmodule Crawler.HTMLSpans.Context do
   @moduledoc false
 
-  # A node with its name and its cell.
+  alias Crawler.HTMLSpans
+
+  # A node with its name, a part of the source, and its cell.
   @node_words 22
   @html_void ~w(area base br col embed hr img input link meta param source track wbr)
   @svg_integration ~w(foreignobject desc title)
@@ -72,9 +74,9 @@ defmodule Crawler.HTMLSpans.Context do
     end
   end
 
-  @doc "The heap words that the live stack holds."
-  def words([%{held: held} | _rest]), do: held
-  def words([]), do: 0
+  @doc "The heap words, and the bytes beside the heap, that the live stack holds."
+  def held([%{held: held} | _rest]), do: held
+  def held([]), do: {0, 0}
 
   defp stack_node(tag, namespace, stack) do
     shadow_root? = shadow_root?(tag, namespace, stack)
@@ -86,8 +88,13 @@ defmodule Crawler.HTMLSpans.Context do
       html_children?: html_children?(tag, namespace),
       in_template?: template? or in_template?(stack),
       in_shadow_root?: shadow_root? or in_shadow_root?(stack),
-      held: words(stack) + @node_words
+      held: held(tag, held(stack))
     }
+  end
+
+  defp held(tag, {words, bytes}) do
+    {name_words, name_bytes} = HTMLSpans.copied_name(tag)
+    {words + @node_words + name_words, bytes + name_bytes}
   end
 
   defp shadow_root?(tag, :html, stack) do
