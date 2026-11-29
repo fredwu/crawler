@@ -83,10 +83,15 @@ defmodule Crawler.URL.Plain do
     start = scheme + 3
 
     with {:ok, stop, rest} <- host(rest, start, nil),
-         {:ok, path, rest} <- port(rest, stop, if(scheme == 4, do: 80, else: 443)) do
+         {:ok, path, rest} <- port(rest, stop, default_ports(scheme)) do
       {:ok, stop - start, path, rest}
     end
   end
+
+  # The general path drops the scheme's port, and the one that the VM is
+  # configured to use for it.
+  defp default_ports(4), do: [80, URI.default_port("http")]
+  defp default_ports(_https), do: [443, URI.default_port("https")]
 
   # A last label that starts with a letter is not an IPv4 number.
   defp host(<<byte, rest::binary>>, index, first) when is_host(byte),
@@ -106,8 +111,9 @@ defmodule Crawler.URL.Plain do
        when digit in ?0..?9 and port < 10_000,
        do: port(rest, index + 1, default, port * 10 + digit - ?0)
 
-  defp port(rest, index, default, port) when port <= 65_535 and port != default,
-    do: {:ok, index, rest}
+  defp port(rest, index, [standard, configured], port)
+       when port <= 65_535 and port != standard and port != configured,
+       do: {:ok, index, rest}
 
   defp port(_rest, _index, _default, _port), do: :error
 

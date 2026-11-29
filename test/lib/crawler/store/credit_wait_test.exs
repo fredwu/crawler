@@ -460,8 +460,8 @@ defmodule Crawler.Store.CreditWaitTest do
     assert {0, _} = Resources.mark(ledger, arena, external, 3_600)
   end
 
-  # 64 MB pay three whole bodies of 21 MB, so the three oldest keep their turn.
-  test "every large wait that cannot fit gives way at once" do
+  # Five bodies hold 60 of 64 MB. The oldest can still need 9 MB.
+  test "the newest large waits give way until the oldest can get what it needs" do
     ledger = Resources.new(%{max_retained_bytes: 64_000_000})
 
     {bodies, ledger} =
@@ -483,11 +483,66 @@ defmodule Crawler.Store.CreditWaitTest do
     ledger = Resources.give_way(with_budget(ledger), hd(bodies))
 
     assert Enum.map(bodies, &Resources.gives_way?(ledger, &1)) ==
-             [false, false, false, true, true]
+             [false, false, false, false, true]
 
     # One that was granted credit after all goes on.
     granted = Resources.granted(ledger, List.last(bodies))
     refute Resources.gives_way?(granted, List.last(bodies))
+  end
+
+  # Each holds 23 MB. The older one's next step fits once the younger releases.
+  test "the oldest of several large waits never gives way" do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+
+    {[older, younger], ledger} =
+      Enum.map_reduce(1..2, ledger, fn _, ledger ->
+        {{arena, lease, receipt}, ledger} = open_body(ledger, 64_000_000, 70_000_000)
+        wide = %{with_budget(ledger) | limit: 640_000_000}
+        {:ok, ledger, _} = Resources.extend(wide, receipt, lease, 23_000_000)
+        {{arena, lease, receipt}, Resources.press(%{ledger | limit: 64_000_000}, arena)}
+      end)
+
+    ledger = Resources.give_way(with_budget(ledger), elem(younger, 0))
+    refute Resources.gives_way?(ledger, elem(older, 0))
+    assert Resources.gives_way?(ledger, elem(younger, 0))
+  end
+
+  test "a wait for work does not keep the mark of an earlier wait for credit" do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+    {{arena, _, _}, ledger} = open_body(ledger, 21_000_000)
+    ledger = ledger |> Resources.press(arena) |> with_budget() |> Resources.give_way(arena)
+    assert Resources.gives_way?(ledger, arena)
+
+    ledger = Resources.block(ledger, arena)
+    refute Resources.gives_way?(ledger, arena)
+    assert ledger.waiters == %{}
+    assert ledger.tally.waiting == 1
+    ledger = Resources.unblock(ledger, arena)
+    assert ledger.tally.waiting == 0
+  end
+
+  for deadline <- [300, 600] do
+    test "an execution whose wait ended at its deadline of #{deadline} ms waits no more" do
+      test = self()
+      holder = start_filler(div(free_credit(), 2))
+
+      spawn_link(fn ->
+        opts = %{scope: make_ref(), max_analysis_bytes: 67_108_864, attempt_timeout: 30_000}
+
+        Crawler.Execution.run(opts, fn owned ->
+          limited = %{owned | crawler_deadline: Deadline.after_ms(unquote(deadline))}
+          send(test, {:ended, Store.reserve_resource(limited, :scratch, 50_000_000)})
+
+          receive do
+            :done -> :ok
+          end
+        end)
+      end)
+
+      assert_receive {:ended, {:error, {:limit, :max_retained_bytes}}}, 3_000
+      assert :sys.get_state(Store).resources.tally.waiting == 0
+      send(holder, :done)
+    end
   end
 
   test "a lone large wait gives way even when its need would fit" do

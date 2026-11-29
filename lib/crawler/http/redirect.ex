@@ -57,7 +57,9 @@ defmodule Crawler.HTTP.Redirect do
   end
 
   # The origin's own redirects exhausted the hops.
-  defp exhausted(request, %Req.TooManyRedirectsError{}, true), do: Transport.mark(request, true)
+  defp exhausted(request, %Req.TooManyRedirectsError{} = error, true),
+    do: Transport.mark(request, error)
+
   defp exhausted(request, _outcome, _exhausted?), do: request
 
   def restore_logging(request) do

@@ -129,12 +129,14 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       assert child_url == "https://discovery-policy.test/child"
       wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(parsed.opts) end)
       assert_separate_artifacts(c, direct, parsed)
-      refute_receive {:requested, _, _}
-      refute_received {:parser_called, _, _, _}
 
       for caller <- [direct_caller, parsed_caller], do: send(caller, :release_page)
       assert :ok = Task.await(first_task)
       assert :ok = Task.await(second_task)
+
+      # No work is left, so a call that comes late has come.
+      refute_receive {:requested, _, _}
+      refute_received {:parser_called, _, _, _}
     end
   end
 
@@ -227,12 +229,14 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
     end
 
     assert_receive {:parser_called, "https://discovery-policy.test/tokens.css", _, _}
-    refute_receive {:requested, _, _}
-    refute_received {:parser_called, _, _, _}
 
     for caller <- [direct_caller, parsed_caller], do: send(caller, :release_page)
     assert :ok = Task.await(direct_task)
     assert :ok = Task.await(parsed_task)
+
+    # No work is left, so a call that comes late has come.
+    refute_receive {:requested, _, _}
+    refute_received {:parser_called, _, _, _}
   end
 
   defp start_call(mode, opts) do

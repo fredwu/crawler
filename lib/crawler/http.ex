@@ -90,8 +90,8 @@ defmodule Crawler.HTTP do
     try do
       case Execution.check(request) do
         :ok ->
-          {request, _outcome} = result = Req.Request.run_request(request)
-          {finish(result), Transport.ran?(request)}
+          {request, outcome} = result = Req.Request.run_request(request)
+          {finish(result), Transport.made?(request, outcome)}
 
         {:error, reason} ->
           {{:error, reason}, false}

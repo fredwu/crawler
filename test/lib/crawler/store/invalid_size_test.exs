@@ -44,6 +44,26 @@ defmodule Crawler.Store.InvalidSizeTest do
     Map.take(record, [:free, :granted, :count])
   end
 
+  for op <- [{:reserve, :scratch, -1}, {:reserve_up_to, :unknown, 8}, {:commit, -1}] do
+    test "a batch with #{inspect(op)} commits nothing before it", c do
+      owned(c, fn owned ->
+        {:ok, receipt} = Store.reserve_resource(owned, :scratch, 4_096)
+
+        bad =
+          case unquote(Macro.escape(op)) do
+            {name, kind, bytes} -> {name, kind, bytes, self()}
+            {:commit, bytes} -> {:commit, receipt, bytes}
+          end
+
+        assert {:error, reason} = Store.resources(owned, [{:commit, receipt, 1_024}, bad])
+        assert reason in [:invalid_size, :invalid_kind]
+        assert %{actual: nil, capacity: 4_096} = :sys.get_state(Store).resources.receipts[receipt]
+        assert :ok = Store.commit_resource(receipt, 2_048)
+        Store.release_resource(receipt)
+      end)
+    end
+  end
+
   test "an unknown kind of resource is rejected", c do
     owned(c, fn owned ->
       assert Store.reserve_resource(owned, :unknown, 64) == {:error, :invalid_kind}

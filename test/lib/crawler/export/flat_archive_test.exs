@@ -7,6 +7,7 @@ defmodule Crawler.Export.FlatArchiveTest do
 
   alias Crawler.Frontier
   alias Crawler.Store
+  alias Crawler.Store.ExportRun
 
   defmodule Site do
     @moduledoc false
@@ -102,6 +103,31 @@ defmodule Crawler.Export.FlatArchiveTest do
     export = ready_export(opts)
     assert length(export.manifest["resources"]) == 1
     assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
+  end
+
+  # A queue worker's exit empties the job before its outcome is projected.
+  test "a refused asset is judged once, when it ends", c do
+    extra = [assets: ["js"], max_analysis_bytes: 2_000_000, max_body: 1_000_000]
+    opts = crawl(c, 100_000, extra, "/with-script")
+    key = {opts.scope, opts.generation}
+    ready_export(opts)
+    state = :sys.get_state(Store)
+    job = %{opts: %{}}
+    reason = {:limit, :lexical_facts}
+    open = put_in(state.exports[key].helper.phase, :admitting)
+    assert ExportRun.job_limit(open, key, job, reason).exports[key].limit == nil
+  end
+
+  test "an asset that succeeds is no page", c do
+    opts = crawl(c, 1)
+    ready_export(opts)
+    key = {opts.scope, opts.generation}
+    state = put_in(:sys.get_state(Store).exports[key].document?, false)
+    document? = &ExportRun.document(state, key, %{opts: &1}).exports[key].document?
+
+    assert document?.(%{html_tag: "a"})
+    refute document?.(%{html_tag: "img"})
+    refute document?.(%{})
   end
 
   test "a script that is too large to analyze does not refuse the archive", c do

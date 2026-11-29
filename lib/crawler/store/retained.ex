@@ -24,7 +24,9 @@ defmodule Crawler.Store.Retained do
   end
 
   # A map of at most this many entries keeps its keys and values in two arrays.
-  # A larger one is a tree whose entries take up to four words each.
+  # A larger one is a tree: an entry takes three words, and each of its nodes,
+  # of which there are fewer than entries, two more. Nodes on a path that a few
+  # keys share add to that.
   @flat_map 32
 
   # What the walk's own pending work may take, under the callers' workspace.
@@ -180,7 +182,7 @@ defmodule Crawler.Store.Retained do
 
   @doc "What one entry of a map with `size` entries takes beside its key and value."
   def entry_bytes(size) when size <= @flat_map, do: 16
-  def entry_bytes(_size), do: 32
+  def entry_bytes(_size), do: 48
 
   # Binaries of at most 64 bytes live on the heap of the process that holds them.
   defp binary_bytes(term, :copy) when byte_size(term) <= 64, do: 24 + byte_size(term)

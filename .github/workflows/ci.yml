@@ -35,45 +35,61 @@ jobs:
       - name: Build documentation with warnings as errors
         run: mix docs --warnings-as-errors
 
-  test:
-    name: Tests (${{ matrix.partition }}/3)
+  # Each partition is a job of its own: the result of a matrix can be a success
+  # although one of its jobs was cancelled before it started.
+  test-1:
+    name: Tests (1/3)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        partition: [1, 2, 3]
     env:
       MIX_ENV: test
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Set up Elixir and dependencies
-        uses: ./.github/actions/setup
+      - uses: ./.github/actions/test
         with:
-          environments: test
-          save-cache: ${{ matrix.partition == 1 }}
-      - name: Compile test code with warnings as errors
-        run: mix compile --force --warnings-as-errors
-      - name: Run test suite
-        env:
-          MIX_TEST_PARTITION: ${{ matrix.partition }}
-        run: mix test --partitions 3
+          partition: '1'
+          partitions: '3'
+
+  test-2:
+    name: Tests (2/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/test
+        with:
+          partition: '2'
+          partitions: '3'
+
+  test-3:
+    name: Tests (3/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/test
+        with:
+          partition: '3'
+          partitions: '3'
 
   # The required check. It fails when a gate fails, is cancelled, or is skipped.
   quality:
     name: Quality gates
-    needs: [static, test]
+    needs: [static, test-1, test-2, test-3]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every gate
         env:
-          STATIC: ${{ needs.static.result }}
-          TESTS: ${{ needs.test.result }}
+          RESULTS: ${{ needs.static.result }} ${{ needs.test-1.result }} ${{ needs.test-2.result }} ${{ needs.test-3.result }}
         run: |
-          printf 'Static checks: %s\nTests: %s\n' "$STATIC" "$TESTS"
-          [[ "$STATIC" == success && "$TESTS" == success ]]
+          printf 'Static checks and tests: %s\n' "$RESULTS"
+          [[ "$RESULTS" == 'success success success success' ]]
 
   long:
     name: Dialyzer and ten seeded suites

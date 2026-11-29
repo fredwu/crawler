@@ -1063,16 +1063,26 @@ defmodule Crawler.Store do
              {:ok, press} <- press(press) do
           with_credit(request, deadline, true, min(delay * 2, 50), press)
         else
-          _ -> {:error, {:limit, :max_retained_bytes}}
+          _ ->
+            end_press(press)
+            {:error, {:limit, :max_retained_bytes}}
         end
 
       reply ->
-        with {_at, lease, true} <- press,
-             do: GenServer.call(__MODULE__, {:credit_granted, lease})
-
+        end_press(press)
         reply
     end
   end
+
+  # The wait is over, whatever its result.
+  defp end_press({at, lease, pressed?}) when is_reference(lease) do
+    if pressed? or System.monotonic_time(:millisecond) >= at,
+      do: GenServer.call(__MODULE__, {:credit_granted, lease})
+
+    :ok
+  end
+
+  defp end_press(_press), do: :ok
 
   # Executions that each hold charges can all wait for growth that only the
   # others' release would allow. One that has waited this long may draw into the

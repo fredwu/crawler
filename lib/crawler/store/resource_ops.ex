@@ -95,12 +95,35 @@ defmodule Crawler.Store.ResourceOps do
   defp apply_ops(state, lease, worker, ops, true, work?) do
     case state.executions[lease] do
       %{arena: arena} ->
-        step(state, %{lease: lease, worker: worker, arena: arena, work?: work?}, ops, [], [])
+        # A batch that cannot be applied whole must not commit any of it.
+        case Enum.find_value(ops, &invalid/1) do
+          nil ->
+            step(state, %{lease: lease, worker: worker, arena: arena, work?: work?}, ops, [], [])
+
+          reason ->
+            {{:error, reason}, state}
+        end
 
       _ ->
         {{:error, :stale}, state}
     end
   end
+
+  defp invalid({op, kind, bytes, _holder}) when op in [:reserve, :reserve_up_to] do
+    cond do
+      not is_size(bytes) -> :invalid_size
+      not Resources.kind?(kind) -> :invalid_kind
+      true -> nil
+    end
+  end
+
+  defp invalid({:commit, _ref, bytes}) when not is_size(bytes), do: :invalid_size
+
+  defp invalid({:commit_response, _ref, bytes, copy})
+       when not is_size(bytes) or not is_size(copy),
+       do: :invalid_size
+
+  defp invalid(_op), do: nil
 
   defp step(state, _context, [], results, _reserved), do: {{:ok, Enum.reverse(results)}, state}
 
@@ -114,21 +137,6 @@ defmodule Crawler.Store.ResourceOps do
         {error, compensate(state, reserved)}
     end
   end
-
-  defp operate(state, _context, {:reserve, _kind, bytes, _holder}, _results)
-       when not is_size(bytes),
-       do: {{:error, :invalid_size}, state}
-
-  defp operate(state, _context, {:reserve_up_to, _kind, maximum, _holder}, _results)
-       when not is_size(maximum),
-       do: {{:error, :invalid_size}, state}
-
-  defp operate(state, _context, {:commit, _ref, bytes}, _results) when not is_size(bytes),
-    do: {{:error, :invalid_size}, state}
-
-  defp operate(state, _context, {:commit_response, _ref, bytes, copy}, _results)
-       when not is_size(bytes) or not is_size(copy),
-       do: {{:error, :invalid_size}, state}
 
   defp operate(state, context, {:reserve, kind, bytes, holder}, _results) do
     if live?(holder) do

@@ -40,22 +40,51 @@ defmodule Crawler.Frontier.ChargeTest do
     assert Frontier.pending(state.frontier, {c.scope, c.generation}) == 600
   end
 
-  test "the jobs of a run hold one interpretation context, which the first pays", c do
+  test "the jobs of a run hold one interpretation context, which the run pays", c do
     key = {c.scope, c.generation}
     context = Map.new(1..60, &{&1, "value #{&1}"})
+    metadata = &Frontier.bytes(&1).metadata
 
-    {first, state} = admit_job(Frontier.new(), c, 1, context)
-    {second, state} = admit_job(state, c, 2, copy(context))
-    {other, state} = admit_job(state, c, 3, Map.put(context, 1, "other"))
+    {first, one} = admit_job(Frontier.new(), c, 1, context)
+    {second, two} = admit_job(one, c, 2, copy(context))
+    {other, three} = admit_job(two, c, 3, Map.put(context, 1, "other"))
 
-    charge = &state.jobs[&1.id].charge.metadata
-    assert charge.(second) < charge.(first)
-    assert charge.(other) > charge.(second)
+    charge = &three.jobs[&1.id].charge.metadata
+    assert charge.(first) == charge.(second)
+    assert metadata.(one) - charge.(first) >= 8 * :erts_debug.flat_size(context)
+    assert metadata.(two) - metadata.(one) == charge.(second)
+    assert metadata.(three) - metadata.(two) > charge.(other)
 
-    held = state.runs[key].contexts
+    held = three.runs[key].contexts
     assert map_size(held) == 2
-    {_key, _representation, {_url, shared}, _kind} = state.jobs[second.id].identity_key
+    {_key, _representation, {_url, shared}, _kind} = three.jobs[second.id].identity_key
     assert :erts_debug.same(shared, held[context])
+  end
+
+  test "a context stays charged until its run forgets it", c do
+    key = {c.scope, c.generation}
+    context = Map.new(1..60, &{&1, "value #{&1}"})
+    {_first, state} = admit_job(Frontier.new(), c, 1, context)
+    {_second, state} = admit_job(state, c, 2, context)
+    held = state.runs[key].context_bytes
+    assert held >= 8 * :erts_debug.flat_size(context)
+
+    {:retired, state} = Frontier.retire_run(state, key)
+    state = settle_all(state, key)
+    assert forget_all(state, key, held) == 0
+  end
+
+  # Disposes of the run one step at a time and returns what is charged after it.
+  defp forget_all(state, key, held) do
+    case Frontier.dispose_batch(state, key, 1) do
+      {:more, _count, state} ->
+        if Map.has_key?(state.runs, key), do: assert(Frontier.bytes(state).metadata >= held)
+        forget_all(state, key, held)
+
+      {:done, _count, state} ->
+        refute Map.has_key?(state.runs, key)
+        Frontier.bytes(state).metadata + state.active_metadata_bytes
+    end
   end
 
   # Each job comes in its own message, so jobs share nothing.

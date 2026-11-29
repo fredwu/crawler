@@ -40,8 +40,11 @@ defmodule Crawler.Frontier do
       when is_integer(metadata) and metadata >= 0 and is_integer(payload) and payload >= 0 do
     key = run_key(job)
     {identity, shared?} = share_context(state, key, identity)
-    charge = %{charge | metadata: metadata + bookkeeping_charge(state, job, identity, shared?)}
-    metadata = charge.metadata
+    context = if shared?, do: 0, else: context_bytes(state, identity)
+    bytes = bookkeeping_charge(state, job, identity, context?(identity))
+    charge = %{charge | metadata: metadata + bytes}
+    # The run keeps the context after the job that brings it, and pays it apart.
+    metadata = charge.metadata + context
     identity_key = {key, identity.representation, identity.interpretation, job.kind}
     existing = state.identities[identity_key]
     representation_key = {key, identity.representation}
@@ -64,7 +67,7 @@ defmodule Crawler.Frontier do
             job,
             representation_key,
             identity.representation_class,
-            charge
+            %{charge | metadata: metadata}
           ) ->
         {:limited, reason, %{state | limited: Map.update(state.limited, reason, 1, &(&1 + 1))}}
 
@@ -99,6 +102,7 @@ defmodule Crawler.Frontier do
             queue_pending: Map.update(run.queue_pending, queue(job), 1, &(&1 + 1)),
             jobs: MapSet.put(run.jobs, job.id),
             contexts: hold_context(run.contexts, identity),
+            context_bytes: run.context_bytes + context,
             pending_order: Ring.put(run.pending_order, job.id)
         }
 
@@ -151,7 +155,7 @@ defmodule Crawler.Frontier do
         delta =
           max(
             bookkeeping_charge(state, job, identity, shared?) -
-              bookkeeping_charge(state, job, old_identity, shared?),
+              bookkeeping_charge(state, job, old_identity, context?(old_identity)),
             0
           )
 
@@ -1265,6 +1269,7 @@ defmodule Crawler.Frontier do
       claims: Ring.new(),
       groups: %{},
       contexts: %{},
+      context_bytes: 0,
       dirs: %{},
       queue_order: Ring.new(),
       queue_cursor: nil,
@@ -1321,8 +1326,23 @@ defmodule Crawler.Frontier do
     end
   end
 
+  defp context?(%Identity{interpretation: {_logical, context}}), do: is_map(context)
+  defp context?(_identity), do: false
+
+  defp context_bytes(state, %Identity{interpretation: {_logical, context}})
+       when is_map(context) do
+    limit = state.limits.max_frontier_bytes
+
+    case Retained.bytes(context, limit) do
+      {:ok, bytes} -> bytes
+      {:error, _} -> limit + 1
+    end
+  end
+
+  defp context_bytes(_state, _identity), do: 0
+
   # The jobs of a run that interpret their pages alike hold one context, which
-  # the first of them pays.
+  # the run pays.
   defp share_context(state, key, %Identity{interpretation: {logical, context}} = identity)
        when is_map(context) do
     case state.runs[key] do
@@ -1465,7 +1485,14 @@ defmodule Crawler.Frontier do
 
     case Ring.take(run.queue_order) do
       :empty ->
-        {:done, count, %{state | runs: Map.delete(state.runs, key)}}
+        state = %{
+          state
+          | runs: Map.delete(state.runs, key),
+            metadata_bytes: state.metadata_bytes - run.context_bytes,
+            active_metadata_bytes: state.active_metadata_bytes - run.context_bytes
+        }
+
+        {:done, count, state}
 
       _ when remaining == 0 ->
         {:more, count, state}

@@ -5,6 +5,7 @@ defmodule Crawler.Store.Server.Completion do
   # and settlement effects. Owns `scheduler_workers` entries as they complete.
 
   alias Crawler.Store.DB
+  alias Crawler.Store.ExportRun
   alias Crawler.Store.PageCandidates
   alias Crawler.Store.Server.Pages
   alias Crawler.Store.Server.Shared
@@ -88,6 +89,11 @@ defmodule Crawler.Store.Server.Completion do
         do: Shared.stop_at_job_limit(state, job, outcome.reason),
         else: state
 
+    state =
+      if outcome.status == :succeeded,
+        do: ExportRun.document(state, {scope, generation}, job),
+        else: state
+
     if outcome.reason == :control_document and
          Shared.current_work?(state, nil, scope, generation, queue) do
       DB.update({job.logical_key, scope}, fn page ->
@@ -123,7 +129,7 @@ defmodule Crawler.Store.Server.Completion do
 
     case Crawler.Frontier.outcome(scheduler.frontier, id) do
       %{status: :limited, reason: reason} ->
-        Shared.stop_at_limit(state, opts.scope, opts.generation, reason)
+        Shared.stop_at_job_limit(state, job, reason)
 
       _ ->
         state

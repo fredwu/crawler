@@ -43,6 +43,21 @@ defmodule Crawler.RobotsProvenanceTest do
     assert {{:ok, true}, _sent} = permitted(c, [Req.Response.new(status: 404)])
   end
 
+  test "an error step's replacement of the adapter's failure is not kept", c do
+    replace = fn request ->
+      Req.Request.append_error_steps(request, replace: fn {request, _} -> {request, @failure} end)
+    end
+
+    assert {{:ok, false}, 1} = permitted(c, [%RuntimeError{message: "local"}], replace)
+    assert kept(c) == []
+  end
+
+  test "an adapter's failure that an error step only reads is kept", c do
+    read = &Req.Request.append_error_steps(&1, read: fn result -> result end)
+    assert {{:ok, false}, 1} = permitted(c, [@failure], read)
+    assert kept(c) == [@origin]
+  end
+
   for {name, answers} <- [
         first: [Macro.escape(@failure)],
         redirected:

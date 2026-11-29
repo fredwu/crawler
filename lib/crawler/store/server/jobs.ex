@@ -529,7 +529,7 @@ defmodule Crawler.Store.Server.Jobs do
         candidate =
           case Crawler.Frontier.outcome(scheduler.frontier, id) do
             %{status: :limited, reason: reason} ->
-              Shared.stop_at_limit(candidate, opts.scope, opts.generation, reason)
+              Shared.stop_at_job_limit(candidate, scheduler.frontier.jobs[id].job, reason)
 
             _ ->
               candidate

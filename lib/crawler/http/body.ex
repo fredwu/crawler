@@ -93,7 +93,7 @@ defmodule Crawler.HTTP.Body do
   defp stream_data(data, request, response) do
     data = iodata(data)
 
-    with {:ok, state} <- stream_state(request, response),
+    with {:ok, state} <- stream_state(request, response, data),
          {:ok, state} <- consume(state, data) do
       {:cont, {request, put(response, state)}}
     else
@@ -101,26 +101,28 @@ defmodule Crawler.HTTP.Body do
     end
   end
 
-  defp stream_state(request, response) do
+  defp stream_state(request, response, data) do
     case state(response) do
-      nil -> request |> open_body(response) |> fund_with(request) |> fund_length(response)
+      nil -> request |> open_body(response) |> fund_with(request) |> fund_length(response, data)
       state -> {:ok, state}
     end
   end
 
   # A body that names its length is funded, with the copy that flattens it, before
-  # the rest arrives. It then waits for credit while it holds almost none.
-  defp fund_length(%{layers: [], fund: fund, max: max} = state, response)
+  # the rest arrives. It then waits for credit while it holds almost none. One
+  # that arrives whole needs no copy.
+  defp fund_length(%{layers: [], fund: fund, max: max} = state, response, data)
        when is_function(fund, 1) do
     with [value] <- Req.Response.get_header(response, "content-length"),
-         {length, ""} when length >= 0 and length <= max <- Integer.parse(value) do
-      ensure(state, 2 * length)
+         {length, ""} when length >= 0 and length <= max <- Integer.parse(value),
+         true <- IO.iodata_length(data) < length do
+      fund_exactly(state, 2 * length)
     else
       _ -> {:ok, state}
     end
   end
 
-  defp fund_length(state, _response), do: {:ok, state}
+  defp fund_length(state, _response, _data), do: {:ok, state}
 
   def finish({request, %Req.Response{} = response}) do
     case state(response) do
@@ -555,9 +557,12 @@ defmodule Crawler.HTTP.Body do
   defp ensure(%{funded: funded} = state, bytes) when is_nil(funded) or bytes <= funded,
     do: {:ok, state}
 
-  defp ensure(state, bytes) do
-    funded = max(min(2 * state.funded, state.max), bytes)
+  defp ensure(state, bytes), do: fund(state, max(min(2 * state.funded, state.max), bytes))
 
+  defp fund_exactly(%{funded: funded} = state, bytes) when bytes <= funded, do: {:ok, state}
+  defp fund_exactly(state, bytes), do: fund(state, bytes)
+
+  defp fund(state, funded) do
     case state.fund.(funded + @receipt_overhead) do
       :ok -> {:ok, %{state | funded: funded}}
       {:error, reason} -> {:stop, %{state | error: {:funding, reason}, chunks: []}}

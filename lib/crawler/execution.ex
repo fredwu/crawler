@@ -108,11 +108,21 @@ defmodule Crawler.Execution do
   end
 
   defp without_payload(page) do
-    funded = Process.get(:crawler_funded_page)
-    credit = if funded, do: funded.credit, else: page.credit
+    # The certificate is trimmed apart from the page, so that what a parser put
+    # in the page is still charged.
+    case Process.get(:crawler_funded_page) do
+      nil ->
+        trim(page, page.credit)
+
+      funded ->
+        funded_page(trim(funded, funded.credit))
+        trim(page, funded.credit)
+    end
+  end
+
+  defp trim(page, credit) do
     credit = if is_map(credit), do: %{credit | retained: []}, else: credit
-    page = %{page | body: nil, analysis: nil, interpretation: nil, credit: credit}
-    if funded, do: funded_page(page), else: page
+    %{page | body: nil, analysis: nil, interpretation: nil, credit: credit}
   end
 
   defp run_unbound(opts, callback, claim) do

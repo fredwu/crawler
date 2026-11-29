@@ -1,6 +1,8 @@
 defmodule Crawler.HTTP.BodyTest do
   use ExUnit.Case, async: false
 
+  import Crawler.TraceHelpers
+
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.BodyTooLarge
   alias Crawler.HTTP.Exchange
@@ -496,21 +498,6 @@ defmodule Crawler.HTTP.BodyTest do
 
   defp identity_response do
     Req.Response.new(status: 200, body: "ok", headers: [{"content-encoding", "identity"}])
-  end
-
-  # The process has ended its work, so every call it made is delivered first.
-  defp close_count(pid) do
-    delivered = :erlang.trace_delivered(pid)
-    assert_receive {:trace_delivered, ^pid, ^delivered}
-    count_close_calls(pid)
-  end
-
-  defp count_close_calls(pid) do
-    receive do
-      {:trace, ^pid, :call, {:zlib, :close, _args}} -> 1 + count_close_calls(pid)
-    after
-      0 -> 0
-    end
   end
 
   defp decode(data, encoding, max) do

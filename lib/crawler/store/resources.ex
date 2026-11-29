@@ -85,6 +85,7 @@ defmodule Crawler.Store.Resources do
   end
 
   def bytes(state), do: state.used
+  def kind?(kind), do: kind in @kinds
   def stats(state), do: state.stats
   def holder_size(state, holder), do: set_size(get_in(state.holders, [holder, :entries]))
 
@@ -285,23 +286,31 @@ defmodule Crawler.Store.Resources do
 
   defp waiting(state, arena, waiting?, reason \\ :credit) do
     case state.arenas[arena] do
-      %{open?: true, waiting?: before} = record when before != waiting? ->
-        record = %{record | waiting?: waiting?, stall: nil, gives_way?: false}
+      # A wait for work that follows one for credit is not that one.
+      %{open?: true, waiting?: true} when waiting? and reason == :work ->
+        state |> waiting(arena, false) |> wait(arena, true, reason)
 
-        waiters =
-          if waiting? and reason == :credit,
-            do: Map.put(state.waiters, arena, record.order),
-            else: Map.delete(state.waiters, arena)
-
-        tally(
-          %{state | arenas: Map.put(state.arenas, arena, record), waiters: waiters},
-          record.run,
-          if(waiting?, do: %{waiting: 1}, else: %{waiting: -1, resumed: 1})
-        )
+      %{open?: true, waiting?: before} when before != waiting? ->
+        wait(state, arena, waiting?, reason)
 
       _ ->
         state
     end
+  end
+
+  defp wait(state, arena, waiting?, reason) do
+    record = %{state.arenas[arena] | waiting?: waiting?, stall: nil, gives_way?: false}
+
+    waiters =
+      if waiting? and reason == :credit,
+        do: Map.put(state.waiters, arena, record.order),
+        else: Map.delete(state.waiters, arena)
+
+    tally(
+      %{state | arenas: Map.put(state.arenas, arena, record), waiters: waiters},
+      record.run,
+      if(waiting?, do: %{waiting: 1}, else: %{waiting: -1, resumed: 1})
+    )
   end
 
   @doc """
@@ -317,10 +326,10 @@ defmodule Crawler.Store.Resources do
 
   @doc """
   Ends a stall that holds `arena`: marks the waits that have to give way. Large
-  ones keep their turn in the order in which they became large, as far as the
-  credit that all of them hold or could get pays what they still need. The last
-  always gives way. Arenas that hold little give way one at a time, the youngest
-  first, and only when no large one waits: their failure would release little.
+  ones keep their turn in the order in which they became large: the newest give
+  way until the oldest can get what it may still need, at least one of them.
+  Arenas that hold little give way one at a time, the youngest first, and only
+  when no large one waits: their failure would release little.
   """
   def give_way(state, arena) do
     case waits(state, arena, state.large) do
@@ -342,18 +351,23 @@ defmodule Crawler.Store.Resources do
         do: other
   end
 
-  defp excess(waits, state) do
-    free = state.limit - state.used - state.budget.global
-    held = &state.arenas[&1].granted
-    credit = free + Enum.sum(Enum.map(waits, held))
+  # The newest waits whose release pays what the oldest can still need. What the
+  # others want is not known, so they keep their turn.
+  defp excess([_lone] = waits, _state), do: waits
 
-    {kept, _credit} =
-      Enum.reduce_while(waits, {0, credit}, fn arena, {kept, credit} ->
-        credit = credit - held.(arena) - (need(state, arena) || 0)
-        if credit >= 0, do: {:cont, {kept + 1, credit}}, else: {:halt, {kept, credit}}
+  defp excess([oldest | younger], state) do
+    missing = (need(state, oldest) || 0) - (state.limit - state.used - state.budget.global)
+
+    {given, _missing} =
+      younger
+      |> Enum.reverse()
+      |> Enum.reduce_while({[], missing}, fn arena, {given, missing} ->
+        if given == [] or missing > 0,
+          do: {:cont, {[arena | given], missing - state.arenas[arena].granted}},
+          else: {:halt, {given, missing}}
       end)
 
-    Enum.drop(waits, min(kept, length(waits) - 1))
+    given
   end
 
   defp mark_waits(waits, state) do

@@ -352,6 +352,24 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     assert received(:extended) == [2 * size + @overhead]
   end
 
+  test "a body that arrives whole needs no copy, so its length reserves none" do
+    request = LengthPort.request(self())
+    body = :crypto.strong_rand_bytes(49_152)
+    response = Req.Response.new(headers: [{"content-length", "49152"}])
+    assert {:cont, acc} = Crawler.HTTP.Body.stream({:data, body}, {request, response})
+    assert {_request, %Req.Response{body: ^body}} = Crawler.HTTP.Body.finish(acc)
+    refute_received {:fund, _}
+  end
+
+  test "a length reserves exactly the body and its copy" do
+    request = LengthPort.request(self())
+    response = Req.Response.new(headers: [{"content-length", "49152"}])
+    chunk = :crypto.strong_rand_bytes(1_000)
+    assert {:cont, _} = Crawler.HTTP.Body.stream({:data, chunk}, {request, response})
+    assert_received {:fund, capacity}
+    assert capacity == 2 * 49_152 + @overhead
+  end
+
   for {name, value} <- [negative: "-5", text: "many", two: "5, 6"] do
     test "a length that names no size (#{name}) leaves growth to the chunks" do
       request = LengthPort.request(self())

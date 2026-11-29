@@ -1,0 +1,28 @@
+name: Run one test partition
+description: Prepares the test environment, compiles it strictly, and runs one partition.
+
+inputs:
+  partition:
+    description: The partition to run, from 1.
+    required: true
+  partitions:
+    description: How many partitions there are.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Elixir and dependencies
+      uses: ./.github/actions/setup
+      with:
+        environments: test
+        save-cache: ${{ inputs.partition == '1' }}
+    - name: Compile test code with warnings as errors
+      shell: bash
+      run: mix compile --force --warnings-as-errors
+    - name: Run test suite
+      shell: bash
+      env:
+        MIX_TEST_PARTITION: ${{ inputs.partition }}
+        PARTITIONS: ${{ inputs.partitions }}
+      run: mix test --partitions "$PARTITIONS"

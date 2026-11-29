@@ -33,15 +33,24 @@ defmodule Crawler.HTTP.Transport do
     wire_uri = %{uri | path: encode(uri.path, :path), query: encode(uri.query, :query)}
     adapter = Req.Request.get_private(request, :crawler_transport_adapter)
     {returned, response} = dispatch(adapter, %{request | url: wire_uri}, uri)
-    returned = returned |> restore_uri(wire_uri, uri) |> install() |> mark(true)
+    returned = returned |> restore_uri(wire_uri, uri) |> install() |> mark(response)
     {returned, response}
   end
 
-  @doc "Whether the outcome that `request` carries came from its adapter."
-  def ran?(request), do: Req.Request.get_private(request, :crawler_adapter_ran, false)
+  @doc "Whether `outcome` is what the adapter of `request`'s last hop made of it."
+  def made?(request, outcome) do
+    case Req.Request.get_private(request, :crawler_adapter_made) do
+      :response -> true
+      made -> not is_nil(made) and made === outcome
+    end
+  end
 
-  @doc "Records whether the outcome that `request` carries came from its adapter."
-  def mark(request, ran?), do: Req.Request.put_private(request, :crawler_adapter_ran, ran?)
+  @doc """
+  Records the outcome that the hop's adapter made, or `nil` once a step takes over.
+  Only a failure is kept: a response holds its body.
+  """
+  def mark(request, %Req.Response{}), do: mark(request, :response)
+  def mark(request, made), do: Req.Request.put_private(request, :crawler_adapter_made, made)
 
   defp dispatch(adapter, request, uri) when is_function(adapter, 1) do
     if adapter == (&Req.Steps.run_finch/1), do: finch(request, uri), else: adapter.(request)

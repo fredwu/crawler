@@ -605,12 +605,28 @@ defmodule Crawler.Store.ExportRun do
   without it. A document's links are missing with it.
   """
   def job_limit(state, key, job, {:limit, limit} = reason) when limit in @document_limits do
-    if job.opts[:html_tag] in @document_tags,
-      do: limit(state, key, reason),
-      else: document_limit(state, key, reason)
+    case role(job) do
+      :document -> limit(state, key, reason)
+      :asset -> document_limit(state, key, reason)
+      :settled -> state
+    end
   end
 
   def job_limit(state, key, _job, reason), do: limit(state, key, reason)
+
+  # A job that ended has no options left; its limit was recorded when it ended.
+  defp role(%{opts: opts}) when map_size(opts) == 0, do: :settled
+  defp role(%{opts: opts}), do: if(opts[:html_tag] in @document_tags, do: :document, else: :asset)
+
+  @doc "Records that a document of the run succeeded."
+  def document(state, key, job) do
+    with %{document?: false} = record <- state.exports[key],
+         :document <- role(job) do
+      put(state, key, %{record | document?: true})
+    else
+      _ -> state
+    end
+  end
 
   defp document_limit(state, key, reason) do
     case state.exports[key] do
@@ -1302,13 +1318,10 @@ defmodule Crawler.Store.ExportRun do
   end
 
   # A run whose documents were all refused has nothing to archive.
-  defp reached(%{document_limit: nil}), do: :ok
+  defp reached(%{document_limit: limit, document?: false}) when not is_nil(limit),
+    do: {:error, limit}
 
-  defp reached(%{document_limit: limit, helper: %{manifest: %{targets: targets}}}) do
-    if Enum.any?(targets, fn {_id, target} -> match?(%{outcome: :succeeded}, target) end),
-      do: :ok,
-      else: {:error, limit}
-  end
+  defp reached(_record), do: :ok
 
   # Charges the owner's snapshot and raises the reply receipt, both to what the
   # retained records measure, before the snapshot is built. The records' measure
@@ -2327,6 +2340,7 @@ defmodule Crawler.Store.ExportRun do
         cleanup_failure: nil,
         limit: nil,
         document_limit: nil,
+        document?: false,
         waiters: %{},
         css_epoch: 0,
         settling: %{},
