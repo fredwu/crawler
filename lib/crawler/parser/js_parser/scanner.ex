@@ -26,7 +26,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
 
   def scan_result(source, goal, budget) when is_binary(source) and goal in [:module, :script] do
     size = byte_size(source)
-    # Mask chunks, their reverse, and scalar decoder buffers can overlap.
+    # The growing mask, its final copy, and scalar decoder buffers can overlap.
     scratch =
       size * (Budget.cost(:binary, 2) + Budget.cost(:list_cell, 4) + 2) +
         Budget.cost(:context, 8)
@@ -39,7 +39,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp run(source, goal, budget, scratch) do
-    mask(source, [], %{
+    mask(source, <<>>, %{
       budget: budget,
       scratch: scratch,
       state: :code,
@@ -57,7 +57,8 @@ defmodule Crawler.Parser.JsParser.Scanner do
       size: byte_size(source),
       string_start: nil,
       strings: [],
-      comments: []
+      comments: [],
+      no_regex: nil
     })
   catch
     {:js_budget, error} -> error
@@ -126,13 +127,13 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp scan_token(<<"#!", rest::binary>>, acc, %{state: :code, size: size} = context)
        when byte_size(rest) + 2 == size do
     {line, rest} = split_line(rest)
-    mask(rest, [spaces_keep_nl("#!" <> line) | acc], comment_context(context, line))
+
+    mask(rest, blank("#!" <> line, acc), comment_context(context, line))
   end
 
   defp scan_token(<<>>, acc, context) do
     scan =
-      {IO.iodata_to_binary(Enum.reverse(acc)), Enum.reverse(context.strings),
-       Enum.reverse(context.comments)}
+      {:binary.copy(acc), Enum.reverse(context.strings), Enum.reverse(context.comments)}
 
     {:ok, budget} = Budget.release(context.budget, context.scratch)
     {:ok, scan, budget}
@@ -140,17 +141,17 @@ defmodule Crawler.Parser.JsParser.Scanner do
 
   defp scan_token(<<char, rest::binary>>, acc, %{state: :code} = context)
        when char in [?\r, ?\n] do
-    mask(rest, [<<char>> | acc], line_break_context(context))
+    mask(rest, <<acc::binary, char>>, line_break_context(context))
   end
 
   defp scan_token(<<char::utf8, rest::binary>>, acc, %{state: :code} = context)
        when char in @white_space or char in 0x2000..0x200A do
-    mask(rest, [spaces(byte_size(<<char::utf8>>)) | acc], context)
+    mask(rest, <<acc::binary, spaces(byte_size(<<char::utf8>>))::binary>>, context)
   end
 
   defp scan_token(<<char::utf8, rest::binary>>, acc, %{state: :code} = context)
        when char in [0x2028, 0x2029] do
-    mask(rest, ["\n  " | acc], line_break_context(context))
+    mask(rest, <<acc::binary, "\n  ">>, line_break_context(context))
   end
 
   defp scan_token(<<"//", rest::binary>>, acc, %{state: :code} = context) do
@@ -158,7 +159,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     {line, rest_after} = split_line(rest)
     at = context.size - byte_size(rest) - 2
     context = add_comment(context, {at, 2 + line_text_size(line)})
-    mask(rest_after, [spaces_keep_nl("//" <> line) | acc], comment_context(context, line))
+    mask(rest_after, blank("//" <> line, acc), comment_context(context, line))
   end
 
   defp scan_token(<<"/*", rest::binary>>, acc, %{state: :code} = context) do
@@ -166,21 +167,22 @@ defmodule Crawler.Parser.JsParser.Scanner do
     {block, rest_after} = split_block(rest)
     at = context.size - byte_size(rest) - 2
     context = add_comment(context, {at, 2 + byte_size(block)})
-    mask(rest_after, [spaces_keep_nl("/*" <> block) | acc], comment_context(context, block))
+    mask(rest_after, blank("/*" <> block, acc), comment_context(context, block))
   end
 
   defp scan_token(<<?/, rest::binary>>, acc, %{state: :code, regex_allowed?: true} = context) do
-    case take_regex(rest, 0, false) do
-      {:ok, n, rest} ->
-        mask(rest, [spaces(n + 2) | acc], code_context(context, false))
+    case regex_size(rest, context.no_regex) do
+      {:ok, size} ->
+        <<_regex::binary-size(size), rest::binary>> = rest
+        mask(rest, <<acc::binary, spaces(size + 1)::binary>>, code_context(context, false))
 
-      :no ->
-        mask(rest, ["/" | acc], code_context(context, true))
+      {:no, no_regex} ->
+        mask(rest, <<acc::binary, "/">>, %{code_context(context, true) | no_regex: no_regex})
     end
   end
 
   defp scan_token(<<?/, rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["/" | acc], code_context(context, true))
+    mask(rest, <<acc::binary, "/">>, code_context(context, true))
   end
 
   defp scan_token(
@@ -188,7 +190,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
          acc,
          %{state: :code, interpolation_depth: interpolation_depth, templates: templates} = context
        ) do
-    mask(rest, ["`" | acc], %{
+    mask(rest, <<acc::binary, "`">>, %{
       code_context(context, false)
       | state: :string,
         quote: ?`,
@@ -205,7 +207,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
       | keywords: ContextualKeywords.literal_key(context.keywords, context.body.depth)
     }
 
-    mask(rest, [<<quote>> | acc], %{
+    mask(rest, <<acc::binary, quote>>, %{
       code_context(context, false)
       | state: :string,
         quote: quote,
@@ -214,7 +216,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<"...", rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["..." | acc], code_context(context, true))
+    mask(rest, <<acc::binary, "...">>, code_context(context, true))
   end
 
   defp scan_token(<<?., digit, _rest::binary>> = source, acc, %{state: :code} = context)
@@ -222,21 +224,21 @@ defmodule Crawler.Parser.JsParser.Scanner do
        do: mask_number(source, acc, context)
 
   defp scan_token(<<?., rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["." | acc], %{
+    mask(rest, <<acc::binary, ".">>, %{
       code_context(context, false)
       | body: BodyContext.property(context.body)
     })
   end
 
   defp scan_token(<<"?.", rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["?." | acc], %{
+    mask(rest, <<acc::binary, "?.">>, %{
       code_context(context, false)
       | body: BodyContext.property(context.body)
     })
   end
 
   defp scan_token(<<"??", rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["??" | acc], code_context(context, true))
+    mask(rest, <<acc::binary, "??">>, code_context(context, true))
   end
 
   defp scan_token(<<char, _rest::binary>> = source, acc, %{state: :code} = context)
@@ -251,7 +253,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     fallback = if context.statement_header, do: :stmt, else: :expr
     {kind, body} = BodyContext.open_paren(context.body, fallback)
 
-    mask(rest, ["(" | acc], %{
+    mask(rest, <<acc::binary, "(">>, %{
       code_context(context, true)
       | parens: [kind | parens],
         body: body,
@@ -267,7 +269,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<?), rest::binary>>, acc, %{state: :code, parens: [kind | parens]} = context) do
-    mask(rest, [")" | acc], %{
+    mask(rest, <<acc::binary, ")">>, %{
       code_context(context, kind == :stmt, kind == :stmt)
       | parens: parens,
         body: BodyContext.close_paren(context.body, kind),
@@ -277,7 +279,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<?), rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, [")" | acc], code_context(context, false))
+    mask(rest, <<acc::binary, ")">>, code_context(context, false))
   end
 
   defp scan_token(
@@ -303,7 +305,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
             end
           )
 
-    mask(rest, ["{" | acc], %{
+    mask(rest, <<acc::binary, "{">>, %{
       code_context(context, true, kind != :expr)
       | braces: [kind | braces],
         body: body,
@@ -319,7 +321,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
        ) do
     context = Map.merge(context, frame.grammar)
 
-    mask(rest, ["}" | acc], %{
+    mask(rest, <<acc::binary, "}">>, %{
       code_context(context, false)
       | state: :string,
         quote: ?`,
@@ -338,7 +340,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     body = BodyContext.close(context.body)
     statement? = kind == :stmt and not ForHeader.binding?(context.for_headers, body.depth)
 
-    mask(rest, ["}" | acc], %{
+    mask(rest, <<acc::binary, "}">>, %{
       code_context(context, statement?, statement?)
       | braces: braces,
         body: body,
@@ -348,11 +350,11 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<?}, rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["}" | acc], code_context(context, true, true))
+    mask(rest, <<acc::binary, "}">>, code_context(context, true, true))
   end
 
   defp scan_token(<<?], rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["]" | acc], %{
+    mask(rest, <<acc::binary, "]">>, %{
       code_context(context, false)
       | body: BodyContext.close(context.body),
         keywords: ContextualKeywords.close_bracket(context.keywords, context.body.depth - 1)
@@ -360,7 +362,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<?[, rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["[" | acc], %{
+    mask(rest, <<acc::binary, "[">>, %{
       code_context(context, true)
       | body: BodyContext.open(context.body),
         keywords: ContextualKeywords.open_bracket(context.keywords, context.body.depth)
@@ -368,7 +370,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<"=>", rest::binary>>, acc, %{state: :code} = context) do
-    mask(rest, ["=>" | acc], %{
+    mask(rest, <<acc::binary, "=>">>, %{
       code_context(context, true)
       | body: BodyContext.arrow(context.body),
         keywords:
@@ -382,14 +384,14 @@ defmodule Crawler.Parser.JsParser.Scanner do
 
   defp scan_token(<<operator::binary-size(2), rest::binary>>, acc, %{state: :code} = context)
        when operator in ["++", "--"] do
-    mask(rest, [operator | acc], code_context(context, context.regex_allowed?))
+    mask(rest, <<acc::binary, operator::binary>>, code_context(context, context.regex_allowed?))
   end
 
   defp scan_token(<<char, rest::binary>>, acc, %{state: :code} = context)
        when char in [?=, ?,, ?:, ?;, ?!, ?&, ?|, ??, ?~, ?^, ?%, ?*, ?+, ?-, ?<, ?>] do
     {statement_start?, body} = BodyContext.operator(context.body, char)
 
-    mask(rest, [<<char>> | acc], %{
+    mask(rest, <<acc::binary, char>>, %{
       code_context(context, true, statement_start?)
       | body: body,
         keywords:
@@ -404,11 +406,11 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<?\\, char::utf8, rest::binary>>, acc, %{state: :string} = context) do
-    mask(rest, [spaces_keep_nl(<<"\\", char::utf8>>) | acc], context)
+    mask(rest, blank(<<"\\", char::utf8>>, acc), context)
   end
 
   defp scan_token(<<?\\, char, rest::binary>>, acc, %{state: :string} = context) do
-    mask(rest, [spaces_keep_nl(<<"\\", char>>) | acc], context)
+    mask(rest, blank(<<"\\", char>>, acc), context)
   end
 
   defp scan_token(
@@ -419,7 +421,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     grammar =
       Map.take(context, [:body, :keywords, :parens, :braces, :for_headers, :statement_header])
 
-    mask(rest, ["${" | acc], %{
+    mask(rest, <<acc::binary, "${">>, %{
       code_context(context, true)
       | state: :code,
         quote: nil,
@@ -436,7 +438,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
        ) do
     context = close_string(context, context.size - byte_size(rest) - 1)
 
-    mask(rest, ["`" | acc], %{
+    mask(rest, <<acc::binary, "`">>, %{
       code_context(context, false)
       | state: :code,
         quote: nil,
@@ -448,15 +450,22 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp scan_token(<<quote, rest::binary>>, acc, %{state: :string, quote: quote} = context) do
     context = close_string(context, context.size - byte_size(rest) - 1)
 
-    mask(rest, [<<quote>> | acc], %{code_context(context, false) | state: :code, quote: nil})
+    mask(rest, <<acc::binary, quote>>, %{code_context(context, false) | state: :code, quote: nil})
+  end
+
+  defp scan_token(<<char, rest::binary>>, acc, %{state: :string} = context)
+       when char in 0x20..0x7E do
+    size = 1 + plain_size(rest, 0)
+    <<_run::binary-size(size - 1), rest::binary>> = rest
+    mask(rest, <<acc::binary, spaces(size)::binary>>, context)
   end
 
   defp scan_token(<<char::utf8, rest::binary>>, acc, %{state: :string} = context) do
-    mask(rest, [spaces_keep_nl(<<char::utf8>>) | acc], context)
+    mask(rest, blank(<<char::utf8>>, acc), context)
   end
 
   defp scan_token(<<char, rest::binary>>, acc, %{state: :string} = context) do
-    mask(rest, [spaces_keep_nl(<<char>>) | acc], context)
+    mask(rest, blank(<<char>>, acc), context)
   end
 
   defp scan_token(<<char::utf8, rest::binary>> = source, acc, %{state: :code} = context) do
@@ -469,15 +478,15 @@ defmodule Crawler.Parser.JsParser.Scanner do
             do: raw,
             else: :binary.copy("_", byte_size(raw))
 
-        mask(rest, [masked | acc], word_context(context, raw, keyword?, rest))
+        mask(rest, <<acc::binary, masked::binary>>, word_context(context, raw, keyword?, rest))
 
       :none ->
-        mask(rest, [<<char::utf8>> | acc], context)
+        mask(rest, <<acc::binary, char::utf8>>, context)
     end
   end
 
   defp scan_token(<<char, rest::binary>>, acc, context) do
-    mask(rest, [<<char>> | acc], context)
+    mask(rest, <<acc::binary, char>>, context)
   end
 
   defp mask_number(source, acc, context) do
@@ -485,7 +494,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     raw = binary_part(source, 0, length)
     rest = binary_part(source, length, byte_size(source) - length)
     keywords = ContextualKeywords.literal_key(context.keywords, context.body.depth)
-    mask(rest, [raw | acc], %{code_context(context, false) | keywords: keywords})
+    mask(rest, <<acc::binary, raw::binary>>, %{code_context(context, false) | keywords: keywords})
   end
 
   defp code_context(context, regex_allowed?, block_allowed? \\ false) do
@@ -586,37 +595,85 @@ defmodule Crawler.Parser.JsParser.Scanner do
     end
   end
 
-  defp take_regex(<<char::utf8, _rest::binary>>, _n, _class)
-       when char in [?\n, ?\r, 0x2028, 0x2029],
-       do: :no
-
-  defp take_regex(<<>>, _n, _class), do: :no
-
-  defp take_regex(<<?\\, _char, rest::binary>>, n, class) do
-    take_regex(rest, n + 2, class)
+  # Returns the size of the regex text with its closing slash.
+  #
+  # `no_regex` is the text and the class state that an earlier attempt, which
+  # found no end on this line, reached. An attempt that meets it outside a class
+  # also finds no end. Inside a class, the two meet after the next `]`, so only
+  # a slash before the next bracket can end this attempt.
+  defp regex_size(rest, nil) do
+    case regex_end(rest, 0, false) do
+      {:ok, size} -> {:ok, size}
+      :no -> {:no, {rest, false}}
+    end
   end
 
-  defp take_regex(<<?\\>>, _n, _class), do: :no
-  defp take_regex(<<?], rest::binary>>, n, true), do: take_regex(rest, n + 1, false)
-  defp take_regex(<<?[, rest::binary>>, n, false), do: take_regex(rest, n + 1, true)
-  defp take_regex(<<?/, rest::binary>>, n, false), do: {:ok, n, rest}
-  defp take_regex(<<_char, rest::binary>>, n, class), do: take_regex(rest, n + 1, class)
+  defp regex_size(rest, {reached, class}) do
+    case regex_advance(reached, class, byte_size(reached) - byte_size(rest)) do
+      {:ok, false} -> {:no, {rest, false}}
+      {:ok, true} -> class_regex_size(rest)
+      :no -> regex_size(rest, nil)
+    end
+  end
+
+  defp class_regex_size(rest) do
+    case regex_end(rest, 0, :first) do
+      {:ok, size} -> {:ok, size}
+      :no -> {:no, {rest, true}}
+    end
+  end
+
+  defp regex_advance(_rest, class, 0), do: {:ok, class}
+
+  defp regex_advance(rest, class, size) when size > 0 do
+    case regex_unit(rest) do
+      nil -> :no
+      {unit, rest} -> regex_advance(rest, regex_class(unit, class), size - regex_unit_size(unit))
+    end
+  end
+
+  defp regex_advance(_rest, _class, _size), do: :no
+
+  defp regex_end(rest, size, class) do
+    case regex_unit(rest) do
+      nil -> :no
+      {?/, _rest} when class != true -> {:ok, size + 1}
+      {unit, _rest} when class == :first and unit in [?[, ?]] -> :no
+      {unit, rest} -> regex_end(rest, size + regex_unit_size(unit), regex_class(unit, class))
+    end
+  end
+
+  defp regex_class(?[, false), do: true
+  defp regex_class(?], true), do: false
+  defp regex_class(_unit, class), do: class
+
+  defp regex_unit_size(:escape), do: 2
+  defp regex_unit_size(_byte), do: 1
+
+  defp regex_unit(<<char::utf8, _rest::binary>>) when char in [?\n, ?\r, 0x2028, 0x2029], do: nil
+  defp regex_unit(<<?\\, _char, rest::binary>>), do: {:escape, rest}
+  defp regex_unit(<<?\\>>), do: nil
+  defp regex_unit(<<byte, rest::binary>>), do: {byte, rest}
+  defp regex_unit(<<>>), do: nil
 
   defp spaces(n) when n > 0, do: :binary.copy(<<?\s>>, n)
   defp spaces(_n), do: <<>>
 
-  defp spaces_keep_nl(binary), do: spaces_keep_nl(binary, [])
+  defp blank(<<char::utf8, rest::binary>>, acc) when char in [0x2028, 0x2029],
+    do: blank(rest, <<acc::binary, "\n  ">>)
 
-  defp spaces_keep_nl(<<char::utf8, rest::binary>>, acc) when char in [0x2028, 0x2029] do
-    spaces_keep_nl(rest, ["\n  " | acc])
-  end
+  defp blank(<<byte, rest::binary>>, acc) when byte in [?\n, ?\r],
+    do: blank(rest, <<acc::binary, byte>>)
 
-  defp spaces_keep_nl(<<byte, rest::binary>>, acc) do
-    masked = if byte in [?\n, ?\r], do: <<byte>>, else: " "
-    spaces_keep_nl(rest, [masked | acc])
-  end
+  defp blank(<<_byte, rest::binary>>, acc), do: blank(rest, <<acc::binary, ?\s>>)
+  defp blank(<<>>, acc), do: acc
 
-  defp spaces_keep_nl(<<>>, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+  # The size of text that cannot end or interpolate a literal.
+  defp plain_size(<<byte, rest::binary>>, size)
+       when byte in 0x20..0x7E and byte not in [?", ?', ?`, ?\\, ?$],
+       do: plain_size(rest, size + 1)
+
+  defp plain_size(_rest, size), do: size
 
   defp close_string(context, stop) do
     if context.string_start do

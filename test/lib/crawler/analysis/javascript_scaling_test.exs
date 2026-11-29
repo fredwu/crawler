@@ -1,7 +1,13 @@
 defmodule Crawler.Analysis.JavascriptScalingTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers, only: [js_specifier_spans: 1]
+
   alias Crawler.Analysis
+  alias Crawler.Analysis.Budget
+  alias Crawler.HTMLSpans
+  alias Crawler.Parser.JsParser.Calls
+  alias Crawler.Parser.JsParser.Scanner
 
   @url "https://example.test/app.js"
   @opts %{
@@ -12,25 +18,136 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
     assets: ["js"],
     max_total_bytes: 2_000_000_000
   }
+  @forms [
+    ~s|import("@");|,
+    ~s|import(new URL("@", import.meta.url));|,
+    ~s|new Worker("@");|,
+    ~s|new Worker("@", {type: "module"});|,
+    ~s|new Worker(new URL("@", import.meta.url));|,
+    ~s|new URL("@", import.meta.url);|,
+    ~s|navigator.serviceWorker.register("@");|,
+    ~s|CSS.paintWorklet.addModule("@");|,
+    ~s|import "@";|,
+    ~s|export * from "@";|
+  ]
 
   # Reductions of the calling process measure the work deterministically, so the
-  # bound does not depend on machine load. A linear scan gives a ratio below 4,
+  # bounds do not depend on machine load. A linear scan gives a ratio below 4,
   # and an n log n scan stays below 5; the quadratic scan gives about 14.
   test "JavaScript URL extraction work grows about linearly with the call count" do
-    small = extraction_reductions(2_000)
-    large = extraction_reductions(8_000)
+    for form <- @forms do
+      {_lexical, small} = reductions(form, 2_000)
+      {_lexical, large} = reductions(form, 8_000)
 
-    assert large < 6 * small,
-           "8k calls used #{large} reductions, #{Float.round(large / small, 1)}x the 2k calls"
+      assert large < 6 * small,
+             "8k of #{form} used #{large} reductions, #{Float.round(large / small, 1)}x the 2k calls"
+    end
   end
 
-  defp extraction_reductions(count) do
-    source = Enum.map_join(1..count, "\n", &~s|import("./m#{&1}.js");|)
-    assert {:ok, analysis} = Analysis.analyze(source, @opts)
-    {:reductions, before} = Process.info(self(), :reductions)
-    assert {:ok, refs} = Analysis.occurrences(analysis, @opts)
-    {:reductions, after_scan} = Process.info(self(), :reductions)
-    assert length(refs) == count
-    after_scan - before
+  test "JavaScript URL extraction costs at most twice the lexical scan" do
+    for form <- @forms do
+      {lexical, extraction} = reductions(form, 2_000)
+
+      assert extraction <= 2 * lexical,
+             "#{form} used #{extraction} reductions, #{Float.round(extraction / lexical, 1)}x the scan"
+    end
   end
+
+  test "a script without calls needs almost no extraction work" do
+    {lexical, extraction} = reductions(~s|callee("@");|, 2_000, 0)
+    assert 20 * extraction < lexical
+  end
+
+  test "unclosed and nested calls do not rescan the rest of the source" do
+    for {open, close} <- [
+          {~s|importScripts(|, ""},
+          {~s|new Worker("a",|, ""},
+          {~s|new Worker("a", f(|, "))"}
+        ] do
+      small = call_reductions(open, close, 1_000)
+      large = call_reductions(open, close, 4_000)
+      assert large < 6 * small, "#{open} grew #{Float.round(large / small, 1)}x for 4x the calls"
+    end
+  end
+
+  test "failed regular expressions do not rescan the rest of their line" do
+    for text <- ["/[", "/[a]/[", "=/[/a/", "/\\/[\\]"] do
+      small = scan_reductions(text, 1_000)
+      large = scan_reductions(text, 4_000)
+
+      assert large < 6 * small,
+             "#{inspect(text)} grew #{Float.round(large / small, 1)}x for 4x the text"
+    end
+  end
+
+  test "a regular expression after a failed one on the same line still hides its text" do
+    for {line, specs} <- [
+          {~S|a=/[; b=/import("x")/;|, []},
+          {~S|a=/[]; b=/[/]import("x")/;|, []},
+          {~S|a=/[/]; b=/\/import("x")/;|, ["x"]},
+          {~S|a=/[; import("x"); b=/y|, ["x"]},
+          {~S|a=/[]; import("x"); b=[/y|, ["x"]}
+        ] do
+      assert specs(line) == specs, line
+      assert specs(line <> "\nimport('z')") == specs ++ ["z"], line
+    end
+  end
+
+  test "HTML tag scanning grows about linearly with the open element count" do
+    for tag <- ["<div>", "<p style=color:red>", "<svg>", "<template>"] do
+      small = tag_reductions(tag, 1_000)
+      large = tag_reductions(tag, 4_000)
+
+      assert large < 6 * small,
+             "#{tag} grew #{Float.round(large / small, 1)}x for 4x the elements"
+    end
+  end
+
+  defp specs(source), do: source |> js_specifier_spans() |> Enum.map(&elem(&1, 3))
+
+  defp scan_reductions(text, count) do
+    source = String.duplicate(text, count)
+    scan = &Scanner.scan_result(source, :module, &1)
+    work(fn -> {:ok, _scan, _budget} = scan.(Budget.unlimited()) end)
+  end
+
+  defp tag_reductions(tag, count) do
+    source = String.duplicate(tag, count)
+    work(fn -> assert length(HTMLSpans.tags(source)) == count end)
+  end
+
+  defp work(fun) do
+    run(fn ->
+      {:reductions, start} = Process.info(self(), :reductions)
+      fun.()
+      {:reductions, stop} = Process.info(self(), :reductions)
+      stop - start
+    end)
+  end
+
+  defp call_reductions(open, close, count) do
+    source = String.duplicate(open, count) <> String.duplicate(close, count)
+    scan = {mask(source), [], []}
+    spans = &Calls.spans_result(source, :module, scan, &1)
+    work(fn -> {:ok, _calls, _budget} = spans.(Budget.unlimited()) end)
+  end
+
+  defp mask(source), do: Regex.replace(~r/[A-Za-z]/, source, "_")
+
+  defp reductions(form, count, found \\ nil) do
+    source = Enum.map_join(1..count, "\n", &String.replace(form, "@", "./m#{&1}.js"))
+
+    run(fn ->
+      {:reductions, start} = Process.info(self(), :reductions)
+      {:ok, analysis} = Analysis.analyze(source, @opts)
+      {:reductions, scanned} = Process.info(self(), :reductions)
+      {:ok, refs} = Analysis.occurrences(analysis, @opts)
+      {:reductions, stop} = Process.info(self(), :reductions)
+      assert length(refs) == (found || count)
+      {scanned - start, stop - scanned}
+    end)
+  end
+
+  # A new process keeps the garbage of one measurement out of the next one.
+  defp run(fun), do: fun |> Task.async() |> Task.await(30_000)
 end

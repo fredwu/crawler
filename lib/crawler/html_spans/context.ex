@@ -10,16 +10,12 @@ defmodule Crawler.HTMLSpans.Context do
   @table_elements ~w(caption colgroup table tbody td tfoot th thead tr)
   @foreign_breakout ~w(b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var)
 
-  def in_template?(stack) do
-    Enum.any?(stack, fn node ->
-      node.name == "template" and node.namespace == :html and
-        not Map.get(node, :shadow_root?, false)
-    end)
-  end
+  # Each node holds the answers for itself and its ancestors.
+  def in_template?([%{in_template?: in_template?} | _rest]), do: in_template?
+  def in_template?([]), do: false
 
-  def in_shadow_root?(stack) do
-    Enum.any?(stack, &Map.get(&1, :shadow_root?, false))
-  end
+  def in_shadow_root?([%{in_shadow_root?: in_shadow_root?} | _rest]), do: in_shadow_root?
+  def in_shadow_root?([]), do: false
 
   def foreign?([%{namespace: namespace} | _]), do: namespace != :html
   def foreign?([]), do: false
@@ -81,14 +77,17 @@ defmodule Crawler.HTMLSpans.Context do
   def bytes([]), do: 0
 
   defp stack_node(tag, namespace, stack) do
-    node = %{
+    shadow_root? = shadow_root?(tag, namespace, stack)
+    template? = tag.name == "template" and namespace == :html and not shadow_root?
+
+    %{
       name: tag.name,
       namespace: namespace,
       html_children?: html_children?(tag, namespace),
+      in_template?: template? or in_template?(stack),
+      in_shadow_root?: shadow_root? or in_shadow_root?(stack),
       held: bytes(stack) + Budget.cost(:context) + Budget.cost(:binary) + byte_size(tag.name)
     }
-
-    if shadow_root?(tag, namespace, stack), do: Map.put(node, :shadow_root?, true), else: node
   end
 
   defp shadow_root?(tag, :html, stack) do
