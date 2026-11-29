@@ -260,6 +260,8 @@ defmodule Crawler.ImportMap.JSONTest do
 
     duplicates = "{" <> Enum.join(List.duplicate(~S("a":0), 50_000), ",") <> "}"
     assert_managed_error(duplicates, {:limit, :max_tokens})
+    # The array makes the last token run out at a key instead of at its value.
+    assert_managed_error("[" <> duplicates <> "]", {:limit, :max_tokens})
 
     depth = String.duplicate(~S({"a":), 129) <> "null" <> String.duplicate("}", 129)
     assert_managed_error(depth, {:limit, :max_depth})
