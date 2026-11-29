@@ -456,10 +456,13 @@ defmodule Crawler.XMLSpans do
         in_shadow_root?: false
       }
 
+      {declared, budget} = declare(attrs, state.keep, budget)
       {kept, budget} = keep(tag, document, state.keep, budget)
+      kept_before = state.tag_count
       state = add_tag(state, kept)
 
       if self_closing? do
+        budget = release_declared(declared, kept_before, state.tag_count, budget)
         {:ok, finish, %{state | budget: shrink!(budget, read)}}
       else
         frame = %{
@@ -477,7 +480,9 @@ defmodule Crawler.XMLSpans do
           text_size: 0,
           pieces: {0, 0},
           segments: if(state.keep == :all or document == nil or not document.capture?, do: []),
-          words: words
+          words: words,
+          declared: declared,
+          kept_before: kept_before
         }
 
         # The name and the spaces of names live until the closing tag.
@@ -524,8 +529,6 @@ defmodule Crawler.XMLSpans do
 
   defp keep(tag, document, mode, budget) do
     kept = Enum.filter(tag.attributes, &keep_attribute?(&1, tag, mode))
-    declared = Enum.filter(tag.attributes, &declaration?/1)
-    budget = keep!(budget, @declaration_words * length(declared), declared)
 
     if mode == :control or HTMLSpans.reference_tag?(tag.name, tag.attributes) or
          Enum.any?(kept, &xml_base?/1) do
@@ -649,6 +652,19 @@ defmodule Crawler.XMLSpans do
   defp declaration?(%{qualified_name: "xmlns:" <> _prefix}), do: true
   defp declaration?(_attr), do: false
 
+  # The frame has the values of its declarations, and so do the tags that are kept
+  # from it on. `:all` keeps and charges them with their attributes.
+  defp declare(_attrs, :all, budget), do: {{0, 0}, budget}
+
+  defp declare(attrs, _mode, budget) do
+    declared = Enum.filter(attrs, &declaration?/1)
+    charged = keep!(budget, @declaration_words * length(declared), declared)
+    {Budget.growth(charged, budget), charged}
+  end
+
+  defp release_declared(declared, count, count, budget), do: shrink!(budget, declared)
+  defp release_declared(_declared, _before, _count, budget), do: budget
+
   defp inherited_namespaces(%{stack: [frame | _rest]}, _namespaces, _attrs),
     do: frame.namespaces
 
@@ -672,6 +688,7 @@ defmodule Crawler.XMLSpans do
           do: summarize_scalar(state, offset - frame.content_start),
           else: state
 
+      budget = release_declared(frame.declared, frame.kept_before, state.tag_count, budget)
       {tag, budget} = closing_tag(state.keep, frame, {offset, finish + 1 - offset}, budget)
       state = %{add_tag(state, tag) | stack: rest, budget: budget}
       state = if frame.capture?, do: add_content(state, frame, offset), else: state

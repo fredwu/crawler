@@ -79,7 +79,7 @@ defmodule Crawler.Analysis.Budget do
   # Without them, they reach 12.5 times. The memory charge test holds the texts.
   @heap_word 80
 
-  # The growth that a phase may leave on the heap.
+  # The growth that a phase may leave on the heap, and beside it.
   @slack_words 4_096
 
   # A heap that is not collected again has up to about twice its live data.
@@ -94,7 +94,7 @@ defmodule Crawler.Analysis.Budget do
   """
   def sweeping(work) do
     previous = Process.flag(:fullsweep_after, 0)
-    before = heap_words()
+    before = held_words()
 
     try do
       work.()
@@ -102,13 +102,20 @@ defmodule Crawler.Analysis.Budget do
       Process.flag(:fullsweep_after, previous)
       # A caller that keeps the results of many small phases has a large heap, which
       # each collection reads.
-      if heap_words() > before + max(@slack_words, div(before, 2)), do: :erlang.garbage_collect()
+      if Enum.any?(Enum.zip(before, held_words()), &grown?/1), do: :erlang.garbage_collect()
     end
   end
 
-  defp heap_words do
-    {:total_heap_size, words} = Process.info(self(), :total_heap_size)
-    words
+  defp grown?({before, words}), do: words > before + max(@slack_words, div(before, 2))
+
+  # The heap, and the binaries beside it that the process refers to or dropped.
+  defp held_words do
+    {_, info} = Process.info(self(), :garbage_collection_info)
+
+    [
+      info[:heap_block_size] + info[:old_heap_block_size],
+      info[:bin_vheap_size] + info[:bin_old_vheap_size]
+    ]
   end
 
   @doc "Wraps a function of the caller, which `sweeping/1` work calls without the sweeps."

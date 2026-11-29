@@ -524,6 +524,26 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
   end
 
+  # The heap has room for the work, so only its binaries grow.
+  test "a phase leaves no dropped binary behind" do
+    value = String.duplicate("a", 500_000) <> "&amp;"
+    source = ~s(<svg xmlns="http://www.w3.org/2000/svg" data-x="#{value}"/>)
+    parent = self()
+
+    :erlang.spawn_opt(
+      fn ->
+        {:ok, analysis} = Analysis.analyze(source, options(@svg))
+        {:binary, binaries} = Process.info(self(), :binary)
+        sizes = for {_id, bytes, _count} <- binaries, uniq: true, do: bytes
+        send(parent, {:held, Enum.sum(sizes) - byte_size(source), analysis.budget.retained})
+      end,
+      [:link, min_heap_size: 2_000_000]
+    )
+
+    assert_receive {:held, held, retained}, 5_000
+    assert held < retained + 65_536
+  end
+
   # Each collection reads the results that the caller keeps.
   test "a caller that keeps the results of small documents is not collected for each" do
     options = options(@html)

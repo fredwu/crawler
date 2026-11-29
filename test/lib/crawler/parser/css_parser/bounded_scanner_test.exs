@@ -173,6 +173,8 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
           {&"c{#{&1};", 0},
           {&"c{#{&1}}", 0},
           {&"c{#{&1}{", 0},
+          {&"c{#{&1} B ", 0},
+          {&"@property --#{&1} --B ", 0},
           {&"@property --#{&1};@property ", 0},
           {&"c{--#{&1}:", 10_300},
           {&"@property --#{&1}{", 10_300}
@@ -180,6 +182,21 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
       alone = peak.(wrap.(name))
       next = peak.(wrap.("\\61 ") <> "##{name}")
       assert peak.(wrap.(name) <> "##{name}") <= max(alone, next + kept) + 1_000
+    end
+  end
+
+  test "a name that a field has twice is charged once" do
+    name = "--\\61 " <> String.duplicate("a", 10_000)
+
+    for wrap <- [&"c{#{name}:#{&1}", &"@property #{&1}"] do
+      [once, twice] =
+        for count <- [1, 5] do
+          source = wrap.(String.duplicate(name <> " ", count)) <> "##{name}"
+          assert {:ok, _facts, budget} = Scanner.analyze_result(source, [], budget())
+          budget.peak
+        end
+
+      assert twice - once <= 11_000
     end
   end
 

@@ -159,10 +159,10 @@ defmodule Crawler.ImportMap.JSON do
          {:ok, key, rest, pair} <- take_string(input, pair, kept?(keep)),
          {:ok, rest, pair} <- object_value_input(rest, pair),
          member = member(keep, key),
-         {:ok, budget} <- pair_budget(member, pair, budget),
-         {:ok, decoded, rest, tokens, budget} <-
-           value(skip(rest), size, depth, tokens - 1, budget, member) do
-      {acc, kept} = if member == :skip, do: {acc, kept}, else: {[{key, decoded} | acc], kept + 1}
+         {:ok, pairs, rest, tokens, budget} <-
+           pair_value(member, key, skip(rest), size, depth, tokens - 1, pair, budget) do
+      acc = pairs ++ acc
+      kept = kept + length(pairs)
 
       case skip(rest) do
         <<",", rest::binary>> ->
@@ -188,9 +188,18 @@ defmodule Crawler.ImportMap.JSON do
   defp member(:read, key) when key in @type_members, do: :types
   defp member(_keep, _key), do: :skip
 
-  # A member that is left out holds no key.
-  defp pair_budget(:skip, pair, budget), do: Budget.shrink(pair, Budget.growth(pair, budget))
-  defp pair_budget(_member, pair, _budget), do: {:ok, pair}
+  # A member that is left out holds no key while its value is read.
+  defp pair_value(:skip, _key, input, size, depth, tokens, pair, budget) do
+    with {:ok, budget} <- Budget.shrink(pair, Budget.growth(pair, budget)),
+         {:ok, _skipped, rest, tokens, budget} <-
+           value(input, size, depth, tokens, budget, :skip),
+         do: {:ok, [], rest, tokens, budget}
+  end
+
+  defp pair_value(member, key, input, size, depth, tokens, pair, _budget) do
+    with {:ok, decoded, rest, tokens, budget} <- value(input, size, depth, tokens, pair, member),
+         do: {:ok, [{key, decoded}], rest, tokens, budget}
+  end
 
   defp object_value_input(rest, budget) do
     case skip(rest) do

@@ -636,11 +636,11 @@ defmodule Crawler.Parser.CssParser.Scanner do
     do: %{state | src_pending?: font_face?(state) and fold(word) == "src"}
 
   defp put_decl(state, "--" <> _ = word) do
-    if declaration_ready?(state), do: %{state | decl_name: word}, else: state
+    if declaration_ready?(state), do: %{drop_decl(state) | decl_name: word}, else: state
   end
 
   defp put_decl(state, word) do
-    if declaration_ready?(state), do: %{state | decl_name: fold(word)}, else: state
+    if declaration_ready?(state), do: %{drop_decl(state) | decl_name: fold(word)}, else: state
   end
 
   defp put_property_name(%{rule: :property, depth: 0, property: nil} = state, "--" <> _ = word) do
@@ -938,6 +938,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp drop_property(state),
     do: %{drop_name(state, state.property_bytes) | property_bytes: 0, property_name: nil}
 
+  # The field can have the same name from before.
   defp own_field(state, field, bytes) do
     held = Map.fetch!(state, field)
     budget = take!(Budget.charge(state.budget, bytes))

@@ -40,6 +40,42 @@ defmodule Crawler.ImportMap.JSONBudgetTest do
     end
   end
 
+  test "the key of a member that nothing reads is dropped before its value is read" do
+    key = "\\u0061" <> String.duplicate("x", 80_000)
+    source = ~s({"#{key}":[#{Enum.map_join(1..20_000, ",", &"[#{&1}]")}]})
+    budget = budget(max_total_bytes: 100_000_000, max_facts: 1_000_000)
+
+    read = fn ->
+      receive do: (:go -> :ok)
+      assert {:ok, {:object, []}, _budget} = JSON.decode_located_result(source, budget, :read)
+    end
+
+    pid = :erlang.spawn_opt(read, [:link, fullsweep_after: 0])
+    monitor = Process.monitor(pid)
+    :erlang.trace(pid, true, [:garbage_collection])
+    send(pid, :go)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5_000
+    delivered = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^delivered}
+
+    # Most collections are of the value.
+    live = pid |> live([]) |> Enum.sort()
+    assert Enum.at(live, div(length(live), 2)) < byte_size(source) + 50_000
+  end
+
+  # The bytes of the binaries that are alive after each collection.
+  defp live(pid, all) do
+    receive do
+      {:trace, ^pid, :gc_major_end, info} ->
+        live(pid, [8 * (info[:bin_vheap_size] + info[:bin_old_vheap_size]) | all])
+
+      {:trace, ^pid, _event, _info} ->
+        live(pid, all)
+    after
+      0 -> all
+    end
+  end
+
   test "a returned budget remains shared across subsequent reads" do
     assert {:ok, 0, residual} = JSON.decode_located_result("0", budget(max_facts: 1))
 

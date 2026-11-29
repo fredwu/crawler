@@ -56,6 +56,33 @@ defmodule Crawler.XMLBudgetTest do
     end
   end
 
+  test "the decoded value of a name space is charged in a template, and until nothing has it" do
+    uri = String.duplicate("n", 60_000)
+    declaration = &~s(xmlns:p="#{&1}#{uri}&amp;")
+    opts = [keep: :references, content_type: "application/xhtml+xml"]
+    nested = fn i, inner -> "<b #{declaration.(i)}>#{inner}</b>" end
+
+    template =
+      "<html><template>" <> Enum.reduce(1..12, "", nested) <> "</template></html>"
+
+    assert XMLSpans.analyze_result(template, opts, budget(350_000)) ==
+             {:error, {:limit, :analysis_bytes}}
+
+    single = "<html><b #{declaration.(1)}/></html>"
+    assert {:ok, _facts, one} = XMLSpans.analyze_result(single, opts, budget())
+
+    for element <- [&"<b #{declaration.(&1)}/>", &"<b #{declaration.(&1)}><i/></b>"] do
+      source = "<html>" <> Enum.map_join(1..12, element) <> "</html>"
+      assert {:ok, %{tags: []}, ledger} = XMLSpans.analyze_result(source, opts, budget(350_000))
+      assert ledger.retained == one.retained
+    end
+
+    # A kept tag has the value of the frame around it.
+    source = "<html><b #{declaration.(1)}><p:a href='x'/></b></html>"
+    assert {:ok, %{tags: [_]}, kept} = XMLSpans.analyze_result(source, opts, budget())
+    assert kept.retained > one.retained + 60_000
+  end
+
   test "facts aggregate tags attributes and decoded segments" do
     source = ~s|<svg a="x" b="y"/>|
     assert {:ok, _analysis, ledger} = XMLSpans.analyze_result(source, [], budget(1_000_000, 5))
