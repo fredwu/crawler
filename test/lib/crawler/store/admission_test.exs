@@ -4,9 +4,10 @@ defmodule Crawler.Store.AdmissionTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   test "failed automatic admission retains no scope, authority or cookie metadata" do
-    before = :sys.get_state(Store)
+    before = StoreInspection.settled_state()
 
     for opts <- [
           [queue: :crawler_missing_admission_queue],
@@ -53,7 +54,7 @@ defmodule Crawler.Store.AdmissionTest do
 
     assert Store.current?(scope, generation)
     refute Store.current?(scope, generation, self())
-    before = :sys.get_state(Store)
+    before = StoreInspection.settled_state()
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
     assert prepared.request.headers["cookie"] == ["id=one"]
     assert :sys.get_state(Store) == before
@@ -68,7 +69,7 @@ defmodule Crawler.Store.AdmissionTest do
       refute Map.has_key?(:sys.get_state(Store).scheduler.frontier.runs, {scope, generation})
     end)
 
-    retired = :sys.get_state(Store)
+    retired = StoreInspection.settled_state()
     assert {:error, :stale} = Crawler.Fetcher.Requester.prepare(opts)
     assert :sys.get_state(Store) == retired
   end

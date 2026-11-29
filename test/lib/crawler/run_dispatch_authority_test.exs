@@ -226,7 +226,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
         queue: queue
       })
 
-    before = :sys.get_state(Store)
+    before = StoreInspection.settled_state()
     assert {:error, :stale} = Crawler.crawl_reference(opts.url, opts)
     assert {:error, :stale} = Crawler.crawl_reference(opts.url, Map.to_list(opts))
     assert :sys.get_state(Store) == before

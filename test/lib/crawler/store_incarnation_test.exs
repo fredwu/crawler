@@ -191,7 +191,7 @@ defmodule Crawler.StoreIncarnationTest do
   defp finish_nil_parser(nil), do: :ok
 
   defp finish_nil_parser({task, worker, opts}) do
-    before = :sys.get_state(Store)
+    before = StoreInspection.settled_state()
     refute File.exists?(opts.save_to <> "/manifest.json")
     send(worker, :release_parser)
     assert {:error, :stale} = Task.await(task)

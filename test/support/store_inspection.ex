@@ -64,6 +64,21 @@ defmodule Crawler.StoreInspection do
   defp mentions?(%{} = map, scope), do: map |> Map.to_list() |> mentions?(scope)
   defp mentions?(_term, _scope), do: false
 
+  @doc """
+  The Store's state once it has stopped changing. Processes that earlier tests
+  stopped can still report to the Store, which would move the state under a test
+  that compares all of it.
+  """
+  def settled_state do
+    Crawler.TestHelpers.wait(fn ->
+      first = state()
+      Process.sleep(20)
+      second = state()
+      ExUnit.Assertions.assert(first == second, "the Store did not settle")
+      second
+    end)
+  end
+
   defp state, do: :sys.get_state(@store)
 
   defp holder_counts(state, kind) do

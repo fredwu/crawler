@@ -1,5 +1,7 @@
 defmodule Crawler.FeedPipelineTest do
-  use ExUnit.Case, async: true
+  # Sync because a test reads the executions right after its own has returned,
+  # and beside other modules the Store can still be releasing it.
+  use ExUnit.Case, async: false
 
   import Crawler.TestHelpers, only: [wait: 1]
 
