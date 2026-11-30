@@ -1,6 +1,7 @@
 defmodule Crawler.CssChargeTest do
   use Crawler.TestCase, async: false
 
+  import Crawler.StoreInspection, only: [owned_by: 2]
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Parser.CssSheets
@@ -65,7 +66,7 @@ defmodule Crawler.CssChargeTest do
     on_exit(fn -> Crawler.stop(opts) end)
     run = {opts.scope, opts.generation}
     wait(fn -> refute Crawler.running?(opts) end)
-    wait(fn -> assert map_size(:sys.get_state(CssSheets).jobs) == 0 end)
+    wait(fn -> assert owned_by(:sys.get_state(CssSheets).jobs, opts.scope) == [] end)
 
     cache = inspect_in(CssSheets, &kept(&1.scopes[run]))
     cache_pid = Process.whereis(CssSheets)

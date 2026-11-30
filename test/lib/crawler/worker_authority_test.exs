@@ -77,9 +77,10 @@ defmodule Crawler.WorkerAuthorityTest do
     Store.drop_scope(scope)
     on_exit(fn -> Store.dispose_scope(scope) end)
     install_route(context, "/stale-worker", self())
-    before = StoreInspection.settled_state()
+    wait(fn -> assert StoreInspection.scope_state(opts.generation) == %{} end)
+    before = StoreInspection.scope_state(scope)
     assert {:error, :stale} = Crawler.crawl_now(opts)
-    assert :sys.get_state(Store) == before
+    assert StoreInspection.scope_state(scope) == before
     refute_received {:requested, "/stale-worker"}
   end
 
@@ -87,7 +88,6 @@ defmodule Crawler.WorkerAuthorityTest do
        context do
     scope = unique_scope("missing-claim-authority")
     opts = options(context, scope, "/unbound-worker")
-    before = StoreInspection.settled_state()
     deadline = Crawler.Deadline.after_ms(1_000, :attempt)
     assert {:error, :stale} = StoreInspection.await_direct(make_ref(), deadline)
     assert {:error, :stale} = Store.reserve_resource(opts, :snapshot, 1)
@@ -96,7 +96,7 @@ defmodule Crawler.WorkerAuthorityTest do
              Store.reserve_resource(Map.put(opts, :generation, nil), :snapshot, 1)
 
     assert {:error, :stale} = StoreInspection.note_enqueued(scope, nil, self())
-    assert :sys.get_state(Store) == before
+    assert StoreInspection.scope_state(scope) == %{}
   end
 
   for entry <- [:enqueue, :reference] do

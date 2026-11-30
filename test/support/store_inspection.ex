@@ -6,6 +6,10 @@ defmodule Crawler.StoreInspection do
   closure, and page returns that tests drive without a crawl.
   """
 
+  import ExUnit.Assertions, only: [assert: 1]
+
+  alias Crawler.Frontier.Ring
+
   @store Crawler.Store
 
   def note_enqueued(scope, generation, queue),
@@ -65,18 +69,59 @@ defmodule Crawler.StoreInspection do
   defp mentions?(_term, _scope), do: false
 
   @doc """
-  The Store's state once it has stopped changing. Processes that earlier tests
-  stopped can still report to the Store, which would move the state under a test
-  that compares all of it.
+  All that the Store keeps for `scope`, which can also be a generation: the
+  entries of its maps, sets and rings that name it. What other scopes keep, and
+  the totals of all scopes, can change between two reads.
   """
-  def settled_state do
-    Crawler.TestHelpers.wait(fn ->
-      first = state()
-      Process.sleep(20)
-      second = state()
-      ExUnit.Assertions.assert(first == second, "the Store did not settle")
-      second
-    end)
+  def scope_state(scope, state \\ state()), do: project(state, scope)
+
+  # A record has an atom for each field; a collection has any other keys.
+  defp project(%Ring{members: members}, scope), do: project(members, scope) |> Map.keys()
+  defp project(%MapSet{} = set, scope), do: Enum.filter(set, &mentions?(&1, scope))
+  defp project(%_{} = record, scope), do: record |> Map.from_struct() |> project(scope)
+
+  defp project(%{} = map, scope) do
+    if Enum.all?(Map.keys(map), &is_atom/1),
+      do: map |> Map.new(fn {field, value} -> {field, project(value, scope)} end) |> compact(),
+      else: map |> Enum.flat_map(&entry(&1, scope)) |> Map.new()
+  end
+
+  defp project(_value, _scope), do: []
+
+  defp entry({key, value}, scope) do
+    cond do
+      mentions?(key, scope) -> [{key, value}]
+      not mentions?(value, scope) -> []
+      is_struct(value, Ring) or is_struct(value, MapSet) -> [{key, project(value, scope)}]
+      true -> [{key, value}]
+    end
+  end
+
+  defp compact(map), do: Map.reject(map, fn {_field, kept} -> kept == [] or kept == %{} end)
+
+  @doc "The charges of one run: its ledger, receipts and their holders, and its export."
+  def run_ledger({_scope, _generation} = run, state \\ state()) do
+    receipts = Map.filter(state.resources.receipts, fn {_ref, receipt} -> receipt.run == run end)
+
+    %{
+      run: state.resources.runs[run],
+      receipts: receipts,
+      holds: Map.take(state.holds.receipts, Map.keys(receipts)),
+      export: state.exports[run] && state.exports[run].reserved_bytes
+    }
+  end
+
+  @doc "Asserts that the Store's totals are the sums of what its runs are charged."
+  def assert_totals(state \\ state()) do
+    used = for {_run, run} <- state.resources.runs, do: run.used
+    exports = for {_run, record} <- state.exports, do: record.reserved_bytes
+    sources = Map.values(state.source_cache_run_bytes)
+    unspent = state.source_cache_workspace + state.source_cache_refund
+    cookies = for {_scope, jar} <- state.cookies, do: Crawler.Cookies.Jar.retained_cost(jar)
+    assert state.resources.used == Enum.sum(used)
+    assert state.export_bytes == Enum.sum(exports)
+    assert state.source_cache_bytes == Enum.sum(sources) + unspent
+    assert state.cookie_bytes == Enum.sum(cookies)
   end
 
   defp state, do: :sys.get_state(@store)

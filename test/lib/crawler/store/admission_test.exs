@@ -3,28 +3,33 @@ defmodule Crawler.Store.AdmissionTest do
 
   import Crawler.TestHelpers, only: [wait: 1]
 
+  alias Crawler.Frontier
   alias Crawler.Store
   alias Crawler.StoreInspection
 
   test "failed automatic admission retains no scope, authority or cookie metadata" do
-    before = StoreInspection.settled_state()
+    scopes =
+      automatic_scopes(fn ->
+        for opts <- [
+              [queue: :crawler_missing_admission_queue],
+              [queue: self(), max_frontier_bytes: 1],
+              [queue: self(), max_retained_bytes: 1]
+            ] do
+          for _ <- 1..10 do
+            assert {:error, _} =
+                     Crawler.crawl("http://admission.test/", [respect_robots: false] ++ opts)
+          end
+        end
+      end)
 
-    for opts <- [
-          [queue: :crawler_missing_admission_queue],
-          [queue: self(), max_frontier_bytes: 1],
-          [queue: self(), max_retained_bytes: 1]
-        ] do
-      for _ <- 1..10 do
-        assert {:error, _} =
-                 Crawler.crawl("http://admission.test/", [respect_robots: false] ++ opts)
-      end
-    end
+    assert length(Enum.uniq(scopes)) == 30
+    state = :sys.get_state(Store)
 
-    after_state = :sys.get_state(Store)
-    assert after_state.scopes == before.scopes
-    assert after_state.cookies == before.cookies
-    assert after_state.cookie_outcomes == before.cookie_outcomes
-    assert after_state.scheduler.frontier.jobs == before.scheduler.frontier.jobs
+    for kept <- [state.scopes, state.cookies, state.cookie_outcomes],
+        do: assert(Map.take(kept, scopes) == %{})
+
+    jobs = Map.values(state.scheduler.frontier.jobs)
+    refute Enum.any?(jobs, fn %{job: job} -> elem(Frontier.run_key(job), 0) in scopes end)
   end
 
   test "a fresh explicit scope token can prepare cookies before its borrowed queue is bound" do
@@ -54,10 +59,10 @@ defmodule Crawler.Store.AdmissionTest do
 
     assert Store.current?(scope, generation)
     refute Store.current?(scope, generation, self())
-    before = StoreInspection.settled_state()
+    before = StoreInspection.scope_state(scope)
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
     assert prepared.request.headers["cookie"] == ["id=one"]
-    assert :sys.get_state(Store) == before
+    assert StoreInspection.scope_state(scope) == before
     refute Store.current?(scope, generation, self())
     assert {:ok, admitted} = Crawler.crawl(url, opts)
     assert admitted.generation == generation
@@ -65,13 +70,10 @@ defmodule Crawler.Store.AdmissionTest do
     assert Store.pending_count(scope) == 1
     Store.drop_scope(scope)
 
-    wait(fn ->
-      refute Map.has_key?(:sys.get_state(Store).scheduler.frontier.runs, {scope, generation})
-    end)
-
-    retired = StoreInspection.settled_state()
+    wait(fn -> assert StoreInspection.scope_state(generation) == %{} end)
+    retired = StoreInspection.scope_state(scope)
     assert {:error, :stale} = Crawler.Fetcher.Requester.prepare(opts)
-    assert :sys.get_state(Store) == retired
+    assert StoreInspection.scope_state(scope) == retired
   end
 
   test "duplicate frozen admissions return one canonical target" do
@@ -323,5 +325,45 @@ defmodule Crawler.Store.AdmissionTest do
 
   defp stop_process(pid) do
     if Process.alive?(pid), do: Process.exit(pid, :kill)
+  end
+
+  # The scopes that the crawls of `fun` were given. A process cannot trace itself.
+  defp automatic_scopes(fun) do
+    call = {Crawler.Options, :assign_scope, 1}
+    test = self()
+    tracer = spawn_link(fn -> forward(test) end)
+    :erlang.trace_pattern(call, [{:_, [], [{:return_trace}]}], [])
+    :erlang.trace(test, true, [:call, {:tracer, tracer}])
+
+    try do
+      fun.()
+    after
+      :erlang.trace(test, false, [:call])
+      :erlang.trace_pattern(call, false, [])
+    end
+
+    ref = :erlang.trace_delivered(test)
+    assert_receive {:trace_delivered, ^test, ^ref}
+    send(tracer, {:done, ref})
+    assert_receive {:done, ^ref}
+    for opts <- received(), do: opts.scope
+  end
+
+  defp forward(test) do
+    receive do
+      {:trace, ^test, :return_from, _call, opts} -> send(test, {:assigned, opts})
+      {:trace, ^test, :call, _call} -> :ok
+      {:done, ref} -> send(test, {:done, ref})
+    end
+
+    forward(test)
+  end
+
+  defp received do
+    receive do
+      {:assigned, opts} -> [opts | received()]
+    after
+      0 -> []
+    end
   end
 end

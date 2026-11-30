@@ -983,7 +983,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     after_state = :sys.get_state(Store)
     assert after_state.cookies[scope] === before.cookies[scope]
     assert after_state.cookie_outcomes[scope] === before.cookie_outcomes[scope]
-    assert after_state.cookie_bytes == before.cookie_bytes
+    Crawler.StoreInspection.assert_totals(after_state)
     assert after_state.scopes[scope].cookie_revision == before.scopes[scope].cookie_revision
     context = %{site: "https://seed.test/", credentials: :include, navigation: true}
     assert {:ok, observation} = Store.validate_cookie_proof(scope, generation, context, :unbound)

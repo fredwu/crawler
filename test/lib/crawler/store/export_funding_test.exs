@@ -129,15 +129,16 @@ defmodule Crawler.Store.ExportFundingTest do
                  widen(c, run)
                  assert reply in [{:error, {:limit, :max_retained_bytes}}, {:error, :credit_busy}]
                  assert state.exports[run] == before.exports[run]
-                 assert state.export_bytes == before.export_bytes
+                 StoreInspection.assert_totals(state)
                  Enum.each(receipts, &Store.release_resource/1)
 
+                 charged = state.exports[run].reserved_bytes
                  {command, _receipts} = refresh_command(owned, export.epoch)
 
                  assert {:ok, {:batch, [_row], _visited}} =
                           Store.request({:export, Client.options(owned), command})
 
-                 assert :sys.get_state(Store).export_bytes > before.export_bytes
+                 assert :sys.get_state(Store).exports[run].reserved_bytes > charged
                  :ok
                end)
     end
@@ -245,7 +246,7 @@ defmodule Crawler.Store.ExportFundingTest do
                state = :sys.get_state(Store)
                assert state.exports[run].automatic
                assert state.exports[run].reserved_bytes == before.exports[run].reserved_bytes
-               assert state.export_bytes == before.export_bytes
+               StoreInspection.assert_totals(state)
                :ok
              end)
   end
@@ -432,7 +433,7 @@ defmodule Crawler.Store.ExportFundingTest do
       {:error, _reason} ->
         assert headroom < 2_097_152
         assert state.exports[run] == before.exports[run]
-        assert state.export_bytes == before.export_bytes
+        StoreInspection.assert_totals(state)
         assert run_frontier(state, run) == run_frontier(before, run)
         close_with_rising_credit(c, opts, cap, headroom + 1_024)
 
@@ -476,7 +477,8 @@ defmodule Crawler.Store.ExportFundingTest do
     assert_receive {:held, backing, filesystem}, 5_000
     state = :sys.get_state(Store)
     run = {opts.scope, opts.generation}
-    {_lease, execution} = Enum.find(state.executions, &match?({_, %{export_operation: _}}, &1))
+    executions = StoreInspection.owned_by(state.executions, opts.scope)
+    {_lease, execution} = Enum.find(executions, &match?({_, %{export_operation: _}}, &1))
     assert map_size(state.exports[run].settling) == 1
 
     finish = fn ->
@@ -492,8 +494,7 @@ defmodule Crawler.Store.ExportFundingTest do
     record = state.exports[run]
     assert record.settling == %{}
     assert record.settling_bytes == 0
-    charges = for {_run, record} <- state.exports, do: record.reserved_bytes
-    assert state.export_bytes == Enum.sum(charges)
+    StoreInspection.assert_totals(state)
     assert map_size(record.custody) == 1
     assert Map.has_key?(state.resources.receipts[backing].holders, Process.whereis(Store))
   end
@@ -571,10 +572,8 @@ defmodule Crawler.Store.ExportFundingTest do
         assert reason in [{:limit, :max_retained_bytes}, :credit_busy]
         assert headroom < 2_097_152
         assert state.exports[run] == before.exports[run]
-        assert state.export_bytes == before.export_bytes
-        assert state.resources.used == before.resources.used
-        assert state.resources.receipts == before.resources.receipts
-        assert state.holds == before.holds
+        assert ledger(run, state) == ledger(run, before)
+        StoreInspection.assert_totals(state)
         send_with_rising_credit(c, owned, cap, step, command, headroom + step)
 
       applied ->
@@ -583,6 +582,9 @@ defmodule Crawler.Store.ExportFundingTest do
         applied
     end
   end
+
+  # The test moves the run's own limit.
+  defp ledger(run, state), do: StoreInspection.run_ledger(run, state) |> put_in([:run, :limit], 0)
 
   # Leaves `headroom` bytes of `cap`, and all of the other cap.
   defp narrow(run, cap, headroom) do

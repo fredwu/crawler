@@ -9,6 +9,12 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
   @crawls 8
   @held 20_000_000
 
+  # Work that earlier tests left would hold credit, or wait for it, too.
+  setup do
+    empty_store()
+    :ok
+  end
+
   # The default adapter streams, so a request in flight holds only the credit
   # that its body has grown to.
   test "default archive crawls are admitted and run at once while the Store holds credit", _c do

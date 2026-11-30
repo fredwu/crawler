@@ -191,13 +191,22 @@ defmodule Crawler.StoreIncarnationTest do
   defp finish_nil_parser(nil), do: :ok
 
   defp finish_nil_parser({task, worker, opts}) do
-    before = StoreInspection.settled_state()
+    before = nil_scope(opts)
     refute File.exists?(opts.save_to <> "/manifest.json")
     send(worker, :release_parser)
     assert {:error, :stale} = Task.await(task)
-    assert :sys.get_state(Store) == before
+    assert nil_scope(opts) == before
     refute_received :retired_parser_child_requested
     refute File.exists?(opts.save_to <> "/manifest.json")
+  end
+
+  # All that the Store keeps for the nil scope and for the run of `opts`.
+  defp nil_scope(opts) do
+    state = :sys.get_state(Store)
+    kept = [state.scopes, state.cookies, state.robots]
+    runs = [state.resources.runs, state.scheduler.frontier.runs, state.exports]
+    runs = for map <- runs, do: Map.filter(map, &match?({{nil, _generation}, _record}, &1))
+    {Enum.map(kept, &Map.fetch(&1, nil)), runs, StoreInspection.scope_state(opts.generation)}
   end
 
   defp hold_nil_publication(:response, _context, _root, _url), do: nil

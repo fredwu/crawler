@@ -34,15 +34,13 @@ defmodule Crawler.QueueAtomLifetimeTest do
       end)
     end)
 
-    baseline = settled_resources()
+    baseline = resources()
     repeat(8, services)
     warmed = resources()
     repeat(8, services)
     stable = resources()
     assert stable.atoms == warmed.atoms
-    assert stable.registry == baseline.registry
-    assert stable.queues == baseline.queues
-    assert stable.tickets == baseline.tickets
+    assert_none_retained(stable, baseline)
 
     for count <- [8, 32] do
       repeat(count, services)
@@ -50,10 +48,15 @@ defmodule Crawler.QueueAtomLifetimeTest do
       assert measured.atoms == stable.atoms
       # A process that is ending goes away. One that is retained does not.
       Crawler.TestHelpers.wait(fn -> assert resources().processes <= stable.processes end)
-      assert measured.registry == baseline.registry
-      assert measured.queues == baseline.queues
-      assert measured.tickets == baseline.tickets
+      assert_none_retained(measured, baseline)
     end
+  end
+
+  # Queues of earlier modules can still end while this test runs.
+  defp assert_none_retained(measured, baseline) do
+    assert measured.registry -- baseline.registry == []
+    assert measured.queues -- baseline.queues == []
+    assert measured.tickets <= baseline.tickets
   end
 
   defp repeat(count, services) do
@@ -230,23 +233,12 @@ defmodule Crawler.QueueAtomLifetimeTest do
     assert Registry.lookup(OPQ.Registry, queue) == []
   end
 
-  # Queues from earlier modules can still be stopping when this test starts.
-  defp settled_resources(attempts \\ 100) do
-    first = resources()
-    Process.sleep(50)
-    second = resources()
-
-    if Map.delete(first, :processes) == Map.delete(second, :processes) or attempts == 0,
-      do: second,
-      else: settled_resources(attempts - 1)
-  end
-
   defp resources do
     %{
       atoms: :erlang.system_info(:atom_count),
       processes: :erlang.system_info(:process_count),
-      registry: Registry.count(OPQ.Registry),
-      queues: DynamicSupervisor.which_children(Crawler.QueueSupervisor) |> Enum.sort(),
+      registry: Registry.select(OPQ.Registry, [{{:"$1", :_, :_}, [], [:"$1"]}]),
+      queues: DynamicSupervisor.which_children(Crawler.QueueSupervisor),
       tickets: QueueTickets.stats().tracked
     }
   end

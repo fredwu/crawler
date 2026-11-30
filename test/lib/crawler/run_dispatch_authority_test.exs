@@ -67,7 +67,6 @@ defmodule Crawler.RunDispatchAuthorityTest do
       install_route(context, "/over-budget", "EXTRA", observer)
       opts = %{options(context, root, "/live-parent") | max_pages: 2}
       opts = if unquote(identity) == :absent, do: Map.delete(opts, :scope), else: opts
-      state_before = :sys.get_state(Store)
       assert {:ok, bound} = QueueHandler.enqueue(opts)
       assert bound[:scope] == nil
       assert_receive {:parser_held, worker, parent}
@@ -81,10 +80,9 @@ defmodule Crawler.RunDispatchAuthorityTest do
       assert child.opts.generation === bound.generation
       assert Store.ops_count(nil) == 2
       state = :sys.get_state(Store)
-      assert Map.keys(state.scopes) -- Map.keys(state_before.scopes) == [nil]
-
-      assert Map.keys(state.exports) -- Map.keys(state_before.exports) ==
-               [{nil, bound.generation}]
+      run = {nil, bound.generation}
+      assert runs_of(state, context.url) == [run]
+      assert [{^run, _export}] = StoreInspection.owned_by(state.exports, root)
 
       export = ManagedSnapshotHelpers.ready_export(bound)
       source = ManagedSnapshotHelpers.resource_for_url(export, parent.url)
@@ -226,10 +224,11 @@ defmodule Crawler.RunDispatchAuthorityTest do
         queue: queue
       })
 
-    before = StoreInspection.settled_state()
+    kept = fn -> Enum.map([source_scope, target_scope], &StoreInspection.scope_state/1) end
+    before = kept.()
     assert {:error, :stale} = Crawler.crawl_reference(opts.url, opts)
     assert {:error, :stale} = Crawler.crawl_reference(opts.url, Map.to_list(opts))
-    assert :sys.get_state(Store) == before
+    assert kept.() == before
     assert {:paused, %OPQ.Queue{data: pending}, _} = OPQ.info(queue)
     assert :queue.is_empty(pending)
     assert {:ok, startup} = Crawler.crawl(opts.url, opts)
@@ -419,7 +418,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       lease: lease,
       arena: record.arena,
       run: {opts.scope, opts.generation},
-      scope_keys: Map.keys(state.scopes)
+      site: URI.to_string(%{URI.parse(opts.url) | path: nil})
     }
   end
 
@@ -454,7 +453,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       refute retired.lease in Map.values(state.execution_claims)
       refute Map.has_key?(state.execution_workers, retired.worker)
       refute Map.has_key?(state.resource_monitors, retired.worker)
-      assert Map.keys(state.scopes) -- retired.scope_keys == []
+      assert runs_of(state, retired.site) -- [retired.run] == []
     else
       store = retired.store
 
@@ -463,6 +462,16 @@ defmodule Crawler.RunDispatchAuthorityTest do
 
       await_cleanup(retired)
     end
+  end
+
+  # The runs that have jobs for the pages of `site`.
+  defp runs_of(state, site) do
+    runs =
+      for {_id, %{job: %{logical_key: key} = job}} <- state.scheduler.frontier.jobs,
+          String.starts_with?(to_string(key), site),
+          do: Crawler.Frontier.run_key(job)
+
+    Enum.uniq(runs)
   end
 
   defp retired_clean?(state, retired) do

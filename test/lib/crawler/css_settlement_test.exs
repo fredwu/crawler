@@ -357,6 +357,12 @@ defmodule Crawler.CssSettlementTest do
     ])
   end
 
+  defp scratch(%{scope: scope, generation: generation}) do
+    for {ref, %{kind: :scratch, run: {^scope, ^generation}}} <-
+          :sys.get_state(Store).resources.receipts,
+        do: ref
+  end
+
   test "cached CSS context commits actual output without replacing its retained graph", _c do
     opts = options("css-cached-output")
 
@@ -376,16 +382,10 @@ defmodule Crawler.CssSettlementTest do
                  }
                ]
 
-               prior = Map.keys(:sys.get_state(Store).resources.receipts)
+               prior = scratch(owned)
                assert {:ok, fresh} = CssSheets.resolve_groups(owned, bundle)
-               fresh_refs = Map.keys(:sys.get_state(Store).resources.receipts) -- prior
+               [fresh_output] = scratch(owned) -- prior
                assert_no_snapshot_owner(owned)
-
-               [fresh_output] =
-                 Enum.filter(
-                   fresh_refs,
-                   &(:sys.get_state(Store).resources.receipts[&1].kind == :scratch)
-                 )
 
                group =
                  :sys.get_state(CssSheets).scopes[{owned.scope, owned.generation}].groups[
@@ -393,18 +393,12 @@ defmodule Crawler.CssSettlementTest do
                  ]
 
                assert group.output_receipt == fresh_output
-               before = Map.keys(:sys.get_state(Store).resources.receipts)
+               before = scratch(owned)
                assert {:ok, cached} = CssSheets.resolve_groups(owned, bundle)
                assert cached === fresh
                assert_no_snapshot_owner(owned)
+               [cached_output] = scratch(owned) -- before
                state = :sys.get_state(Store)
-
-               [cached_output] =
-                 Enum.filter(
-                   Map.keys(state.resources.receipts) -- before,
-                   &(state.resources.receipts[&1].kind == :scratch)
-                 )
-
                fresh_receipt = state.resources.receipts[fresh_output]
                cached_receipt = state.resources.receipts[cached_output]
                assert is_integer(fresh_receipt.actual)

@@ -147,7 +147,7 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
         for {op, kind, bytes, _} <- ops,
             kind == :analysis or {op, kind} == {:reserve_up_to, :response} do
           send(test, {:reserved, executor, bytes})
-          send(test, {:op, op})
+          send(test, {:op, executor, op})
         end
 
         nil
@@ -182,12 +182,18 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
 
     :ok = :sys.remove(Store, watch)
     assert_received {:executor, executor}
+    send(test, {:fetched, executor})
     {result, received(executor)}
   end
 
   defp ops do
+    assert_received {:fetched, executor}
+    ops(executor)
+  end
+
+  defp ops(executor) do
     receive do
-      {:op, op} -> [op | ops()]
+      {:op, ^executor, op} -> [op | ops(executor)]
     after
       0 -> []
     end

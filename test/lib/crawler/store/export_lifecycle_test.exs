@@ -70,12 +70,10 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
   test "rejected close leaves admission and bounded metadata unchanged", c do
     opts = rejected_target(Map.put(c.opts, :max_interpretations, 1))
-    before = :sys.get_state(Store)
+    before = StoreInspection.scope_state(opts.scope)
     assert {:error, {:limit, :max_interpretations}} = StoreInspection.close_export(opts)
-    after_state = :sys.get_state(Store)
-    assert after_state.scheduler == before.scheduler
-    assert after_state.export_bytes == before.export_bytes
-    assert after_state.exports == before.exports
+    assert StoreInspection.scope_state(opts.scope) == before
+    StoreInspection.assert_totals()
     assert Authority.export_writable?(opts.scope, opts.generation, opts.queue)
   end
 
@@ -93,17 +91,17 @@ defmodule Crawler.Store.ExportLifecycleTest do
       end)
 
     on_exit(fn -> if Process.alive?(waiter.pid), do: Process.exit(waiter.pid, :kill) end)
-    wait(fn -> assert(map_size(:sys.get_state(Store).direct_waiters) == 1) end)
+    observed = other_closed.target_handle
+    waiters = fn -> Map.values(:sys.get_state(Store).direct_waiters) end
+    wait(fn -> assert [%{owner?: false}] = Enum.filter(waiters.(), &(&1.target == observed)) end)
     state = :sys.get_state(Store)
-    assert [%{owner?: false, target: observed}] = Map.values(state.direct_waiters)
-    assert observed === other_closed.target_handle
     refute Map.has_key?(state.direct_owners, observed)
     assert state.scheduler.frontier.jobs[observed].status == {:waiting, :finalizer_driver}
 
     assert_capacity_refusal(closed.target_handle, {:limit, :max_pending})
     assert_unrelated_progress(c.opts)
     Task.shutdown(waiter, :brutal_kill)
-    wait(fn -> assert(:sys.get_state(Store).direct_waiters == %{}) end)
+    wait(fn -> refute Enum.any?(waiters.(), &(&1.target == observed)) end)
     assert {:ok, :committed} = finalize(opts, closed)
     assert Store.target_outcome(closed.target_handle).status == :succeeded
   end
@@ -416,7 +414,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert :erlang.resume_process(filesystem)
       assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
       wait(fn -> assert(not Map.has_key?(:sys.get_state(Store).exports, key)) end)
-      assert :sys.get_state(Store).export_bytes == before.export_bytes - record.reserved_bytes
+      StoreInspection.assert_totals()
       refute File.exists?(record.receipt.stage)
       refute File.exists?(record.receipt.claim)
       refute File.exists?(Path.join(c.root, "archive"))
@@ -676,7 +674,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
         assert :ok = Store.dispose_scope(owned.scope, owned.generation)
         wait(fn -> assert(not Map.has_key?(:sys.get_state(Store).exports, key)) end)
         after_dispose = :sys.get_state(Store)
-        assert after_dispose.export_bytes == before.export_bytes - record.reserved_bytes
+        StoreInspection.assert_totals(after_dispose)
         assert filesystem_actors_for_run(after_dispose, key) == %{}
 
         refute Enum.any?(after_dispose.export_monitors, fn {_ref, actor} ->
@@ -742,9 +740,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert held.settling_bytes == 0
       assert held.reserved_bytes >= record.reserved_bytes - record.settling_bytes
 
-      assert after_ack.export_bytes - before.export_bytes ==
-               held.reserved_bytes - record.reserved_bytes
-
+      StoreInspection.assert_totals(after_ack)
       assert after_ack.export_actors[filesystem] == key
 
       assert Enum.any?(after_ack.export_monitors, fn {_ref, actor} ->
@@ -755,7 +751,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
       assert Task.await(task, 5000) == {:warn, :stale}
       wait(fn -> assert(not Map.has_key?(:sys.get_state(Store).exports, key)) end)
-      assert :sys.get_state(Store).export_bytes == before.export_bytes - record.reserved_bytes
+      StoreInspection.assert_totals()
       refute File.exists?(Path.dirname(opts.save_to))
     after
       :sys.resume(file_server)

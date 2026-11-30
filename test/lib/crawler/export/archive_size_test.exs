@@ -42,8 +42,6 @@ defmodule Crawler.Export.ArchiveSizeTest do
   end
 
   test "an archive of many pages charges each page little, and releases it", c do
-    before = :sys.get_state(Store).export_bytes
-
     {:ok, opts} =
       Crawler.crawl("http://size.test/",
         scope: make_ref(),
@@ -80,6 +78,8 @@ defmodule Crawler.Export.ArchiveSizeTest do
     assert record.helper.targets == %{}
 
     Crawler.stop(opts)
-    wait(5_000, fn -> assert :sys.get_state(Store).export_bytes == before end)
+    run = {opts.scope, opts.generation}
+    wait(5_000, fn -> refute Map.has_key?(:sys.get_state(Store).exports, run) end)
+    Crawler.StoreInspection.assert_totals()
   end
 end

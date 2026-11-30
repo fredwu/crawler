@@ -715,7 +715,7 @@ defmodule Crawler.Store.ExportCandidateTest do
 
     assert_receive {:refreshed_owner, owned}
     opts = Map.drop(owned, [:execution_lease, :scheduler_claim, :crawler_deadline])
-    assert {:ok, _closed} = StoreInspection.close_export(opts)
+    wait(fn -> assert {:ok, _closed} = StoreInspection.close_export(opts) end)
   end
 
   for privacy <- [:candidate, :private] do

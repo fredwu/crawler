@@ -424,21 +424,23 @@ defmodule Crawler.Store.ExportStartupTest do
         end)
       end
 
-    wait(fn -> assert(map_size(:sys.get_state(Store).export_waiters) == 16) end)
+    wait(fn -> assert length(waiters(c.scope)) == 16 end)
     state = :sys.get_state(Store)
     [{run, record}] = scope_exports(state, c.scope)
     assert {:ok, _} = Crawler.Store.Retained.bytes(record.waiters, 65_536)
-    assert map_size(state.export_waiter_leases) == 16
+    waiters = for {ref, _run} <- waiters(c.scope), do: ref
+    assert Enum.count(state.export_waiter_leases, fn {_, {ref, _}} -> ref in waiters end) == 16
 
     assert Execution.run_job(Map.put(options(c), :url, "https://example.test/extra"), fn opts ->
              {:ok, export} = Crawler.Export.Client.context(opts)
              Crawler.Export.Client.filesystem(opts, export.epoch)
            end) == {:error, {:limit, :export_waiters}}
 
-    assert map_size(:sys.get_state(Store).export_waiters) == 16
+    assert length(waiters(c.scope)) == 16
     Store.dispose_scope(c.scope)
-    assert :sys.get_state(Store).export_waiters == %{}
-    assert :sys.get_state(Store).export_waiter_leases == %{}
+    assert waiters(c.scope) == []
+    leases = :sys.get_state(Store).export_waiter_leases
+    refute Enum.any?(leases, fn {_lease, {ref, _worker}} -> ref in waiters end)
     :ok = :sys.resume(file_server)
     Enum.each(tasks, fn task -> assert Task.await(task, 5000) == {:warn, :stale} end)
     wait(fn -> assert(:sys.get_state(Store).exports[run] == nil) end)
@@ -468,4 +470,7 @@ defmodule Crawler.Store.ExportStartupTest do
       max_analysis_bytes: 1_048_576
     }
   end
+
+  defp waiters(scope),
+    do: StoreInspection.owned_by(:sys.get_state(Store).export_waiters, scope)
 end

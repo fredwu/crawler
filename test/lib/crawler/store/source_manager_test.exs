@@ -191,8 +191,7 @@ defmodule Crawler.Store.SourceManagerTest do
                wait(fn -> assert(workspaces_released?(:sys.get_state(Store), worker)) end)
                state = :sys.get_state(Store)
                assert source_caches(state, run) == source_caches(baseline, run)
-               assert state.source_cache_bytes == baseline.source_cache_bytes
-               assert state.source_cache_workspace == baseline.source_cache_workspace
+               StoreInspection.assert_totals(state)
                assert Map.get(state.source_cache_run_bytes, run, 0) == 0
 
                assert {:compute, _} =

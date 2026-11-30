@@ -164,7 +164,7 @@ defmodule Crawler.Example.GoogleSearchTest do
 
   defp assert_cleaned_up(context) do
     refute Process.whereis(Data)
-    assert queue_owners() == context.existing_queues
+    assert queue_owners() -- context.existing_queues == []
     assert Store.pending_count(context.scope) == 0
     assert Store.inflight_count(context.scope) == 0
   end

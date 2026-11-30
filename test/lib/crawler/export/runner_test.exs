@@ -223,7 +223,7 @@ defmodule Crawler.Export.RunnerTest do
     assert recovery.cleanup_failure == {:snapshot, :cleanup_failed}
     assert recovery.receipt == before.receipt
     assert recovery.reserved_bytes == before.reserved_bytes
-    assert state.export_bytes == before.reserved_bytes
+    StoreInspection.assert_totals(state)
     refute Enum.any?(state.export_actors, fn {_pid, owner} -> owner == run end)
     refute Enum.any?(state.export_monitors, fn {_ref, {owner, _pid}} -> owner == run end)
     refute File.exists?(recovery.receipt.stage)

@@ -148,7 +148,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       end)
 
       assert Agent.get(calls, & &1) == 1
-      before = :sys.get_state(Store).scheduler.frontier
+      before = run_frontier(classic)
 
       for _ <- 1..50 do
         {:ok, duplicate} =
@@ -162,9 +162,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
 
       assert Agent.get(calls, & &1) == 1
       assert Store.ops_count(scope) == if(status == 200, do: 1, else: 0)
-      frontier = :sys.get_state(Store).scheduler.frontier
-      assert map_size(frontier.jobs) == map_size(before.jobs)
-      assert frontier.representation_count == before.representation_count
+      assert run_frontier(classic) == before
     end
   end
 
@@ -1088,5 +1086,12 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       html_tag: "script",
       req_options: [plug: {Req.Test, name}]
     ]
+  end
+
+  defp run_frontier(%{scope: scope, generation: generation}) do
+    run = {scope, generation}
+    %{jobs: jobs, runs: runs} = :sys.get_state(Store).scheduler.frontier
+    ids = for {id, %{job: job}} <- jobs, Crawler.Frontier.run_key(job) == run, do: id
+    {Enum.sort(ids), runs[run].representation_count}
   end
 end

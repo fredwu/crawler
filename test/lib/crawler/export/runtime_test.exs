@@ -88,7 +88,7 @@ defmodule Crawler.Export.RuntimeTest do
 
       assert {:error, :wrong_job_kind} = Runtime.public_manifest(runtime, nil, nil, funding)
       assert {:error, :wrong_job_kind} = Runtime.prepare(runtime)
-      assert_same_ledger(before, :sys.get_state(Store))
+      assert_same_ledger(before, :sys.get_state(Store), run(runtime))
       # The refused preparation did not seal the filesystem.
       assert {:ok, _operation} = stage(runtime, "still-open.bin")
     end)
@@ -111,7 +111,7 @@ defmodule Crawler.Export.RuntimeTest do
                  funding
                )
 
-      assert_same_ledger(before, :sys.get_state(Store))
+      assert_same_ledger(before, :sys.get_state(Store), run(runtime))
       refute File.exists?(staged_file(runtime, "revoked.bin"))
     end)
   end
@@ -146,7 +146,7 @@ defmodule Crawler.Export.RuntimeTest do
       for {opts, command, reason} <- requests do
         before = :sys.get_state(Store)
         assert {:error, ^reason} = Store.request({:export, opts, command})
-        assert_same_ledger(before, :sys.get_state(Store))
+        assert_same_ledger(before, :sys.get_state(Store), run(runtime))
         assert record(runtime) == before.exports[run(runtime)]
       end
 
@@ -250,15 +250,17 @@ defmodule Crawler.Export.RuntimeTest do
         assert {:error, :stale} = Task.await(foreign)
         assert held?(pregrant)
 
+        run = run(runtime)
         held = :sys.get_state(Store).resources
         assert {:error, :stale} = Store.request(request)
         returned = :sys.get_state(Store).resources
         assert Map.keys(receipt(pregrant).holders) == [self()]
-        assert returned.used == held.used - held.receipts[pregrant].holders[store].metadata
-        assert returned.pending_grants == held.pending_grants - 1
+        metadata = held.receipts[pregrant].holders[store].metadata
+        assert returned.runs[run].used == held.runs[run].used - metadata
+        assert returned.runs[run].tally.pending == held.runs[run].tally.pending - 1
 
         Enum.each([pregrant, other], &Store.release_resource/1)
-        assert_same_ledger(before, :sys.get_state(Store))
+        assert_same_ledger(before, :sys.get_state(Store), run)
       end
 
       # A stale write takes no custody of the credit that it names.
@@ -267,7 +269,7 @@ defmodule Crawler.Export.RuntimeTest do
       held = :sys.get_state(Store)
       write = {:write, export.epoch, make_ref(), plan, credit, nil}
       assert {:error, :stale} = Store.request({:export, stale, write})
-      assert_same_ledger(held, :sys.get_state(Store))
+      assert_same_ledger(held, :sys.get_state(Store), run(runtime))
       assert record(runtime) == held.exports[run(runtime)]
       refute Enum.any?([credit.overlap | credit.backing], &held?/1)
     end)
@@ -309,7 +311,7 @@ defmodule Crawler.Export.RuntimeTest do
       assert {:error, :stale_export} =
                Client.written(runtime.opts, make_ref(), operation, make_ref())
 
-      assert_same_ledger(before, :sys.get_state(Store))
+      assert_same_ledger(before, :sys.get_state(Store), run(runtime))
       assert record(runtime) == before.exports[run(runtime)]
       assert held?(backing)
 
@@ -318,7 +320,7 @@ defmodule Crawler.Export.RuntimeTest do
       completed = :sys.get_state(Store)
       send(Store, {:crawler_filesystem_staged, runtime.filesystem, operation, forged})
       assert :ok = Client.written(runtime.opts, export.epoch, operation, make_ref())
-      assert_same_ledger(completed, :sys.get_state(Store))
+      assert_same_ledger(completed, :sys.get_state(Store), run(runtime))
       assert record(runtime) == completed.exports[run(runtime)]
     end)
   end
@@ -442,7 +444,7 @@ defmodule Crawler.Export.RuntimeTest do
                refused = fn runtime, overlap, reason ->
                  before = :sys.get_state(Store)
                  assert {:error, ^reason} = stage.(runtime, overlap)
-                 assert_same_ledger(before, :sys.get_state(Store))
+                 assert_same_ledger(before, :sys.get_state(Store), run(runtime))
                  assert record(runtime) == before.exports[run(runtime)]
                  refute File.exists?(archived_file(runtime, plan.path))
                end
@@ -481,7 +483,7 @@ defmodule Crawler.Export.RuntimeTest do
                for bytes <- [0, size - 1, size + 1, 65_536] do
                  before = :sys.get_state(Store)
                  assert {:error, _reason} = commit.(unsealed, bytes)
-                 assert_same_ledger(before, :sys.get_state(Store))
+                 assert_same_ledger(before, :sys.get_state(Store), run(runtime))
                  assert receipt(unsealed).actual == size
                end
 
@@ -536,7 +538,7 @@ defmodule Crawler.Export.RuntimeTest do
     wait(fn ->
       state = :sys.get_state(Store)
       assert state.exports[run].retired?
-      assert state.executions == %{}
+      assert StoreInspection.owned_by(state.executions, opts.scope) == []
     end)
 
     state = :sys.get_state(Store)
@@ -546,9 +548,9 @@ defmodule Crawler.Export.RuntimeTest do
     assert recovery.filesystem == nil
     assert recovery.receipt == before.receipt
     assert recovery.reserved_bytes == before.reserved_bytes
-    assert state.export_bytes == before.reserved_bytes
-    assert state.export_actors == %{}
-    assert state.export_monitors == %{}
+    StoreInspection.assert_totals(state)
+    assert StoreInspection.owned_by(state.export_actors, opts.scope) == []
+    assert StoreInspection.owned_by(state.export_monitors, opts.scope) == []
     assert File.dir?(recovery.receipt.stage)
     assert File.read!(Path.join(recovery.receipt.claim, "owner")) == recovery.receipt.header
     assert File.read!(Path.join(recovery.receipt.claim, "journal")) == journal
@@ -700,11 +702,9 @@ defmodule Crawler.Export.RuntimeTest do
   defp archived_file(runtime, path),
     do: Path.join([runtime.recovery_receipt.stage, "archive", path])
 
-  defp assert_same_ledger(before, current) do
-    assert current.resources.used == before.resources.used
-    assert current.resources.receipts == before.resources.receipts
-    assert current.export_bytes == before.export_bytes
-    assert current.holds == before.holds
+  defp assert_same_ledger(before, current, run) do
+    assert StoreInspection.run_ledger(run, current) == StoreInspection.run_ledger(run, before)
+    StoreInspection.assert_totals(current)
   end
 
   # Holds the filesystem at the abort that ends its export.

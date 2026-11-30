@@ -296,15 +296,13 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     test = self()
     body = :crypto.strong_rand_bytes(size)
     url = serve(fn -> {"", body} end)
-    grown = watch_growth(test)
-    on_exit(fn -> :sys.remove(Store, grown) end)
 
     run(c, url, [], fn owned ->
+      grown = watch_growth(test, self())
       assert %Store.Page{body: ^body} = Fetcher.fetch(owned)
-      :ok
+      :sys.remove(Store, grown)
     end)
 
-    :ok = :sys.remove(Store, grown)
     # One growth pays the body and the copy that flattens it.
     assert received(:extended) == [2 * size + @overhead]
   end
