@@ -8,7 +8,8 @@ defmodule Crawler.Export.Renders do
   # reserves the helper's workspace with the helper as a second holder, so the
   # helper has its own hold and the receipt is charged once. The workspace is
   # sized by `Finalizer.workspace/2`; a render that reaches the sized limit
-  # retries once under the full analysis budget. A second receipt, held the
+  # retries once under the full analysis budget. A render that runs alone, and that
+  # the retained budget cannot pay even then, takes what it has. A second receipt, held the
   # same way, pays the helper's copy of its snapshot slice. Both are reserved
   # before the helper allocates and stay charged until the executor and the
   # helper have released them.
@@ -103,6 +104,9 @@ defmodule Crawler.Export.Renders do
       :short ->
         {:short, state}
 
+      {:error, {:limit, :max_retained_bytes}} when elem(item, 3) != :rest ->
+        launch(%{state | queue: [put_elem(item, 3, :rest) | queue]})
+
       {:error, _} = error ->
         fail(%{state | queue: queue}, index, error)
     end
@@ -140,19 +144,20 @@ defmodule Crawler.Export.Renders do
       helper = spawn_link(fn -> helper(executor, receipt, target) end)
 
       ops = [
-        {:reserve, :snapshot, bytes, helper},
         {:reserve, :snapshot, copy, helper},
+        {if(attempt == :rest, do: :reserve_up_to, else: :reserve), :snapshot, bytes, helper},
         {:funding,
          %{
-           retained: [{:op, 1}],
+           retained: [{:op, 0}],
            backing: [],
-           overlap: {:op, 0},
+           overlap: {:op, 1},
            unavailable: metadata.unavailable
          }, helper}
       ]
 
       case reserve(state, ops) do
-        {:ok, [workspace, slice, funding]} ->
+        {:ok, [slice, workspace, funding]} ->
+          workspace = receipt(workspace)
           monitor = Process.monitor(helper)
           {snapshot, staged} = slice(state, target, artifact, edges)
           send(helper, {:render, self(), funding, snapshot, staged})
@@ -163,7 +168,7 @@ defmodule Crawler.Export.Renders do
              target: target,
              artifact: artifact,
              attempt: attempt,
-             retry?: bytes < full,
+             retry?: attempt == :sized and bytes < full,
              helper: helper,
              monitor: monitor,
              workspace: workspace,
@@ -177,6 +182,9 @@ defmodule Crawler.Export.Renders do
       end
     end
   end
+
+  defp receipt({receipt, _capacity}), do: receipt
+  defp receipt(receipt), do: receipt
 
   # What the execution can hold for one render beside its slice and the
   # finalizer's own receipts.
@@ -267,6 +275,12 @@ defmodule Crawler.Export.Renders do
 
   defp settle(state, %{retry?: true} = entry, {:error, reason}) when reason in @retry do
     state |> release([entry]) |> requeue(entry, :full)
+  end
+
+  # The rest of the credit was not enough.
+  defp settle(state, %{attempt: :rest} = entry, {:error, reason}) when reason in @retry do
+    error = {:error, {:limit, :max_retained_bytes}}
+    state |> release([entry]) |> fail(entry.index, error)
   end
 
   defp settle(state, entry, {:raised, kind, reason, stacktrace}) do

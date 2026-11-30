@@ -8,11 +8,13 @@ defmodule Crawler.Export.RuntimeTest do
   alias Crawler.Export.Client
   alias Crawler.Export.Filesystem
   alias Crawler.Export.Finalizer
+  alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
   alias Crawler.Store
   alias Crawler.Store.Resources
+  alias Crawler.Store.Retained
   alias Crawler.StoreInspection
 
   @body "export runtime fixture"
@@ -176,6 +178,46 @@ defmodule Crawler.Export.RuntimeTest do
     end)
   end
 
+  test "a command that outgrows its credit names the limit", c do
+    with_runtime(c, fn runtime, export ->
+      store = Process.whereis(Store)
+      opts = Client.options(runtime.opts)
+
+      {:ok, [receipt, :ok]} =
+        Store.resources(runtime.opts, [
+          {:reserve, :response, 8_192, store},
+          {:commit_response, {:op, 0}, 8_192, 8_192}
+        ])
+
+      {:ok, workspace} = Store.reserve_resource(runtime.opts, :scratch, 98_304)
+      edges = Map.new(1..100, &{{make_ref(), "https://example.test/#{&1}"}, &1})
+      command = {:discovered, export.epoch, 1, %{}, %{}, edges}
+
+      assert {:error, {:limit, :max_retained_bytes}} =
+               Store.request({:export, opts, {:funded_command, receipt, workspace, command}})
+
+      Store.release_resource(workspace)
+    end)
+  end
+
+  test "the Store can measure the discovery of a page of ten thousand links", c do
+    with_runtime(c, fn runtime, export ->
+      opts = Client.options(runtime.opts)
+      edges = Map.new(1..10_000, &{{make_ref(), "https://example.test/page/#{&1}"}, &1})
+      bound = %{operation: make_ref(), edges_digest: Plan.edge_digest(edges)}
+      command = {:discovered, export.epoch, 1, %{}, bound, edges}
+      request = {:export, opts, {:funded_command, make_ref(), make_ref(), command}}
+      test = self()
+
+      :sys.replace_state(Store, fn state ->
+        send(test, {:measured, Retained.bytes(request, 100_000_000)})
+        state
+      end)
+
+      assert_received {:measured, {:ok, _bytes}}
+    end)
+  end
+
   test "a stale outer request returns every valid, unused Store pregrant", c do
     with_runtime(c, fn runtime, export ->
       store = Process.whereis(Store)
@@ -335,8 +377,8 @@ defmodule Crawler.Export.RuntimeTest do
   test "the public manifest narrows its own overlap to its output", c do
     opts = options(c, %{})
 
-    assert {:error, :fixture_failure} =
-             Execution.run_job(opts, fn _owned -> {:error, :fixture_failure} end)
+    assert {:warn, :fixture_rejection} =
+             Execution.run_job(opts, fn _owned -> {:warn, :fixture_rejection} end)
 
     closed = close(opts)
 
@@ -373,8 +415,8 @@ defmodule Crawler.Export.RuntimeTest do
        c do
     opts = options(c, %{})
 
-    assert {:error, :fixture_failure} =
-             Execution.run_job(opts, fn _owned -> {:error, :fixture_failure} end)
+    assert {:warn, :fixture_rejection} =
+             Execution.run_job(opts, fn _owned -> {:warn, :fixture_rejection} end)
 
     closed = close(opts)
 

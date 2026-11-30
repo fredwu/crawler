@@ -104,7 +104,7 @@ defmodule Crawler.Export.StageTest do
       assert bound.occurrences === prepared.collection.budget.counts.occurrences
       assert bound.unavailable === page.credit.unavailable
       assert bound.limit === prepared.analysis.budget.limit
-      assert bound.edges_digest === Plan.edge_digest(prepared.collection.occurrences)
+      assert bound.edges_digest === Plan.edge_digest(row.edges)
       assert bound.source_revision === page.source_revision
       refute bound.analysis_revision === page.source_revision
       assert row.bound.css_stamp === prepared.css_revision
@@ -462,12 +462,10 @@ defmodule Crawler.Export.StageTest do
                    )
 
           assert row(runtime).bound.edges_digest ===
-                   Plan.edge_digest(
-                     Enum.map(
-                       page.interpretation.collection.occurrences,
-                       &%{&1 | target: bindings[&1.id]}
-                     )
-                   )
+                   page.interpretation.collection.occurrences
+                   |> Enum.map(&%{&1 | target: bindings[&1.id]})
+                   |> edges()
+                   |> Plan.edge_digest()
 
           assert_receive {{^observed, :claim}, claim}
           assert :ok = Store.complete_job(claim, Crawler.Job.Outcome.new(:failed, :fixture))
@@ -1252,7 +1250,7 @@ defmodule Crawler.Export.StageTest do
         key = {runtime.opts.scope, runtime.opts.generation}
         target = runtime.job.id
         %{bound: bound, descriptor: descriptor} = row(runtime)
-        edges = Plan.compact_edges(page.interpretation.occurrences)
+        edges = row(runtime).edges
         plan = helper(runtime).staged[bound.operation]
         second = make_ref()
         third = make_ref()
@@ -1298,6 +1296,11 @@ defmodule Crawler.Export.StageTest do
       end,
       %{max_manifest_bytes: 1_048_576}
     )
+  end
+
+  defp edges([%{source_revision: revision} | _] = occurrences) do
+    {:ok, edges} = Crawler.Export.Manifest.edges(occurrences, revision)
+    edges
   end
 
   defp staged_copy(helper, epoch, operation, plan, name) do

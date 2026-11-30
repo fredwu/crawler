@@ -33,6 +33,7 @@ defmodule Crawler.Export.StagedIO do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Export.Filesystem
+  alias Crawler.Export.Manifest
   alias Crawler.Export.Paths
   alias Crawler.Export.Plan
   alias Crawler.Store.Funding
@@ -140,7 +141,8 @@ defmodule Crawler.Export.StagedIO do
          {:ok, _} <- Budget.reserve(budget, bytes),
          replacement = decoded_bytes + bytes,
          {:ok, empty} <- Budget.refund(budget, budget.retained - unavailable),
-         {:ok, _} <- Budget.reserve(empty, replacement + 1) do
+         {:ok, _} <- Budget.reserve(empty, replacement + 1),
+         {:ok, edges} <- Manifest.edges(bound.occurrences, analysis.revision) do
       {:ok,
        %Plan{
          kind: :metadata,
@@ -157,7 +159,7 @@ defmodule Crawler.Export.StagedIO do
          limit: budget.limit,
          occurrences: budget.counts.occurrences,
          read_capacity: replacement,
-         edges_digest: Plan.edge_digest(bound.occurrences),
+         edges_digest: Plan.edge_digest(edges),
          unavailable: unavailable,
          root_ownership: root_ownership,
          root_bytes: root_bytes(analysis)
@@ -203,7 +205,7 @@ defmodule Crawler.Export.StagedIO do
              {:error, {:limit, :analysis_bytes}},
          {:ok, bytes} <- read_exact(plan, receipt),
          {:ok, source} <- read_exact(source_plan(plan), receipt) do
-      decode(plan, bytes, source, funding)
+      plan |> decode(bytes, source, funding) |> decoded(plan.bytes)
     end
   end
 
@@ -215,6 +217,19 @@ defmodule Crawler.Export.StagedIO do
       bytes: plan.source_bytes,
       digest: plan.source_digest
     }
+
+  # The decoded terms refer to nothing of their encoding, which ends with the
+  # collection, so that what follows has the room that it took.
+  defp decoded({:ok, replay}, bytes) do
+    :erlang.garbage_collect()
+
+    with {:ok, budget} <- Budget.refund(replay.bound.budget, bytes) do
+      analysis = %{replay.analysis | budget: %{budget | counts: replay.analysis.budget.counts}}
+      {:ok, %{replay | analysis: analysis, bound: %{replay.bound | budget: budget}}}
+    end
+  end
+
+  defp decoded(error, _bytes), do: error
 
   # Of what a metadata file takes to read, the rest is its encoding.
   defp decoded_bytes(plan), do: plan.read_capacity - plan.bytes

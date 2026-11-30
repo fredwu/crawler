@@ -224,14 +224,14 @@ defmodule Crawler.Store.ExportTest do
 
     for operation <- [nil, {:payload, %{body: "unowned bytes"}}] do
       assert {:error, :invalid_bound} =
-               Export.discovered(state, target, 1, %{}, %{bound | operation: operation}, [])
+               Export.discovered(state, target, 1, %{}, %{bound | operation: operation}, %{})
 
       assert state === original
       assert state.targets[target].bound == nil
       assert state.dirty_count == 1
     end
 
-    assert {:ok, discovered, _released} = Export.discovered(state, target, 1, %{}, bound, [])
+    assert {:ok, discovered, _released} = Export.discovered(state, target, 1, %{}, bound, %{})
     assert discovered.targets[target].bound === bound
     assert discovered.dirty_count == 0
   end
@@ -261,7 +261,7 @@ defmodule Crawler.Store.ExportTest do
     group = make_ref()
     version = group_version(3)
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
-    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, [])
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, %{})
     assert {:existing, ^state} = Export.invalidate(state, group, version)
     assert {:stale, ^state} = Export.invalidate(state, group, group_version(2))
 
@@ -322,9 +322,9 @@ defmodule Crawler.Store.ExportTest do
     group = make_ref()
     version = group_version(1)
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
-    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, [])
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, %{})
     {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{})
-    {:ok, state, _released} = Export.discovered(state, target, 2, %{}, bound, [])
+    {:ok, state, _released} = Export.discovered(state, target, 2, %{}, bound, %{})
     assert :gb_trees.is_empty(state.groups[group].members)
     {:ok, state} = Export.invalidate(state, group, group_version(2))
     {state, dispatched, _visits} = drain_refresh(state, 1)
@@ -337,10 +337,10 @@ defmodule Crawler.Store.ExportTest do
     group = make_ref()
     first = group_version(1)
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => first})
-    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => first}, bound, [])
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => first}, bound, %{})
     newest = group_version(2)
     {:ok, state} = Export.invalidate(state, group, newest)
-    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => newest}, bound, [])
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => newest}, bound, %{})
     {state, dispatched, _visits} = drain_refresh(state, 1)
     assert dispatched == []
     assert state.dirty_count == 0
@@ -364,7 +364,7 @@ defmodule Crawler.Store.ExportTest do
     group = "https://example.test/styles/main.css"
     version = %{serial: 7, revision: {make_ref(), 42}}
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
-    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, [])
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{group => version}, bound, %{})
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     owner_epoch = {make_ref(), :css_commit_epoch, 150}
     proof = %{proof(state) | owner_css_epoch: owner_epoch}
@@ -379,7 +379,7 @@ defmodule Crawler.Store.ExportTest do
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
     {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
     assert {:waiting, ^state} = Export.refresh_batch(state, 1)
-    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound, [])
+    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound, %{})
     {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
 
     assert {:superseded, state} =
@@ -393,11 +393,11 @@ defmodule Crawler.Store.ExportTest do
              )
 
     {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{})
-    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound, [])
+    assert {:superseded, state} = Export.discovered(state, target, 1, %{}, bound, %{})
     assert state.dirty_count == 1
     {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
-    assert {:ok, clean, _released} = Export.discovered(state, target, 2, %{}, bound, [])
-    assert {:existing, ^clean} = Export.discovered(clean, target, 2, %{}, bound, [])
+    assert {:ok, clean, _released} = Export.discovered(state, target, 2, %{}, bound, %{})
+    assert {:existing, ^clean} = Export.discovered(clean, target, 2, %{}, bound, %{})
     assert {:done, ^clean} = Export.refresh_batch(clean, 1)
   end
 
@@ -432,7 +432,7 @@ defmodule Crawler.Store.ExportTest do
     assert {:ok, [^target], 1, state} = Export.refresh_batch(state, 1, fn _ -> true end, owner)
 
     assert {:ok, state, _released} =
-             Export.discovered(state, target, 1, %{group => first}, bound, [])
+             Export.discovered(state, target, 1, %{group => first}, bound, %{})
 
     assert {:ok, ^state} = Export.release_refresh(state, owner, [{target, 1}])
     assert {:ok, state} = Export.invalidate(state, group, group_version(2))
@@ -451,7 +451,7 @@ defmodule Crawler.Store.ExportTest do
     assert state.dirty_count == 0
     assert state.unsettled == 0
     assert state.unprepared == 0
-    assert {:error, :inactive_target} = Export.discovered(state, target, 1, %{}, %{}, [])
+    assert {:error, :inactive_target} = Export.discovered(state, target, 1, %{}, %{}, %{})
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     assert {:done, state} = Export.prepare(state, token, nil, 1)
     assert {:ok, snapshot, _state} = seal(state, token)
@@ -486,7 +486,7 @@ defmodule Crawler.Store.ExportTest do
 
   test "owner rendering and readiness projections preserve sealed target bindings", c do
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1)
-    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, %{})
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     {:done, state} = Export.prepare(state, token, nil, 16)
@@ -528,7 +528,7 @@ defmodule Crawler.Store.ExportTest do
   test "close needs settled clean targets, explicit owner proof and the same epoch", c do
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1)
     assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    {:ok, state, _released} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state, _released} = Export.discovered(state, target, 1, %{}, bound, %{})
     assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
 
@@ -571,12 +571,12 @@ defmodule Crawler.Store.ExportTest do
 
   test "preparing registers recorded discoveries and closes admission and discovery", c do
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1)
-    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, %{})
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     assert {:error, :pending_preparation} = seal(state, token)
     assert {:error, :closed_export} = Export.candidate(state, target, 1, descriptor, %{})
-    assert {:error, :closed_export} = Export.discovered(state, target, 1, %{}, bound, [])
+    assert {:error, :closed_export} = Export.discovered(state, target, 1, %{}, bound, %{})
 
     assert {:error, :closed_export} =
              Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
@@ -595,13 +595,14 @@ defmodule Crawler.Store.ExportTest do
     {state, target, descriptor, bound, edges, _plan} = rewrite_target(c, c.state, 1, nil)
 
     assert {:error, :changed_occurrence_collection} =
-             Export.discovered(state, target, 1, %{}, bound, [])
+             Export.discovered(state, target, 1, %{}, bound, %{})
 
     assert {:error, :changed_occurrence_collection} =
-             Export.discovered(state, target, 1, %{}, bound, Enum.reverse([%{} | edges]))
+             Export.discovered(state, target, 1, %{}, bound, Map.put(edges, {nil, "x"}, 1))
 
     {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, edges)
     assert state.targets[target].edges == %{{nil, "https://example.test/child"} => 0}
+    assert state.targets[target].edges === edges
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     assert state.manifest.interpretations == %{}
@@ -665,10 +666,16 @@ defmodule Crawler.Store.ExportTest do
     assert Map.has_key?(state.manifest.interpretations, right_id)
     assert {:done, ^state} = Export.prepare(state, token, nil, 2)
     {:ok, snapshot, sealed} = seal(state, token)
-    assert {:local, "./" <> _} = Manifest.resolve(snapshot, left_id, hd(left_edges))
-    assert {:local, "./" <> _} = Manifest.resolve(snapshot, right_id, hd(right_edges))
+    assert {:local, "./" <> _} = resolve(snapshot, left_id, left_edges)
+    assert {:local, "./" <> _} = resolve(snapshot, right_id, right_edges)
     assert snapshot.artifacts[left_id].path != snapshot.artifacts[right_id].path
     assert sealed.finalizer.id == c.finalizer.id
+  end
+
+  defp resolve(snapshot, source, edges) do
+    [{target, url}] = Map.keys(edges)
+    revision = snapshot.artifacts[source].analysis_revision
+    Manifest.resolve(snapshot, source, %{source_revision: revision, target: target, url: url})
   end
 
   test "every visited row counts against a preparation batch, whatever its outcome", c do
@@ -683,7 +690,7 @@ defmodule Crawler.Store.ExportTest do
 
     state = Enum.reduce(2..21, c.state, failed)
     {state, target, _descriptor, bound, _ack} = copy_target(c, state, 1)
-    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, %{})
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     state = Enum.reduce(22..32, state, failed)
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
@@ -707,7 +714,7 @@ defmodule Crawler.Store.ExportTest do
     copies =
       Enum.reduce(1..3, state, fn number, state ->
         {state, target, descriptor, bound, _ack} = copy_target(c, state, number)
-        {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+        {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, %{})
         {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
         if number == 1, do: share_source(c, state, target, descriptor, bound), else: state
       end)
@@ -790,7 +797,7 @@ defmodule Crawler.Store.ExportTest do
           children
           |> Enum.with_index(first * @index + 1)
           |> Enum.reduce(state, fn {job, n}, state ->
-            archive_page(c, state, template, job, n, [])
+            archive_page(c, state, template, job, n, %{})
           end)
         end)
 
@@ -826,13 +833,8 @@ defmodule Crawler.Store.ExportTest do
   end
 
   defp links(children, number) do
-    for {child, index} <- Enum.with_index(children) do
-      %{
-        id: index,
-        source_revision: revision(number),
-        target: child.id,
-        url: "https://example.test/section/#{number}/page-#{index}"
-      }
+    for {child, index} <- Enum.with_index(children), into: %{} do
+      {{child.id, "https://example.test/section/#{number}/page-#{index}"}, index}
     end
   end
 
@@ -924,14 +926,14 @@ defmodule Crawler.Store.ExportTest do
     {:ok, state} = Export.admit(state, c.epoch, job)
     descriptor = %{descriptor | public_id: public_id(99)}
     {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{})
-    {:ok, state, []} = Export.discovered(state, job.id, 1, %{}, bound, [])
+    {:ok, state, []} = Export.discovered(state, job.id, 1, %{}, bound, %{})
     {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(:succeeded))
     state
   end
 
   test "a rendered output prepays its record, and no other write can confirm it", c do
     {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1)
-    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, %{})
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     {:done, state} = Export.prepare(state, token, nil, 16)
@@ -1056,7 +1058,7 @@ defmodule Crawler.Store.ExportTest do
         state
       end)
 
-    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, %{})
     discovered = charge.(state)
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     assert charge.(state) <= discovered
@@ -1160,7 +1162,7 @@ defmodule Crawler.Store.ExportTest do
       source_revision: revision,
       analysis_revision: nil,
       css_stamp: nil,
-      edges_digest: Plan.edge_digest([])
+      edges_digest: Plan.edge_digest(%{})
     }
 
     {state, job.id, descriptor, bound, ack}
@@ -1239,7 +1241,8 @@ defmodule Crawler.Store.ExportTest do
       edges_digest: metadata_plan.edges_digest
     }
 
-    {state, job.id, descriptor, bound, Plan.compact_edges(collection.occurrences), metadata_plan}
+    {:ok, edges} = Manifest.edges(collection.occurrences, analysis.revision)
+    {state, job.id, descriptor, bound, edges, metadata_plan}
   end
 
   defp stage(state, plan, target \\ nil) do
@@ -1266,7 +1269,7 @@ defmodule Crawler.Store.ExportTest do
   defp clean_copies(c, count, memberships) do
     Enum.reduce(1..count, {c.state, []}, fn number, {state, targets} ->
       {state, target, _descriptor, bound, _ack} = copy_target(c, state, number, memberships)
-      {:ok, state, _released} = Export.discovered(state, target, 1, memberships, bound, [])
+      {:ok, state, _released} = Export.discovered(state, target, 1, memberships, bound, %{})
       {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
       {state, targets ++ [target]}
     end)

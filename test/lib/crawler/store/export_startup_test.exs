@@ -12,7 +12,7 @@ defmodule Crawler.Store.ExportStartupTest do
   defmodule Reject do
     @behaviour Crawler.Fetcher.UrlFilter.Spec
     @impl true
-    def filter(_url, _opts), do: {:error, :fixture_rejected}
+    def filter(_url, _opts), do: {:ok, false}
   end
 
   setup do
@@ -88,7 +88,7 @@ defmodule Crawler.Store.ExportStartupTest do
            end)
   end
 
-  test "an accepted queued run automatically finalizes its failed no-source target", c do
+  test "an accepted queued run automatically finalizes its rejected no-source target", c do
     opts = automatic_options(c)
     assert {:ok, owned} = Crawler.crawl(opts.url, opts)
     on_exit(fn -> Crawler.stop(owned) end)

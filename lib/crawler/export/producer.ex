@@ -19,7 +19,9 @@ defmodule Crawler.Export.Producer do
 
   def refresh(opts) do
     if managed?(opts) do
-      with_runtime(opts, fn runtime, export -> refresh_all(runtime, export.epoch) end)
+      opts
+      |> with_runtime(fn runtime, export -> refresh_all(runtime, export.epoch) end)
+      |> named()
     else
       :ok
     end
@@ -35,6 +37,16 @@ defmodule Crawler.Export.Producer do
   end
 
   defp produce(prepared, credit, mode) do
+    prepared |> stage(credit, mode) |> named()
+  end
+
+  # What one execution can hold has no option of its own.
+  defp named({:error, {:limit, key}}) when key in [:arena_capacity, :receipt_capacity],
+    do: {:error, {:limit, :max_retained_bytes}}
+
+  defp named(result), do: result
+
+  defp stage(prepared, credit, mode) do
     opts = prepared.opts
 
     with_runtime(opts, fn runtime, export ->
@@ -255,11 +267,26 @@ defmodule Crawler.Export.Producer do
 
     with {:ok, receipt} <- Store.reserve_resource(prepared.opts, :analysis, bytes) do
       try do
-        collect_bindings(prepared, previous, consume)
+        collect_bindings(prepared, previous, fn bindings ->
+          with :ok <- keep_bindings(prepared.opts, receipt, bytes, map_size(bindings)),
+               do: consume.(bindings)
+        end)
       after
         Store.release_resource(receipt)
       end
     end
+  end
+
+  # An entry of the bindings, and what is worth a collection of the heap.
+  @binding_bytes 192
+  @collected_bytes 1_048_576
+
+  # The results of the callbacks end here. Only the targets that they gave stay.
+  defp keep_bindings(_opts, _receipt, bytes, _count) when bytes < @collected_bytes, do: :ok
+
+  defp keep_bindings(opts, receipt, _bytes, count) do
+    :erlang.garbage_collect()
+    Store.narrow_resource(opts, receipt, 4_096 + @binding_bytes * count)
   end
 
   defp collect_bindings(prepared, previous, consume) do

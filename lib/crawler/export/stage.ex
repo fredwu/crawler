@@ -35,6 +35,7 @@ defmodule Crawler.Export.Stage do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Export.Client
+  alias Crawler.Export.Manifest
   alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
@@ -221,7 +222,7 @@ defmodule Crawler.Export.Stage do
              version,
              %{},
              copy_bound(descriptor),
-             []
+             %{}
            ),
          do: {:ok, version}
   end
@@ -245,7 +246,8 @@ defmodule Crawler.Export.Stage do
 
   defp stage_collection(runtime, export, prepared, bound, credit, assignment, info) do
     with_memberships(runtime, export.epoch, prepared, true, fn memberships, current? ->
-      with {:ok, descriptor, fresh} <-
+      with {:ok, edges} <- edges(bound),
+           {:ok, descriptor, fresh} <-
              lexical_candidate(runtime, prepared, bound, credit, assignment, info),
            {:ok, version} <-
              candidate_result(
@@ -269,7 +271,7 @@ defmodule Crawler.Export.Stage do
               bound,
               credit,
               memberships,
-              %{target: nil, source: info.plan, fresh: fresh}
+              %{target: nil, source: info.plan, fresh: fresh, edges: edges}
             ),
           else: :superseded
       end
@@ -511,7 +513,7 @@ defmodule Crawler.Export.Stage do
       source_revision: descriptor.source_revision,
       analysis_revision: nil,
       css_stamp: nil,
-      edges_digest: Plan.edge_digest([])
+      edges_digest: Plan.edge_digest(%{})
     }
   end
 
@@ -535,8 +537,8 @@ defmodule Crawler.Export.Stage do
           target,
           version,
           memberships,
-          bound_record(origin.fresh, descriptor, prepared, bound),
-          bound
+          bound_record(origin.fresh, descriptor, prepared, origin.edges),
+          origin.edges
         )
         |> discovered_result(version)
 
@@ -562,9 +564,8 @@ defmodule Crawler.Export.Stage do
           version,
           descriptor,
           prepared,
-          bound,
           memberships,
-          target
+          origin
         )
     end
   end
@@ -576,24 +577,23 @@ defmodule Crawler.Export.Stage do
          version,
          descriptor,
          prepared,
-         bound,
          memberships,
-         target
+         %{target: target, edges: edges}
        ) do
-    expected = bound_record(acknowledged.operation, descriptor, prepared, bound)
+    expected = bound_record(acknowledged.operation, descriptor, prepared, edges)
 
     with true <- acknowledged === expected or {:error, :changed_occurrence_collection},
-         :ok <- discovered(runtime, epoch, target, version, memberships, acknowledged, bound),
+         :ok <- discovered(runtime, epoch, target, version, memberships, acknowledged, edges),
          do: {:ok, version}
   end
 
-  defp bound_record(operation, descriptor, prepared, bound),
+  defp bound_record(operation, descriptor, prepared, edges),
     do: %{
       operation: operation,
       source_revision: descriptor.source_revision,
       analysis_revision: descriptor.analysis_revision,
       css_stamp: prepared.css_revision,
-      edges_digest: Plan.edge_digest(bound.occurrences)
+      edges_digest: Plan.edge_digest(edges)
     }
 
   defp discovered_result(:ok, version), do: {:ok, version}
@@ -614,12 +614,13 @@ defmodule Crawler.Export.Stage do
     path = assignment.bound_prefix <> Integer.to_string(version) <> ".etf"
 
     with {:ok, operation} <- metadata(runtime, path, origin.source, prepared, bound, credit),
-         record = bound_record(operation, descriptor, prepared, bound),
-         :ok <- discovered(runtime, epoch, origin.target, version, memberships, record, bound),
+         record = bound_record(operation, descriptor, prepared, origin.edges),
+         :ok <-
+           discovered(runtime, epoch, origin.target, version, memberships, record, origin.edges),
          do: {:ok, version}
   end
 
-  defp discovered(runtime, epoch, nil, version, memberships, record, collection),
+  defp discovered(runtime, epoch, nil, version, memberships, record, edges),
     do:
       Client.discovered(
         runtime.opts,
@@ -627,10 +628,10 @@ defmodule Crawler.Export.Stage do
         version,
         memberships,
         record,
-        edges(collection)
+        edges
       )
 
-  defp discovered(runtime, epoch, target, version, memberships, record, collection),
+  defp discovered(runtime, epoch, target, version, memberships, record, edges),
     do:
       Client.refresh_discovered(
         runtime.opts,
@@ -639,11 +640,10 @@ defmodule Crawler.Export.Stage do
         version,
         memberships,
         record,
-        edges(collection)
+        edges
       )
 
-  defp edges(nil), do: []
-  defp edges(collection), do: Plan.compact_edges(collection.occurrences)
+  defp edges(collection), do: Manifest.edges(collection.occurrences, collection.source_revision)
 
   defp refresh_row(runtime, epoch, %{descriptor: %{render_mode: :copy}} = row, _prepare) do
     with {:ok, version} <-
@@ -658,7 +658,7 @@ defmodule Crawler.Export.Stage do
              )
            ),
          :ok <-
-           discovered(runtime, epoch, row.target, version, %{}, copy_bound(row.descriptor), nil),
+           discovered(runtime, epoch, row.target, version, %{}, copy_bound(row.descriptor), %{}),
          do: {:ok, version}
   end
 
@@ -695,7 +695,8 @@ defmodule Crawler.Export.Stage do
                row.descriptor,
                memberships
              )
-           ) do
+           ),
+         {:ok, edges} <- edges(bound) do
       publish_bound(
         runtime,
         epoch,
@@ -706,7 +707,7 @@ defmodule Crawler.Export.Stage do
         bound,
         credit,
         memberships,
-        %{target: row.target, source: row.source, fresh: nil}
+        %{target: row.target, source: row.source, fresh: nil, edges: edges}
       )
     end
   end

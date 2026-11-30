@@ -68,21 +68,15 @@ defmodule Crawler.Export.Plan do
   defp value({:ok, _used} = measured), do: {:cont, measured}
   defp value(error), do: {:halt, error}
 
-  def edge_digest(occurrences) do
-    occurrences
-    |> Enum.reduce(:crypto.hash_init(:sha256), fn occurrence, hash ->
-      :crypto.hash_update(
-        hash,
-        :erlang.term_to_binary(
-          {occurrence.id, occurrence.source_revision, occurrence.target, occurrence.url}
-        )
-      )
+  @doc "The digest of the edges that `Crawler.Export.Manifest.edges/2` makes."
+  def edge_digest(edges) when is_map(edges) do
+    edges
+    |> Enum.sort()
+    |> Enum.reduce(:crypto.hash_init(:sha256), fn edge, hash ->
+      :crypto.hash_update(hash, :erlang.term_to_binary(edge))
     end)
     |> :crypto.hash_final()
   end
-
-  def compact_edges(occurrences),
-    do: Enum.map(occurrences, &Map.take(&1, [:id, :source_revision, :target, :url]))
 
   defp walk(_term, _depth, used, limit) when used > limit,
     do: {:error, {:limit, :analysis_bytes}}

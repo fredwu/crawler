@@ -48,13 +48,13 @@ defmodule Crawler.ExportLifecycleHelpers do
     }
   end
 
-  def failed_target(opts) do
+  def rejected_target(opts) do
     parent = self()
 
     assert Execution.run_job(opts, fn owned ->
              send(parent, {:admitted, owned})
-             {:error, :fixture_failure}
-           end) == {:error, :fixture_failure}
+             {:warn, :fixture_rejection}
+           end) == {:warn, :fixture_rejection}
 
     assert_receive {:admitted, owned}, 5000
     wait(fn -> assert(idle?(owned)) end)
@@ -81,7 +81,7 @@ defmodule Crawler.ExportLifecycleHelpers do
 
       assert snapshot.artifacts == %{}
       record = :sys.get_state(Store).exports[filesystem.run]
-      assert record.helper.manifest.targets[opts.target_handle].outcome == :failed
+      assert record.helper.manifest.targets[opts.target_handle].outcome == :rejected
       assert Authority.resource_current?(snapshot_receipt, owned.execution_lease, self())
 
       assert {:ok, overlap} =

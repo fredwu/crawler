@@ -200,17 +200,38 @@ defmodule Crawler.Store.ExportCandidateTest do
                    source_revision: revision,
                    analysis_revision: nil,
                    css_stamp: nil,
-                   edges_digest: Plan.edge_digest([])
+                   edges_digest: Plan.edge_digest(%{})
                  }
 
                  assert :ok =
-                          Crawler.Export.Client.discovered(owned, export.epoch, 1, %{}, bound, [])
+                          Crawler.Export.Client.discovered(
+                            owned,
+                            export.epoch,
+                            1,
+                            %{},
+                            bound,
+                            %{}
+                          )
 
                  assert :superseded =
-                          Crawler.Export.Client.discovered(owned, export.epoch, 0, %{}, bound, [])
+                          Crawler.Export.Client.discovered(
+                            owned,
+                            export.epoch,
+                            0,
+                            %{},
+                            bound,
+                            %{}
+                          )
 
                  assert :ok =
-                          Crawler.Export.Client.discovered(owned, export.epoch, 1, %{}, bound, [])
+                          Crawler.Export.Client.discovered(
+                            owned,
+                            export.epoch,
+                            1,
+                            %{},
+                            bound,
+                            %{}
+                          )
 
                  record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
                  assert record.helper.dirty_count == 0
@@ -223,11 +244,18 @@ defmodule Crawler.Store.ExportCandidateTest do
                             1,
                             %{},
                             bound,
-                            []
+                            %{}
                           )
 
                  assert :superseded =
-                          Crawler.Export.Client.discovered(owned, export.epoch, 0, %{}, bound, [])
+                          Crawler.Export.Client.discovered(
+                            owned,
+                            export.epoch,
+                            0,
+                            %{},
+                            bound,
+                            %{}
+                          )
 
                  send(
                    caller,
@@ -300,7 +328,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                                 1,
                                 %{},
                                 bound,
-                                []
+                                %{}
                               )
 
                      record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
@@ -314,7 +342,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                                 1,
                                 %{},
                                 bound,
-                                []
+                                %{}
                               )
                    after
                      assert {:ok, true} =
@@ -639,7 +667,7 @@ defmodule Crawler.Store.ExportCandidateTest do
   test "bounded refresh consumes empty CSS fanouts before close", c do
     parent = self()
 
-    assert {:error, :fixture_failure} =
+    assert {:warn, :fixture_rejection} =
              Execution.run_job(options(c), fn owned ->
                assert {:ok, export} = Crawler.Export.Client.context(owned)
 
@@ -682,7 +710,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                assert :done = Crawler.Export.Client.refresh_batch(owned, export.epoch, 1)
                assert :sys.get_state(Store).exports[run].helper.pending_fanouts == 0
                send(parent, {:refreshed_owner, owned})
-               {:error, :fixture_failure}
+               {:warn, :fixture_rejection}
              end)
 
     assert_receive {:refreshed_owner, owned}
@@ -820,7 +848,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                      source_revision: revision,
                      analysis_revision: nil,
                      css_stamp: nil,
-                     edges_digest: Plan.edge_digest([])
+                     edges_digest: Plan.edge_digest(%{})
                    }
 
                    assert {:ok, 1} =
@@ -863,7 +891,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                version,
                %{},
                bound,
-               []
+               %{}
              )
   end
 

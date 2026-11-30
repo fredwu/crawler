@@ -181,6 +181,8 @@ defmodule Crawler.Store.Server.Exports do
          {:ok, _} <- Crawler.Store.Retained.copy_bytes({:export, opts, envelope}, copy) do
       export_funded_command(state, opts, job, command)
     else
+      # A command that is larger than what the Store measures, or than its credit.
+      {:error, {:limit, _key}} = error -> {error, state}
       _ -> {{:error, :unfunded_export_command}, state}
     end
   end

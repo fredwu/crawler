@@ -636,10 +636,10 @@ defmodule Crawler.Store.ExportFundingTest do
     opts = opts |> Crawler.Options.assign_defaults() |> Store.bind_run()
 
     for n <- 1..count do
-      assert {:error, :fixture_failure} =
+      assert {:warn, :fixture_rejection} =
                Execution.run_job(%{opts | url: opts.url <> "?#{n}"}, fn owned ->
                  if n == 1, do: send(test, {:owned, owned})
-                 {:error, :fixture_failure}
+                 {:warn, :fixture_rejection}
                end)
     end
 

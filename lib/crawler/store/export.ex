@@ -525,8 +525,7 @@ defmodule Crawler.Store.Export do
         requeue(state, target, row)
       else
         with :ok <- bound(state, row, bound),
-             :ok <- edges(bound, edges),
-             {:ok, edges} <- Manifest.edges(edges, bound.analysis_revision) do
+             :ok <- edges(bound, edges) do
           bound = staged_bound(state, bound)
 
           if not row.dirty? and row.bound === bound and
@@ -540,13 +539,10 @@ defmodule Crawler.Store.Export do
     end
   end
 
-  @edge_keys [:id, :source_revision, :target, :url]
-
-  defp edges(bound, edges) when is_list(edges) do
-    if Enum.all?(edges, &(is_map(&1) and Enum.sort(Map.keys(&1)) == @edge_keys)) and
-         Plan.edge_digest(edges) === bound.edges_digest,
-       do: :ok,
-       else: {:error, :changed_occurrence_collection}
+  defp edges(bound, edges) when is_map(edges) do
+    if Plan.edge_digest(edges) === bound.edges_digest,
+      do: :ok,
+      else: {:error, :changed_occurrence_collection}
   end
 
   defp edges(_bound, _edges), do: {:error, :changed_occurrence_collection}
@@ -1171,7 +1167,7 @@ defmodule Crawler.Store.Export do
       case row.descriptor.render_mode do
         :copy ->
           if bound.operation === row.descriptor.source_operation and is_nil(bound.css_stamp) and
-               bound.edges_digest == Plan.edge_digest([]),
+               bound.edges_digest == Plan.edge_digest(%{}),
              do: :ok,
              else: {:error, :invalid_copy_bound}
 

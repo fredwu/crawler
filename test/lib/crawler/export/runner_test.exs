@@ -95,8 +95,8 @@ defmodule Crawler.Export.RunnerTest do
     assert_no_run_grants(opts)
   end
 
-  test "failed targets are skipped and the archive has no invented artifact", c do
-    opts = failed(c.opts)
+  test "a rejected target is skipped and the archive has no invented artifact", c do
+    opts = ended(c.opts, {:warn, :fixture_rejection})
     assert Runner.finalize(opts, close(opts)) == {:ok, :committed}
     assert manifest(c)["resources"] == []
     assert_no_run_grants(opts)
@@ -287,7 +287,8 @@ defmodule Crawler.Export.RunnerTest do
 
     watch = fn
       nil, {:in, {:"$gen_call", {executor, _}, {:resources, _, ops, _}}}, _name ->
-        with [{:reserve, :snapshot, bytes, helper} | _] when helper != executor <- ops,
+        with [{:reserve, :snapshot, _copy, helper}, {:reserve, :snapshot, bytes, helper} | _]
+             when helper != executor <- ops,
              true <- Enum.any?(ops, &match?({:funding, _, ^helper}, &1)),
              do: send(test, {:render_reserved, bytes})
 
@@ -798,7 +799,8 @@ defmodule Crawler.Export.RunnerTest do
   defp hold_renders(test) do
     fn
       nil, {:in, {:"$gen_call", {executor, _}, {:resources, _, ops, _}}}, _name ->
-        with [{:reserve, :snapshot, _, helper} | _] when helper != executor <- ops,
+        with [{:reserve, :snapshot, _, helper}, {:reserve, :snapshot, _, helper} | _]
+             when helper != executor <- ops,
              true <- Enum.any?(ops, &match?({:funding, _, ^helper}, &1)) do
           ref = make_ref()
           send(test, {:render_held, helper, executor, ref, self()})
@@ -983,10 +985,10 @@ defmodule Crawler.Export.RunnerTest do
         source_revision: source.source_revision,
         analysis_revision: nil,
         css_stamp: nil,
-        edges_digest: Plan.edge_digest([])
+        edges_digest: Plan.edge_digest(%{})
       }
 
-      assert :ok = Crawler.Export.Client.discovered(owned, export.epoch, version, %{}, bound, [])
+      assert :ok = Crawler.Export.Client.discovered(owned, export.epoch, version, %{}, bound, %{})
       :ok
     else
       produce_rewrite(owned, export, runtime, source, resolver, overlap, source_operation)
@@ -1085,15 +1087,15 @@ defmodule Crawler.Export.RunnerTest do
                %{}
              )
 
+    {:ok, edges} = Crawler.Export.Manifest.edges(bound.occurrences, page.analysis.revision)
+
     frozen = %{
       operation: metadata_operation,
       source_revision: page.source_revision,
       analysis_revision: page.analysis.revision,
       css_stamp: css,
-      edges_digest: Plan.edge_digest(bound.occurrences)
+      edges_digest: Plan.edge_digest(edges)
     }
-
-    edges = Plan.compact_edges(bound.occurrences)
 
     assert :ok =
              Crawler.Export.Client.discovered(owned, export.epoch, version, %{}, frozen, edges)
@@ -1101,12 +1103,10 @@ defmodule Crawler.Export.RunnerTest do
     :ok
   end
 
-  defp failed(opts) do
+  defp ended(opts, result) do
     opts = Map.put(opts, :url, "http://127.0.0.1/failed")
 
-    assert {:error, :fixture_failure} =
-             Execution.run_job(opts, fn _ -> {:error, :fixture_failure} end)
-
+    assert Execution.run_job(opts, fn _ -> result end) == result
     opts
   end
 

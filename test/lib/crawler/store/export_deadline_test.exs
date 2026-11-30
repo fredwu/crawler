@@ -173,7 +173,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
           do: %{attempt_timeout: @expiry, run_timeout: 10_000},
           else: %{attempt_timeout: 10_000, run_timeout: @expiry}
 
-      opts = failed_target(Map.merge(c.opts, timeouts))
+      opts = rejected_target(Map.merge(c.opts, timeouts))
       assert {:ok, closed} = StoreInspection.close_export(opts)
       parent = self()
 
@@ -271,7 +271,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
   end
 
   test "the exact publication acknowledgment survives disposal before its observer resumes", c do
-    opts = failed_target(Map.merge(c.opts, %{attempt_timeout: @expiry, run_timeout: 10_000}))
+    opts = rejected_target(Map.merge(c.opts, %{attempt_timeout: @expiry, run_timeout: 10_000}))
     assert {:ok, closed} = StoreInspection.close_export(opts)
     parent = self()
 
@@ -328,7 +328,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
       assert :ok = Store.dispose_scope(opts.scope, opts.generation)
 
       replacement =
-        failed_target(%{c.opts | save_to: Path.join(c.root, "replacement")})
+        rejected_target(%{c.opts | save_to: Path.join(c.root, "replacement")})
 
       refute replacement.generation == opts.generation
       replacement_key = {replacement.scope, replacement.generation}

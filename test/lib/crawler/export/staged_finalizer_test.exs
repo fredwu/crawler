@@ -107,7 +107,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert replay.bound.budget.retained >= unavailable
 
       assert replay.bound.budget.retained ==
-               unavailable + plan.read_capacity -
+               unavailable + plan.read_capacity - plan.bytes -
                  elem(Plan.measure(Map.delete(original, :budget), plan.read_capacity), 1)
 
       assert replay.bound.budget.limit == 16_000_000
@@ -466,7 +466,8 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert replay.bound.budget.limit == 16_000_000
 
       {:ok, original_bytes} = Plan.measure(Map.delete(original, :budget), plan.read_capacity)
-      assert replay.bound.budget.retained == plan.read_capacity - original_bytes
+      # What is decoded, without the collection that only discovery reads.
+      assert replay.bound.budget.retained == plan.read_capacity - plan.bytes - original_bytes
       assert replay.bound.budget.retained < bound.budget.retained + plan.read_capacity
 
       assert {:ok, _} = Analysis.continuation_budget(replay.analysis, replay.bound)
@@ -848,7 +849,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
               pipeline,
               target,
               String.duplicate(letter, 24),
-              {:rewrite, metadata_operation, Plan.compact_edges(bound.occurrences)}
+              {:rewrite, metadata_operation, bound.occurrences}
             )
 
           {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
@@ -979,7 +980,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
         pipeline,
         target,
         String.duplicate(letter, 24),
-        {:rewrite, metadata_operation, Plan.compact_edges(bound.occurrences)}
+        {:rewrite, metadata_operation, bound.occurrences}
       )
 
     {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
