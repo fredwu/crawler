@@ -102,9 +102,7 @@ defmodule Crawler.Fetcher.Requester do
 
   defp context(opts, cookie_limits) do
     %PreparedRequest.Context{
-      allow_redirect: fn url, execution_context ->
-        allow_redirect?(url, Map.merge(opts, Map.take(execution_context, @execution_fields)))
-      end,
+      allow_redirect: redirect_rule(opts),
       policy: policy(opts),
       cookie_partition: opts[:scope],
       cookie_limits: cookie_limits,
@@ -143,6 +141,35 @@ defmodule Crawler.Fetcher.Requester do
       send.(prepared, Map.put(context, :execution_lease, lease))
     end)
   end
+
+  defp redirect_rule(opts) do
+    fn url, execution_context ->
+      allow_redirect?(url, Map.merge(opts, Map.take(execution_context, @execution_fields)))
+    end
+  end
+
+  @doc false
+  # A function keeps all that it captures. A request that waits keeps the options of
+  # its redirect rule instead, so that its job can keep only what differs.
+  def detach(%PreparedRequest{context: %{allow_redirect: rule} = context} = prepared)
+      when is_function(rule, 2) do
+    case {Function.info(rule, :module), Function.info(rule, :env)} do
+      {{:module, __MODULE__}, {:env, [%{} = opts]}} ->
+        %{prepared | context: %{context | allow_redirect: opts}}
+
+      _ ->
+        prepared
+    end
+  end
+
+  def detach(prepared), do: prepared
+
+  @doc false
+  # Gives a detached request its redirect rule back.
+  def attach(%PreparedRequest{context: %{allow_redirect: %{} = opts} = context} = prepared),
+    do: %{prepared | context: %{context | allow_redirect: redirect_rule(opts)}}
+
+  def attach(prepared), do: prepared
 
   @spec unsupported_redirect!() :: no_return()
   defp unsupported_redirect! do

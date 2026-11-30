@@ -2,6 +2,7 @@ defmodule Crawler.Store.SourceManager do
   @moduledoc false
 
   alias Crawler.Frontier.Ring
+  alias Crawler.Job
   alias Crawler.Store.Authority
   alias Crawler.Store.DecodedSource
   alias Crawler.Store.Holds
@@ -47,7 +48,8 @@ defmodule Crawler.Store.SourceManager do
     claim = opts[:scheduler_claim]
 
     with %{job: id} <- state.scheduler.claims[claim],
-         %{job: %Crawler.Job{opts: owned}} <- state.scheduler.frontier.jobs[id] do
+         %{job: job} <- state.scheduler.frontier.jobs[id] do
+      owned = Job.options(job)
       limits = opts[:analysis_limits]
       expected = Map.new(Crawler.Limits.analysis(owned))
 

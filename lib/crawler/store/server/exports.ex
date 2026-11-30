@@ -5,6 +5,7 @@ defmodule Crawler.Store.Server.Exports do
   # cache requests of managed exports. Owns `export_*` scheduling; export run
   # records live in `Crawler.Store.ExportRun`.
 
+  alias Crawler.Job
   alias Crawler.Store.Authority
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
@@ -32,7 +33,7 @@ defmodule Crawler.Store.Server.Exports do
            state.scheduler.frontier.jobs[target],
          key = Crawler.Frontier.run_key(job),
          %{helper: %{finalizer: %{id: ^target}}, failure: nil} <- state.exports[key],
-         {:ok, bytes} <- Jobs.direct_waiter_capacity(state, job.opts, deadline),
+         {:ok, bytes} <- Jobs.direct_waiter_capacity(state, Job.options(job), deadline),
          {:ok, frontier} <- Crawler.Frontier.resume(state.scheduler.frontier, target) do
       state = %{
         state

@@ -6,6 +6,7 @@ defmodule Crawler.Store.Server.Jobs do
   # `scheduler_*`, `direct_*`, `retiring_*`, `scope_runs`, and
   # `scope_disposals`.
 
+  alias Crawler.Job
   alias Crawler.Store.Authority
   alias Crawler.Store.DB
   alias Crawler.Store.Holds
@@ -197,7 +198,7 @@ defmodule Crawler.Store.Server.Jobs do
         {:reply, {:terminal, outcome, %{target_handle: target}}, state}
 
       %{job: job} = record ->
-        with {:ok, bytes} <- direct_waiter_capacity(state, job.opts, deadline),
+        with {:ok, bytes} <- direct_waiter_capacity(state, Job.options(job), deadline),
              true <-
                Shared.current_work?(
                  state,
@@ -234,7 +235,7 @@ defmodule Crawler.Store.Server.Jobs do
          } <- state.executions[lease],
          %{job: target} <- state.scheduler.claims[claim],
          true <- target === job.id,
-         {:ok, bytes} <- direct_waiter_capacity(state, job.opts, deadline),
+         {:ok, bytes} <- direct_waiter_capacity(state, Job.options(job), deadline),
          {scope, generation, nil} <- job.authority,
          true <- Shared.current_work?(state, execution, scope, generation, nil),
          scheduler = Crawler.Store.Scheduler.park(state.scheduler, claim, :direct_retry),
@@ -473,11 +474,11 @@ defmodule Crawler.Store.Server.Jobs do
            ),
          prepared = Crawler.HTTP.PreparedRequest.bind_cookie_proof(prepared, observation.proof),
          stored =
-           Map.merge(job.opts, %{
+           Map.merge(Job.options(job), %{
              cookie_proof: observation.proof,
              crawler_deadline: opts.crawler_deadline
            }),
-         {:ok, bytes} <- Crawler.Store.Retained.bytes({stored, prepared}, opts.max_frontier_bytes) do
+         {:ok, bytes} <- Crawler.Store.Scheduler.payload_bytes(stored, prepared) do
       scheduler =
         Crawler.Store.Scheduler.prepare_control(
           candidate.scheduler,
@@ -490,8 +491,13 @@ defmodule Crawler.Store.Server.Jobs do
       before = Crawler.Frontier.bytes(candidate.scheduler.frontier)
       after_bytes = Crawler.Frontier.bytes(scheduler.frontier)
 
+      # The job gives up its claim here, and is charged for one again when it runs.
       delta =
-        max(after_bytes.metadata + after_bytes.payload - before.metadata - before.payload, 0)
+        max(
+          after_bytes.metadata + after_bytes.payload + Crawler.Frontier.claim_bytes() -
+            before.metadata - before.payload,
+          0
+        )
 
       {funded, candidate} =
         ResourceManager.transition(
@@ -1336,9 +1342,9 @@ defmodule Crawler.Store.Server.Jobs do
   end
 
   defp resume_representation_fork(state, job, id, remaining) do
-    opts = job.opts
+    {scope, generation, queue} = job.authority
 
-    if Shared.current_work?(state, nil, opts[:scope], opts[:generation], opts[:queue]) do
+    if Shared.current_work?(state, nil, scope, generation, queue) do
       state = Completion.reattempt_representation(state, job, id)
       resume_representation_forks(state, remaining - 1)
     else

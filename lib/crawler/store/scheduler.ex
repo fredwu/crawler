@@ -1,9 +1,11 @@
 defmodule Crawler.Store.Scheduler do
   @moduledoc false
 
+  alias Crawler.Fetcher.Requester
   alias Crawler.Frontier
   alias Crawler.Frontier.Index
   alias Crawler.Frontier.Ring
+  alias Crawler.HTTP.PreparedRequest
   alias Crawler.Job
   alias Crawler.Job.Identity
   alias Crawler.Store.Retained
@@ -51,6 +53,7 @@ defmodule Crawler.Store.Scheduler do
 
   def admit(scheduler, opts, prepared, kind \\ :fetch, ingress \\ :reference) do
     key = {opts[:scope], opts[:generation]}
+    prepared = Requester.detach(prepared)
 
     representation =
       if prepared,
@@ -63,7 +66,7 @@ defmodule Crawler.Store.Scheduler do
       interpretation: {URL.canonical(opts.url), interpretation(opts)}
     }
 
-    with {:ok, payload} <- payload_bytes(opts, prepared, representation) do
+    with {:ok, payload} <- payload_bytes(opts, prepared) do
       scheduler = retry_root(scheduler, key, identity, kind, ingress)
 
       job =
@@ -77,7 +80,7 @@ defmodule Crawler.Store.Scheduler do
 
       case Frontier.admit(scheduler.frontier, job, identity, %{metadata: 0, payload: payload}) do
         {:accepted, job, frontier} ->
-          accept(scheduler, job, frontier, key, identity, prepared, opts)
+          accept(scheduler, job, frontier, key)
 
         {:existing, handle, frontier} ->
           {:existing, handle, %{scheduler | frontier: frontier}}
@@ -93,22 +96,17 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
-  # The identity that the frontier charges apart already holds the request's
-  # equivalence, unless it is an earlier equal one.
-  defp payload_bytes(opts, prepared, representation) do
-    prepared =
-      case {prepared, representation} do
-        {%{equivalence: own}, {held, _proof}} ->
-          if :erts_debug.same(own, held), do: %{prepared | equivalence: nil}, else: prepared
-
-        _ ->
-          prepared
-      end
-
+  @doc """
+  What a job's options and prepared request take. The frontier charges the request's
+  equivalence with the identity.
+  """
+  def payload_bytes(opts, prepared) do
+    prepared = if prepared, do: %{prepared | equivalence: nil}
     Retained.bytes({opts, prepared}, opts.max_frontier_bytes)
   end
 
-  defp accept(scheduler, job, frontier, key, identity, prepared, opts) do
+  defp accept(scheduler, job, frontier, key) do
+    queue = elem(job.authority, 2)
     representations = scheduler.representations
     representation = Map.get(representations, job.representation_id)
 
@@ -119,25 +117,15 @@ defmodule Crawler.Store.Scheduler do
           Map.update(
             scheduler.runs,
             key,
-            MapSet.new([elem(job.authority, 2)]),
-            &MapSet.put(&1, opts[:queue])
+            MapSet.new([queue]),
+            &MapSet.put(&1, queue)
           )
     }
 
     scheduler =
       case representation do
         nil ->
-          value = %{
-            owner: job.id,
-            status: :pending,
-            waiting: Ring.new(),
-            source: nil,
-            terminal_reuse: nil,
-            terminal_outcome: nil,
-            attempted?: false,
-            identity: identity.representation,
-            initial: if(prepared, do: prepared.equivalence)
-          }
+          value = representation(frontier, job)
 
           index =
             Map.update(
@@ -182,6 +170,23 @@ defmodule Crawler.Store.Scheduler do
       end
 
     {:accepted, job.id, schedule(scheduler, key)}
+  end
+
+  # The frontier has the job's identity and request without what other jobs have.
+  defp representation(frontier, job) do
+    {_run, identity} = frontier.jobs[job.id].representation_key
+
+    %{
+      owner: job.id,
+      status: :pending,
+      waiting: Ring.new(),
+      source: nil,
+      terminal_reuse: nil,
+      terminal_outcome: nil,
+      attempted?: false,
+      identity: identity,
+      initial: if(job.prepared_request, do: job.prepared_request.equivalence)
+    }
   end
 
   def take_fork(scheduler) do
@@ -260,11 +265,11 @@ defmodule Crawler.Store.Scheduler do
   def reattempt(scheduler, id, proof) do
     case scheduler.frontier.jobs[id] do
       %{
-        job: %{prepared_request: %Crawler.HTTP.PreparedRequest{}} = job,
+        job: %{prepared_request: %PreparedRequest{}} = job,
         status: {:waiting, _}
       } ->
-        prepared = Crawler.HTTP.PreparedRequest.bind_cookie_proof(job.prepared_request, proof)
-        opts = Map.put(job.opts, :cookie_proof, proof)
+        prepared = job |> Job.prepared_request() |> PreparedRequest.bind_cookie_proof(proof)
+        opts = job |> Job.options() |> Map.put(:cookie_proof, proof)
         representation = {prepared.equivalence, proof}
 
         representation =
@@ -272,7 +277,13 @@ defmodule Crawler.Store.Scheduler do
             do: {representation, make_ref()},
             else: representation
 
-        rebind_prepared(scheduler, id, prepared, opts, representation, nil)
+        case payload_bytes(opts, prepared) do
+          {:ok, payload} ->
+            rebind_prepared(scheduler, id, prepared, opts, representation, payload)
+
+          {:error, _} ->
+            limit_rebound(scheduler, id, :max_frontier_bytes)
+        end
 
       _ ->
         scheduler
@@ -285,12 +296,11 @@ defmodule Crawler.Store.Scheduler do
       interpretation: {URL.canonical(opts.url), interpretation(opts)}
     }
 
-    case Frontier.rebind(scheduler.frontier, id, identity, opts, payload) do
+    prepared = Requester.detach(prepared)
+
+    case Frontier.rebind(scheduler.frontier, id, identity, opts, prepared, payload) do
       {:ok, job, frontier} ->
         scheduler = drop_rebound_intent(scheduler, frontier, id)
-        job = %{job | prepared_request: prepared}
-        record = %{frontier.jobs[id] | job: job}
-        frontier = %{frontier | jobs: Map.put(frontier.jobs, id, record)}
         key = Frontier.run_key(job)
         existing = scheduler.representations[job.representation_id]
 
@@ -299,17 +309,7 @@ defmodule Crawler.Store.Scheduler do
             nil ->
               {:ok, frontier} = Frontier.resume(frontier, id)
 
-              {%{
-                 owner: id,
-                 status: :pending,
-                 waiting: Ring.new(),
-                 source: nil,
-                 terminal_reuse: nil,
-                 terminal_outcome: nil,
-                 attempted?: false,
-                 identity: representation,
-                 initial: prepared.equivalence
-               }, frontier}
+              {representation(frontier, job), frontier}
 
             %{status: :ready} = value ->
               {:ok, frontier} = Frontier.resume(frontier, id)
@@ -343,13 +343,16 @@ defmodule Crawler.Store.Scheduler do
         )
 
       {:limited, key, frontier} ->
-        {:ok, frontier} = Frontier.settle_job(frontier, id, Crawler.Job.Outcome.limited(key))
-
-        observe_terminal(%{scheduler | frontier: frontier}, id)
+        limit_rebound(%{scheduler | frontier: frontier}, id, key)
 
       _ ->
         scheduler
     end
+  end
+
+  defp limit_rebound(scheduler, id, key) do
+    {:ok, frontier} = Frontier.settle_job(scheduler.frontier, id, Job.Outcome.limited(key))
+    observe_terminal(%{scheduler | frontier: frontier}, id)
   end
 
   defp request_identity(scheduler, opts, prepared) do

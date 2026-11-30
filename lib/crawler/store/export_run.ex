@@ -5,6 +5,7 @@ defmodule Crawler.Store.ExportRun do
   alias Crawler.Export.Plan
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
+  alias Crawler.Job
   alias Crawler.Job.Outcome
   alias Crawler.Store.Authority
   alias Crawler.Store.Export
@@ -616,7 +617,9 @@ defmodule Crawler.Store.ExportRun do
 
   # A job that ended has no options left; its limit was recorded when it ended.
   defp role(%{opts: opts}) when map_size(opts) == 0, do: :settled
-  defp role(%{opts: opts}), do: if(opts[:html_tag] in @document_tags, do: :document, else: :asset)
+
+  defp role(job),
+    do: if(Job.option(job, :html_tag) in @document_tags, do: :document, else: :asset)
 
   @doc "Records that a document of the run succeeded. A control job has no page."
   def document(state, _key, %{kind: kind}) when kind in [:robots, :sitemap], do: state
@@ -1521,7 +1524,7 @@ defmodule Crawler.Store.ExportRun do
     case record.target_contexts[job.id] do
       nil ->
         public = opaque_id(record.id, job.id)
-        mode = Map.get(job.opts, :discovery_mode, :parse)
+        mode = Job.option(job, :discovery_mode, :parse)
         assigned = %{public_id: public, discovery_mode: mode, dispatch_context: nil}
         assignment(record, job.id, job.representation_id, assigned)
 
@@ -1581,8 +1584,10 @@ defmodule Crawler.Store.ExportRun do
     if Map.has_key?(record.target_contexts, job.id) do
       {:ok, record}
     else
+      opts = Job.options(job)
+
       dispatch =
-        job.opts
+        opts
         |> Map.drop([
           :prepared_request,
           :scheduler_claim,
@@ -1606,13 +1611,13 @@ defmodule Crawler.Store.ExportRun do
           :source_entity_bytes
         ])
         |> Map.put(:force, false)
-        |> Map.put(:depth, job.opts.depth + 1)
+        |> Map.put(:depth, opts.depth + 1)
         |> Map.put(:referrer_url, final_url)
         |> Map.put(:alias_url, final_url)
         |> Crawler.Cookies.assign_landed_site(final_url)
 
       dispatch =
-        if dispatch[:worker_base] === job.opts.url,
+        if dispatch[:worker_base] === opts.url,
           do: Map.put(dispatch, :worker_base, final_url),
           else: dispatch
 

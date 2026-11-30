@@ -1,9 +1,9 @@
 defmodule Crawler.Frontier.Ring do
   @moduledoc false
 
-  defstruct order: nil, members: %{}, sequence: 0
+  defstruct order: :gb_trees.empty(), members: %{}, sequence: 0
 
-  def new, do: %__MODULE__{order: :gb_trees.empty()}
+  def new, do: %__MODULE__{}
   def size(ring), do: map_size(ring.members)
 
   @doc "The members in insertion order."

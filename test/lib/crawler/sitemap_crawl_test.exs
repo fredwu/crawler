@@ -1009,10 +1009,11 @@ defmodule Crawler.SitemapCrawlTest do
           target != opts.target_handle do
         job = frontier.jobs[target].job
         assert job.authority === {opts.scope, opts.generation, opts.queue}
-        assert job.opts.run_deadline === run
-        refute Map.has_key?(job.opts, :deadline)
-        refute Map.has_key?(job.opts, :crawler_deadline)
-        {target, URI.parse(job.opts.url).path}
+        opts = Crawler.Job.options(job)
+        assert opts.run_deadline === run
+        refute Map.has_key?(opts, :deadline)
+        refute Map.has_key?(opts, :crawler_deadline)
+        {target, URI.parse(opts.url).path}
       end
 
     assert Enum.sort(Enum.map(children, &elem(&1, 1))) == Enum.sort(paths)

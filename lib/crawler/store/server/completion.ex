@@ -4,6 +4,8 @@ defmodule Crawler.Store.Server.Completion do
   # Job completion: settles a scheduler claim and applies its page, alias,
   # and settlement effects. Owns `scheduler_workers` entries as they complete.
 
+  alias Crawler.Fetcher.Requester
+  alias Crawler.Job
   alias Crawler.Store.DB
   alias Crawler.Store.ExportRun
   alias Crawler.Store.PageCandidates
@@ -16,7 +18,7 @@ defmodule Crawler.Store.Server.Completion do
     {:ok, outcome, reuse} =
       Crawler.Store.Scheduler.terminal(state.scheduler, job.representation_id)
 
-    {valid?, state} = Shared.reusable_source(state, reuse, job.opts)
+    {valid?, state} = Shared.reusable_source(state, reuse, Job.options(job))
 
     if valid? do
       state = %{
@@ -46,10 +48,10 @@ defmodule Crawler.Store.Server.Completion do
 
   def claimed_options(job, claim, mode),
     do:
-      Map.merge(job.opts, %{
+      Map.merge(Job.options(job), %{
         target_handle: job.id,
         scheduler_claim: claim,
-        prepared_request: job.prepared_request,
+        prepared_request: job |> Job.prepared_request() |> Requester.attach(),
         scheduler_mode: mode,
         scheduler_kind: job.kind,
         representation_id: job.representation_id
@@ -112,7 +114,7 @@ defmodule Crawler.Store.Server.Completion do
   end
 
   def reattempt_representation(state, job, id) do
-    opts = job.opts
+    opts = Job.options(job)
 
     {{:ok, observation}, state} =
       Crawler.Store.CookieProof.validate(

@@ -2,6 +2,7 @@ defmodule Crawler.Store.CustomStorage do
   @moduledoc false
 
   alias Crawler.Frontier.Ring
+  alias Crawler.Job
   alias Crawler.Store.Authority
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
@@ -80,7 +81,8 @@ defmodule Crawler.Store.CustomStorage do
            state.scheduler.claims[execution.opts[:scheduler_claim]],
          %{job: job} <- state.scheduler.frontier.jobs[target] do
       representation === opts.representation_id and
-        execution[:source_revision] === opts.source_revision and job.opts.store === opts.store and
+        execution[:source_revision] === opts.source_revision and
+        Job.option(job, :store) === opts.store and
         (job.logical_key === logical or final_source?(execution, opts, logical))
     else
       _ -> false

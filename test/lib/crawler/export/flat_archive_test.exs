@@ -80,6 +80,27 @@ defmodule Crawler.Export.FlatArchiveTest do
     end
   end
 
+  test "pages that wait share their options until the last of them ends", c do
+    opts = crawl(c, 300, workers: 2)
+    key = {opts.scope, opts.generation}
+    run = fn -> :sys.get_state(Store).scheduler.frontier.runs[key] end
+
+    wait(10_000, fn -> assert run.().pending >= 100 end)
+    Crawler.pause(opts)
+    %{scheduler: %{frontier: frontier}} = :sys.get_state(Store)
+    waiting = for {_id, %{status: :pending} = record} <- frontier.jobs, do: record
+    waiting = Enum.filter(waiting, &(Frontier.run_key(&1.job) == key))
+    ids = for {id, _term, _bytes, _jobs} <- frontier.runs[key].copies, do: id
+    assert length(ids) <= 3
+    assert waiting != []
+    for record <- waiting, do: assert(record.copy in ids and record.charge.payload < 2_048)
+
+    Crawler.resume(opts)
+    export = ready_export(opts)
+    assert length(export.manifest["resources"]) == 301
+    wait(10_000, fn -> assert %{copies: [], payload_bytes: 0} = run.() end)
+  end
+
   test "idle source caches give way before the run's retained cap refuses a page", c do
     opts = crawl(c, 120, max_retained_bytes: 8_388_608, max_body: 65_536, workers: 2)
     export = ready_export(opts)
@@ -95,7 +116,7 @@ defmodule Crawler.Export.FlatArchiveTest do
   describe "a limit that stops part of the crawl ends the export with that limit" do
     for {limit, links, extra} <- [
           {{:limit, :max_pending}, 20, [max_pending: 5]},
-          {{:limit, :max_frontier_bytes}, 20, [max_frontier_bytes: 262_144]},
+          {{:limit, :max_frontier_bytes}, 20, [max_frontier_bytes: 65_536]},
           {{:limit, :max_interpretations}, 20, [max_interpretations: 10]},
           {{:limit, :source_regions}, 20, [max_analysis_regions: 5]},
           {{:limit, :occurrences}, 20, [max_analysis_occurrences: 5]}

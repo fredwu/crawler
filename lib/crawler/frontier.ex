@@ -1,6 +1,7 @@
 defmodule Crawler.Frontier do
   @moduledoc false
 
+  alias Crawler.Frontier.Copies
   alias Crawler.Frontier.Index
   alias Crawler.Frontier.Ring
   alias Crawler.Job
@@ -29,26 +30,25 @@ defmodule Crawler.Frontier do
             limited: %{},
             stats: %{selected: 0, settled: 0, group_updates: 0, retired: 0}
 
+  # What the Store keeps for a claim beside its job: the records of the claim and of
+  # its worker, with the pages that the worker can have staged. A claim has no limit
+  # of its own, so that a full frontier can still run its jobs.
+  @claim_bytes 2_304
+
+  def claim_bytes, do: @claim_bytes
+
   def new(opts \\ %{}), do: %__MODULE__{limits: Limits.validate!(opts)}
 
   def admit(
         state,
         %Job{} = job,
         %Identity{} = identity,
-        %{metadata: metadata, payload: payload} = charge
+        %{metadata: metadata, payload: payload}
       )
       when is_integer(metadata) and metadata >= 0 and is_integer(payload) and payload >= 0 do
     key = run_key(job)
-    identity = share_context(state, key, identity)
-    bytes = bookkeeping_charge(state, job, identity, context?(identity))
-    charge = %{charge | metadata: metadata + bytes}
     run = Map.get(state.runs, key, new_run())
-    # The run keeps the context after the job that brings it, and pays it apart.
-    # Only the jobs that still use it count it as active.
-    {context, active} = context_growth(state, run, identity)
-    identity_key = {key, identity.representation, identity.interpretation, job.kind}
-    existing = state.identities[identity_key]
-    representation_key = {key, identity.representation}
+    existing = state.identities[identity_key(key, identity, job)]
 
     cond do
       run.retired? ->
@@ -60,19 +60,35 @@ defmodule Crawler.Frontier do
       Map.has_key?(state.jobs, job.id) ->
         {:error, :job_id_reused, state}
 
-      reason =
-          admission_limit(
-            state,
-            run,
-            job,
-            representation_key,
-            identity.representation_class,
-            %{charge | metadata: charge.metadata + context},
-            charge.metadata + active
-          ) ->
-        {:limited, reason, %{state | limited: Map.update(state.limited, reason, 1, &(&1 + 1))}}
-
       true ->
+        admit_shared(state, share(state, run, job, identity, payload), metadata)
+    end
+  end
+
+  def admit(state, %Job{}, _identity, _charge), do: {:error, :unprepared_request, state}
+
+  # What the caller charges as metadata adds to what the job keeps itself.
+  defp admit_shared(state, shared, metadata) do
+    %{job: job, identity: identity, run: run, context: context, active: active} = shared
+    key = run_key(job)
+    charge = %{metadata: shared.metadata + metadata, payload: shared.payload}
+    payload = charge.payload + shared.copied
+    representation_key = {key, identity.representation}
+
+    reason =
+      admission_limit(
+        state,
+        run,
+        job,
+        representation_key,
+        identity.representation_class,
+        %{metadata: charge.metadata + context, payload: payload},
+        charge.metadata + active
+      )
+
+    case reason do
+      nil ->
+        identity_key = identity_key(key, identity, job)
         representation_id = state.representations[representation_key] || make_ref()
 
         growth =
@@ -90,7 +106,9 @@ defmodule Crawler.Frontier do
           outcome: nil,
           identity_key: identity_key,
           representation_key: representation_key,
-          representation_class: identity.representation_class
+          representation_class: identity.representation_class,
+          request: shared.request,
+          copy: shared.copy
         }
 
         run = %{
@@ -102,8 +120,6 @@ defmodule Crawler.Frontier do
             payload_bytes: run.payload_bytes + payload,
             queue_pending: Map.update(run.queue_pending, queue(job), 1, &(&1 + 1)),
             jobs: MapSet.put(run.jobs, job.id),
-            contexts: hold_context(run.contexts, identity, context),
-            context_bytes: run.context_bytes + context,
             pending_order: Ring.put(run.pending_order, job.id)
         }
 
@@ -134,39 +150,36 @@ defmodule Crawler.Frontier do
         }
 
         {:accepted, job, refresh_run(state, key, queue(job))}
+
+      reason ->
+        {:limited, reason, %{state | limited: Map.update(state.limited, reason, 1, &(&1 + 1))}}
     end
   end
 
-  def admit(state, %Job{}, _identity, _charge), do: {:error, :unprepared_request, state}
-
-  def rebind(state, id, %Identity{} = identity, opts, payload \\ nil) do
+  @doc """
+  Gives a waiting job another identity, with the options and the request that the
+  new one is for. `payload` is what those two take.
+  """
+  def rebind(state, id, %Identity{} = identity, opts, prepared \\ nil, payload \\ nil) do
     case state.jobs[id] do
       %{status: {:waiting, _}} = record ->
-        job = %{record.job | opts: opts}
+        key = run_key(record.job)
+        prepared = prepared || record.job.prepared_request
+        payload = payload || record.charge.payload
+        job = %{record.job | opts: opts, prepared_request: prepared}
+
+        {run, left, left_payload} = leave(state.runs[key], record)
+        shared = share(state, run, job, identity, payload)
+        %{job: job, identity: identity, run: run, context: context} = shared
         key = run_key(job)
-        identity = share_context(state, key, identity)
         representation_key = {key, identity.representation}
 
-        old_identity = %Identity{
-          representation: elem(record.identity_key, 1),
-          interpretation: elem(record.identity_key, 2),
-          representation_class: record.representation_class
-        }
+        delta = max(shared.metadata - record.charge.metadata, 0)
+        active = delta + shared.active - left
 
-        delta =
-          max(
-            bookkeeping_charge(state, job, identity, context?(identity)) -
-              bookkeeping_charge(state, job, old_identity, context?(old_identity)),
-            0
-          )
+        payload_delta =
+          shared.payload + shared.copied - record.charge.payload - left_payload
 
-        run = state.runs[key]
-        {contexts, left} = leave_context(run.contexts, record)
-        {context, used} = context_growth(state, %{run | contexts: contexts}, identity)
-        active = delta + used - left
-
-        payload = payload || record.charge.payload
-        payload_delta = payload - record.charge.payload
         destination = state.representations[representation_key]
         old_count = state.representation_counts[record.representation_key] - 1
 
@@ -205,7 +218,7 @@ defmodule Crawler.Frontier do
 
             representation = destination || make_ref()
             job = %{job | representation_id: representation}
-            identity_key = {key, identity.representation, identity.interpretation, job.kind}
+            identity_key = identity_key(key, identity, job)
 
             identities =
               if state.identities[record.identity_key] == id,
@@ -217,8 +230,6 @@ defmodule Crawler.Frontier do
             run = %{
               run
               | representation_count: run.representation_count + growth - released,
-                contexts: hold_context(contexts, identity, context),
-                context_bytes: run.context_bytes + context,
                 metadata_bytes: run.metadata_bytes + delta + context,
                 active_metadata_bytes: run.active_metadata_bytes + active,
                 payload_bytes: run.payload_bytes + payload_delta
@@ -230,11 +241,9 @@ defmodule Crawler.Frontier do
                 identity_key: identity_key,
                 representation_key: representation_key,
                 representation_class: identity.representation_class,
-                charge: %{
-                  record.charge
-                  | metadata: record.charge.metadata + delta,
-                    payload: payload
-                }
+                request: shared.request,
+                copy: shared.copy,
+                charge: %{metadata: record.charge.metadata + delta, payload: shared.payload}
             }
 
             state = %{
@@ -279,7 +288,7 @@ defmodule Crawler.Frontier do
         run
 
       group ->
-        cursor = if Ring.size(group.queues) > 0, do: group.queues
+        cursor = if not Index.empty?(group.minima), do: group.minima
         group = %{group | succeeded?: true, cursor: cursor}
 
         %{
@@ -481,6 +490,7 @@ defmodule Crawler.Frontier do
         claims: Ring.put(run.claims, claim)
     }
 
+    {record, run} = charge_claim(record, run, @claim_bytes)
     run = if page?(job), do: reserve_logical(run, job.logical_key, claim), else: run
     run = if page?(job), do: sync_group(run, job.logical_key, queue), else: run
 
@@ -494,10 +504,24 @@ defmodule Crawler.Frontier do
             run: key,
             status: :running
           }),
+        metadata_bytes: state.metadata_bytes + @claim_bytes,
+        active_metadata_bytes: state.active_metadata_bytes + @claim_bytes,
         stats: Map.update!(state.stats, :selected, &(&1 + 1))
     }
 
     {:ok, claim, job, refresh_run(state, key, queue)}
+  end
+
+  defp charge_claim(record, run, bytes) do
+    charge = Map.update!(record.charge, :metadata, &(&1 + bytes))
+
+    run = %{
+      run
+      | metadata_bytes: run.metadata_bytes + bytes,
+        active_metadata_bytes: run.active_metadata_bytes + bytes
+    }
+
+    {%{record | charge: charge}, run}
   end
 
   def complete(state, claim, %Outcome{} = outcome) do
@@ -551,20 +575,18 @@ defmodule Crawler.Frontier do
         release(state, claim)
 
       %{status: :settled, id: id} ->
-        record = state.jobs[id]
-        record = release_payload(record)
         key = state.claims[claim].run
-        run = state.runs[key]
+        {record, run} = charge_claim(state.jobs[id], state.runs[key], -@claim_bytes)
 
-        {contexts, context} = leave_context(run.contexts, record)
-        active = record.charge.metadata + context
+        {run, held, copied} = leave(run, record)
+        active = record.charge.metadata + held
+        payload = record.charge.payload + copied
 
         run = %{
           run
           | claims: Ring.delete(run.claims, claim),
             released: Ring.put(run.released, id),
-            contexts: contexts,
-            payload_bytes: run.payload_bytes - state.jobs[id].charge.payload,
+            payload_bytes: run.payload_bytes - payload,
             active_metadata_bytes: run.active_metadata_bytes - active
         }
 
@@ -572,10 +594,11 @@ defmodule Crawler.Frontier do
          %{
            state
            | claims: Map.delete(state.claims, claim),
-             jobs: Map.put(state.jobs, id, record),
+             jobs: Map.put(state.jobs, id, release_payload(record)),
              runs: Map.put(state.runs, key, run),
-             payload_bytes: state.payload_bytes - state.jobs[id].charge.payload,
-             active_metadata_bytes: state.active_metadata_bytes - active
+             payload_bytes: state.payload_bytes - payload,
+             metadata_bytes: state.metadata_bytes - @claim_bytes,
+             active_metadata_bytes: state.active_metadata_bytes - @claim_bytes - active
          }}
 
       nil ->
@@ -647,9 +670,8 @@ defmodule Crawler.Frontier do
   end
 
   defp park_active_claim(state, claim, dependency, lease) do
-    record = state.jobs[lease.id]
+    {record, run} = charge_claim(state.jobs[lease.id], state.runs[lease.run], -@claim_bytes)
     job = record.job
-    run = state.runs[lease.run]
 
     run =
       if page?(job),
@@ -668,7 +690,9 @@ defmodule Crawler.Frontier do
       state
       | claims: Map.delete(state.claims, claim),
         runs: Map.put(state.runs, lease.run, run),
-        jobs: Map.put(state.jobs, job.id, %{record | status: {:waiting, dependency}})
+        jobs: Map.put(state.jobs, job.id, %{record | status: {:waiting, dependency}}),
+        metadata_bytes: state.metadata_bytes - @claim_bytes,
+        active_metadata_bytes: state.active_metadata_bytes - @claim_bytes
     }
 
     {:ok, refresh_run(state, lease.run, queue(job))}
@@ -897,13 +921,13 @@ defmodule Crawler.Frontier do
 
     cond do
       state.pending >= state.limits.max_pending or
-          run.pending >= Map.get(job.opts, :max_pending, state.limits.max_pending) ->
+          run.pending >= Job.option(job, :max_pending, state.limits.max_pending) ->
         :max_pending
 
       state.active_metadata_bytes + state.payload_bytes + active + charge.payload >
         state.limits.max_frontier_bytes or
           run.active_metadata_bytes + run.payload_bytes + active + charge.payload >
-            Map.get(job.opts, :max_frontier_bytes, state.limits.max_frontier_bytes) ->
+            Job.option(job, :max_frontier_bytes, state.limits.max_frontier_bytes) ->
         :max_frontier_bytes
 
       total > state.limits.max_retained_bytes ->
@@ -911,14 +935,14 @@ defmodule Crawler.Frontier do
 
       map_size(state.jobs) >= state.limits.max_interpretations or
           MapSet.size(run.jobs) >=
-            Map.get(job.opts, :max_interpretations, state.limits.max_interpretations) ->
+            Job.option(job, :max_interpretations, state.limits.max_interpretations) ->
         :max_interpretations
 
       representation_class == :prepared and
         not Map.has_key?(state.representations, representation_key) and
           (state.representation_count >= state.limits.max_representations or
              run.representation_count >=
-               Map.get(job.opts, :max_representations, state.limits.max_representations)) ->
+               Job.option(job, :max_representations, state.limits.max_representations)) ->
         :max_representations
 
       not Map.has_key?(state.queues, queue(job)) and
@@ -929,7 +953,7 @@ defmodule Crawler.Frontier do
           run.controls >=
             min(
               state.limits.max_control_documents,
-              Map.get(job.opts, :max_control_documents, state.limits.max_control_documents)
+              Job.option(job, :max_control_documents, state.limits.max_control_documents)
             ) ->
         :max_control_documents
 
@@ -937,12 +961,11 @@ defmodule Crawler.Frontier do
           job.control_depth >
             min(
               state.limits.max_control_depth,
-              Map.get(job.opts, :max_control_depth, state.limits.max_control_depth)
+              Job.option(job, :max_control_depth, state.limits.max_control_depth)
             ) ->
         :max_control_depth
 
-      page?(job) and not group.succeeded? and is_integer(job.opts[:max_pages]) and
-          job.opts[:max_pages] <= run.completed ->
+      page?(job) and not group.succeeded? and max_pages?(job, run) ->
         :max_pages
 
       true ->
@@ -962,9 +985,8 @@ defmodule Crawler.Frontier do
 
     if page?(job) do
       group = Map.get(run.groups, job.logical_key, new_group())
-      group = %{group | queues: Ring.put(group.queues, queue)}
       index = Map.get(dir.groups, job.logical_key, Index.new())
-      index = Index.put(index, job.id, job.opts[:max_pages] || :infinity)
+      index = Index.put(index, job.id, Job.option(job, :max_pages) || :infinity)
       dir = %{dir | groups: Map.put(dir.groups, job.logical_key, index)}
 
       run = %{
@@ -1074,12 +1096,10 @@ defmodule Crawler.Frontier do
 
     dir = run.dirs[queue]
     index = dir.groups[key]
-    queues = if Index.empty?(index), do: Ring.delete(group.queues, queue), else: group.queues
-    group = %{group | queues: queues}
-    changed? = group.target != target
-    cursor = if changed?, do: group.queues, else: group.cursor
-    cursor = if cursor, do: Ring.delete(cursor, queue), else: nil
-    cursor = if cursor && Ring.size(cursor) == 0, do: nil, else: cursor
+    minima = Index.delete(group.minima, queue)
+    cursor = if group.target != target, do: minima, else: group.cursor
+    cursor = if cursor, do: Index.delete(cursor, queue), else: nil
+    cursor = if cursor && Index.empty?(cursor), do: nil, else: cursor
 
     dir =
       Enum.reduce(
@@ -1093,7 +1113,6 @@ defmodule Crawler.Frontier do
     dir =
       if is_nil(largest), do: dir, else: Map.update!(dir, target, &Index.put(&1, key, largest))
 
-    minima = Index.delete(group.minima, queue)
     minimum = Index.minimum(index)
     minima = if is_nil(minimum), do: minima, else: Index.put(minima, queue, minimum)
     group = %{group | target: target, cursor: cursor, minima: minima}
@@ -1191,7 +1210,7 @@ defmodule Crawler.Frontier do
 
       Ring.size(run.group_tasks) > 0 ->
         {:ok, group_key, _} = Ring.take(run.group_tasks)
-        {:ok, queue, _} = Ring.take(run.groups[group_key].cursor)
+        queue = Index.first(run.groups[group_key].cursor)
         run = sync_group(run, group_key, queue)
         tasks = Ring.delete(run.group_tasks, group_key)
         tasks = if run.groups[group_key].cursor, do: Ring.put(tasks, group_key), else: tasks
@@ -1296,7 +1315,14 @@ defmodule Crawler.Frontier do
         ])
       )
 
-    %{record | job: job, status: :released, charge: %{record.charge | payload: 0}}
+    %{
+      record
+      | job: job,
+        status: :released,
+        charge: %{record.charge | payload: 0},
+        request: nil,
+        copy: nil
+    }
   end
 
   defp new_run do
@@ -1313,7 +1339,9 @@ defmodule Crawler.Frontier do
       claims: Ring.new(),
       groups: %{},
       contexts: %{},
+      requests: Copies.new(),
       context_bytes: 0,
+      copies: Copies.new(),
       dirs: %{},
       queue_order: Ring.new(),
       queue_cursor: nil,
@@ -1336,10 +1364,11 @@ defmodule Crawler.Frontier do
       succeeded?: false,
       # The page count that has this page, and the claim that earned it.
       counted: nil,
-      queues: Ring.new(),
+      # The queues that have waiting jobs of this page, by their lowest ceiling.
+      minima: Index.new(),
+      # Those of them that `target` has yet to reach.
       cursor: nil,
-      target: :fresh,
-      minima: Index.new()
+      target: :fresh
     }
 
   defp new_dir do
@@ -1353,31 +1382,157 @@ defmodule Crawler.Frontier do
     }
   end
 
-  defp page?(job), do: job.kind == :fetch and job.opts[:count_page] != false
+  defp page?(job), do: job.kind == :fetch and Job.option(job, :count_page) != false
+
+  defp max_pages?(job, run) do
+    max = Job.option(job, :max_pages)
+    is_integer(max) and max <= run.completed
+  end
+
+  defp identity_key(key, identity, job),
+    do: {key, identity.representation, identity.interpretation, job.kind}
+
   defp control?(job), do: job.kind in [:robots, :sitemap]
   defp queue(%{authority: {_scope, _generation, queue}}), do: queue
   defp bool(true), do: 1
   defp bool(false), do: 0
 
-  # What the frontier and the scheduler keep for a job beside its payload: its
-  # records and index entries, which the constant covers, and its identity.
-  @record_bytes 4_096
+  # The records and index entries that the frontier and the scheduler keep for a
+  # job, beside the terms that name it and its payload.
+  @record_bytes 1_792
+  @pair_bytes 24
+  # The structs that hold a job's own request and redirect rule.
+  @request_bytes 56
+  @rule_bytes 88
 
-  defp bookkeeping_charge(state, job, identity, shared?) do
-    identity = if shared?, do: %{identity | interpretation: nil}, else: identity
-    limit = state.limits.max_frontier_bytes
+  # Relates a job that comes to the run to what the run's jobs have in common: the
+  # request and the interpretation of its identity, which stay for as long as the
+  # run knows the job, and its options and prepared request, which the job ends.
+  # `metadata` and `payload` are what the job keeps itself, `context` and `copied`
+  # what the run adds for it, and `active` what the run has that only it uses.
+  defp share(state, run, job, identity, payload) do
+    {logical, logical_bytes, seen} = Copies.keep(job.logical_key, %{})
+    request = {job.authority, identity.representation}
 
-    case Retained.bytes({job.logical_key, job.authority, identity}, limit) do
-      {:ok, bytes} -> @record_bytes + bytes
-      {:error, _} -> limit + 1
+    {request_id, {authority, representation}, request_bytes, added, seen, requests} =
+      Copies.place(run.requests, request, Copies.bytes(request), seen, &Copies.share/3)
+
+    {requests, request_used} = Copies.join(requests, request_id)
+    identity = share_context(run, %{identity | representation: representation})
+    {context, context_used} = context_growth(state, run, identity)
+    {interpretation, bytes, seen} = share_interpretation(identity.interpretation, seen)
+    identity = %{identity | interpretation: interpretation}
+
+    job = %{job | logical_key: logical, authority: authority}
+    seen = show_request(representation, seen)
+    {copy, job, own, copies} = share_payload(run.copies, job, payload, seen)
+    {copies, copied} = Copies.join(copies, copy)
+
+    run = %{
+      run
+      | requests: requests,
+        contexts: hold_context(run.contexts, identity, context),
+        context_bytes: run.context_bytes + context + added,
+        copies: copies
+    }
+
+    %{
+      job: job,
+      identity: identity,
+      run: run,
+      request: request_id,
+      copy: copy,
+      metadata: @record_bytes + logical_bytes + request_bytes + bytes,
+      payload: own,
+      context: context + added,
+      active: context_used + request_used,
+      copied: copied
+    }
+  end
+
+  defp share_interpretation({logical, context}, seen) when is_map(context) do
+    {logical, bytes, seen} = Copies.keep(logical, seen)
+    {{logical, context}, @pair_bytes + bytes, seen}
+  end
+
+  defp share_interpretation(interpretation, seen),
+    do: {interpretation, Copies.bytes(interpretation), seen}
+
+  # The prepared request names the same request as the representation does.
+  defp show_request({request, _proof}, seen), do: show_request(request, seen)
+  defp show_request(%{} = request, seen), do: Map.put(seen, request, request)
+  defp show_request(_representation, seen), do: seen
+
+  # The copy has neither the request that the identity names, nor the options of
+  # the redirect rule, which are almost those of the job.
+  defp share_payload(copies, job, bytes, seen) do
+    {bare, request} = split_request(job.prepared_request)
+    {bare, rule} = split_rule(bare)
+
+    {copy, {opts, bare}, own, _added, seen, copies} =
+      Copies.place(copies, {job.opts, bare}, bytes, seen, &share_options/3)
+
+    {bare, rule_bytes, seen} = join_rule(bare, rule, opts, seen)
+    {prepared, request_bytes} = join_request(bare, request, seen)
+    job = %{job | opts: opts, prepared_request: prepared}
+    {copy, job, own + rule_bytes + request_bytes, copies}
+  end
+
+  defp share_options({opts, prepared}, {held_opts, held_prepared}, seen) do
+    {opts, opts_bytes, seen} = Copies.share_options(opts, held_opts, seen)
+    {prepared, prepared_bytes, seen} = Copies.share(prepared, held_prepared, seen)
+    {{opts, prepared}, opts_bytes + prepared_bytes, seen}
+  end
+
+  defp split_request(%{equivalence: request} = prepared),
+    do: {%{prepared | equivalence: nil}, request}
+
+  defp split_request(prepared), do: {prepared, nil}
+
+  defp join_request(%{equivalence: nil} = prepared, request, seen) do
+    {request, bytes, _seen} = Copies.keep(request, seen)
+    {%{prepared | equivalence: request}, @request_bytes + bytes}
+  end
+
+  defp join_request(prepared, _request, _seen), do: {prepared, 0}
+
+  defp split_rule(%{context: %{allow_redirect: %{} = rule} = context} = prepared),
+    do: {%{prepared | context: %{context | allow_redirect: nil}}, rule}
+
+  defp split_rule(prepared), do: {prepared, nil}
+
+  defp join_rule(prepared, nil, _opts, seen), do: {prepared, 0, seen}
+
+  defp join_rule(prepared, rule, opts, seen) do
+    {rule, bytes, seen} = Copies.share_options(rule, Job.Options.all(opts), seen)
+    rule = if is_struct(rule, Job.Options), do: %{rule | base: opts}, else: opts
+    prepared = %{prepared | context: %{prepared.context | allow_redirect: rule}}
+    {prepared, @rule_bytes + bytes, seen}
+  end
+
+  # A job ends, or comes again with another identity. Returns the bytes that no
+  # other active job uses: those that the run keeps, and those that it drops.
+  defp leave(run, record) do
+    {contexts, context} = leave_context(run.contexts, record)
+    {requests, request} = Copies.leave(run.requests, record.request)
+    {copies, copied} = Copies.leave(run.copies, record.copy)
+    run = %{run | contexts: contexts, requests: requests, copies: Copies.drop_unused(copies)}
+    {run, context + request, copied}
+  end
+
+  # The jobs of a run that interpret their pages alike hold one context, which
+  # the run pays. `contexts` has it, its bytes, and how many active jobs use it.
+  defp share_context(run, %Identity{interpretation: {logical, context}} = identity)
+       when is_map(context) do
+    case run.contexts do
+      %{^context => {held, _bytes, _jobs}} -> %{identity | interpretation: {logical, held}}
+      _ -> identity
     end
   end
 
-  defp context?(%Identity{interpretation: {_logical, context}}), do: is_map(context)
-  defp context?(_identity), do: false
+  defp share_context(_run, identity), do: identity
 
-  defp context_bytes(state, %Identity{interpretation: {_logical, context}})
-       when is_map(context) do
+  defp context_bytes(state, context) do
     limit = state.limits.max_frontier_bytes
 
     case Retained.bytes(context, limit) do
@@ -1386,25 +1541,8 @@ defmodule Crawler.Frontier do
     end
   end
 
-  defp context_bytes(_state, _identity), do: 0
-
-  # The jobs of a run that interpret their pages alike hold one context, which
-  # the run pays. `contexts` has it, its bytes, and how many active jobs use it.
-  defp share_context(state, key, %Identity{interpretation: {logical, context}} = identity)
-       when is_map(context) do
-    case state.runs[key] do
-      %{contexts: %{^context => {held, _bytes, _jobs}}} ->
-        %{identity | interpretation: {logical, held}}
-
-      _ ->
-        identity
-    end
-  end
-
-  defp share_context(_state, _key, identity), do: identity
-
   # What a job adds to what the run keeps, and to what its active jobs use.
-  defp context_growth(state, run, %Identity{interpretation: {_logical, context}} = identity)
+  defp context_growth(state, run, %Identity{interpretation: {_logical, context}})
        when is_map(context) do
     case run.contexts do
       %{^context => {_held, bytes, 0}} ->
@@ -1414,7 +1552,7 @@ defmodule Crawler.Frontier do
         {0, 0}
 
       _ ->
-        bytes = context_bytes(state, identity)
+        bytes = context_bytes(state, context)
         {bytes, bytes}
     end
   end
@@ -1427,7 +1565,7 @@ defmodule Crawler.Frontier do
 
   defp hold_context(contexts, _identity, _bytes), do: contexts
 
-  # A job ends. Returns the bytes of its context if no other active job uses it.
+  # Returns the bytes of the context if no other active job uses it.
   defp leave_context(contexts, %{identity_key: {_run, _representation, {_, context}, _kind}})
        when is_map(context) do
     {held, bytes, jobs} = Map.fetch!(contexts, context)
@@ -1445,14 +1583,14 @@ defmodule Crawler.Frontier do
     run = state.runs[key]
     job = record.job
     run = if record.status == :pending, do: remove_ready(run, job), else: run
-    {contexts, context} = leave_context(run.contexts, record)
-    active = record.charge.metadata + context
+    {run, held, copied} = leave(run, record)
+    active = record.charge.metadata + held
+    payload = record.charge.payload + copied
 
     run = %{
       run
       | pending: run.pending - 1,
-        contexts: contexts,
-        payload_bytes: run.payload_bytes - record.charge.payload,
+        payload_bytes: run.payload_bytes - payload,
         active_metadata_bytes: run.active_metadata_bytes - active,
         queue_pending: Map.update!(run.queue_pending, queue(job), &(&1 - 1)),
         pending_order: Ring.delete(run.pending_order, id),
@@ -1466,7 +1604,7 @@ defmodule Crawler.Frontier do
       | runs: Map.put(state.runs, key, run),
         jobs: Map.put(state.jobs, id, record),
         pending: state.pending - 1,
-        payload_bytes: state.payload_bytes - state.jobs[id].charge.payload,
+        payload_bytes: state.payload_bytes - payload,
         active_metadata_bytes: state.active_metadata_bytes - active,
         stats: Map.update!(state.stats, :settled, &(&1 + 1))
     }

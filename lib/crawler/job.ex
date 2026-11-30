@@ -1,6 +1,23 @@
 defmodule Crawler.Job do
   @moduledoc false
 
+  defmodule Options do
+    @moduledoc false
+
+    # Options that a job has in common with other jobs: those of `base` without the
+    # `dropped` ones, and the job's own.
+    @derive {Inspect, only: []}
+    @enforce_keys [:base, :own, :dropped]
+    defstruct [:base, :own, :dropped]
+
+    def new(base, own, dropped), do: %__MODULE__{base: base, own: own, dropped: dropped}
+
+    def all(%__MODULE__{base: base, own: own, dropped: dropped}),
+      do: base |> all() |> Map.drop(dropped) |> Map.merge(own)
+
+    def all(opts), do: opts
+  end
+
   @kinds [:fetch, :interpret, :robots, :sitemap, :css_settlement, :alias_settlement, :finalize]
   @enforce_keys [:id, :kind, :authority]
   @derive {Inspect,
@@ -37,6 +54,30 @@ defmodule Crawler.Job do
 
   def new(_kind, _authority, _attrs),
     do: raise(ArgumentError, "invalid job kind or run authority")
+
+  @doc "All options of a job."
+  def options(%{opts: opts}), do: Options.all(opts)
+
+  @doc "The prepared request of a job, with all options of its redirect rule."
+  def prepared_request(
+        %{prepared_request: %{context: %{allow_redirect: %Options{} = opts}}} = job
+      ),
+      do: put_in(job.prepared_request.context.allow_redirect, Options.all(opts)).prepared_request
+
+  def prepared_request(%{prepared_request: prepared}), do: prepared
+
+  @doc "One option of a job."
+  def option(job, key, default \\ nil)
+
+  def option(%{opts: %Options{} = opts}, key, default) do
+    cond do
+      is_map_key(opts.own, key) -> Map.fetch!(opts.own, key)
+      key in opts.dropped -> default
+      true -> Map.get(opts.base, key, default)
+    end
+  end
+
+  def option(%{opts: opts}, key, default), do: Map.get(opts, key, default)
 
   defmodule Identity do
     @moduledoc false

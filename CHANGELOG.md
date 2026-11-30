@@ -45,6 +45,7 @@
 - Finalize a managed archive with up to `:workers` pages rendering at once, each in a workspace sized from its page.
 - Require Req 0.7. Crawler still accepts an adapter function, `:finch_request`, and a Finch pool name, and sends no credentials from the userinfo of a URL. Req 0.7 removes `:output`, replaces a query parameter that `:params` names, and follows a 303, or a POST redirected by a 301 or 302, with a GET that has no body.
 - The Google Search example accepts only the exact Google Search and GitHub hosts, rejects URL credentials, and waits with a bound.
+- The waiting pages of a crawl share one copy of the options and request data that are equal for them, so about 5,500 pages of an archive crawl, instead of about 640, fit the default `:max_frontier_bytes`.
 
 ### Fixed
 

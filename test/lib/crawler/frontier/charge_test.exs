@@ -7,6 +7,7 @@ defmodule Crawler.Frontier.ChargeTest do
   alias Crawler.Job.Identity
   alias Crawler.Options
   alias Crawler.Store.Scheduler
+  alias Crawler.Store.Server.Completion
 
   setup do
     scope = make_ref()
@@ -35,9 +36,148 @@ defmodule Crawler.Frontier.ChargeTest do
     assert charged >= size(state) - size(before)
   end
 
-  test "six hundred waiting jobs with default options fit the default frontier", c do
-    state = admit(Scheduler.new(), c, 1..600)
-    assert Frontier.pending(state.frontier, {c.scope, c.generation}) == 600
+  test "a running job is charged at least what the frontier and the scheduler keep", c do
+    before = run_all(admit(Scheduler.new(), c, 1..64))
+    state = run_all(admit(Scheduler.new(), c, 1..96))
+    charged = bytes(state) - bytes(before)
+    assert charged >= size(state) - size(before)
+  end
+
+  test "five thousand waiting pages of an archive crawl fit the default frontier", c do
+    c = Map.put(c, :proof, make_ref())
+    limits = %{max_pending: 5_000}
+    state = %{Scheduler.new() | frontier: Frontier.new(limits)}
+    assert state.frontier.limits.max_frontier_bytes == 16_777_216
+
+    path = String.duplicate("/some/longer/path", 4)
+    page = &%{url: "https://charge.test#{path}/page-#{&1}", cookie_site: referrer(&1)}
+
+    state =
+      Enum.reduce(1..5_000, state, fn n, state ->
+        {opts, prepared} = request(c, n, Map.merge(limits, page.(n)))
+        {:accepted, _target, state} = Scheduler.admit(state, opts, prepared)
+        state
+      end)
+
+    assert Frontier.pending(state.frontier, {c.scope, c.generation}) == 5_000
+    assert charged(state) <= 16_777_216
+    assert length(run(state, c).copies) <= 3
+    assert length(run(state, c).requests) == 1
+  end
+
+  describe "the copy of the options that jobs have in common" do
+    setup do
+      %{proof: make_ref()}
+    end
+
+    test "is charged once, and released when the last job ends", c do
+      state = admit(Scheduler.new(), c, 1..40)
+      assert [{_id, {opts, _request}, copied, 40}] = run(state, c).copies
+      assert copied >= 8 * :erts_debug.flat_size(opts)
+      assert payload(state) == copied + own_payload(state)
+      assert own_payload(state) < 40 * 1_024
+
+      state = run_all(state)
+      {[last | rest], _} = Enum.split(Map.keys(state.claims), 40)
+      state = Enum.reduce(rest, state, &finish(&2, &1))
+      assert [{_id, _term, ^copied, 1}] = run(state, c).copies
+      assert payload(state) == copied + own_payload(state)
+
+      state = finish(state, last)
+      assert run(state, c).copies == []
+      assert payload(state) == 0
+      assert state.frontier.active_metadata_bytes == 0
+      assert run(state, c).payload_bytes == 0
+    end
+
+    test "is released when the run is cancelled", c do
+      state = settle(admit(Scheduler.new(), c, 1..8), {c.scope, c.generation})
+      assert run(state, c).copies == []
+      assert payload(state) == 0
+
+      {:done, _count, frontier} =
+        Frontier.dispose_batch(state.frontier, {c.scope, c.generation})
+
+      assert Frontier.bytes(frontier) == %{metadata: 0, payload: 0}
+    end
+
+    test "is released when the queue is retired", c do
+      state = admit(Scheduler.new(), c, 1..8)
+      {token, frontier} = Frontier.retire_queue(state.frontier, self())
+      {:done, [], _ids, frontier} = Frontier.retire_queue_batch(frontier, token)
+      assert run(%{frontier: frontier}, c).copies == []
+      assert Frontier.bytes(frontier).payload == 0
+    end
+
+    test "belongs to one run of one scope", c do
+      scope = make_ref()
+      other = %{c | scope: scope, generation: {make_ref(), scope, make_ref()}}
+      next = %{c | generation: {make_ref(), c.scope, make_ref()}}
+
+      state = Scheduler.new() |> admit(c, 1..4) |> admit(other, 1..4) |> admit(next, 1..4)
+      for run <- [c, other, next], do: assert([{_, _, _, 4}] = run(state, run).copies)
+
+      state = settle(state, {c.scope, c.generation})
+      assert run(state, c).copies == []
+      for run <- [other, next], do: assert([{_, _, _, 4}] = run(state, run).copies)
+      assert payload(state) == run(state, other).payload_bytes + run(state, next).payload_bytes
+    end
+
+    test "survives each new attempt with the same charge", c do
+      state = admit(Scheduler.new(), c, 1..4)
+
+      for target <- Map.keys(state.frontier.jobs) do
+        before = Job.options(state.frontier.jobs[target].job)
+        proof = make_ref()
+        again = again(state, target, proof)
+        assert Job.options(again.frontier.jobs[target].job) == %{before | cookie_proof: proof}
+
+        last = Enum.reduce(1..20, again, fn _, state -> again(state, target, proof) end)
+        assert payload(last) == payload(again)
+        assert [{_, _, _, 4}] = run(last, c).copies
+        assert size(last) <= size(again) + 1_024
+
+        settled = settle(last, {c.scope, c.generation})
+        assert run(settled, c).copies == []
+        assert payload(settled) == 0
+      end
+    end
+
+    test "gives each job its own options and its own redirect rule", c do
+      requests =
+        for n <- 1..6 do
+          extra = if rem(n, 2) == 0, do: %{reference_tag: "a", depth: n}, else: %{}
+          request(c, n, extra)
+        end
+
+      state =
+        Enum.reduce(requests, Scheduler.new(), fn {opts, prepared}, state ->
+          {:accepted, _target, state} = Scheduler.admit(state, opts, prepared)
+          state
+        end)
+
+      for {opts, prepared} <- requests do
+        logical = Crawler.URL.canonical(opts.url)
+        records = Map.values(state.frontier.jobs)
+        %{job: job} = Enum.find(records, &(&1.job.logical_key == logical))
+        assert Job.options(job) === opts
+        for {key, value} <- opts, do: assert(Job.option(job, key) === value)
+        assert Job.option(job, :missing, :default) == :default
+
+        claimed = Completion.claimed_options(job, make_ref(), :fetch).prepared_request
+        assert claimed == prepared
+      end
+    end
+
+    test "is not used by a job that differs in most of its bytes", c do
+      [one, two] = for n <- 1..2, do: %{req_options: [headers: [{"x-#{n}", big(n)}]]}
+      {opts, prepared} = request(c, 1, one)
+      {:accepted, _, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {opts, prepared} = request(c, 2, two)
+      {:accepted, target, state} = Scheduler.admit(state, opts, prepared)
+      assert [{_, _, _, 1}, {_, _, _, 1}] = run(state, c).copies
+      assert Job.options(state.frontier.jobs[target].job) === opts
+    end
   end
 
   test "the jobs of a run hold one interpretation context, which the run pays", c do
@@ -157,6 +297,39 @@ defmodule Crawler.Frontier.ChargeTest do
     end
   end
 
+  defp again(state, target, proof) do
+    {:ok, frontier} = Frontier.wait(state.frontier, target, :fork)
+    Scheduler.reattempt(%{state | frontier: frontier}, target, proof)
+  end
+
+  defp run_all(state) do
+    case Scheduler.checkout(state, self()) do
+      {:ok, _claim, _mode, _job, state} -> run_all(state)
+      {:maintenance, state} -> run_all(state)
+      :empty -> state
+    end
+  end
+
+  defp finish(state, claim) do
+    {:ok, state} = Scheduler.complete(state, claim, Crawler.Job.Outcome.new(:succeeded))
+    Scheduler.release(state, claim)
+  end
+
+  defp run(state, c), do: state.frontier.runs[{c.scope, c.generation}]
+  defp payload(state), do: Frontier.bytes(state.frontier).payload
+  defp charged(state), do: state.frontier.active_metadata_bytes + state.frontier.payload_bytes
+
+  defp bytes(state) do
+    bytes = Frontier.bytes(state.frontier)
+    bytes.metadata + bytes.payload
+  end
+
+  defp own_payload(state),
+    do: state.frontier.jobs |> Map.values() |> Enum.map(& &1.charge.payload) |> Enum.sum()
+
+  defp referrer(n), do: "https://charge.test/hub/page-#{div(n, 50)}"
+  defp big(n), do: String.duplicate("#{n}", 40_000)
+
   # Each job comes in its own message, so jobs share nothing.
   defp admit(state, c, range) do
     Enum.reduce(range, state, fn n, state ->
@@ -166,21 +339,23 @@ defmodule Crawler.Frontier.ChargeTest do
     end)
   end
 
-  defp request(c, n) do
+  defp request(c, n, extra \\ %{}) do
     opts =
-      Options.assign_defaults(%{
+      %{
         scope: c.scope,
         generation: c.generation,
         queue: self(),
         url: "https://charge.test/some/longer/path/to/page-#{n}",
         site: "https://charge.test/",
         save_to: "/Users/someone/archives/charge",
-        cookie_proof: nil,
+        cookie_proof: c[:proof],
         req_options: []
-      })
+      }
+      |> Map.merge(extra)
+      |> Options.assign_defaults()
 
     {:ok, prepared} = Crawler.Fetcher.Requester.prepare(Map.drop(opts, [:scope, :generation]))
-    copy({opts, PreparedRequest.bind_cookie_proof(prepared, make_ref())})
+    copy({opts, PreparedRequest.bind_cookie_proof(prepared, opts.cookie_proof || make_ref())})
   end
 
   defp admit_job(state, c, n, context) do

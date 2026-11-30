@@ -97,7 +97,10 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       wait(fn ->
         jobs = root_jobs(c.opts)
         assert length(jobs) == 2
-        assert MapSet.new(jobs, & &1.opts.discovery_mode) == MapSet.new([:fetch, :parse])
+
+        assert MapSet.new(jobs, &Crawler.Job.option(&1, :discovery_mode)) ==
+                 MapSet.new([:fetch, :parse])
+
         assert length(Enum.uniq_by(jobs, & &1.representation_id)) == 1
         assert length(Enum.uniq_by(jobs, & &1.interpretation_id)) == 2
       end)

@@ -329,9 +329,8 @@ defmodule Crawler.RunDispatchAuthorityTest do
     assert [%Crawler.QueueTickets.Ticket{queue: ^queue}] = :queue.to_list(pending)
     assert %{outstanding: 1} = Crawler.QueueTickets.status(queue)
 
-    assert %{job: %{opts: queued}} =
-             :sys.get_state(Store).scheduler.frontier.jobs[bound.target_handle]
-
+    assert %{job: job} = :sys.get_state(Store).scheduler.frontier.jobs[bound.target_handle]
+    queued = Crawler.Job.options(job)
     refute Map.has_key?(queued, :document_styles)
     refute Map.has_key?(queued, :document_style_id)
     OPQ.resume(queue)
