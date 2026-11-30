@@ -775,10 +775,16 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
   # The Store drops the record of the write when the filesystem has ended, so the
   # filesystem is held until the record is read.
-  for ending <- [:return, :killed] do
+  @failed {:failed, {:snapshot, :export_io_failed}}
+  for {ending, status} <- [
+        return: @failed,
+        killed: @failed,
+        deadline: {:limited, {:deadline, :attempt}}
+      ] do
     test "a reserved write with no filesystem completion fails visibly on #{ending}", c do
       parent = self()
       ending = unquote(ending)
+      {state, reason} = unquote(Macro.escape(status))
 
       execute = fn ->
         Execution.run_job(c.opts, fn owned ->
@@ -816,6 +822,12 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
             :killed ->
               Process.exit(self(), :kill)
+
+            :deadline ->
+              lease = owned.execution_lease
+              past = %{owned.crawler_deadline | at: System.monotonic_time(:millisecond)}
+              :sys.replace_state(Store, &put_in(&1.executions[lease].deadline, past))
+              :ok
           end
         end)
       end
@@ -831,13 +843,13 @@ defmodule Crawler.Store.ExportLifecycleTest do
       wait(fn ->
         assert(
           match?(
-            {:ok, %{state: :failed, reason: {:snapshot, :export_io_failed}}},
+            {:ok, %{state: ^state, reason: ^reason}},
             Crawler.Export.Client.status(opts)
           )
         )
       end)
 
-      assert {:error, {:snapshot, :export_io_failed}} = StoreInspection.close_export(opts)
+      assert {:error, ^reason} = StoreInspection.close_export(opts)
       refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
       record = :sys.get_state(Store).exports[{opts.scope, opts.generation}]
       assert record.epoch === epoch

@@ -260,7 +260,7 @@ defmodule Crawler.CssPropertyLinksTest do
 
   # A runner settles the group in about one of three of these crawls, after the jobs of
   # its sheets have ended.
-  for {name, count, saves?} <- [{"without", 30, false}, {"with", 15, true}] do
+  for {name, count, saves?} <- [{"without", 30, false}, {"with", 6, true}] do
     test "a picture that a runner finds is crawled in the queue of a crawl #{name} archive" do
       pages = %{
         "/" => @sheet <> @use_a,

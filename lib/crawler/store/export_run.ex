@@ -1243,12 +1243,21 @@ defmodule Crawler.Store.ExportRun do
   def abandon_reserved(state, opts, epoch, operation) do
     key = {opts[:scope], opts.generation}
 
-    with %{export_operation: {^epoch, ^operation}} <- state.executions[opts.execution_lease],
+    with %{export_operation: {^epoch, ^operation}} = execution <-
+           state.executions[opts.execution_lease],
          %{epoch: ^epoch, helper: %{pending: pending}} <- state.exports[key],
          true <- Map.has_key?(pending, operation) do
-      {:ok, fail(state, key, :export_io_failed)}
+      {:ok, fail(state, key, io_failure(execution))}
     else
       _ -> {{:error, :stale_operation}, state}
+    end
+  end
+
+  # What ended the execution in the middle of a write.
+  defp io_failure(execution) do
+    case Crawler.Deadline.check(execution.deadline) do
+      {:error, {:deadline, _} = reason} -> reason
+      :ok -> :export_io_failed
     end
   end
 

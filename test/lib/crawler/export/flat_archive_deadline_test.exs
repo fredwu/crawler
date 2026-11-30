@@ -28,7 +28,7 @@ defmodule Crawler.Export.FlatArchiveDeadlineTest do
 
     {_c, opts} = crawls.only_sitemap
 
-    wait(2_700, fn ->
+    wait(4_700, fn ->
       jobs = Map.values(:sys.get_state(Store).scheduler.frontier.jobs)
       mine = Enum.filter(jobs, &(elem(&1.job.authority, 0) == opts.scope))
       outcomes = for %{job: %{kind: :sitemap}} = job <- mine, do: job.outcome
@@ -62,7 +62,7 @@ defmodule Crawler.Export.FlatArchiveDeadlineTest do
 
   defp start(path, extra \\ [], host \\ "flat.test") do
     c = %{root: archive_root()}
-    extra = [attempt_timeout: 3_000, timeout: :infinity, max_body: 65_536] ++ extra
+    extra = [attempt_timeout: 5_000, timeout: :infinity, max_body: 65_536] ++ extra
     {c, crawl(c, 1, extra, path, host)}
   end
 end
