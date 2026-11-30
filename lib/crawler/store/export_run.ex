@@ -647,7 +647,8 @@ defmodule Crawler.Store.ExportRun do
     field = if status == :succeeded, do: :document?, else: :failed_document?
 
     with %{^field => false} = record <- state.exports[key],
-         :document <- role(job) do
+         :document <- role(job),
+         true <- page?(record, job) do
       put(state, key, %{record | field => true})
     else
       _ -> state
@@ -655,6 +656,18 @@ defmodule Crawler.Store.ExportRun do
   end
 
   def document(state, _key, _job, _outcome), do: state
+
+  # What these elements have is a document or a picture, which the response says.
+  @embedding_tags ["iframe", "frame", "object", "embed"]
+
+  defp page?(record, job) do
+    if Job.option(job, :reference_tag) in @embedding_tags do
+      response = record.helper.manifest.responses[job.representation_id]
+      Crawler.MediaType.html?(response[:content_type])
+    else
+      true
+    end
+  end
 
   defp document_limit(state, key, reason) do
     case state.exports[key] do

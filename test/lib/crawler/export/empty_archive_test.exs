@@ -27,6 +27,12 @@ defmodule Crawler.Export.EmptyArchiveTest do
     def call(%{path_info: ["a.png"]} = conn, _status),
       do: conn |> put_resp_content_type("image/png") |> send_resp(200, "png")
 
+    def call(%{path_info: ["inner"]} = conn, _status),
+      do: conn |> put_resp_content_type("text/html") |> send_resp(200, "<p>inner")
+
+    def call(conn, {:body, body}),
+      do: conn |> put_resp_content_type("text/html") |> send_resp(200, body)
+
     def call(conn, :image),
       do: conn |> put_resp_content_type("text/html") |> send_resp(200, "<img src='/a.png'>")
 
@@ -44,6 +50,13 @@ defmodule Crawler.Export.EmptyArchiveTest do
     @moduledoc false
     @behaviour Crawler.Scraper.Spec
     def scrape(%{opts: %{html_tag: "a"}}), do: raise("internal")
+    def scrape(page), do: {:ok, page}
+  end
+
+  defmodule RootRaises do
+    @moduledoc false
+    @behaviour Crawler.Scraper.Spec
+    def scrape(%{url: "http://empty.test/"}), do: raise("internal")
     def scrape(page), do: {:ok, page}
   end
 
@@ -83,6 +96,24 @@ defmodule Crawler.Export.EmptyArchiveTest do
 
     assert %{state: :failed, ready?: false, reason: {:snapshot, :no_page}} = export
     refute File.exists?(c.root)
+  end
+
+  # An element that embeds can have a document or a picture.
+  for tag <- [~s|<object data="/a.png">|, ~s|<embed src="/a.png">|, ~s|<iframe src="/a.png">|] do
+    test "a picture of a root that failed is no page (#{tag})", c do
+      options = [assets: ["images"], max_depths: 5, scraper: RootRaises]
+      assert {:failed, export} = archive(c, {:body, unquote(tag)}, options)
+      assert %{state: :failed, reason: {:snapshot, :no_page}} = export
+      refute File.exists?(c.root)
+    end
+  end
+
+  for tag <- [~s|<object data="/inner">|, ~s|<iframe src="/inner">|, ~s|<a href="/inner">i</a>|] do
+    test "a document of a root that failed is a page (#{tag})", c do
+      options = [assets: ["images"], max_depths: 5, scraper: RootRaises]
+      assert {:failed, export} = archive(c, {:body, unquote(tag)}, options)
+      assert %{state: :ready, artifacts: 1} = export
+    end
   end
 
   # The runner of a group has the options of the page that registered it.
