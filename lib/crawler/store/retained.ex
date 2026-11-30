@@ -11,13 +11,14 @@ defmodule Crawler.Store.Retained do
 
   def return_bytes(term, certificate, limit) when is_integer(limit) and limit >= 0 do
     with {:ok, copy} <- copy_bytes(term, limit),
-         {:ok, backing} <- backings([{term, {:known, certificate}, 0}], 0, 0, limit - copy) do
+         {:ok, backing} <-
+           backings([{term, {:known, certificate}, 0}], 0, first_work(), limit - copy) do
       {:ok, copy + backing}
     end
   end
 
   defp measure(term, limit, mode) do
-    case walk([{term, 0}], 0, 0, limit, mode) do
+    case walk([{term, 0}], 0, first_work(), limit, mode) do
       {:ok, bytes} -> {:ok, bytes}
       :limited -> {:error, {:limit, :max_retained_bytes}}
     end
@@ -41,8 +42,19 @@ defmodule Crawler.Store.Retained do
 
   defp walk(items, bytes, work, limit, mode), do: walk(items, bytes, work, limit, mode, 0)
 
-  # A measure visits this many terms at most, so that its turn stays short.
+  # A measure visits this many terms at most. The Store answers every crawl, so its
+  # turn must stay short. Another process may take as long as a page of some
+  # thousand links needs.
   @max_work 100_000
+  @max_process_work 2_000_000
+
+  @doc "The work that a measure begins with, to end after the terms that it may visit."
+  def first_work do
+    case Process.info(self(), :registered_name) do
+      {:registered_name, Crawler.Store} -> 0
+      _other -> @max_work - @max_process_work
+    end
+  end
 
   defp walk(_items, bytes, work, limit, _mode, _space) when bytes > limit or work > @max_work,
     do: :limited

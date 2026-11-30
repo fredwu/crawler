@@ -37,6 +37,33 @@ defmodule Crawler.Store.RetainedTest do
     assert bytes >= 8 * :erts_debug.flat_size(outer)
   end
 
+  test "the Store visits fewer terms than another process" do
+    test = self()
+    list = Enum.to_list(1..150_000)
+    :persistent_term.put(__MODULE__, list)
+    on_exit(fn -> :persistent_term.erase(__MODULE__) end)
+
+    measure = fn ->
+      list = :persistent_term.get(__MODULE__)
+
+      [
+        Retained.bytes(list, @limit),
+        Retained.copy_bytes(list, @limit),
+        Retained.return_bytes(list, nil, @limit)
+      ]
+    end
+
+    :sys.replace_state(Crawler.Store, fn state ->
+      send(test, {:measured, measure.()})
+      state
+    end)
+
+    limited = {:error, {:limit, :max_retained_bytes}}
+    assert_receive {:measured, [^limited, ^limited, ^limited]}
+    assert [{:ok, _bytes}, {:ok, _copy}, {:ok, _returned}] = measure.()
+    assert Retained.bytes([list | Enum.to_list(1..2_000_000)], @limit) == limited
+  end
+
   # The continuation tariff rests on the VM's iterator batch. A VM that returns
   # larger batches must fail here.
   test "a map iterator never holds more entries than the walk pays for" do

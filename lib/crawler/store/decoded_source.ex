@@ -414,7 +414,7 @@ defmodule Crawler.Store.DecodedSource do
   defp measure_context(%{content_type: type, headers: headers} = context, limit)
        when map_size(context) == 2 and (is_binary(type) or is_nil(type)) and
               (is_list(headers) or is_nil(headers)) do
-    with :ok <- safe_terms([{context, 0}], 0, 0),
+    with :ok <- safe_terms([{context, 0}], Retained.first_work(), 0),
          {:ok, bytes} <- Retained.bytes(context, limit),
          true <- is_nil(headers) or proper_list?(headers) || {:error, :invalid_decode_context},
          do: {:ok, bytes}

@@ -90,7 +90,7 @@ Each crawl is bounded. These are per-crawl options too, with the same applicatio
 | `:max_frontier_bytes` | `16_777_216` | Bytes that waiting jobs keep. |
 | `:max_representations` | `10_000` | Distinct effective requests (URL plus credentials and headers). |
 | `:max_interpretations` | `20_000` | Jobs that the run keeps, one for each URL and interpretation context (script goal or stylesheet context). |
-| `:max_retained_bytes` | `67_108_864` | Memory the run keeps for responses, analysis, and archive bookkeeping. Also reported for a page whose analysis has more than 100,000 terms, which a page of about 620 plain links has. |
+| `:max_retained_bytes` | `67_108_864` | Memory the run keeps for responses, analysis, and archive bookkeeping. Also reported for a page whose analysis has more than 2,000,000 terms. A page of 5,000 plain links fits the default limits. |
 | `:max_queue_tickets` | `32` | Outstanding Crawler notifications on one queue. |
 | `:max_tracked_queues` | `1_024` | Queues that Crawler tracks at once. |
 | `:max_control_documents` | `128` | `robots.txt` and sitemap documents. |
