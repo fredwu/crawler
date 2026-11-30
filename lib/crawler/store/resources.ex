@@ -433,13 +433,7 @@ defmodule Crawler.Store.Resources do
   defp released(state, arena) do
     %{executor: executor, free: free} = state.arenas[arena]
 
-    entries =
-      case state.holders[executor] do
-        %{entries: entries} -> :gb_sets.to_list(entries)
-        nil -> []
-      end
-
-    for {:grant, ref} <- entries,
+    for {:grant, ref} <- entries(state, executor),
         %{arena: ^arena} = receipt <- [state.receipts[ref]],
         reduce: free do
       bytes -> bytes + receipt.holders[executor].metadata + sole_bytes(receipt)
@@ -845,6 +839,25 @@ defmodule Crawler.Store.Resources do
         else
           {:error, reason} -> error(state, reason)
         end
+    end
+  end
+
+  @doc """
+  The grants of `arena` to processes other than the ledger's owner that have not been
+  taken, and whose receipt `executor` still holds. One that it gave up has been sent.
+  """
+  def given(state, arena, executor) do
+    for {:probe, ref, holder} <- entries(state, executor),
+        holder != state.owner,
+        %{holders: %{^executor => _, ^holder => %{status: :pending, arena: ^arena}}} <-
+          [state.receipts[ref]],
+        do: {ref, holder}
+  end
+
+  defp entries(state, holder) do
+    case state.holders[holder] do
+      %{entries: entries} -> :gb_sets.to_list(entries)
+      nil -> []
     end
   end
 

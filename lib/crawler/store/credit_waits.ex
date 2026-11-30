@@ -208,16 +208,42 @@ defmodule Crawler.Store.CreditWaits do
   defp open?(_state, nil), do: false
 
   # Grants that a process other than the Store can settle.
-  defp settled?(state, :store), do: settled?(state.resources.tally)
+  defp settled?(state, :store), do: settled?(state, :store, state.resources.tally)
 
   defp settled?(state, run) do
     case state.resources.runs[run] do
       nil -> true
-      record -> settled?(record.tally)
+      record -> settled?(state, run, record.tally)
     end
   end
 
-  defp settled?(tally), do: tally.pending == tally.open_pending
+  defp settled?(state, domain, tally) do
+    case tally.pending - tally.open_pending do
+      0 -> true
+      pending -> pending == undelivered(state, domain)
+    end
+  end
+
+  # The grants that only an execution which waits could still deliver.
+  defp undelivered(state, domain) do
+    grants =
+      for arena <- waits(state, domain),
+          %{executor: executor} = state.resources.arenas[arena],
+          {receipt, holder} <- Resources.given(state.resources, arena, executor),
+          not is_map_key(state.resource_relays, receipt) and idle?(holder),
+          do: holder
+
+    length(grants)
+  end
+
+  # What has been sent to a process is in its mailbox until the process looks at it,
+  # and one that waits for an answer is still at what it looked at.
+  defp idle?(pid) do
+    case Process.info(pid, [:status, :message_queue_len, :current_function]) do
+      [status: :waiting, message_queue_len: 0, current_function: {module, _, _}] -> module != :gen
+      _ -> false
+    end
+  end
 
   # An execution that has died or lost its authority releases what it holds.
   defp held_by_waits?(state, domain) do

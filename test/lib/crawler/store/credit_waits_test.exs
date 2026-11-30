@@ -459,6 +459,99 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert {:ok, %{state: :succeeded}} = Crawler.run_status(crawl)
   end
 
+  # What the maker would send next, such as a stylesheet group's facts to their cache.
+  test "a grant that only a waiting execution can deliver holds no decision up" do
+    holder = spawn_link(fn -> Process.sleep(:infinity) end)
+    {first, second} = start_pair()
+    receipt = give(first, holder)
+    for pid <- [first, second], do: assert(wait_for(pid, 20_000_000) == :credit_busy)
+    assert refuse_until_limit([first, second], 20_000_000) == second
+    assert %{holders: %{^holder => %{status: :pending}}} = held(receipt)
+  end
+
+  test "a grant that its holder has been sent is waited for" do
+    {first, second} = start_pair()
+
+    holder =
+      spawn_link(fn ->
+        receive do
+          :settle -> Process.sleep(:infinity)
+        end
+      end)
+
+    receipt = give(first, holder)
+    send(holder, :payload)
+    for pid <- [first, second], do: assert(wait_for(pid, 20_000_000) == :credit_busy)
+    refute_credit([first, second])
+
+    # It has nothing left to do with it once it has taken the message.
+    send(Process.whereis(Store), {:crawler_resource_settled, receipt, holder, :released})
+    assert refuse_until_limit([first, second], 20_000_000) == second
+  end
+
+  test "a grant of an execution that works, or that gave its own hold up, is waited for" do
+    holder =
+      spawn_link(fn ->
+        receive do
+          _delivery -> Process.sleep(:infinity)
+        end
+      end)
+
+    {first, second} = start_pair()
+    receipt = give(first, holder)
+
+    # The Store took the message to its holder, which has not answered for it.
+    run(first, fn _owned -> {:ok, _ref} = Store.deliver_resource(receipt, holder, :payload) end)
+    wait(fn -> assert {:message_queue_len, 0} = Process.info(holder, :message_queue_len) end)
+    for pid <- [first, second], do: assert(wait_for(pid, 20_000_000) == :credit_busy)
+    refute_credit([first, second])
+    send(Process.whereis(Store), {:crawler_resource_settled, receipt, holder, :retained})
+
+    given = give(first, holder)
+    run(first, fn _owned -> :ok = Store.release_resource(given) end)
+    for pid <- [first, second], do: assert(wait_for(pid, 20_000_000) == :credit_busy)
+    refute_credit([first, second])
+
+    send(Process.whereis(Store), {:crawler_resource_settled, given, holder, :released})
+    assert refuse_until_limit([first, second], 20_000_000) == second
+  end
+
+  test "a grant whose holder waits for an answer is waited for" do
+    {:ok, server} = Agent.start_link(fn -> :ok end)
+    :ok = :sys.suspend(server)
+
+    holder =
+      spawn_link(fn ->
+        receive do
+          :payload -> Agent.get(server, & &1, :infinity)
+        end
+
+        Process.sleep(:infinity)
+      end)
+
+    {first, second} = start_pair()
+    give(first, holder)
+    send(holder, :payload)
+
+    wait(fn ->
+      assert {:current_function, {:gen, _, _}} = Process.info(holder, :current_function)
+    end)
+
+    for pid <- [first, second], do: assert(wait_for(pid, 20_000_000) == :credit_busy)
+    refute_credit([first, second])
+    :ok = :sys.resume(server)
+  end
+
+  defp give(pid, holder) do
+    run(pid, fn owned ->
+      {:ok, receipt} = Store.reserve_resource(owned, :scratch, 10_000, holder)
+      receipt
+    end)
+  end
+
+  defp held(receipt),
+    do: Crawler.Store.Resources.receipt(:sys.get_state(Store).resources, receipt)
+
   test "credit that something can still release is not given up on" do
     state = :sys.get_state(Store)
     assert CreditWaits.quiet?(state, :store)
