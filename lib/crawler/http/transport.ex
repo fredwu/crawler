@@ -1,32 +1,33 @@
 defmodule Crawler.HTTP.Transport do
   @moduledoc false
 
-  alias Crawler.HTTP.Stream
+  alias Crawler.HTTP.FinchAdapter
   alias Crawler.URL.Percent
 
+  @finch [Req.Finch, &Req.Finch.run/1, {Req.Finch, :run, []}]
+  @plug [Req.Plug, &Req.Plug.run/1, {Req.Plug, :run, []}]
+
   def install(request) do
-    if request.adapter == (&__MODULE__.run/1) do
+    if request.adapter == __MODULE__ do
       request
     else
       request
       |> Req.Request.put_private(:crawler_transport_adapter, request.adapter)
-      |> Map.put(:adapter, &__MODULE__.run/1)
+      |> Map.put(:adapter, __MODULE__)
     end
   end
 
   @doc """
   Whether the request's adapter delivers the body in chunks as it arrives. Only
-  the Finch adapter with this boundary's own stream function does; any other
-  adapter may deliver the whole body at once. Ask before the transport runs:
-  it wraps the stream function that this answer reads.
+  the Finch adapter without a caller's stream function does; any other adapter
+  may deliver the whole body at once.
   """
   def streams?(request) do
     adapter = Req.Request.get_private(request, :crawler_transport_adapter)
-    callback = request.options[:finch_request]
-
-    adapter in [&Req.Steps.run_finch/1, {Req.Steps, :run_finch, []}] and
-      (not is_function(callback, 4) or callback == (&Stream.stream/4))
+    adapter in @finch and not is_function(request.options[:finch_request], 4)
   end
+
+  def builtin?(adapter), do: adapter in @finch or adapter in @plug
 
   def run(request) do
     uri = request.url
@@ -52,22 +53,23 @@ defmodule Crawler.HTTP.Transport do
   def mark(request, %Req.Response{}), do: mark(request, :response)
   def mark(request, made), do: Req.Request.put_private(request, :crawler_adapter_made, made)
 
-  defp dispatch(adapter, request, uri) when is_function(adapter, 1) do
-    if adapter == (&Req.Steps.run_finch/1), do: finch(request, uri), else: adapter.(request)
+  defp dispatch(adapter, request, uri) do
+    if adapter in @finch, do: finch(request, uri), else: call(adapter, request)
   end
 
-  defp dispatch({Req.Steps, :run_finch, []}, request, uri), do: finch(request, uri)
+  # Req warns about an adapter that is a function. A caller can still pass one.
+  defp call(adapter, request) when is_atom(adapter), do: adapter.run(request)
+  defp call(adapter, request) when is_function(adapter, 1), do: adapter.(request)
 
-  defp dispatch({module, function, arguments}, request, _uri),
+  defp call({module, function, arguments}, request),
     do: apply(module, function, [request | arguments])
 
   defp finch(request, logical_uri) do
     uri = request.url
     transport_uri = finch_uri(uri)
     outgoing = browser_pool(%{request | url: transport_uri})
-    streaming = preserve_repeated_headers(outgoing)
-    transported = wrap_callbacks(streaming, logical_uri)
-    {returned, response} = Req.Steps.run_finch(transported)
+    transported = wrap_callbacks(outgoing, logical_uri)
+    {returned, response} = FinchAdapter.run(transported)
 
     returned =
       returned
@@ -86,13 +88,19 @@ defmodule Crawler.HTTP.Transport do
       not relaxed_target?(request.url) ->
         request
 
-      Map.has_key?(request.options, :finch) ->
+      chosen_pool?(request.options) ->
         request
 
       true ->
-        request |> Req.Request.put_option(:finch, relaxed_finch(request)) |> drop_pool_options()
+        request |> Req.Request.put_option(:finch, relaxed_pool(request)) |> drop_pool_options()
     end
   end
+
+  # A `:finch` list without a name holds options, and names no pool.
+  defp chosen_pool?(%{finch: finch} = options) when is_list(finch),
+    do: Keyword.has_key?(finch, :name) or Map.has_key?(options, :connect_options)
+
+  defp chosen_pool?(options), do: Map.has_key?(options, :finch)
 
   defp drop_pool_options(request) do
     Req.Request.drop_options(request, [:connect_options, :pool_max_idle_time])
@@ -121,60 +129,20 @@ defmodule Crawler.HTTP.Transport do
   defp hex?(byte) when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F, do: true
   defp hex?(_byte), do: false
 
-  defp relaxed_finch(request) do
-    options = ipv6_options(request)
-    pool_options = relaxed_pool_options(options)
-    name = pool_name(pool_options)
+  defp relaxed_pool(request) do
+    options =
+      if FinchAdapter.ipv6?(request),
+        do: Map.put(request.options, :inet6, true),
+        else: request.options
 
-    case DynamicSupervisor.start_child(Req.FinchSupervisor, finch_child(name, pool_options)) do
-      {:ok, _pid} -> name
-      {:error, {:already_started, _pid}} -> name
-    end
-  end
-
-  defp ipv6_options(request) do
-    if !request.options[:inet6] and (request.url.host || "") =~ ":" do
-      Map.put(request.options, :inet6, true)
-    else
-      request.options
-    end
-  end
-
-  defp relaxed_pool_options(options) do
     options
     |> Req.Finch.pool_options()
+    |> Keyword.merge(Map.get(options, :finch, []))
     |> Keyword.update(
       :conn_opts,
       [skip_target_validation: true],
       &Keyword.put(&1, :skip_target_validation, true)
     )
-  end
-
-  defp pool_name(pool_options) do
-    hash =
-      pool_options
-      |> :erlang.term_to_binary()
-      |> :erlang.md5()
-      |> Base.url_encode64(padding: false)
-
-    Module.concat(__MODULE__, "Pool_" <> hash)
-  end
-
-  defp finch_child(name, pool_options) do
-    {Finch, name: name, pools: %{default: pool_options}}
-  end
-
-  # Req's streamed Finch reducer stores each field with put_header, which keeps
-  # only the last Set-Cookie or Link. Append instead, unless the caller already
-  # replaced :finch_request.
-  defp preserve_repeated_headers(request) do
-    case {request.into, Req.Request.get_option(request, :finch_request)} do
-      {callback, existing} when is_function(callback, 2) and not is_function(existing, 4) ->
-        Req.Request.put_option(request, :finch_request, &Stream.stream/4)
-
-      _other ->
-        request
-    end
   end
 
   defp finch_uri(%URI{query: ""} = uri) do

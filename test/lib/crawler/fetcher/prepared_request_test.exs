@@ -153,7 +153,6 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert_receive :auth
     refute_received {:wire, _, _}
     assert prepared.request.request_steps == []
-    assert prepared.request.current_request_steps == []
     Req.default_options(auth: {:bearer, "changed"}, headers: [{"x-precedence", "changed"}])
     assert {:ok, _} = Requester.send(prepared)
     assert_receive {:wire, url, headers}
@@ -225,6 +224,49 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert {:ok, second} = Requester.prepare(opts)
     assert first.equivalence == second.equivalence
     assert {:ok, %Req.Response{body: "plug body"}} = Requester.send(first)
+  end
+
+  test "a plug decides the adapter wherever it was set" do
+    plug = fn conn -> Plug.Conn.send_resp(conn, 200, "plug") end
+    adapter = fn request -> {request, Req.Response.new(status: 200, body: "adapter")} end
+    set_plug = fn request -> Req.Request.put_option(request, :plug, plug) end
+
+    Req.default_options(plug: plug)
+    opts = %{url: "https://seed.test/", req_options: [adapter: adapter]}
+    assert {:ok, prepared} = Requester.prepare(opts)
+    assert {:ok, %Req.Response{body: "plug"}} = Requester.send(prepared)
+
+    opts = %{url: "https://seed.test/", req_options: [plug: nil]}
+    assert {:ok, prepared} = Requester.prepare(opts)
+    assert prepared.request.private.crawler_transport_adapter == Req.Finch
+
+    Req.default_options(
+      plug: nil,
+      plugins: [&Req.Request.prepend_request_steps(&1, set_plug: set_plug)]
+    )
+
+    assert {:ok, prepared} = Requester.prepare(%{url: "https://seed.test/"})
+    assert {:ok, %Req.Response{body: "plug"}} = Requester.send(prepared)
+  end
+
+  test "a plug that sends chunks has its whole body decoded and bounded" do
+    gzip = :zlib.gzip("chunked body")
+    {head, tail} = :erlang.split_binary(gzip, 8)
+
+    plug = fn conn ->
+      conn =
+        conn
+        |> Plug.Conn.put_resp_header("content-encoding", "gzip")
+        |> Plug.Conn.send_chunked(200)
+
+      {:ok, conn} = Plug.Conn.chunk(conn, head)
+      {:ok, conn} = Plug.Conn.chunk(conn, tail)
+      conn
+    end
+
+    opts = %{url: "https://seed.test/", req_options: [plug: plug]}
+    assert {:ok, %Req.Response{body: "chunked body"}} = Requester.make(opts)
+    assert {:error, {:limit, :max_body}} = Requester.make(Map.put(opts, :max_body, 11))
   end
 
   test "deferred adapters, lazy bodies and response callbacks stay private on repeated sends" do

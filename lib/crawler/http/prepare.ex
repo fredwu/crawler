@@ -13,8 +13,8 @@ defmodule Crawler.HTTP.Prepare do
   alias Crawler.HTTP.Transport
   alias Crawler.URL
 
-  @request_steps ~w(put_user_agent compressed encode_body put_base_url auth put_params put_path_params put_range cache put_plug compress_body checksum put_aws_sigv4)a
-  @response_steps ~w(handle_http_errors redirect http_digest decompress_body verify_checksum decode_body output)a
+  @request_steps ~w(put_user_agent compressed encode_body put_base_url auth put_params put_path_params put_range cache compress_body checksum put_aws_sigv4)a
+  @response_steps ~w(handle_http_errors redirect http_digest decompress_body verify_checksum decode_body)a
   @req_retry_options [:retry, :retry_delay, :retry_log_level, :max_retries]
 
   def run(request, credential_site, context) do
@@ -33,7 +33,7 @@ defmodule Crawler.HTTP.Prepare do
         |> Req.Request.put_new_header("accept-encoding", "gzip, deflate")
 
       with {:ok, request} <- prepare_steps(request),
-           request = without_req_retry(request),
+           request = request |> without_req_retry() |> put_plug(),
            {:ok, url} <- resolve_url(URI.to_string(request.url)) do
         opaque? = opaque? or opaque?(request)
 
@@ -107,7 +107,6 @@ defmodule Crawler.HTTP.Prepare do
       request
       | url: URI.parse(url),
         request_steps: [],
-        current_request_steps: [],
         into: &Exchange.stream/2
     }
   end
@@ -184,19 +183,11 @@ defmodule Crawler.HTTP.Prepare do
   end
 
   defp deferred_behavior?(request) do
-    not builtin_adapter?(request.adapter) or
-      request.options[:finch_request] not in [nil, &Crawler.HTTP.Stream.stream/4] or
+    not Transport.builtin?(request.adapter) or
+      not is_nil(request.options[:finch_request]) or
       request.into not in [nil, &Exchange.stream/2, &Body.stream/2] or
       not (is_nil(request.body) or is_binary(request.body) or is_list(request.body))
   end
-
-  defp builtin_adapter?(adapter) when is_function(adapter, 1) do
-    info = Function.info(adapter)
-    info[:module] == Req.Steps and info[:name] in [:run_finch, :run_plug] and info[:env] == []
-  end
-
-  defp builtin_adapter?({Req.Steps, name, []}) when name in [:run_finch, :run_plug], do: true
-  defp builtin_adapter?(_adapter), do: false
 
   defp builtin?(step, name, names) when name in @request_steps or name in @response_steps do
     name in names and step == Function.capture(Req.Steps, step_function(name), 1)
@@ -225,11 +216,21 @@ defmodule Crawler.HTTP.Prepare do
       |> Req.Request.append_response_steps(crawler_final_url: &capture_final_url/1)
       |> Transport.install()
 
-    %{request | adapter: &Exchange.transport/1}
+    %{request | adapter: Exchange}
   end
 
   defp capture_final_url({request, %Req.Response{} = response}) do
     {request, Req.Response.put_private(response, :crawler_url, URI.to_string(request.url))}
+  end
+
+  # Req reads `:plug` only in `Req.merge/2`, where a later merge can replace the
+  # adapter or the plug without the other. The plug that is left decides.
+  defp put_plug(request) do
+    case Map.fetch(request.options, :plug) do
+      {:ok, plug} when plug not in [nil, false] -> %{request | adapter: Req.Plug}
+      {:ok, _none} when request.adapter == Req.Plug -> %{request | adapter: Req.Finch}
+      _ -> request
+    end
   end
 
   # Retry options from any source (Req defaults, a modifier, or `:req_options`)

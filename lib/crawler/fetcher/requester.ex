@@ -76,11 +76,12 @@ defmodule Crawler.Fetcher.Requester do
         |> Req.Request.register_options(HTTP.options())
         |> Req.merge(@fetch_opts)
         |> Req.merge(timeout_opts(opts[:timeout]))
-        |> Req.merge(url: opts[:url], headers: user_agent(opts))
+        |> Req.merge(headers: user_agent(opts))
         |> Req.merge(headers: modifier.headers(opts))
-        |> Req.merge(Keyword.delete(modifier_opts, :plugins))
-        |> Req.merge(Keyword.delete(opts[:req_options] || [], :plugins))
-        |> Req.merge(url: url)
+        |> Req.merge(Keyword.drop(modifier_opts, [:plugins, :url]))
+        |> Req.merge(Keyword.drop(opts[:req_options] || [], [:plugins, :url]))
+        # `Req.merge/2` would send the userinfo of a URL as Basic credentials.
+        |> Map.put(:url, URI.parse(url))
         |> Req.Request.merge_options(
           crawler_scope: opts[:scope],
           crawler_max_body: opts[:max_body],

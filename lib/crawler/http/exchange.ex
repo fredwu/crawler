@@ -47,18 +47,18 @@ defmodule Crawler.HTTP.Exchange do
     result |> Body.narrow() |> Control.account()
   end
 
-  def transport(request) do
-    request = Redirect.restore_logging(request)
+  def run(request) do
+    request = request |> Redirect.restore_logging() |> Redirect.restore_userinfo()
 
     with :ok <- Execution.check(request),
          :ok <- Body.reserve(request) |> funded(),
          :ok <- Control.start(request) do
-      {returned, response} = run(request)
+      {returned, response} = transport(request)
 
       returned =
         Enum.reduce(
           @execution_private,
-          %{returned | adapter: &transport/1},
+          %{returned | adapter: __MODULE__},
           &Req.Request.put_private(&2, &1, Req.Request.get_private(request, &1))
         )
 
@@ -84,8 +84,8 @@ defmodule Crawler.HTTP.Exchange do
   defp funded(:ok), do: :ok
   defp funded({:error, reason}), do: {:unfunded, reason}
 
-  defp run(request) do
-    Transport.run(%{request | adapter: &Transport.run/1})
+  defp transport(request) do
+    Transport.run(%{request | adapter: Transport})
   catch
     kind, reason ->
       failure = if Execution.failure?(reason), do: reason, else: :unknown_failure

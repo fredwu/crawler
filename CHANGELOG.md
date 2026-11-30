@@ -43,6 +43,7 @@
 - A `robots.txt` request whose run ends returns the error of that run. An unexpected local error blocks its page but is not cached for the origin.
 - Archive staging writes one metadata file for each page, hard-links copied files to their staged source when the filesystem allows it, and no longer fsyncs. Atomicity still covers process and VM failure, not power loss.
 - Finalize a managed archive with up to `:workers` pages rendering at once, each in a workspace sized from its page.
+- Require Req 0.7. Crawler still accepts an adapter function, `:finch_request`, and a Finch pool name, and sends no credentials from the userinfo of a URL. Req 0.7 removes `:output`, replaces a query parameter that `:params` names, and follows a 303, or a POST redirected by a 301 or 302, with a GET that has no body.
 - The Google Search example accepts only the exact Google Search and GitHub hosts, rejects URL credentials, and waits with a bound.
 
 ### Fixed

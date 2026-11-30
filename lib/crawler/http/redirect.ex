@@ -40,11 +40,14 @@ defmodule Crawler.HTTP.Redirect do
   def follow({request, response}) do
     level = Req.Request.get_option(request, :redirect_log_level, false)
 
-    if level != false and request.options[:redirect] != false and
-         response.status in @statuses and hops_remaining?(request) do
-      if location = first_location(response),
-        do: Logger.log(level, ["redirecting to ", Diagnostics.url(location)])
-    end
+    following? =
+      request.options[:redirect] != false and response.status in @statuses and
+        hops_remaining?(request)
+
+    location = if following?, do: first_location(response)
+
+    if location && level != false,
+      do: Logger.log(level, ["redirecting to ", Diagnostics.url(location)])
 
     request =
       request
@@ -52,7 +55,7 @@ defmodule Crawler.HTTP.Redirect do
       |> Req.Request.put_option(:redirect_log_level, false)
 
     exhausted? = not hops_remaining?(request)
-    {request, outcome} = Req.Steps.redirect({request, response})
+    {request, outcome} = request |> hold_userinfo(response, location) |> Req.Steps.redirect()
     {request |> restore_logging() |> exhausted(outcome, exhausted?), outcome}
   end
 
@@ -66,6 +69,31 @@ defmodule Crawler.HTTP.Redirect do
     case Map.fetch(request.private, :crawler_redirect_log_level) do
       {:ok, level} -> Req.Request.put_option(request, :redirect_log_level, level)
       :error -> request
+    end
+  end
+
+  # Req warns about a location with userinfo and removes it. The userinfo is part
+  # of the page's identity, so the next hop gets it back. It is never sent.
+  defp hold_userinfo(request, response, location) do
+    case URI.parse(location || "") do
+      %URI{userinfo: nil} ->
+        {request, response}
+
+      uri ->
+        location = URI.to_string(%{uri | userinfo: nil})
+
+        {Req.Request.put_private(request, :crawler_redirect_userinfo, uri.userinfo),
+         Req.Response.put_header(response, "location", location)}
+    end
+  end
+
+  def restore_userinfo(request) do
+    case Map.pop(request.private, :crawler_redirect_userinfo) do
+      {nil, _private} ->
+        request
+
+      {userinfo, private} ->
+        %{request | private: private, url: %{request.url | userinfo: userinfo}}
     end
   end
 

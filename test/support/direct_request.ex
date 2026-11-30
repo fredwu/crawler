@@ -41,9 +41,10 @@ defmodule Crawler.DirectRequest do
       request =
         Req.new(plugins)
         |> Req.Request.register_options(HTTP.options())
-        |> Req.merge(url: target, headers: headers)
+        |> Req.merge(headers: headers)
         |> Req.merge(options)
         |> Req.merge(headers: headers_options)
+        |> Map.put(:url, URI.parse(target))
         |> Req.Request.merge_options(crawler_options)
 
       context = %PreparedRequest.Context{

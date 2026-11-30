@@ -51,6 +51,33 @@ defmodule Crawler.HTTP.StreamHeadersTest do
     assert pairs(Store.cookie_header(scope, url)) == %{"session" => "abc", "csrf" => "xyz"}
   end
 
+  test "a streamed response keeps the fields of an interim response" do
+    port =
+      serve(fn _request, socket ->
+        :gen_tcp.send(socket, [
+          "HTTP/1.1 103 Early Hints\r\n",
+          "Link: </early.css>; rel=preload\r\n",
+          "Set-Cookie: early=1; Path=/\r\n\r\n"
+        ])
+
+        reply(socket, 200, "OK", [{"LINK", "</app.css>; rel=preload"}], "ok")
+      end)
+
+    scope = unique("stream-interim")
+    url = "http://127.0.0.1:#{port}/interim"
+
+    assert {:ok, response} = get(url, scope)
+    assert response.status == 200
+    assert response.body == "ok"
+
+    assert Req.Response.get_header(response, "link") == [
+             "</early.css>; rel=preload",
+             "</app.css>; rel=preload"
+           ]
+
+    assert pairs(Store.cookie_header(scope, url)) == %{"early" => "1"}
+  end
+
   test "a streamed same-host redirect sends every set-cookie on the next request" do
     parent = self()
 

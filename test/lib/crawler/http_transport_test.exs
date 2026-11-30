@@ -28,7 +28,7 @@ defmodule Crawler.HTTPTransportTest do
       {request, Req.Response.new(status: 200, body: "OK")}
     end
 
-    for adapter <- [&Req.Steps.run_finch/1, {Req.Steps, :run_finch, []}],
+    for adapter <- [Req.Finch, &Req.Finch.run/1, {Req.Finch, :run, []}],
         {suffix, target} <- [{"/search?", "/search?"}, {"/café?", "/caf%c3%a9?"}] do
       uri = "http://example.com" <> suffix
 
@@ -140,7 +140,7 @@ defmodule Crawler.HTTPTransportTest do
     for expected <- ["/start?", "/dir/caf%c3%a9?", "/dir/child?q=%c3%a9"] do
       assert_received {:adapter, uri, installed, private}
       assert URI.to_string(uri) == "http://example.com#{expected}"
-      assert installed == (&Crawler.HTTP.Transport.run/1)
+      assert installed == Crawler.HTTP.Transport
       assert private.crawler_transport_adapter == adapter
     end
 
@@ -204,17 +204,62 @@ defmodule Crawler.HTTPTransportTest do
       {request, response}
     end
 
+    for finch <- [:caller_pool, [name: :caller_pool]] do
+      assert {:ok, _response} =
+               DirectRequest.get("http://example.com/a|b", [],
+                 finch: finch,
+                 finch_request: callback,
+                 retry: false,
+                 redirect_log_level: false
+               )
+
+      assert_received {:pool, "/a|b", :caller_pool}
+      assert_received {:pool, "/plain", :caller_pool}
+      refute_received {:pool, _, _}
+    end
+  end
+
+  test "Finch options without a pool name apply to every target" do
+    owner = self()
+
+    callback = fn request, finch, name, options ->
+      send(owner, {:call, request.url.path, finch.pool_tag, name, options})
+      {request, Req.Response.new(status: 200, body: "OK")}
+    end
+
+    for path <- ["/plain", "/a|b"] do
+      assert {:ok, _response} =
+               DirectRequest.get("http://example.com" <> path, [],
+                 finch: [pool_tag: :bulk, pool_timeout: 7],
+                 receive_timeout: 9,
+                 finch_request: callback
+               )
+
+      assert_received {:call, ^path, :bulk, name, options}
+      assert name == Req.Finch == (path == "/plain")
+      assert Enum.sort(options) == [pool_timeout: 7, receive_timeout: 9]
+    end
+
     assert {:ok, _response} =
-             DirectRequest.get("http://example.com/a|b", [],
-               finch: :caller_pool,
-               finch_request: callback,
-               retry: false,
-               redirect_log_level: false
+             DirectRequest.get("http://example.com/plain", [],
+               finch: [conn_max_idle_time: 10_000],
+               finch_request: callback
              )
 
-    assert_received {:pool, "/a|b", :caller_pool}
-    assert_received {:pool, "/plain", :caller_pool}
-    refute_received {:pool, _, _}
+    assert_received {:call, "/plain", :default, name, []}
+    assert name != Req.Finch
+  end
+
+  test "Finch pool options beside a pool name or connect options are refused" do
+    for options <- [
+          [finch: [name: :caller_pool, conn_max_idle_time: 10_000]],
+          [finch: [conn_max_idle_time: 10_000], connect_options: [timeout: 1_000]]
+        ],
+        path <- ["/plain", "/a|b"] do
+      assert_raise ArgumentError, ~r/cannot set/, fn ->
+        DirectRequest.get("http://example.com" <> path, [], options)
+      end
+    end
   end
 
   test "Finch callbacks see each logical hop while request targets are ASCII" do
