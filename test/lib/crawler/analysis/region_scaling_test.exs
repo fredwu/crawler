@@ -1,12 +1,14 @@
 defmodule Crawler.Analysis.RegionScalingTest do
   # Many facts or regions can come from one attribute, one tag, or one document. The
-  # reductions of a process measure the work of each phase, so the bounds do not
-  # depend on the load of the machine. Linear work doubles with the text, and
-  # quadratic work grows 4 times.
+  # lowest reductions of some runs measure the work of each phase, so the bounds do not
+  # depend on the load of the machine, on other tests, or on collections. Linear work
+  # doubles with the text, and quadratic work grows 4 times.
   use ExUnit.Case, async: true
+  use Crawler.QuietVM
 
   alias Crawler.Analysis
   alias Crawler.Parser.Callbacks
+  alias Crawler.QuietVM
 
   @html "text/html"
   @xhtml "application/xhtml+xml"
@@ -44,7 +46,7 @@ defmodule Crawler.Analysis.RegionScalingTest do
       ] do
     @source {open, unit, size, close}
     @type_option type
-    test "the work of each phase grows linearly with #{name}" do
+    quiet_test "the work of each phase grows linearly with #{name}" do
       {open, unit, size, close} = @source
 
       [one, two, four] =
@@ -55,7 +57,7 @@ defmodule Crawler.Analysis.RegionScalingTest do
     end
   end
 
-  test "the policy of a tag is not read again for each of its candidates" do
+  quiet_test "the policy of a tag is not read again for each of its candidates" do
     [one, two, four] =
       for times <- [1, 2, 4] do
         rel = "preload stylesheet " <> String.duplicate("a ", times * 250)
@@ -86,46 +88,43 @@ defmodule Crawler.Analysis.RegionScalingTest do
       max_xml_attributes: 1_000_000
     }
 
-    task =
-      Task.async(fn ->
-        {analyze, {:ok, analysis}} = work(fn -> Analysis.analyze(source, options) end)
-        {css, {:ok, groups}} = work(fn -> Analysis.css_groups_result(analysis, options) end)
-
-        {interpret, {:ok, collection}} =
-          work(fn -> Analysis.occurrences_result(analysis, options, groups) end)
-
-        {callbacks, {:ok, _groups, _members, collection}} =
-          work(fn -> Callbacks.prepare(analysis, options, collection) end)
-
-        {bind, {:ok, bound}} = work(fn -> Analysis.bind(collection, & &1.region) end)
-        local = fn occurrence -> {:local, "files/#{occurrence.region}/index.html"} end
-
-        {render, {:ok, _body, _stats}} =
-          work(fn -> Analysis.render_with_stats(analysis, bound, local) end)
-
-        {keep, {:ok, _source, _stats}} =
-          work(fn -> Analysis.render_with_stats(analysis, bound, fn _ref -> :keep end) end)
-
-        %{
-          analyze: analyze,
-          css_groups: css,
-          occurrences: interpret,
-          callbacks: callbacks,
-          bind: bind,
-          render: render,
-          keep: keep
-        }
-      end)
-
-    Task.await(task, 60_000)
+    QuietVM.lowest(fn -> run(source, options) end)
   end
 
-  defp work(fun) do
-    {:reductions, start} = Process.info(self(), :reductions)
-    result = fun.()
-    {:reductions, stop} = Process.info(self(), :reductions)
-    {stop - start, result}
+  defp run(source, options) do
+    {analyze, {:ok, analysis}} = QuietVM.reductions(fn -> Analysis.analyze(source, options) end)
+
+    {css, {:ok, groups}} =
+      QuietVM.reductions(fn -> Analysis.css_groups_result(analysis, options) end)
+
+    {interpret, {:ok, collection}} =
+      QuietVM.reductions(fn -> Analysis.occurrences_result(analysis, options, groups) end)
+
+    {callbacks, {:ok, _groups, _members, collection}} =
+      QuietVM.reductions(fn -> Callbacks.prepare(analysis, options, collection) end)
+
+    {bind, {:ok, bound}} =
+      QuietVM.reductions(fn -> Analysis.bind(collection, & &1.region) end)
+
+    {render, {:ok, _body, _stats}} =
+      QuietVM.reductions(fn -> render(analysis, bound, &{:local, "files/#{&1.region}.html"}) end)
+
+    {keep, {:ok, _source, _stats}} =
+      QuietVM.reductions(fn -> render(analysis, bound, fn _occurrence -> :keep end) end)
+
+    %{
+      analyze: analyze,
+      css_groups: css,
+      occurrences: interpret,
+      callbacks: callbacks,
+      bind: bind,
+      render: render,
+      keep: keep
+    }
   end
+
+  defp render(analysis, bound, resolver),
+    do: Analysis.render_with_stats(analysis, bound, resolver)
 
   defp repeat(unit, size),
     do: Enum.map_join(1..size, &String.replace(unit, "~", Integer.to_string(&1)))

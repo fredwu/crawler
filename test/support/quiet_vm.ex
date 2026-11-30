@@ -1,11 +1,17 @@
 defmodule Crawler.QuietVM do
   @moduledoc false
 
-  # Runs the tests of a module that measure the heap of a process in a VM of their
-  # own. When a literal area is released, because a persistent term changed or code
-  # was purged, the VM can give any process an empty old heap of the size of that
-  # area. It counts as the heap of that process, also toward `max_heap_size`. Tests
-  # that run at the same time, and the compiler, release such areas.
+  # Runs the tests of a module that measure the heap or the reductions of a process in
+  # a VM of their own. When a literal area is released, because a persistent term
+  # changed or code was purged, the VM can give any process an empty old heap of the
+  # size of that area. It counts as the heap of that process, also toward
+  # `max_heap_size`. The process is also collected for it, and a collection costs up to
+  # 4,000 reductions. Tests that run at the same time, and the compiler, release such
+  # areas.
+
+  # A new process with this heap is hardly collected while its work is counted.
+  @counted_heap 1_000_000
+  @counted_runs 3
 
   defmacro __using__(_options) do
     quote do
@@ -72,6 +78,37 @@ defmodule Crawler.QuietVM do
     case :peer.call(vm, __MODULE__, :capture, [fun], :infinity) do
       {:ok, result} -> result
       {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+    end
+  end
+
+  @doc "The result of the work and its reductions, in the process of the caller."
+  def reductions(work) do
+    {:reductions, start} = Process.info(self(), :reductions)
+    result = work.()
+    {:reductions, stop} = Process.info(self(), :reductions)
+    {stop - start, result}
+  end
+
+  @doc """
+  The lowest counts of some runs, each in a new process. `count` returns a map of
+  counts. A collection can only add to them.
+  """
+  def lowest(count) do
+    1..@counted_runs
+    |> Enum.map(fn _run -> counted(count) end)
+    |> Enum.reduce(&Map.merge(&1, &2, fn _key, left, right -> min(left, right) end))
+  end
+
+  defp counted(count) do
+    {pid, monitor} =
+      :erlang.spawn_opt(fn -> exit({:counted, count.()}) end, [
+        :monitor,
+        min_heap_size: @counted_heap
+      ])
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, {:counted, counts}} -> counts
+      {:DOWN, ^monitor, :process, ^pid, reason} -> exit(reason)
     end
   end
 
