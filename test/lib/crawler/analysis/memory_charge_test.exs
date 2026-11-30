@@ -4,9 +4,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   # search. A collection copies the live data to a second heap, which the charge
   # also covers, except that a heap can grow twice between two looks at it. So the
   # work also runs in a process that may not have more than `@copying` times its
-  # charge with that heap: the VM ends a process that exceeds its limit. The heap of
-  # a process does not depend on the load of the machine or on its cores, so these
-  # tests give one result per VM version and processor type.
+  # charge with that heap: the VM ends a process that exceeds its limit.
   use ExUnit.Case, async: true
 
   alias Crawler.Analysis
@@ -17,6 +15,9 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   @margin 1.02
   # 99.5 % of the sweep need a factor of at most 1, and most others 1.35.
   @copying 1.35
+  # A small heap grows in steps that do not depend on the document, and where they
+  # fall depends on when the VM interrupts the work. These are the words of one step.
+  @step 46_422
   @module %{content_type: "text/javascript", javascript_goal: :module}
   @classic %{content_type: "text/javascript", javascript_goal: :script}
   @css %{content_type: "text/css"}
@@ -732,7 +733,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
              "#{phase} of #{byte_size(source)} bytes holds #{heap} bytes of heap and #{binaries} " <>
                "of binaries, and is charged #{budget.peak}"
 
-      words = trunc(@copying * (budget.peak - binaries) / 8)
+      words = trunc(@copying * (budget.peak - binaries) / 8) + @step
 
       assert survives?(fn -> work.(source, options) end, words),
              "#{phase} of #{byte_size(source)} bytes is charged #{budget.peak} bytes, and needs " <>
