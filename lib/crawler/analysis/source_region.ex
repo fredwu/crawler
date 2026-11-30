@@ -20,7 +20,7 @@ defmodule Crawler.Analysis.SourceRegion do
   def tags(%__MODULE__{facts: %{tags: %Tags{} = tags}, source: source}, name),
     do: Tags.named(tags, source, name)
 
-  def tags(%__MODULE__{facts: %{tags: tags}}, name), do: Enum.filter(tags, &(&1.name == name))
+  def tags(%__MODULE__{facts: %{tags: tags}}, name), do: Stream.filter(tags, &(&1.name == name))
 
   @doc "The most that the policy of one tag of a document can take."
   def policy_scratch(%__MODULE__{facts: %{tags: %Tags{policy: bytes}}}), do: bytes

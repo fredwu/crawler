@@ -8,6 +8,7 @@ defmodule Crawler.Robots.Directives do
   @url ~r/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>)]+/
   @product ~r/[A-Za-z0-9_-]+/
 
+  @doc "The tags are read one at a time, so they can be a stream."
   def nofollow_result(tags, opts, %Budget{} = budget) do
     retained = budget.retained
 
@@ -124,17 +125,21 @@ defmodule Crawler.Robots.Directives do
   defp header_directives(true, value, tokens, budget), do: directives_block(value, tokens, budget)
 
   defp meta_after_header(true, _tags, _tokens, budget), do: {:ok, true, budget}
-  defp meta_after_header(false, tags, tokens, budget), do: meta_rows(tags, tokens, budget)
 
-  defp meta_rows([], _tokens, budget), do: {:ok, false, budget}
+  defp meta_after_header(false, tags, tokens, budget) do
+    Enum.reduce_while(tags, {:ok, false, budget}, fn tag, {:ok, false, budget} ->
+      case meta_row(tag, tokens, budget) do
+        {:ok, false, budget} -> {:cont, {:ok, false, budget}}
+        stop -> {:halt, stop}
+      end
+    end)
+  end
 
-  defp meta_rows([tag | rest], tokens, budget) do
+  defp meta_row(tag, tokens, budget) do
     active =
       tag.name == "meta" and not tag.closing? and not tag.in_template? and not tag.in_shadow_root?
 
-    with {:ok, blocked, budget} <- meta_block(active, tag, tokens, budget) do
-      if blocked, do: {:ok, true, budget}, else: meta_rows(rest, tokens, budget)
-    end
+    meta_block(active, tag, tokens, budget)
   end
 
   defp meta_block(false, _tag, _tokens, budget), do: {:ok, false, budget}

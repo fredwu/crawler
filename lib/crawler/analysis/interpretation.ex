@@ -176,10 +176,11 @@ defmodule Crawler.Analysis.Interpretation do
     base = opts[:referrer_url] || opts[:document_base] || opts[:url] || ""
     location = opts[:document_url] || opts[:referrer_url] || opts[:url]
 
-    with {:ok, base, budget} <- html_document_base(region, opts, base, budget),
-         {:ok, bases, budget} <- element_bases(region, base, budget),
-         scratch = document_scratch(region, analysis),
-         {:ok, budget} <- Budget.reserve(budget, scratch) do
+    scratch = document_scratch(region, analysis)
+
+    with {:ok, budget} <- Budget.reserve(budget, scratch),
+         {:ok, base, budget} <- html_document_base(region, opts, base, budget),
+         {:ok, bases, budget} <- element_bases(region, base, budget) do
       opts =
         opts
         |> Map.put(:document_base, base)
@@ -339,25 +340,17 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  @doc "Whether the headers of the options, or the document, forbid to follow links."
+  @doc """
+  Whether the headers of the options, or the document, forbid to follow links. One
+  tag is read at a time. The caller has reserved what its reading takes.
+  """
   def nofollow_result(region, opts, budget) do
     meta =
       if region.kind == :html or Crawler.MediaType.xhtml?(opts[:content_type]),
-        do: region |> SourceRegion.tags("meta") |> Enum.filter(&(&1.namespace == :html)),
+        do: region |> SourceRegion.tags("meta") |> Stream.filter(&(&1.namespace == :html)),
         else: []
 
-    {words, bytes} =
-      Enum.reduce(meta, {0, 0}, fn tag, {words, bytes} ->
-        {tag_words, tag_bytes} = HTMLSpans.reference_tag_size(tag)
-        {words + tag_words, bytes + tag_bytes}
-      end)
-
-    hold = Budget.heap(words) + bytes
-
-    with {:ok, budget} <- Budget.reserve(budget, hold),
-         {:ok, nofollow, budget} <- Directives.nofollow_result(meta, opts, budget),
-         {:ok, budget} <- Budget.release(budget, hold),
-         do: {:ok, nofollow, budget}
+    Directives.nofollow_result(meta, opts, budget)
   end
 
   defp document_css(sheets, opts, analysis, budget) do

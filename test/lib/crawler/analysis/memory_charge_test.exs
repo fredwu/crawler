@@ -695,6 +695,49 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     assert live in 200_000..400_000
   end
 
+  # The policy reads each robots tag of a page again, one at a time.
+  quiet_test "the robots policy of a page takes the memory of one tag" do
+    options = options(@html)
+
+    [{few, _heap}, {many, heap}] =
+      for count <- [100, 10_000] do
+        {:ok, analysis} = Analysis.analyze(String.duplicate("<meta name=x>", count), options)
+        analysis = %{analysis | budget: %{analysis.budget | peak: analysis.budget.retained}}
+
+        work = fn ->
+          {:ok, collection} = Analysis.occurrences_result(analysis, options)
+          {:ok, _groups, _members, collection} = Callbacks.prepare(analysis, options, collection)
+          collection.budget.peak - analysis.budget.retained
+        end
+
+        {charge, _live, heap} = traced(work)
+        {charge, heap}
+      end
+
+    assert many == few
+    assert heap < many
+  end
+
+  # The reservation of a tag fails before the tag is read.
+  quiet_test "a tag of a page is read only when its memory is reserved" do
+    value = String.duplicate("&amp;", 2_000)
+    policy = {Crawler.HTMLSpans, :reference_tag_at, 3}
+
+    for source <- ["<base href='#{value}'>", "<meta name=robots content='#{value}'>"] do
+      {:ok, analysis} = Analysis.analyze(source, options(@html))
+      budget = analysis.budget
+      limit = budget.retained + 300_000
+      analysis = %{analysis | budget: %{budget | limit: limit, peak: budget.retained}}
+      :erlang.trace_pattern(policy, true, [:local, :call_count])
+
+      assert Analysis.occurrences_result(analysis, options(@html)) ==
+               {:error, {:limit, :analysis_bytes}}
+
+      assert :erlang.trace_info(policy, :call_count) == {:call_count, 0}
+      :erlang.trace_pattern(policy, false, [:local, :call_count])
+    end
+  end
+
   # A deep nest is refused where its levels exceed the limit, so the text behind
   # that place costs nothing.
   quiet_test "the levels of a script are paid before they are built" do
