@@ -98,7 +98,7 @@ Each crawl is bounded. These are per-crawl options too, with the same applicatio
 | `:max_control_depth` | `16` | Nested sitemap index depth. |
 | `:max_control_entries` | `50_000` | Entries in one control document. |
 | `:max_control_token_bytes` | `65_536` | Bytes of one token or address in a control document. |
-| `:max_analysis_bytes` | `20_000_000` | Memory budget to analyze one document, and the maximum size of its rewritten output. |
+| `:max_analysis_bytes` | `41_943_040` | Memory budget to analyze one document, and the maximum size of its rewritten output. |
 | `:max_analysis_regions` | `100_000` | Source regions in one document. |
 | `:max_analysis_depth` | `16` | Nesting depth of source regions. |
 | `:max_analysis_facts` | `200_000` | Source facts in one document. |

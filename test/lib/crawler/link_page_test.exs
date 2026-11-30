@@ -56,7 +56,7 @@ defmodule Crawler.LinkPageTest do
 
     assert {@links, budget} = Task.await(task, 60_000)
     assert budget.peak < budget.limit
-    assert budget.limit == 20_000_000
+    assert budget.limit == Crawler.Limits.defaults().max_analysis_bytes
   end
 
   defp finished?(_crawl, 0), do: false

@@ -27,15 +27,14 @@ defmodule Crawler.Analysis do
 
   The limit map has eleven keys. A crawl maps its options to this map; a
   standalone `analyze/2` call takes the keys from its options and otherwise uses
-  the standalone defaults, whose allocation and output caps differ from the
-  crawl defaults. The XML defaults follow the `:crawler` application
+  the standalone defaults. The XML defaults follow the `:crawler` application
   configuration.
 
   | Analysis key | Crawl option | Crawl default | Standalone default |
   | --- | --- | ---: | ---: |
   | `:max_bytes` | `:max_body` | `10_485_760` | `10_485_760` |
-  | `:max_total_bytes` | `:max_analysis_bytes` | `20_000_000` | `41_943_040` |
-  | `:max_output_bytes` | `:max_analysis_bytes` | `20_000_000` | `41_943_040` |
+  | `:max_total_bytes` | `:max_analysis_bytes` | `41_943_040` | `41_943_040` |
+  | `:max_output_bytes` | `:max_analysis_bytes` | `41_943_040` | `41_943_040` |
   | `:max_regions` | `:max_analysis_regions` | `100_000` | `100_000` |
   | `:max_depth` | `:max_analysis_depth` | `16` | `16` |
   | `:max_facts` | `:max_analysis_facts` | `200_000` | `200_000` |

@@ -144,7 +144,9 @@ defmodule Crawler.XMLSpansTest do
   end
 
   test "a network path replaces the host of the base around it" do
-    svg = ~s|<svg xml:base="http://a.test/b/"><g xml:base="//h.test/q/"><image href="x"/></g></svg>|
+    svg =
+      ~s|<svg xml:base="http://a.test/b/"><g xml:base="//h.test/q/"><image href="x"/></g></svg>|
+
     {:ok, %{tags: tags}} = xml_analyze(svg, content_type: "image/svg+xml")
 
     tags =
