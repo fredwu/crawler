@@ -1,6 +1,6 @@
 defmodule Crawler.LinkPageTest do
-  # Sync because a page of this size takes most of the memory that all crawls share.
-  use ExUnit.Case, async: false
+  # In a VM of its own because a page of this size takes most of the memory that all crawls share.
+  use Crawler.OwnVM
 
   alias Crawler.Store
   alias Crawler.Store.Page

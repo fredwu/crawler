@@ -1,5 +1,5 @@
 defmodule Crawler.Example.GoogleSearchTest do
-  use ExUnit.Case, async: false
+  use Crawler.OwnVM
 
   import ExUnit.CaptureIO
 

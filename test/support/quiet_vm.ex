@@ -39,10 +39,16 @@ defmodule Crawler.QuietVM do
   def __after_compile__(env, bytecode),
     do: Application.put_env(:crawler_quiet_vm, env.module, bytecode)
 
-  def start(module) do
+  @doc "Another VM with the code paths of this one."
+  def boot do
     paths = for path <- :code.get_path(), path != ~c".", arg <- [~c"-pa", path], do: arg
     args = [~c"+S", ~c"2:2", ~c"+sbwt", ~c"none" | paths]
     {:ok, vm, _node} = :peer.start(%{connection: :standard_io, args: args, wait_boot: 60_000})
+    vm
+  end
+
+  def start(module) do
+    vm = boot()
     {:ok, _started} = :peer.call(vm, Application, :ensure_all_started, [:ex_unit], :infinity)
     bytecode = Application.fetch_env!(:crawler_quiet_vm, module)
     :ok = :peer.call(vm, __MODULE__, :prepare, [module, bytecode, environment()], :infinity)
@@ -51,7 +57,8 @@ defmodule Crawler.QuietVM do
 
   def stop(vm), do: :peer.stop(vm)
 
-  defp environment do
+  @doc "The settings of this VM that the tests in another one need."
+  def environment do
     timeout = Application.fetch_env!(:ex_unit, :assert_receive_timeout)
     [crawler: Application.get_all_env(:crawler), ex_unit: [assert_receive_timeout: timeout]]
   end

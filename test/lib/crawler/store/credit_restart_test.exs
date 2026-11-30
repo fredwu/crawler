@@ -1,6 +1,6 @@
 defmodule Crawler.Store.CreditRestartTest do
-  # Sync because the tests hold almost all of the Store-wide retained budget.
-  use Crawler.TestCase, async: false
+  # In a VM of its own because the tests hold almost all of the Store-wide retained budget.
+  use Crawler.OwnVM, case: Crawler.TestCase
 
   alias Crawler.Store
   alias Crawler.Store.CreditWaits

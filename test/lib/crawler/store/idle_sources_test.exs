@@ -1,6 +1,6 @@
 defmodule Crawler.Store.IdleSourcesTest do
-  # Sync because the tests look at all sources that the Store holds.
-  use Crawler.TestCase, async: false
+  # In a VM of its own because the tests look at all sources that the Store holds.
+  use Crawler.OwnVM, case: Crawler.TestCase
 
   alias Crawler.Frontier.Ring
   alias Crawler.Store

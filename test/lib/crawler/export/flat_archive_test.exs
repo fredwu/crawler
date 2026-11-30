@@ -1,6 +1,6 @@
 defmodule Crawler.Export.FlatArchiveTest do
-  # Sync because the crawls use most of the Store-wide retained budget.
-  use ExUnit.Case, async: false
+  # In a VM of its own because the crawls use most of the Store-wide retained budget.
+  use Crawler.OwnVM
 
   import Crawler.FlatArchiveHelpers
   import Crawler.ManagedSnapshotHelpers

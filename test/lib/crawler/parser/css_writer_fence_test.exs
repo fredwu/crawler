@@ -1,10 +1,6 @@
 defmodule Crawler.Parser.CssWriterFenceTest do
   use ExUnit.Case, async: false
 
-  # Long enough for the gated setup to finish under load, short enough that
-  # waiting it out stays cheap.
-  @expiry 750
-
   import Crawler.ParseHelpers
 
   import Crawler.TestHelpers, only: [wait: 1]
@@ -226,8 +222,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
                  generation: generation,
                  save_to: nil,
                  store: Store,
-                 req_options: Crawler.ReqTestSite.req_options(site),
-                 run_timeout: @expiry
+                 req_options: Crawler.ReqTestSite.req_options(site)
                })
              )
 
@@ -269,6 +264,8 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     :ok = :sys.suspend(CssSheets)
 
     try do
+      StoreInspection.expire_run(opts)
+
       wait(fn ->
         state = :sys.get_state(Store)
         assert state.scopes[c.scope].outcome == {:limited, {:deadline, :run}}

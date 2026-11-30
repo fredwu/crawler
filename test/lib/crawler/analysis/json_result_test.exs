@@ -1,5 +1,5 @@
 defmodule Crawler.Analysis.JSONResultTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Crawler.Analysis
 
