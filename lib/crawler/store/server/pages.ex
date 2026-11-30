@@ -370,7 +370,8 @@ defmodule Crawler.Store.Server.Pages do
     end
   end
 
-  # The page that the redirects of a claim ended at.
+  # The page that the redirects of a claim ended at, if the claim has its alias. A
+  # page that another request loads or has loaded counts beside the redirect.
   defp note_landing(state, _lease, _key, nil), do: state
   defp note_landing(state, _lease, key, key), do: state
 
@@ -402,7 +403,8 @@ defmodule Crawler.Store.Server.Pages do
 
       %{
         state
-        | scheduler: Crawler.Store.Scheduler.count_once(state.scheduler, run, logical, landing)
+        | scheduler:
+            Crawler.Store.Scheduler.count_once(state.scheduler, run, claim, logical, landing)
       }
     else
       _ -> state

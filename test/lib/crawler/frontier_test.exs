@@ -593,7 +593,7 @@ defmodule Crawler.FrontierTest do
     assert Frontier.bytes(state).payload == 0
   end
 
-  describe "count_once/4" do
+  describe "count_once/5" do
     defp redirected(context, order) do
       {from, state} = admit(Frontier.new(), context, :from, :anonymous, :module)
       {page, state} = admit(state, context, :page, :anonymous, :module)
@@ -611,7 +611,7 @@ defmodule Crawler.FrontierTest do
           {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
 
           if name == :from,
-            do: Frontier.count_once(state, key, from.logical_key, page.logical_key),
+            do: Frontier.count_once(state, key, claim, from.logical_key, page.logical_key),
             else: state
         end)
 
@@ -625,7 +625,7 @@ defmodule Crawler.FrontierTest do
 
       # Without its page, or after a failure, it counts as it did.
       key = Frontier.run_key(jobs.from)
-      assert Frontier.count_once(state, key, :other, jobs.page.logical_key) == state
+      assert Frontier.count_once(state, key, make_ref(), :other, jobs.page.logical_key) == state
       assert Frontier.completed(Frontier.reset_completed(state, key), key) == 0
     end
 
@@ -635,8 +635,29 @@ defmodule Crawler.FrontierTest do
       state = Frontier.reset_completed(state, key)
       {:ok, claim, _, state} = Frontier.claim_target(state, jobs.from.id)
       {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
-      state = Frontier.count_once(state, key, jobs.from.logical_key, jobs.page.logical_key)
+      state = Frontier.count_once(state, key, claim, jobs.from.logical_key, jobs.page.logical_key)
       assert Frontier.completed(state, key) == 1
+    end
+
+    test "a claim that did not earn the count of its page takes none away", context do
+      {1, state, jobs} = redirected(context, [:page])
+      {:ok, claim, _, state} = Frontier.claim_target(state, jobs.from.id)
+      {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
+      key = Frontier.run_key(jobs.from)
+      {later, state} = admit(state, context, :from, :credentialed, :module)
+      {:ok, later_claim, _, state} = Frontier.claim_target(state, later.id)
+      {:ok, state} = Frontier.complete(state, later_claim, Outcome.new(:succeeded))
+
+      assert Frontier.count_once(
+               state,
+               key,
+               later_claim,
+               jobs.from.logical_key,
+               jobs.page.logical_key
+             ) ==
+               state
+
+      assert Frontier.completed(state, key) == 2
     end
   end
 

@@ -297,29 +297,27 @@ defmodule Crawler.Frontier do
   end
 
   @doc """
-  Counts two pages of a run as one: a redirect, and the page that it ended at. A
-  page that is not counted yet is taken as counted.
+  Counts two pages of a run as one: a redirect, which `claim` completed, and the
+  page that it ended at. A page that is not counted yet is taken as counted. A
+  claim that did not earn the count of its page changes nothing.
   """
-  def count_once(state, key, logical, landing) do
-    case state.runs[key] do
-      %{retired?: false, count: count, groups: %{^logical => %{counted: count} = group}} = run ->
-        groups = run.groups
+  def count_once(state, key, claim, logical, landing) do
+    with %{retired?: false, count: count, groups: groups} = run <- state.runs[key],
+         %{^logical => %{counted: {^count, ^claim}} = group} <- groups do
+      case groups[landing] do
+        %{counted: {^count, _claim}} ->
+          groups = Map.put(groups, logical, %{group | counted: nil})
+          run = %{run | groups: groups, completed: max(run.completed - 1, 0)}
+          refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
 
-        case groups[landing] do
-          %{counted: ^count} ->
-            groups = Map.put(groups, logical, %{group | counted: nil})
-            run = %{run | groups: groups, completed: max(run.completed - 1, 0)}
-            refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
+        %{succeeded?: false} ->
+          seed(state, key, landing, true)
 
-          %{succeeded?: false} ->
-            seed(state, key, landing, true)
-
-          _ ->
-            state
-        end
-
-      _ ->
-        state
+        _ ->
+          state
+      end
+    else
+      _ -> state
     end
   end
 
@@ -1055,7 +1053,7 @@ defmodule Crawler.Frontier do
       group
       | active: MapSet.delete(group.active, claim),
         succeeded?: succeeded?,
-        counted: if(extra == 1, do: run.count, else: group.counted)
+        counted: if(extra == 1, do: {run.count, claim}, else: group.counted)
     }
 
     reserved? = not group.succeeded? and MapSet.size(group.active) > 0
@@ -1336,7 +1334,7 @@ defmodule Crawler.Frontier do
     do: %{
       active: MapSet.new(),
       succeeded?: false,
-      # The page count that has this page.
+      # The page count that has this page, and the claim that earned it.
       counted: nil,
       queues: Ring.new(),
       cursor: nil,
