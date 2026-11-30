@@ -1138,10 +1138,16 @@ defmodule Crawler.Parser.CssSheets do
 
       nil ->
         release(receipt)
-        send(origin, {ref, {:error, :stale}})
+        send(origin, {ref, ended(committed(state, key).revision, revision)})
         state
     end
   end
+
+  # The result of a later revision came first, and has what this one has.
+  defp ended({cache, latest} = committed, {cache, revision}) when latest > revision,
+    do: {:superseded, committed}
+
+  defp ended(_committed, _revision), do: {:error, :stale}
 
   defp committed(state, {scope, generation, group}) do
     get_in(state.scopes, [{scope, generation}, :groups, group]) || empty_group()

@@ -79,11 +79,7 @@ defmodule Crawler.CssSettlementTest do
       assert [%{worker: ^pid}] = Enum.filter(executions, &(&1.opts.scope == opts.scope))
     end)
 
-    :sys.replace_state(CssSheets, fn state ->
-      true = :erlang.resume_process(pid)
-      state
-    end)
-
+    resume(pid)
     assert {:ok, context} = Task.await(task)
     assert [%{value: "late.png"}] = context.css_tokens.root
   end
@@ -147,6 +143,64 @@ defmodule Crawler.CssSettlementTest do
 
     :ok = :sys.install(CssSheets, {hook, followed, nil})
     hook
+  end
+
+  # The stylesheet of the earlier one was dropped, with the references that it has.
+  test "a revision whose result comes after that of a later one is superseded" do
+    opts = options("css-earlier")
+    hold_registered(opts)
+
+    earlier =
+      Task.async(fn ->
+        Execution.run(sheet(opts, 1), &resolve(&1, "a{background:var(--a,url(earlier.png))}"))
+      end)
+
+    assert_receive {:held, pid}
+
+    # As if it had announced its revision while a third one had the group.
+    key = {{opts.scope, opts.generation}, opts.style_group}
+    :sys.replace_state(Store, fn state -> put_in(state.css_jobs[key].owner, nil) end)
+
+    assert {:ok, context} =
+             Execution.run(
+               sheet(opts, 2),
+               &resolve(&1, "b{background:var(--b,url(later.png))}")
+             )
+
+    pictures = context.css_references |> Map.values() |> List.flatten()
+    assert Enum.map(pictures, & &1.token.value) == ["earlier.png"]
+    resume(pid)
+    assert {:ok, _context} = Task.await(earlier)
+  end
+
+  # Holds the first execution that registers a sheet of the group.
+  defp hold_registered(opts) do
+    hook = make_ref()
+    test = self()
+    group = opts.style_group
+
+    held = fn
+      nil, {:in, {:crawler_resource_delivery, _, _, pid, _, register}}, _process
+      when elem(register, 0) == :register ->
+        if elem(register, 1).style_group == group do
+          true = :erlang.suspend_process(pid)
+          send(test, {:held, pid})
+          :done
+        end
+
+      state, _event, _process ->
+        state
+    end
+
+    :ok = :sys.install(CssSheets, {hook, held, nil})
+    on_exit(fn -> :sys.remove(CssSheets, hook) end)
+  end
+
+  defp resume(pid) do
+    :sys.replace_state(CssSheets, fn state ->
+      true = :erlang.resume_process(pid)
+      state
+    end)
   end
 
   # Two executions announce their revisions before the first of them schedules its own.
