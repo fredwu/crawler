@@ -465,6 +465,109 @@ defmodule Crawler.Store.SchedulerTest do
     assert frontier.metadata_bytes == 0
   end
 
+  describe "the source of a job that a limit ended" do
+    setup do
+      {opts, prepared} = request()
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:ok, claim, :fetch, _job, state} = checkout(state, opts.queue)
+      {:ok, state} = Scheduler.publish(state, claim, source())
+      %{opts: opts, prepared: prepared, owner: owner, claim: claim, state: state}
+    end
+
+    test "is released when the execution has ended, and a later job requests it again", c do
+      {:ok, state} = Scheduler.complete(c.state, c.claim, limit())
+      assert {nil, state} = unused(state)
+      state = Scheduler.release(state, c.claim)
+      assert {%{receipt: :body}, state} = unused(state)
+      assert state.initial_sources == %{}
+      assert {nil, state} = unused(state)
+
+      {:accepted, later, state} =
+        Scheduler.admit(drain(state), %{c.opts | javascript_goal: :module}, c.prepared)
+
+      assert {:ok, claim, :fetch, %{id: ^later}, state} = checkout(drain(state), c.opts.queue)
+      assert {:ok, state} = Scheduler.publish(state, claim, source())
+      assert map_size(state.representations) == 1
+    end
+
+    for {name, join} <- [{"an earlier", :before}, {"a later", :after}] do
+      test "stays for #{name} job until that has ended", c do
+        {second, state} =
+          if unquote(join) == :before do
+            {:accepted, second, state} =
+              Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+
+            {second, finish(state, c.claim, limit())}
+          else
+            state = finish(c.state, c.claim, limit())
+
+            {:accepted, second, state} =
+              Scheduler.admit(state, %{c.opts | javascript_goal: :module}, c.prepared)
+
+            {second, state}
+          end
+
+        assert {nil, state} = unused(state)
+
+        assert {:ok, claim, :interpret, %{id: ^second}, state} =
+                 checkout(drain(state), c.opts.queue)
+
+        assert {nil, state} = unused(state)
+        assert {%{receipt: :body}, _state} = state |> finish(claim, limit()) |> unused()
+      end
+    end
+
+    for ending <- [:succeeded, :failed, :rejected] do
+      test "stays when the limit of another job was no limit of one that #{ending}", c do
+        ending = Outcome.new(unquote(ending), :parser)
+
+        {:accepted, _second, state} =
+          Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+
+        state = finish(state, c.claim, limit())
+        {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
+        state = finish(state, claim, ending)
+
+        {:accepted, _third, state} =
+          Scheduler.admit(state, %{c.opts | html_tag: "img"}, c.prepared)
+
+        {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
+        assert {nil, _state} = state |> finish(claim, limit()) |> unused()
+      end
+    end
+
+    # A new root crawl interprets the kept response of a failed job again.
+    for ending <- [:failed, :rejected, :succeeded] do
+      test "stays after a job that #{ending}", c do
+        state = finish(c.state, c.claim, Outcome.new(unquote(ending), :parser))
+        assert {nil, _state} = unused(state)
+      end
+    end
+  end
+
+  defp limit, do: Outcome.new(:limited, {:limit, :max_retained_bytes})
+
+  defp source,
+    do: %{
+      value: :response,
+      receipt: :body,
+      reuse: %{disposition: :candidate, dependency: :initial}
+    }
+
+  defp finish(state, claim, outcome) do
+    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    Scheduler.release(state, claim)
+  end
+
+  # The source that goes, as the Store takes it.
+  defp unused(state) do
+    case Scheduler.take_unused_source(state) do
+      :empty -> {nil, state}
+      {:ok, nil, state} -> unused(state)
+      {:ok, source, state} -> {source, state}
+    end
+  end
+
   defp private_response(state, claim) do
     {:ok, state} =
       Scheduler.publish(state, claim, %{

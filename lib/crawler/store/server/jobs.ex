@@ -670,6 +670,7 @@ defmodule Crawler.Store.Server.Jobs do
     state = dispatch_direct(state, 16)
     state = notify_direct(state, 16)
     state = retire_direct(state, 16)
+    state = release_unused_sources(state, 16)
     scheduler = state.scheduler
 
     Enum.each(queues, fn queue ->
@@ -681,6 +682,7 @@ defmodule Crawler.Store.Server.Jobs do
         Crawler.Frontier.Ring.size(scheduler.outcomes) > 0 or
         Crawler.Frontier.Ring.size(scheduler.forks) > 0 or
         Crawler.Frontier.Ring.size(scheduler.notifications) > 0 or
+        Crawler.Frontier.Ring.size(scheduler.unused) > 0 or
         Crawler.Frontier.ready?(scheduler.frontier, nil) or
         Crawler.Frontier.Ring.size(state.retired_direct_runs) > 0
 
@@ -1149,6 +1151,20 @@ defmodule Crawler.Store.Server.Jobs do
 
         state = if more?, do: schedule_retirement(state, key), else: state
         drain_retired(state, remaining - 1)
+    end
+  end
+
+  defp release_unused_sources(state, 0), do: state
+
+  defp release_unused_sources(state, remaining) do
+    case Crawler.Store.Scheduler.take_unused_source(state.scheduler) do
+      :empty ->
+        state
+
+      {:ok, source, scheduler} ->
+        %{state | scheduler: scheduler}
+        |> retire_replaced_source(source, nil)
+        |> release_unused_sources(remaining - 1)
     end
   end
 

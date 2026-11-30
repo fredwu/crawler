@@ -22,7 +22,8 @@ defmodule Crawler.Store.Scheduler do
             claims: %{},
             outcomes: Ring.new(),
             notifications: Ring.new(),
-            notification_runs: %{}
+            notification_runs: %{},
+            unused: Ring.new()
 
   def new, do: %__MODULE__{frontier: Frontier.new()}
 
@@ -169,7 +170,16 @@ defmodule Crawler.Store.Scheduler do
           }
       end
 
+    scheduler = if representation, do: share(scheduler, job), else: scheduler
     {:accepted, job.id, schedule(scheduler, key)}
+  end
+
+  # The jobs that can use a representation, besides its owner.
+  defp share(scheduler, job) do
+    value = scheduler.representations[job.representation_id]
+    value = %{value | sharers: [job.id | value.sharers]}
+    representations = Map.put(scheduler.representations, job.representation_id, value)
+    %{scheduler | representations: representations}
   end
 
   # The frontier has the job's identity and request without what other jobs have.
@@ -180,6 +190,7 @@ defmodule Crawler.Store.Scheduler do
       owner: job.id,
       status: :pending,
       waiting: Ring.new(),
+      sharers: [],
       source: nil,
       terminal_reuse: nil,
       terminal_outcome: nil,
@@ -331,16 +342,15 @@ defmodule Crawler.Store.Scheduler do
             &Ring.put(&1, job.representation_id)
           )
 
-        schedule(
-          %{
-            scheduler
-            | frontier: frontier,
-              representations: Map.put(scheduler.representations, job.representation_id, value),
-              run_representations: index,
-              outcomes: wake_waiters(scheduler.outcomes, job.representation_id, value)
-          },
-          key
-        )
+        scheduler = %{
+          scheduler
+          | frontier: frontier,
+            representations: Map.put(scheduler.representations, job.representation_id, value),
+            run_representations: index,
+            outcomes: wake_waiters(scheduler.outcomes, job.representation_id, value)
+        }
+
+        schedule(if(existing, do: share(scheduler, job), else: scheduler), key)
 
       {:limited, key, frontier} ->
         limit_rebound(%{scheduler | frontier: frontier}, id, key)
@@ -691,6 +701,7 @@ defmodule Crawler.Store.Scheduler do
         }
 
         scheduler = if notify?, do: requeue_notification(scheduler, id), else: scheduler
+        scheduler = note_ended(scheduler, job.representation_id, outcome)
 
         case scheduler.representations[job.representation_id] do
           %{owner: ^id, status: :pending} = representation ->
@@ -748,6 +759,82 @@ defmodule Crawler.Store.Scheduler do
 
       _ ->
         scheduler
+    end
+  end
+
+  defp note_ended(scheduler, _representation, %{status: :succeeded}), do: scheduler
+
+  defp note_ended(scheduler, id, _outcome) do
+    case scheduler.representations[id] do
+      %{status: :ready, source: %{}} -> %{scheduler | unused: Ring.put(scheduler.unused, id)}
+      _ -> scheduler
+    end
+  end
+
+  @doc """
+  Takes the source of one representation whose jobs may all have ended. It goes
+  when a limit ended them: the work did not fit, and a later job sends its own
+  request. `nil` when a job can still use it, such as a new root's that interprets
+  the response of a failed job again.
+  """
+  def take_unused_source(scheduler) do
+    case Ring.take(scheduler.unused) do
+      :empty ->
+        :empty
+
+      {:ok, id, unused} ->
+        vacate(%{scheduler | unused: unused}, id, scheduler.representations[id])
+    end
+  end
+
+  defp vacate(scheduler, id, %{status: :ready, source: %{} = source} = value) do
+    if unused?(scheduler, id, value) do
+      value = %{
+        value
+        | status: :vacant,
+          source: nil,
+          attempted?: false,
+          terminal_reuse: nil,
+          terminal_outcome: nil
+      }
+
+      {run, _identity} = scheduler.frontier.jobs[value.owner].representation_key
+      initial = {run, value.initial}
+
+      initial_sources =
+        if scheduler.initial_sources[initial] == id,
+          do: Map.delete(scheduler.initial_sources, initial),
+          else: scheduler.initial_sources
+
+      representations = Map.put(scheduler.representations, id, value)
+
+      {:ok, source,
+       %{scheduler | representations: representations, initial_sources: initial_sources}}
+    else
+      {:ok, nil, scheduler}
+    end
+  end
+
+  defp vacate(scheduler, _id, _value), do: {:ok, nil, scheduler}
+
+  defp unused?(scheduler, id, %{owner: owner, sharers: sharers}) do
+    users = [owner | sharers]
+
+    is_map_key(scheduler.frontier.jobs, owner) and
+      Enum.all?(
+        users,
+        &(user(scheduler, id, &1) in [nil, :limited, :cancelled])
+      ) and
+      Enum.any?(users, &(user(scheduler, id, &1) == :limited)) and
+      not Enum.any?(scheduler.claims, fn {_claim, held} -> held.representation == id end)
+  end
+
+  # How a job that can use the representation has ended. `nil` when it cannot use it.
+  defp user(scheduler, id, job) do
+    case scheduler.frontier.jobs[job] do
+      %{job: %{representation_id: ^id}, outcome: nil} -> :unfinished
+      %{job: %{representation_id: ^id}, outcome: %{status: status}} -> status
+      _ -> nil
     end
   end
 

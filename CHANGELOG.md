@@ -42,6 +42,7 @@
 - A nested or unbalanced script is analyzed in linear work. A script whose argument list has brackets that do not match no longer ends at a limit.
 - A response body is funded as it arrives with a streaming adapter. A request through an adapter that returns the whole body at once, such as `Req.Test`, reserves `:max_body` bytes first, so fewer of them run at once.
 - Large requests take turns when the shared budget cannot hold them together: the oldest keeps the memory that it can still need, and the others wait. When nothing can release the memory that they wait for, one of them ends at once with `{:error, {:limit, :max_retained_bytes}}`, the newest large one first, so a crawl whose large files do not fit the budget reports it without a delay.
+- Drop the response of a request that a limit ended when nothing can use it any more, instead of when its run ends. A later reference to it sends the request again.
 - A body and the copy that Crawler keeps are funded together, so a body close to `:max_body` can reach a memory limit slightly sooner.
 - A `robots.txt` request whose run ends returns the error of that run. An unexpected local error blocks its page but is not cached for the origin.
 - Archive staging writes one metadata file for each page, hard-links copied files to their staged source when the filesystem allows it, and no longer fsyncs. Atomicity still covers process and VM failure, not power loss.

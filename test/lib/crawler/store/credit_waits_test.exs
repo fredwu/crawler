@@ -511,7 +511,11 @@ defmodule Crawler.Store.CreditWaitsTest do
       Enum.count(1..20, &Store.find_processed({"http://localhost/#{&1}.png", crawl.scope}))
 
     assert stored >= 3
-    credit = :sys.get_state(Store).credit
+    %{credit: credit, holds: holds} = :sys.get_state(Store)
+
+    # Those of the images that were not stored are gone; the root page's is kept.
+    sources = Enum.count(holds.receipts, fn {_receipt, held} -> is_map_key(held, :source) end)
+    assert sources == stored + 1
     assert {credit.waits, credit.asked, credit.tried} == {%{}, %{}, %{}}
   end
 
