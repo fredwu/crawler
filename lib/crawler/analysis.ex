@@ -56,6 +56,7 @@ defmodule Crawler.Analysis do
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Occurrence
   alias Crawler.Analysis.Render
+  alias Crawler.HTMLSpans
   alias Crawler.MediaType
 
   @enforce_keys [:root, :regions, :revision, :mode, :limits, :stats]
@@ -69,6 +70,7 @@ defmodule Crawler.Analysis do
     :budget,
     :lexical_key,
     :allocation,
+    places: <<>>,
     source_options: %{}
   ]
 
@@ -99,7 +101,7 @@ defmodule Crawler.Analysis do
   defp analyze_reserved(source, opts, limits, seed) do
     with :ok <- Limits.check(byte_size(source), limits.max_bytes, :source_bytes),
          :ok <- valid_source(source, opts),
-         {:ok, root, regions, stats, budget} <- Lexical.run(source, opts, limits, seed),
+         {:ok, root, regions, places, stats, budget} <- Lexical.run(source, opts, limits, seed),
          {:ok, revision, budget} <-
            revision(source, lexical_options(regions[root].kind, opts), budget),
          {:ok, key, budget} <- lexical_key_result(opts, budget),
@@ -110,6 +112,7 @@ defmodule Crawler.Analysis do
        %__MODULE__{
          root: root,
          regions: regions,
+         places: places,
          revision: revision,
          budget: budget,
          mode: regions[root].kind,
@@ -271,9 +274,12 @@ defmodule Crawler.Analysis do
 
   def css_groups_result(%__MODULE__{} = analysis, context \\ %{}) do
     with {:ok, context} <- context_options(analysis, context),
-         {:ok, budget} <- Budget.begin_work(analysis.budget, analysis.allocation.heap),
-         {:ok, groups, budget} <-
-           Budget.sweeping(fn -> Interpretation.css_groups(analysis, context, budget) end) do
+         do: Budget.sweeping(fn -> css_groups_result(analysis, context, analysis.budget) end)
+  end
+
+  defp css_groups_result(analysis, context, budget) do
+    with {:ok, budget} <- Budget.begin_work(budget, analysis.allocation.heap),
+         {:ok, groups, budget} <- Interpretation.css_groups(analysis, context, budget) do
       {budget, heap} = Budget.finish_work(budget)
       {:ok, %{groups: groups, budget: budget, heap: heap, source_revision: analysis.revision}}
     end
@@ -287,8 +293,10 @@ defmodule Crawler.Analysis do
       when is_function(resolver, 1) do
     resolver = Budget.unswept(resolver)
 
-    with {:ok, budget} <- Budget.begin_work(budget, Map.get(collection, :heap, 0)),
-         do: Budget.sweeping(fn -> bind(collection, refs, budget, resolver) end)
+    Budget.sweeping(fn ->
+      with {:ok, budget} <- Budget.begin_work(budget, Map.get(collection, :heap, 0)),
+           do: bind(collection, refs, budget, resolver)
+    end)
   end
 
   # The struct with its target, and its cells.
@@ -341,17 +349,7 @@ defmodule Crawler.Analysis do
   defp validate_budget(_base, _budget), do: {:error, :invalid_budget_continuation}
 
   @doc false
-  def policy_scratch(tag) do
-    Enum.reduce(tag.attributes, 512, fn attr, bytes ->
-      bytes + 128 * byte_size(attr.name) + policy_bytes(attr.name) * byte_size(attr.decoded)
-    end)
-  end
-
-  # The policy folds the case of these values, and splits `rel` into its tokens.
-  defp policy_bytes("rel"), do: 640
-  defp policy_bytes(name) when name in ["type", "as", "crossorigin", "http-equiv"], do: 256
-  defp policy_bytes("language"), do: 256
-  defp policy_bytes(_name), do: 0
+  def policy_scratch(tag), do: HTMLSpans.policy_scratch(tag.attributes)
 
   @doc false
   def adopt(budget, term), do: adopt_term(budget, term, 0)

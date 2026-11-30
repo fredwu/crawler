@@ -3,85 +3,65 @@ defmodule Crawler.Parser.Callbacks do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Interpretation
   alias Crawler.Analysis.Occurrence
+  alias Crawler.Analysis.Regions
   alias Crawler.HTMLReferences
   alias Crawler.HTMLSpans
-  alias Crawler.MediaType
-  alias Crawler.Robots.Directives
 
   def prepare(analysis, opts, collection),
     do: Budget.sweeping(fn -> project(analysis, opts, collection) end)
 
   defp project(analysis, opts, %{occurrences: occurrences, budget: budget} = collection) do
-    {scratch, words, bytes} = projection_size(analysis, occurrences, opts)
+    documents = for {_id, %{facts: %{tags: _tags}} = region} <- analysis.regions, do: region
+    entry = Budget.cost(:map_entry, 8 + map_size(opts))
+    scratch = length(documents) * entry + Regions.read_scratch(analysis, documents)
 
     with {:ok, budget} <- Budget.begin_work(budget, Analysis.live_heap(analysis, collection)),
          {:ok, budget} <- Budget.reserve(budget, scratch),
-         {:ok, budget} <- Budget.grow(budget, words, bytes),
+         {:ok, budget} <- Budget.grow(budget, 0, entry),
          {:ok, policies, budget} <- document_policies(analysis, opts, budget) do
-      {groups, members} = groups(analysis, opts, occurrences, policies)
+      {groups, members, budget} = groups(analysis, opts, occurrences, policies, budget)
 
       with {:ok, budget} <- Budget.release(budget, scratch) do
         {budget, heap} = Budget.finish_work(budget)
         {:ok, groups, members, Map.merge(collection, %{budget: budget, heap: heap})}
       end
     end
+  catch
+    {:callback_budget, error} -> error
   end
 
-  # Calibrated against `:erts_debug.size/1`. Groups keep one element entry per
-  # document tag and one id cell per occurrence; members keep one entry per
-  # duplicate. Each nested document builds its own options map. Emission builds
-  # one handler options map at a time.
+  # An element with its cell, which a reversal copies, and the cell of an id. An
+  # entry without an element. A duplicate in the list of its representative, or a
+  # representative in the map of them. What finds the duplicates of one element.
   @group_words 8
-  @entry_words 2
-  @occurrence_words 2
-  @member_words 8
-  @seen_words 14
+  @id_words 2
+  @entry_words 7
+  @member_words 2
+  @members_words 10
+  @seen_words 16
 
-  defp projection_size(analysis, occurrences, opts) do
-    {tags, documents} =
-      Enum.reduce(analysis.regions, {0, 0}, fn {_id, region}, {tags, documents} ->
-        case region.facts do
-          %{tags: list} -> {tags + Enum.count(list, &(not &1.closing?)), documents + 1}
-          _other -> {tags, documents}
-        end
-      end)
-
-    count = length(occurrences)
-    repeats = repeats(occurrences, analysis.regions, nil, 0)
-    entry = Budget.cost(:map_entry, 8 + map_size(opts))
-
-    scratch =
-      documents * entry + Budget.heap(@occurrence_words, count) +
-        Budget.heap(@seen_words, repeats)
-
-    {scratch, @group_words * tags + @entry_words * count + @member_words * repeats, entry}
-  end
-
-  # Only references of one tag, or of one stylesheet, can be duplicates. The
-  # references of a tag follow each other.
-  defp repeats([%{region: id} | occurrences], regions, previous, count) do
-    tag = regions[id].metadata[:tag]
-    span = if tag, do: tag.span
-    count = if tag == nil or span == previous, do: count + 1, else: count
-    repeats(occurrences, regions, span, count)
-  end
-
-  defp repeats([], _regions, _previous, count), do: count
-
-  defp groups(analysis, opts, occurrences, policies) do
+  defp groups(analysis, opts, occurrences, policies, budget) do
     root = analysis.regions[analysis.root]
 
     case root.kind do
       kind when kind in [:html, :xml] ->
-        document(analysis, root, opts, occurrences, policies, %{})
+        {groups, _occurrences, members, budget} =
+          document(analysis, root, opts, policies, {occurrences, %{}, budget})
+
+        {groups, members, budget}
 
       :css ->
-        {kept, members} = deduplicate(occurrences, %{}, &plain?(&1, analysis))
-        {entries(kept), members}
+        {kept, members, budget} =
+          deduplicate(occurrences, %{}, budget, &plain?(&1, analysis))
+
+        {groups, budget} = entries(kept, budget)
+        {groups, members, budget}
 
       _kind ->
-        {entries(occurrences), %{}}
+        {groups, budget} = entries(occurrences, budget)
+        {groups, %{}, budget}
     end
   end
 
@@ -137,100 +117,88 @@ defmodule Crawler.Parser.Callbacks do
     end
   end
 
-  defp entries(occurrences), do: Enum.map(occurrences, &{:entry, &1.id})
-
-  defp document(analysis, region, opts, occurrences, policies, members) do
-    tags = region.facts.tags
-    opts = Map.put(opts, :robots_nofollow, Map.fetch!(policies, region.id))
-    {own, occurrences} = take_region(occurrences, region.id, region.id, analysis.regions, [])
-    state = {region.children, occurrences, members}
-
-    {groups, {_children, _occurrences, members}} =
-      Enum.reduce(tags, {[], state}, fn
-        %{closing?: true}, result -> result
-        %{in_template?: true}, result -> result
-        tag, {groups, state} -> tag_group(tag, region, opts, analysis, policies, groups, state)
-      end)
-
-    {Enum.reverse(Enum.reverse(entries(own)), Enum.reverse(groups)), members}
+  defp entries(occurrences, budget) do
+    Enum.map_reduce(occurrences, budget, fn occurrence, budget ->
+      {{:entry, occurrence.id}, take!(Budget.grow(budget, @entry_words))}
+    end)
   end
 
-  # The children of a document are in the order of its tags, and its occurrences
-  # are in the order of its children, so both are taken from their lists in turn.
-  defp tag_group(tag, region, opts, analysis, policies, groups, {children, occurrences, members}) do
-    {found, nested, children, occurrences, members} =
-      take_children(tag, region, opts, analysis, policies, [], [], {
-        children,
-        occurrences,
-        members
-      })
+  defp take!({:ok, budget}), do: budget
+  defp take!({:error, _reason} = error), do: throw({:callback_budget, error})
+
+  defp document(analysis, region, opts, policies, {occurrences, members, budget}) do
+    opts = Map.put(opts, :robots_nofollow, Map.fetch!(policies, region.id))
+    {own, occurrences} = take_region(occurrences, region.id, region.id, analysis, [])
+
+    {groups, {occurrences, members, budget}} =
+      Regions.walk(
+        analysis,
+        region,
+        {[], {occurrences, members, budget}},
+        fn tag, children, result ->
+          {:cont, tag_group(tag, children, region, opts, analysis, policies, result)}
+        end
+      )
+
+    {own, budget} = entries(own, budget)
+    {own ++ Enum.reverse(groups), occurrences, members, budget}
+  end
+
+  # The occurrences are in the order of the children of their document.
+  defp tag_group(tag, children, region, opts, analysis, policies, {groups, state}) do
+    {found, nested, {occurrences, members, budget}} =
+      Enum.reduce(children, {[], [], state}, fn child, result ->
+        take_child(child, region, opts, analysis, policies, result)
+      end)
+
+    Budget.collect(budget)
+    found = Enum.concat(Enum.reverse(found))
+    nested = Enum.concat(Enum.reverse(nested))
 
     if found != [] or nested != [] or
          HTMLReferences.reference_element?(tag, HTMLSpans.policy_attributes(tag), opts) do
       {plain, refs} = Enum.split_with(found, &plain?(&1, analysis))
+      names = Map.new(children, &{&1.id, &1.metadata[:name]})
+      budget = take!(Budget.grow(budget, @group_words + @id_words * length(found)))
 
-      {plain, members} =
+      {plain, members, budget} =
         plain
-        |> ordered_plain(tag, opts, analysis)
-        |> deduplicate(members, fn _occurrence -> true end)
+        |> ordered_plain(tag, opts, names)
+        |> deduplicate(members, budget, fn _occurrence -> true end)
 
       group = {:element, Enum.map(plain ++ refs, & &1.id), nested}
-      {[group | groups], {children, occurrences, members}}
+      {[group | groups], {occurrences, members, budget}}
     else
-      {groups, {children, occurrences, members}}
+      {groups, {occurrences, members, budget}}
     end
   end
 
-  defp take_children(
-         tag,
-         region,
-         opts,
-         analysis,
-         policies,
-         found,
-         nested,
-         {children, occurrences, members}
-       ) do
-    case next_child(children, tag, analysis.regions) do
-      nil ->
-        {Enum.concat(Enum.reverse(found)), Enum.concat(Enum.reverse(nested)), children,
-         occurrences, members}
+  defp take_child(child, region, opts, analysis, policies, {found, nested, state}) do
+    {occurrences, members, budget} = state
+    {own, occurrences} = take_region(occurrences, child.id, region.id, analysis, [])
 
-      {child, children} ->
-        {own, occurrences} = take_region(occurrences, child.id, region.id, analysis.regions, [])
+    if srcdoc?(child) do
+      nested_opts =
+        opts
+        |> Map.drop([:headers, :robots_nofollow])
+        |> Map.put(:content_type, "text/html")
 
-        if srcdoc?(child) do
-          nested_opts =
-            opts
-            |> Map.drop([:headers, :robots_nofollow])
-            |> Map.put(:content_type, "text/html")
+      {groups, _own, members, budget} =
+        document(analysis, child, nested_opts, policies, {own, members, budget})
 
-          {groups, members} = document(analysis, child, nested_opts, own, policies, members)
-          state = {children, occurrences, members}
-          take_children(tag, region, opts, analysis, policies, found, [groups | nested], state)
-        else
-          state = {children, occurrences, members}
-          take_children(tag, region, opts, analysis, policies, [own | found], nested, state)
-        end
+      {found, [groups | nested], {occurrences, members, budget}}
+    else
+      {[own | found], nested, {occurrences, members, budget}}
     end
   end
 
-  defp next_child([id | children], %{span: span}, regions) do
-    case regions[id] do
-      %{metadata: %{tag: %{span: ^span}}} = child -> {child, children}
-      _other -> nil
-    end
-  end
-
-  defp next_child([], _tag, _regions), do: nil
-
-  defp take_region([occurrence | rest] = occurrences, child, parent, regions, taken) do
-    if direct_child(occurrence.region, parent, regions) == child,
-      do: take_region(rest, child, parent, regions, [occurrence | taken]),
+  defp take_region([occurrence | rest] = occurrences, child, parent, analysis, taken) do
+    if direct_child(occurrence.region, parent, analysis) == child,
+      do: take_region(rest, child, parent, analysis, [occurrence | taken]),
       else: {Enum.reverse(taken), occurrences}
   end
 
-  defp take_region([], _child, _parent, _regions, taken), do: {Enum.reverse(taken), []}
+  defp take_region([], _child, _parent, _analysis, taken), do: {Enum.reverse(taken), []}
 
   defp document_policies(analysis, opts, budget) do
     Enum.reduce_while(analysis.regions, {:ok, %{}, budget}, fn
@@ -262,22 +230,17 @@ defmodule Crawler.Parser.Callbacks do
         {:ok, true, budget}
 
       true ->
-        meta =
-          if region.kind == :html or MediaType.xhtml?(opts[:content_type]),
-            do: Enum.filter(region.facts.tags, &(&1.namespace == :html)),
-            else: []
-
-        Directives.nofollow_result(meta, opts, budget)
+        Interpretation.nofollow_result(region, opts, budget)
     end
   end
 
-  defp direct_child(id, parent, _regions) when id == parent, do: id
+  defp direct_child(id, parent, _analysis) when id == parent, do: id
 
-  defp direct_child(id, parent, regions) do
-    case regions[id].parent do
-      ^parent -> id
-      nil -> nil
-      previous -> direct_child(previous, parent, regions)
+  defp direct_child(id, parent, analysis) do
+    case Regions.owner(analysis, id) do
+      {^parent, _kind} -> id
+      {nil, _kind} -> nil
+      {previous, _kind} -> direct_child(previous, parent, analysis)
     end
   end
 
@@ -286,16 +249,17 @@ defmodule Crawler.Parser.Callbacks do
   defp plain?(%{encoding: {:source_map, _kind, _note}}, _analysis), do: false
 
   defp plain?(occurrence, analysis) do
-    analysis.regions[occurrence.region].kind in [:attribute, :css]
+    {_parent, kind} = Regions.owner(analysis, occurrence.region)
+    kind in [:attribute, :css]
   end
 
-  defp ordered_plain(occurrences, tag, opts, analysis) do
+  defp ordered_plain(occurrences, tag, opts, names_by_region) do
     names = HTMLReferences.tag_attributes(tag, HTMLSpans.policy_attributes(tag), opts)
     positions = names |> Enum.with_index() |> Map.new()
 
     Enum.sort_by(occurrences, fn occurrence ->
-      region = analysis.regions[occurrence.region]
-      attribute = Map.get(positions, region.metadata[:name], length(names))
+      name = names_by_region[occurrence.region]
+      attribute = Map.get(positions, name, length(names))
 
       offset =
         case occurrence.span do
@@ -303,37 +267,41 @@ defmodule Crawler.Parser.Callbacks do
           nil -> :infinity
         end
 
-      {attribute, region.id, offset}
+      {attribute, occurrence.region, offset}
     end)
   end
 
-  defp deduplicate(occurrences, members, eligible?) do
-    {kept, _seen, own} =
-      Enum.reduce(occurrences, {[], %{}, %{}}, fn occurrence, {kept, seen, own} ->
-        key = emission_key(occurrence)
+  defp deduplicate([], members, budget, _eligible?), do: {[], members, budget}
+  defp deduplicate([occurrence], members, budget, _eligible?), do: {[occurrence], members, budget}
 
-        case {eligible?.(occurrence), Map.fetch(seen, key)} do
-          {true, {:ok, representative}} ->
-            own =
-              Map.update(
-                own,
-                representative,
-                [occurrence.id, representative],
-                &[occurrence.id | &1]
-              )
+  defp deduplicate(occurrences, members, budget, eligible?) do
+    seen = Budget.heap(@seen_words, length(occurrences))
+    budget = take!(Budget.reserve(budget, seen))
 
-            {kept, seen, own}
-
-          {true, :error} ->
-            {[occurrence | kept], Map.put(seen, key, occurrence.id), own}
-
-          {false, _found} ->
-            {[occurrence | kept], seen, own}
-        end
-      end)
+    {kept, _seen, own, budget} =
+      Enum.reduce(occurrences, {[], %{}, %{}, budget}, &first_or_member(&1, &2, eligible?))
 
     own = Map.new(own, fn {representative, ids} -> {representative, Enum.reverse(ids)} end)
-    {Enum.reverse(kept), Map.merge(members, own)}
+    budget = take!(Budget.release(budget, seen))
+    {Enum.reverse(kept), Map.merge(members, own), budget}
+  end
+
+  defp first_or_member(occurrence, {kept, seen, own, budget}, eligible?) do
+    key = emission_key(occurrence)
+
+    case {eligible?.(occurrence), Map.fetch(seen, key)} do
+      {true, {:ok, representative}} ->
+        words = if is_map_key(own, representative), do: 0, else: @members_words
+        budget = take!(Budget.grow(budget, words + @member_words))
+        first = [occurrence.id, representative]
+        {kept, seen, Map.update(own, representative, first, &[occurrence.id | &1]), budget}
+
+      {true, :error} ->
+        {[occurrence | kept], Map.put(seen, key, occurrence.id), own, budget}
+
+      {false, _found} ->
+        {[occurrence | kept], seen, own, budget}
+    end
   end
 
   defp emission_key(occurrence),

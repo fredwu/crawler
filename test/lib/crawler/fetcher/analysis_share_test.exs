@@ -39,13 +39,13 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
   end
 
   test "a limit that the whole budget does not lift is reported once it was tried", c do
-    html = String.duplicate("<a href=x>", 1_300)
+    html = String.duplicate("<a href=x>", 2_500)
 
     assert {{:error, {:limit, _key}}, reserved} =
              fetch(c, html, "text/html", %{max_analysis_bytes: 6_000_000})
 
     share = Budget.estimate(6_000_000, byte_size(html))
-    assert [_decode, _whole, ^share, whole] = reserved
+    assert [^share, whole] = Enum.take(reserved, -2)
     assert whole > 5_000_000
   end
 

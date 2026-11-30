@@ -102,8 +102,8 @@ defmodule Crawler.Export.Finalizer do
   # one resolution at a time holds 512 bytes per byte of its URL.
   defp increment(metadata, longest),
     do:
-      4 * metadata.source_bytes + 4_096 * metadata.bound_budget.counts.occurrences +
-        1_024 * longest + 32_768
+      4 * metadata.source_bytes + 6_144 * metadata.bound_budget.counts.occurrences +
+        1_024 * longest + 131_072
 
   defp url_bytes(%{url: url}) when is_binary(url), do: byte_size(url)
   defp url_bytes(_edge), do: 0

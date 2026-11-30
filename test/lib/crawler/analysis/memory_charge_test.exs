@@ -2,20 +2,21 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   # A charge must cover what the work holds: its heap and its binaries. Each text
   # below is the worst found for one part of the scanners, by construction or by a
   # search. A collection copies the live data to a second heap, which the charge
-  # does not cover. The work also runs in a process that may not have more than
-  # `@copying` times its charge with that heap: the VM ends a process that exceeds
-  # its limit. The heap of a process does not depend on the load of the machine or
-  # on its cores, so these tests give one result per VM version and processor type.
+  # also covers, except that a heap can grow twice between two looks at it. So the
+  # work also runs in a process that may not have more than `@copying` times its
+  # charge with that heap: the VM ends a process that exceeds its limit. The heap of
+  # a process does not depend on the load of the machine or on its cores, so these
+  # tests give one result per VM version and processor type.
   use ExUnit.Case, async: true
 
   alias Crawler.Analysis
   alias Crawler.Parser.Callbacks
 
   # The charge is at least 2 % above the heap and the binaries. The lowest margin
-  # that a sweep over 45 sizes per text found is 7 %, on x86.
+  # that a sweep over 12 sizes per text found is 13 %, on x86.
   @margin 1.02
-  # The highest factor that the sweep found is 1.55, on x86.
-  @copying 1.75
+  # 99.5 % of the sweep need a factor of at most 1, and most others 1.35.
+  @copying 1.35
   @module %{content_type: "text/javascript", javascript_goal: :module}
   @classic %{content_type: "text/javascript", javascript_goal: :script}
   @css %{content_type: "text/css"}
@@ -436,28 +437,64 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert budget.peak < 1_000_000
     end
 
-    # The peak is the one of the charge before XML and JSON were calibrated, with
-    # the 16 KB that a phase costs more since then.
-    test "a shop page of 300 KB is not charged more" do
-      card =
-        ~s|<li class="card" data-id="~"><a href="/products/~"><img src="/i/~.jpg" | <>
-          ~s|srcset="/i/~-1.jpg 1x, /i/~-2.jpg 2x" alt="Item"></a><h3><a href="/products/~">| <>
-          ~s|Item ~</a></h3><p class="price">$12.00</p>#{fill("lorem ipsum ", 600)}</li>|
-
+    test "a shop page of 300 KB takes less than 2.5 MB" do
       source =
         "<link rel=stylesheet href=/a.css><script src=/a.js></script><style>" <>
           fill(".a:hover{color:#fff;margin:0 1px}", 60_000) <>
           "</style><script>" <>
           fill(~S|function a(e,t){return t.q(/a/g)};|, 155_000) <>
-          "</script><ul>" <> repeat(card, 110) <> "</ul>"
+          "</script><ul>" <> cards(110) <> "</ul>"
 
       assert byte_size(source) > 300_000
       assert {budget, 552} = analyzed(source, @html)
-      assert budget.peak <= 5_770_366 + 16_384
+      assert budget.peak < 2_500_000
+    end
+
+    # Each card has five references.
+    test "a shop page of 1 MB that has only cards is analyzed" do
+      source = cards(1_250)
+      assert byte_size(source) > 1_000_000
+      assert {budget, 6_250} = analyzed(source, @html)
+      assert budget.peak < 19_000_000
+
+      {{budget, held}, live, heap} = traced(fn -> measure(&prepare/2, source, options(@html)) end)
+      assert heap + max(held, live - byte_size(source)) < budget.peak
+    end
+
+    test "a page of 5,000 plain links is analyzed" do
+      source = repeat(~s|<p><a href="/p/~">page ~</a></p>\n|, 5_000)
+      assert {budget, 5_000} = analyzed(source, @html)
+      assert budget.peak < 16_000_000
     end
 
     test "a stylesheet of 2 MB without references is analyzed" do
       assert {_budget, 0} = analyzed(fill(".a-1{margin:1rem!important}", 2_000_000), @css)
+    end
+  end
+
+  # The results of the phases before it are on the heap, and the garbage of the
+  # phases is not.
+  test "the charge of a rendering covers its heap" do
+    for {name, source, options} <- [
+          {"cards", cards(20), @html},
+          {"many cards", cards(400), @html},
+          {"links", repeat(~s|<li><a href="/p~">Page ~</a></li>|, 1_500), @html},
+          {"one link", "<a href=x>", @html},
+          {"references", repeat(~s|<a href="a&amp;b~">|, 800), @html},
+          {"styles", repeat(~s|<p style="background:url(a~.png)">|, 400), @html},
+          {"sheet", repeat(".c~{background:url(/i/~.png)}", 800), @css},
+          {"documents", repeat("<iframe srcdoc='&lt;a href=x~>'></iframe>", 200), @html},
+          {"drawing", "<svg>" <> repeat(~s|<use href="a~.svg#b"/>|, 600) <> "</svg>", @svg},
+          {"bases", "<svg>" <> repeat(~s|<a xml:base="a~/" href="b"/>|, 400) <> "</svg>", @svg},
+          {"imports", repeat(~s|import "./m~.js";\n|, 1_000), @module},
+          {"icons", ~s|{"icons":[| <> repeat(~s|{"src":"/i/~.png"},|, 800) <> "{}]}", @manifest}
+        ],
+        target <- [:local, :online] do
+      {peak, heap, binaries} = rendered(source, options(options), target)
+
+      assert @margin * (heap + binaries) <= peak,
+             "#{name} to #{target} hold #{heap} bytes of heap and #{binaries} of binaries, and " <>
+               "are charged #{peak}"
     end
   end
 
@@ -495,11 +532,11 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   test "a phase that fails leaves no garbage behind" do
-    limited = Map.put(options(@html), :max_total_bytes, 1_500_000)
+    limited = Map.put(options(@svg), :max_total_bytes, 1_500_000)
 
     {:total_heap_size, words} =
       in_process(fn ->
-        source = String.duplicate("<a href=x>", 1_000)
+        source = "<svg>" <> String.duplicate(~s|<a href="x"/>|, 1_000) <> "</svg>"
         assert Analysis.analyze(source, limited) == {:error, {:limit, :analysis_bytes}}
         Process.info(self(), :total_heap_size)
       end)
@@ -705,6 +742,53 @@ defmodule Crawler.Analysis.MemoryChargeTest do
 
   defp prepared(source, options) do
     in_process(fn -> measure(&prepare/2, source, options(options)) end)
+  end
+
+  # The charge of a rendering, with the heap and the binaries that it holds.
+  defp rendered(source, options, target) do
+    test = self()
+
+    task =
+      Task.async(fn ->
+        {:ok, {analysis, _groups, _members, collection}, _budget} = prepare(source, options)
+        {:ok, bound} = Analysis.bind(collection, & &1.region)
+        # The phases before it were charged more at a time.
+        analysis = %{analysis | budget: %{analysis.budget | peak: analysis.budget.retained}}
+        bound = %{bound | budget: %{bound.budget | peak: bound.budget.retained}}
+        before = binaries()
+        {:garbage_collection_info, start} = Process.info(self(), :garbage_collection_info)
+        :erlang.trace(self(), true, [:garbage_collection, {:tracer, test}])
+        resolver = &resolve(&1, target)
+        {:ok, body, stats} = Analysis.render_with_stats(analysis, bound, resolver)
+        {:garbage_collection_info, stop} = Process.info(self(), :garbage_collection_info)
+        :erlang.trace(self(), false, [:garbage_collection])
+        held = Map.drop(binaries(), Map.keys(before))
+        assert is_binary(body) and bound.budget.limit > stats.budget.peak
+        heap = max(heap_bytes(start), heap_bytes(stop))
+        {stats.budget.peak, heap, Enum.sum(Map.values(held))}
+      end)
+
+    {peak, heap, binaries} = Task.await(task, 60_000)
+    delivered = :erlang.trace_delivered(task.pid)
+    {_live, heap} = collected(task.pid, delivered, {0, heap})
+    {peak, heap, binaries}
+  end
+
+  defp resolve(occurrence, :online), do: {:online, occurrence.url}
+  defp resolve(occurrence, :local), do: {:local, "files/#{occurrence.region}/a&b.html"}
+
+  defp binaries do
+    {:binary, binaries} = Process.info(self(), :binary)
+    for {id, bytes, _count} <- binaries, into: %{}, do: {id, bytes}
+  end
+
+  defp cards(count) do
+    card =
+      ~s|<li class="card" data-id="~"><a href="/products/~"><img src="/i/~.jpg" | <>
+        ~s|srcset="/i/~-1.jpg 1x, /i/~-2.jpg 2x" alt="Item"></a><h3><a href="/products/~">| <>
+        ~s|Item ~</a></h3><p class="price">$12.00</p>#{fill("lorem ipsum ", 600)}</li>|
+
+    repeat(card, count)
   end
 
   # Runs the work, and returns with its result the most bytes of binaries that were

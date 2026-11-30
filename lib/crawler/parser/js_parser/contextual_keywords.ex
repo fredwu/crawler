@@ -259,7 +259,7 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
 
   @doc "The heap words of the stacks, with `parens` open parens on level `depth`."
   def words(context, parens, depth) do
-    16 * DepthStack.height(context.scopes) + 14 * DepthStack.height(context.computed) +
+    24 * DepthStack.height(context.scopes) + 14 * DepthStack.height(context.computed) +
       20 * parens + Levels.words(depth, context.lingering)
   end
 

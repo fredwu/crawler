@@ -72,16 +72,18 @@ defmodule Crawler.Analysis.Budget do
   def cost(kind, count \\ 1) when is_integer(count) and count >= 0,
     do: Map.fetch!(@tariffs, kind) * count
 
-  # A heap holds garbage beside its live data until a collection, and the VM sizes
-  # heaps ahead of their need. With full sweeps (see `sweeping/1`), the heap that a
-  # scanner has stays below its charge. A collection copies the live data to a
-  # second heap, and for that moment both can exceed the charge by about a half.
-  # Both were measured over sizes of 10 to 1,400 units for each kind of text, on
-  # ARM and on x86. The memory charge test holds the texts.
-  @heap_word 80
+  # A heap holds garbage beside its live data, and a collection copies the live data
+  # to a second heap. The VM makes a heap at most 1.62 times as large when more than
+  # three quarters of it are live, so the heap has up to 2.16 times its live data. A
+  # collection of a full heap can make the second heap 1.62 times as large as the
+  # first, also when little of it is live, and leave it so. `collect/1` undoes that,
+  # so a word of live data pays 2.62 times a heap of 2.19 words.
+  @heap_word 46
+  @copied 2.62
 
   # The growth that a phase may leave on the heap, and beside it.
-  @slack_words 4_096
+  @slack_words 8_192
+  @binary_slack 4_096
 
   # A heap that is not collected again has up to about twice its live data.
   @kept_word 2 * 8
@@ -95,28 +97,32 @@ defmodule Crawler.Analysis.Budget do
   """
   def sweeping(work) do
     previous = Process.flag(:fullsweep_after, 0)
-    before = held_words()
+    outer = Process.put(__MODULE__, {0, 0, nil})
+    heap = heap_words()
+    binaries = binary_words()
 
     try do
       work.()
     after
       Process.flag(:fullsweep_after, previous)
+      {_foreign, _last, kept} = Process.get(__MODULE__)
+      if outer, do: Process.put(__MODULE__, outer), else: Process.delete(__MODULE__)
+
       # A caller that keeps the results of many small phases has a large heap, which
       # each collection reads.
-      if Enum.any?(Enum.zip(before, held_words()), &grown?/1), do: :erlang.garbage_collect()
+      if heap_words() > (kept || room(heap)) or
+           binary_words() > binaries + max(@binary_slack, div(binaries, 2)),
+         do: :erlang.garbage_collect()
     end
   end
 
-  defp grown?({before, words}), do: words > before + max(@slack_words, div(before, 2))
+  # One step of the VM makes a heap less than two thirds larger.
+  defp room(words), do: words + max(@slack_words, div(2 * words, 3))
 
-  # The heap, and the binaries beside it that the process refers to or dropped.
-  defp held_words do
+  # The binaries that the process refers to or dropped, beside its heap.
+  defp binary_words do
     {_, info} = Process.info(self(), :garbage_collection_info)
-
-    [
-      info[:heap_block_size] + info[:old_heap_block_size],
-      info[:bin_vheap_size] + info[:bin_old_vheap_size]
-    ]
+    info[:bin_vheap_size] + info[:bin_old_vheap_size]
   end
 
   @doc "Wraps a function of the caller, which `sweeping/1` work calls without the sweeps."
@@ -136,13 +142,71 @@ defmodule Crawler.Analysis.Budget do
   end
 
   # What a process takes to analyze an empty source, with the smallest heaps.
-  @phase_bytes 81_920
+  @phase_bytes 163_840
+
+  # What rendering takes beside its edits. The live data that it begins with pays
+  # no more: the owner of an export funds a rendering by its references.
+  @render_bytes 81_920
 
   @doc "Starts a phase that begins with live heap data of `words` words."
   @spec begin_work(t(), non_neg_integer()) :: result()
-  def begin_work(%__MODULE__{} = budget, words) do
-    with {:ok, budget} <- charge(budget, @phase_bytes + @work_word * words),
-         do: {:ok, %{budget | counts: Map.put(budget.counts, :heap, words)}}
+  def begin_work(%__MODULE__{} = budget, words),
+    do: begin_work(budget, words, @phase_bytes + @work_word * words)
+
+  # A collection while a function of the caller runs can make an old heap beside the
+  # heap of the work.
+  @generation_word 30
+
+  @doc "What a rendering that begins with `words` takes while it calls the resolver."
+  def generation(words), do: @generation_word * words
+
+  @doc "Starts a rendering, as `begin_work/2` starts a phase."
+  @spec begin_render(t(), non_neg_integer()) :: result()
+  def begin_render(%__MODULE__{} = budget, words), do: begin_work(budget, words, @render_bytes)
+
+  defp begin_work(budget, words, bytes) do
+    with {:ok, budget} <- charge(budget, bytes) do
+      if Process.get(__MODULE__), do: Process.put(__MODULE__, {foreign(words), 0, nil})
+      {:ok, %{budget | counts: Map.put(budget.counts, :heap, words)}}
+    end
+  end
+
+  # What the caller has on the heap is not a part of the work. Neither is the garbage
+  # that it left beside the results of the phases before, so that is collected.
+  defp foreign(words) do
+    if words > 0 and heap_words() > div(@heap_word * words, 16) + @slack_words,
+      do: :erlang.garbage_collect()
+
+    max(heap_words() - div(@heap_word * words, 16), 0)
+  end
+
+  @doc """
+  Collects a heap that is larger than its charge allows. `grow/4` and `reserve/2`
+  also do this, for the work that charges as it goes.
+  """
+  def collect(%__MODULE__{counts: %{heap: words}} = budget) do
+    with {foreign, last, _kept} <- Process.get(__MODULE__) do
+      limit = foreign + (@phase_bytes + heap(words) + budget.scratch) / (8 * @copied)
+      held = heap_words()
+      if held > limit and held > last, do: shrink_process(foreign, limit)
+    end
+
+    budget
+  end
+
+  def collect(budget), do: budget
+
+  # The first collection sizes the heap for the garbage too. A heap that stays too
+  # large has more live data than its charge, and waits until it grew.
+  defp shrink_process(foreign, limit) do
+    :erlang.garbage_collect()
+    if heap_words() > limit, do: :erlang.garbage_collect()
+    Process.put(__MODULE__, {foreign, 3 * div(heap_words(), 2), nil})
+  end
+
+  defp heap_words do
+    {:total_heap_size, words} = Process.info(self(), :total_heap_size)
+    words
   end
 
   @doc "Ends a phase. Returns the budget and the words of its live heap data."
@@ -150,7 +214,24 @@ defmodule Crawler.Analysis.Budget do
   def finish_work(%__MODULE__{} = budget) do
     {words, counts} = Map.pop!(budget.counts, :heap)
     retained = budget.retained - @phase_bytes - @work_word * words
+
+    keep(words)
     {%{budget | counts: counts, retained: retained}, words}
+  end
+
+  # The heap that the results need, with the room that a collection leaves.
+  defp keep(words) do
+    with {foreign, last, _kept} <- Process.get(__MODULE__),
+         do: Process.put(__MODULE__, {foreign, last, room(foreign) + div(4 * words, 3)})
+  end
+
+  @doc "Ends a rendering, which leaves only its output."
+  @spec finish_render(t(), non_neg_integer()) :: t()
+  def finish_render(%__MODULE__{} = budget, words) do
+    {held, counts} = Map.pop!(budget.counts, :heap)
+    retained = budget.retained - @render_bytes - heap(held - words)
+    keep(words)
+    %{budget | counts: counts, retained: retained}
   end
 
   @doc """
@@ -175,7 +256,7 @@ defmodule Crawler.Analysis.Budget do
   @spec grow(t(), non_neg_integer(), non_neg_integer(), keyword(non_neg_integer())) :: result()
   def grow(%__MODULE__{} = budget, words, bytes \\ 0, counters \\ []) do
     with {:ok, budget} <- charge(budget, heap(words) + bytes, counters),
-         do: {:ok, add_heap(budget, words)}
+         do: {:ok, budget |> add_heap(words) |> collect()}
   end
 
   @doc "What `later` has charged beyond `budget`."
@@ -215,7 +296,7 @@ defmodule Crawler.Analysis.Budget do
   @spec reserve(t(), non_neg_integer()) :: result()
   def reserve(%__MODULE__{} = budget, bytes) when is_integer(bytes) and bytes >= 0 do
     with :ok <- capacity(budget, bytes),
-         do: {:ok, peak(%{budget | scratch: budget.scratch + bytes})}
+         do: {:ok, collect(peak(%{budget | scratch: budget.scratch + bytes}))}
   end
 
   def reserve(_budget, _bytes), do: {:error, :invalid_budget_charge}

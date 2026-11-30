@@ -105,7 +105,7 @@ defmodule Crawler.SnapperTest do
     root: root,
     opts: opts
   } do
-    source = "<p>" <> String.duplicate("x", 65_536) <> "</p><a href='next'>next</a>"
+    source = "<p>" <> String.duplicate("x", 400_000) <> "</p><a href='next'>next</a>"
     assert {:ok, prepared} = Parser.prepare_for_parse(source, opts)
 
     assert {:ok, rendered, original_stats} =

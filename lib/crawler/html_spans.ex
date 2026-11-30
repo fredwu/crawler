@@ -6,6 +6,7 @@ defmodule Crawler.HTMLSpans do
   alias Crawler.HTMLSpans.Context
   alias Crawler.HTMLSpans.Markup
   alias Crawler.HTMLSpans.ScriptData
+  alias Crawler.HTMLSpans.Tags
 
   # The names that reference policy reads. They share one copy each.
   @attribute_names Map.new(
@@ -54,48 +55,94 @@ defmodule Crawler.HTMLSpans do
   Returns the tags that reference policy reads, in source order.
 
   Closing tags, tags in a template, and tags that carry no reference are left
-  out, and each tag keeps only the attributes that policy reads. Every tag and
+  out, and each tag has only the attributes that policy reads. Every tag and
   attribute still counts as a fact.
   """
   def reference_tags_result(body, budget) do
-    keep = fn tag, {tags, held}, budget ->
-      case reference_tag(tag) do
+    keep = fn tag, tags, budget ->
+      case reference_attributes(tag) do
         nil ->
-          {:cont, {tags, held}, budget}
+          {:cont, tags, budget}
 
-        {attributes, words, bytes} ->
-          scratch = Budget.heap(2)
+        attributes ->
+          with {:ok, budget} <- Budget.grow(budget, 0, Tags.record_bytes()) do
+            tags = %{
+              tags
+              | index: Tags.put(tags.index, tag),
+                policy: max(tags.policy, policy_scratch(attributes)),
+                read: max(tags.read, read_scratch(tag, attributes))
+            }
 
-          with {:ok, budget} <- Budget.grow(budget, words, bytes),
-               {:ok, budget} <- Budget.reserve(budget, scratch),
-               do: {:cont, {[kept_tag(tag, attributes) | tags], held + scratch}, budget}
+            {:cont, tags, budget}
+          end
       end
     end
 
-    with {:ok, {tags, held}, budget} <-
-           reduce_tags_result(body, [], budget, {[], 0}, keep) do
-      tags = Enum.reverse(tags)
-      with {:ok, budget} <- Budget.release(budget, held), do: {:ok, tags, budget}
-    end
+    with {:ok, tags, budget} <- reduce_tags_result(body, [], budget, %Tags{}, keep),
+         do: {:ok, %{tags | index: :binary.copy(tags.index)}, budget}
   end
 
-  defp reference_tag(%{closing?: true}), do: nil
-  defp reference_tag(%{in_template?: true}), do: nil
-
-  defp reference_tag(%{name: name, attributes: attributes} = tag) do
-    if name in @reference_tags or Enum.any?(attributes, &(&1.name in @value_attributes)) do
-      kept = Enum.filter(attributes, &is_map_key(@attribute_names, &1.name))
-
-      {name_words, name_bytes} = copied_name(tag)
-
-      {words, bytes} =
-        Enum.reduce(kept, {@reference_words + name_words, name_bytes}, fn attr, {words, bytes} ->
-          {words + attribute_words(attr), bytes + attribute_bytes(attr)}
-        end)
-
-      {kept, words, bytes}
+  @doc "Reads one tag of `reference_tags_result/2` again."
+  def reference_tag_at(body, {start, length} = span, facts) do
+    project = fn source, attribute, name_span, budget ->
+      project_attribute(source, attribute, 0, [], {:tag, name_span}, budget)
     end
+
+    {:ok, attributes, budget} = Markup.tag_result(body, start, project, Budget.unlimited())
+    {:ok, tag, _budget} = tag(binary_part(body, start, length), start, [], attributes, budget)
+    attributes = Enum.filter(attributes, &is_map_key(@attribute_names, &1.name))
+    kept_tag(%{Map.merge(tag, facts) | span: span}, attributes)
   end
+
+  defp reference_attributes(%{closing?: true}), do: nil
+  defp reference_attributes(%{in_template?: true}), do: nil
+
+  defp reference_attributes(%{name: name, attributes: attributes}) do
+    if name in @reference_tags or Enum.any?(attributes, &(&1.name in @value_attributes)),
+      do: Enum.filter(attributes, &is_map_key(@attribute_names, &1.name))
+  end
+
+  # All attributes are read again. A copied name or a decoded value grows by
+  # doubling, and the block that it leaves can still be there.
+  defp read_scratch(%{attributes: all, name: name} = tag, attributes) do
+    {name_words, name_bytes} = copied_name(tag)
+    words = Markup.words(length(all)) + @kept_attribute_words * length(attributes) + name_words
+
+    Enum.reduce(all, Budget.heap(words) + 3 * name_bytes + 2 * byte_size(name), fn
+      %{segments: nil}, bytes ->
+        bytes
+
+      attr, bytes ->
+        bytes + 3 * byte_size(attr.value) + Budget.heap(@segment_words * length(attr.segments))
+    end)
+  end
+
+  @doc "The heap words, and the bytes beside the heap, of a tag that is read again."
+  def reference_tag_size(%{name: name, attributes: attributes}) do
+    size = byte_size(name)
+
+    {words, bytes} =
+      if is_map_key(@names, name),
+        do: {0, 0},
+        else: {Budget.binary_words(size), Budget.binary_bytes(size)}
+
+    Enum.reduce(attributes, {@reference_words + words, bytes}, fn attr, {words, bytes} ->
+      {words + attribute_words(attr), bytes + attribute_bytes(attr)}
+    end)
+  end
+
+  @doc "What the policy of a tag can take while it reads these attributes."
+  def policy_scratch(attributes) do
+    Enum.reduce(attributes, 512, fn attr, bytes ->
+      bytes + 128 * byte_size(attr.name) + policy_bytes(attr.name) * byte_size(attr.decoded)
+    end)
+  end
+
+  # The policy folds the case of these values, and splits `rel` into its tokens.
+  defp policy_bytes("rel"), do: 640
+  defp policy_bytes(name) when name in ["type", "as", "crossorigin", "http-equiv"], do: 256
+  defp policy_bytes("language"), do: 256
+  defp policy_bytes(_name), do: 0
 
   # A decoded value is a new binary.
   defp attribute_words(%{segments: nil}), do: @kept_attribute_words

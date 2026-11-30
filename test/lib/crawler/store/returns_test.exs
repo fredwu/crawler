@@ -396,12 +396,15 @@ defmodule Crawler.Store.ReturnsTest do
   test "amplified Analysis aliases cannot send unfunded structural Pages to held callers" do
     Req.Test.set_req_test_to_shared()
     on_exit(fn -> Req.Test.set_req_test_to_private() end)
-    # Only attributes that reference policy reads stay on the tag.
+    # Only attributes that reference policy reads stay on the tag. The region of each
+    # stylesheet attribute has the tag, so a copy has it once for each of them.
     attrs = String.duplicate("rel='x' ", 2_000)
 
-    body =
-      "<a href='/next' src='' srcset='' imagesrcset='' content='' data='' poster='' background='' " <>
-        attrs <> ">x</a>"
+    path =
+      "<path fill='' stroke='' filter='' clip-path='' mask='' marker='' marker-start='' " <>
+        "marker-mid='' marker-end='' cursor='' " <> attrs <> "/>"
+
+    body = "<svg>" <> String.duplicate(path, 4) <> "</svg>"
 
     options =
       Crawler.Options.assign_defaults(%{
@@ -409,6 +412,7 @@ defmodule Crawler.Store.ReturnsTest do
         content_type: "text/html",
         html_tag: "a",
         respect_robots: false,
+        max_retained_bytes: 33_554_432,
         assets: []
       })
 
@@ -416,8 +420,8 @@ defmodule Crawler.Store.ReturnsTest do
     assert {:ok, analysis} = Crawler.Analysis.analyze(body, analysis_opts)
     assert {:ok, groups} = Crawler.Analysis.css_groups_result(analysis, options)
     assert {:ok, prepared} = Crawler.Parser.prepare_collection(analysis, options, %{}, groups)
-    assert map_size(analysis.regions) == 9
-    assert prepared.collection.budget.retained < 2_000_000
+    assert map_size(analysis.regions) == 41
+    assert prepared.collection.budget.retained < 6_000_000
 
     assert {:error, {:limit, :max_retained_bytes}} =
              Crawler.Store.Retained.copy_bytes(

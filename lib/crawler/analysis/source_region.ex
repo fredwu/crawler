@@ -2,12 +2,35 @@ defmodule Crawler.Analysis.SourceRegion do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.HTMLSpans.Tags
 
   @enforce_keys [:id, :kind, :source]
   defstruct [:id, :kind, :source, :parent, :span, :mapping, :facts, children: [], metadata: %{}]
 
   # A part of a mapping with its spans, its cell, and its place in an index.
   @segment_words 16
+
+  @doc "The tags of a document, in order."
+  def tags(%__MODULE__{facts: %{tags: %Tags{} = tags}, source: source}),
+    do: Tags.stream(tags, source)
+
+  def tags(%__MODULE__{facts: %{tags: tags}}), do: tags
+
+  @doc "The tags of a document with this name, which is `base` or `meta`."
+  def tags(%__MODULE__{facts: %{tags: %Tags{} = tags}, source: source}, name),
+    do: Tags.named(tags, source, name)
+
+  def tags(%__MODULE__{facts: %{tags: tags}}, name), do: Enum.filter(tags, &(&1.name == name))
+
+  @doc "The most that the policy of one tag of a document can take."
+  def policy_scratch(%__MODULE__{facts: %{tags: %Tags{policy: bytes}}}), do: bytes
+
+  def policy_scratch(%__MODULE__{facts: %{tags: tags}}),
+    do: Enum.reduce(tags, 0, &max(Crawler.Analysis.policy_scratch(&1), &2))
+
+  @doc "The most that the reading of one tag of a document can take."
+  def read_scratch(%__MODULE__{facts: %{tags: %Tags{read: bytes}}}), do: bytes
+  def read_scratch(%__MODULE__{}), do: 0
 
   @doc """
   The parts of the decoded source with their places in the parent, in order. The

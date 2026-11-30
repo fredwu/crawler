@@ -3,23 +3,61 @@ defmodule Crawler.Analysis.Render do
 
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.Limits
+  alias Crawler.Analysis.Regions
   alias Crawler.Analysis.SourceRegion
   alias Crawler.HTMLSpans
   alias Crawler.Parser.SourceMap
   alias Crawler.URL
 
+  # A selection, or a change with its place in two sets, by the id of its occurrence.
+  @selection_words 6
+  @change_words 12
+  # An edit with its span, its cells, and its place in the edits of its region.
+  @edit_words 16
+  # An edit of the parent, with its span and its cells, which can be flattened.
+  @mapped_words 16
+  # An edit in the lists that sort it, and its parts of the output.
+  @batch_words 32
+  # An edited region in the lists that group and sort them.
+  @built_words 12
+
   def run(analysis, occurrences, resolver, opts) when is_function(resolver, 1) do
+    words = Crawler.Analysis.live_heap(analysis, occurrences)
+
     with {:ok, occurrences, budget} <- render_input(analysis, occurrences) do
+      if occurrences == [],
+        do: unchanged(analysis, budget),
+        else: render(analysis, occurrences, resolver, opts, words, budget)
+    end
+  end
+
+  # Without an occurrence there is no edit.
+  defp unchanged(analysis, budget) do
+    source = analysis.regions[analysis.root].source
+    limit = analysis.limits.max_output_bytes
+
+    with :ok <- Limits.check(byte_size(source), limit, :rendered_bytes),
+         do: {:ok, source, %{batches: 1, edits: 0, budget: Budget.snapshot(budget)}}
+  end
+
+  defp render(analysis, occurrences, resolver, opts, words, budget) do
+    with {:ok, budget} <- Budget.begin_render(budget, words),
+         read = read_scratch(analysis),
+         generation = Budget.generation(words),
+         {:ok, budget} <- Budget.charge(budget, generation),
+         {:ok, budget} <- Budget.reserve(budget, read) do
       state = %{
         analysis: analysis,
         edits: %{},
         changed: MapSet.new(),
         local: MapSet.new(),
         selections: %{},
+        marks: 0,
         count: 0,
         options: Map.new(opts),
         batches: 0,
         budget: budget,
+        built: %{},
         quote_mappings: %{},
         quote_mapping_bytes: 0
       }
@@ -28,10 +66,16 @@ defmodule Crawler.Analysis.Render do
              Limits.check(length(occurrences), analysis.limits.max_occurrences, :occurrences),
            :ok <- compatible_interpretations(analysis, occurrences),
            {:ok, state} <- resolve_all(occurrences, resolver, state),
+           {:ok, budget} <- Budget.refund(state.budget, generation),
+           state = %{state | budget: Budget.collect(budget)},
            {:ok, state} <- structural_edits(occurrences, state),
+           {:ok, state} <- drop_marks(state),
+           {:ok, state} <- built_edits(state),
            {:ok, edits, state} <- region_edits(analysis.root, state),
            {:ok, body, state} <- batch(analysis.regions[analysis.root].source, edits, state),
-           {:ok, budget} <- Budget.release(state.budget, state.quote_mapping_bytes) do
+           {:ok, budget} <- Budget.release(state.budget, state.quote_mapping_bytes + read) do
+        budget = Budget.finish_render(budget, words)
+
         {:ok, body,
          %{batches: state.batches + 1, edits: state.count, budget: Budget.snapshot(budget)}}
       end
@@ -90,7 +134,7 @@ defmodule Crawler.Analysis.Render do
   end
 
   defp valid_region_occurrence?(occurrence, analysis) do
-    case analysis.regions[occurrence.region] do
+    case Regions.fetch(analysis, occurrence.region) do
       nil ->
         false
 
@@ -133,17 +177,43 @@ defmodule Crawler.Analysis.Render do
       with {:ok, value} <- result do
         value = with_fragment(value, occurrence.fragment)
 
-        with {:ok, budget} <-
-               Budget.settle(budget, hold, byte_size(value) + Budget.cost(:binary)),
-             do: change(occurrence, value, local?, %{state | budget: budget})
+        with {:ok, state} <- change(occurrence, value, local?, %{state | budget: budget}),
+             {:ok, budget} <- Budget.release(state.budget, hold),
+             do: {:ok, %{state | budget: budget}}
       end
     end
   end
 
-  defp selection(occurrence, kind, state) do
-    with {:ok, budget} <- Budget.charge(state.budget, Budget.cost(:map_entry)) do
-      {:ok, %{state | budget: budget, selections: Map.put(state.selections, occurrence.id, kind)}}
+  defp read_scratch(analysis) do
+    analysis.regions |> Map.values() |> Enum.map(&SourceRegion.read_scratch/1) |> Enum.max()
+  end
+
+  # The reservation becomes the binary that it was for.
+  defp keep_binary(value, hold, state) do
+    size = byte_size(value)
+
+    with {:ok, budget} <- Budget.release(state.budget, hold),
+         {:ok, budget} <-
+           Budget.grow(budget, Budget.binary_words(size), Budget.binary_bytes(size)),
+         do: {:ok, %{state | budget: budget}}
+  end
+
+  # What the edits are found by is not needed when they are written.
+  defp mark(words, state) do
+    with {:ok, budget} <- Budget.grow(state.budget, words),
+         do: {:ok, %{state | budget: budget, marks: state.marks + words}}
+  end
+
+  defp drop_marks(state) do
+    with {:ok, budget} <- Budget.shrink_heap(state.budget, state.marks) do
+      empty = MapSet.new()
+      {:ok, %{state | budget: budget, marks: 0, changed: empty, local: empty, selections: %{}}}
     end
+  end
+
+  defp selection(occurrence, kind, state) do
+    with {:ok, state} <- mark(@selection_words, state),
+         do: {:ok, %{state | selections: Map.put(state.selections, occurrence.id, kind)}}
   end
 
   defp change(%{span: nil}, _value, _local, state), do: {:ok, state}
@@ -165,9 +235,9 @@ defmodule Crawler.Analysis.Render do
       with {:ok, budget} <- Budget.reserve(state.budget, hold),
            {:ok, span, replacement, state} <-
              encoded_replacement(occurrence, value, %{state | budget: budget}),
-           {:ok, budget} <-
-             Budget.settle(state.budget, hold, byte_size(replacement) + Budget.cost(:binary)),
-           {:ok, state} <- add(occurrence.region, {span, replacement}, %{state | budget: budget}) do
+           {:ok, state} <- keep_binary(replacement, hold, state),
+           {:ok, state} <- mark(@change_words, state),
+           {:ok, state} <- add(occurrence.region, {span, replacement}, state) do
         state = %{state | changed: MapSet.put(state.changed, occurrence.id)}
 
         state =
@@ -180,7 +250,7 @@ defmodule Crawler.Analysis.Render do
 
   defp encoded_replacement(%{encoding: {:css, quote, closed?}} = occurrence, value, state)
        when quote in ["\"", "'"] do
-    region = state.analysis.regions[occurrence.region]
+    region = Regions.fetch(state.analysis, occurrence.region)
 
     if SourceRegion.attribute?(region) do
       css_attribute_replacement(region, occurrence.span, value, quote, closed?, state)
@@ -189,11 +259,10 @@ defmodule Crawler.Analysis.Render do
     end
   end
 
-  defp encoded_replacement(occurrence, value, state),
-    do:
-      {:ok, occurrence.span,
-       encode(value, occurrence.encoding, state.analysis.regions[occurrence.region].source),
-       state}
+  defp encoded_replacement(%{encoding: encoding} = occurrence, value, state) do
+    region = state.analysis.regions[occurrence.region]
+    {:ok, occurrence.span, encode(value, encoding, region && region.source), state}
+  end
 
   defp css_attribute_replacement(region, {at, length}, value, quote, closed?, state) do
     suffix = if closed?, do: 1, else: 0
@@ -326,15 +395,11 @@ defmodule Crawler.Analysis.Render do
     if String.contains?(path, "#"), do: path, else: path <> "#" <> fragment
   end
 
-  defp structural_edits([], state), do: {:ok, state}
-
   defp structural_edits(occurrences, state) do
     attrs =
-      Enum.reduce(state.analysis.regions, 0, fn {_id, region}, count ->
-        if region.kind in [:html, :xml],
-          do: count + Enum.reduce(region.facts.tags, 0, &(length(&1.attributes) + &2)),
-          else: count
-      end)
+      for {_id, %{kind: kind} = region} when kind in [:html, :xml] <- state.analysis.regions,
+          reduce: 0,
+          do: (count -> Enum.reduce(base_tags(region), count, &(base_attributes(&1) + &2)))
 
     entries =
       Enum.reduce(
@@ -378,7 +443,7 @@ defmodule Crawler.Analysis.Render do
         |> Map.values()
         |> Enum.flat_map(fn region ->
           if Map.get(documents, region.id, false) do
-            for tag <- region.facts.tags,
+            for tag <- base_tags(region),
                 not tag.closing?,
                 not tag.in_template?,
                 attr <- tag.attributes,
@@ -427,6 +492,14 @@ defmodule Crawler.Analysis.Render do
     end
   end
 
+  # A region that is built belongs to the document that it is a part of.
+  defp document_owner(id, ownership, state) do
+    case ownership do
+      %{^id => owner} -> owner
+      _regions -> state.analysis |> Regions.place(id) |> elem(0)
+    end
+  end
+
   defp selected_documents(occurrences, ownership, graph, xhtml?, state) do
     if Map.get(state.options, :neutralize_base, true) do
       with {:ok, local, changed, state} <- selected_document_ids(occurrences, ownership, state),
@@ -458,7 +531,7 @@ defmodule Crawler.Analysis.Render do
                                                                                 {:ok, local,
                                                                                  changed,
                                                                                  state} ->
-      id = ownership[occurrence.region]
+      id = document_owner(occurrence.region, ownership, state)
       local? = occurrence.span != nil and state.selections[occurrence.id] == :local
       changed? = MapSet.member?(state.changed, occurrence.id)
 
@@ -519,7 +592,9 @@ defmodule Crawler.Analysis.Render do
 
   defp inherited_document(region, budget) do
     attribute =
-      Enum.find_value(region.facts.tags, fn tag ->
+      region
+      |> SourceRegion.tags("base")
+      |> Enum.find_value(fn tag ->
         if not tag.closing? and not tag.in_template?,
           do: Enum.find(tag.attributes, &html_base_attribute?(tag, &1, region.kind))
       end)
@@ -545,7 +620,7 @@ defmodule Crawler.Analysis.Render do
   end
 
   defp document_base?(region, xhtml?) do
-    Enum.any?(region.facts.tags, fn tag ->
+    Enum.any?(base_tags(region), fn tag ->
       not tag.closing? and not tag.in_template? and
         Enum.any?(tag.attributes, &neutralized_base?(region, tag, &1, xhtml?))
     end)
@@ -553,7 +628,7 @@ defmodule Crawler.Analysis.Render do
 
   defp preserve_kept_destinations(occurrences, ownership, documents, affected, state) do
     Enum.reduce_while(occurrences, {:ok, state}, fn occurrence, {:ok, state} ->
-      document = ownership[occurrence.region]
+      document = document_owner(occurrence.region, ownership, state)
 
       affected? =
         Map.get(documents, document, false) or
@@ -671,6 +746,13 @@ defmodule Crawler.Analysis.Render do
       (attr.namespace_uri == "http://www.w3.org/XML/1998/namespace" and attr.name == "base") or
         (xhtml? and html_base_attribute?(tag, attr, :xml))
 
+  defp base_attributes(%{name: "base", attributes: attributes}), do: length(attributes)
+  defp base_attributes(tag), do: Enum.count(tag.attributes, &(&1.name == "base"))
+
+  # Each element of XML can have a base.
+  defp base_tags(%{kind: :html} = region), do: SourceRegion.tags(region, "base")
+  defp base_tags(region), do: SourceRegion.tags(region)
+
   defp html_base_attribute?(tag, attr, kind),
     do:
       tag.name == "base" and tag.namespace == :html and not tag.in_shadow_root? and
@@ -687,7 +769,7 @@ defmodule Crawler.Analysis.Render do
 
   defp add(id, edit, state) do
     with :ok <- Limits.check(state.count + 1, state.analysis.limits.max_edits, :edits),
-         {:ok, budget} <- Budget.charge(state.budget, Budget.cost(:edit), edits: 1) do
+         {:ok, budget} <- Budget.grow(state.budget, @edit_words, 0, edits: 1) do
       {:ok,
        %{
          state
@@ -699,13 +781,15 @@ defmodule Crawler.Analysis.Render do
   end
 
   defp region_edits(id, state) do
-    region = state.analysis.regions[id]
+    initial = {:ok, Map.get(state.edits, id, []), state}
 
-    Enum.reduce_while(region.children, {:ok, Map.get(state.edits, id, []), state}, fn child,
-                                                                                      {:ok, edits,
-                                                                                       state} ->
+    id
+    |> edited_children(state)
+    |> Enum.reduce_while(initial, fn child, {:ok, edits, state} ->
       with {:ok, child_edits, state} <- region_edits(child, state),
-           {:ok, mapped, state} <- parent_edits(state.analysis.regions[child], child_edits, state) do
+           region = Regions.fetch(state.analysis, child),
+           {:ok, mapped, state} <- parent_edits(region, child_edits, state),
+           {:ok, state} <- drop_edits(child, state) do
         {:cont, {:ok, [mapped | edits], state}}
       else
         error -> {:halt, error}
@@ -714,11 +798,42 @@ defmodule Crawler.Analysis.Render do
     |> case do
       {:ok, edits, state} ->
         with {:ok, budget} <-
-               Budget.charge(state.budget, Budget.cost(:list_cell, edit_count(edits))),
+               Budget.grow(state.budget, 2 * edit_count(edits)),
              do: {:ok, List.flatten(edits), %{state | budget: budget}}
 
       error ->
         error
+    end
+  end
+
+  defp drop_edits(id, state) do
+    {edits, rest} = Map.pop(state.edits, id, [])
+
+    with {:ok, budget} <- Budget.shrink_heap(state.budget, @edit_words * length(edits)),
+         do: {:ok, %{state | budget: budget, edits: rest}}
+  end
+
+  # The children with a region of their own, and the edited ones that are built.
+  defp edited_children(id, state) do
+    case state.analysis.regions[id] do
+      nil ->
+        []
+
+      %{kind: :html, children: children} ->
+        Enum.sort(Map.get(state.built, id, []) ++ children)
+
+      region ->
+        region.children
+    end
+  end
+
+  defp built_edits(%{analysis: analysis, edits: edits} = state) do
+    built = for {id, _edits} <- edits, not is_map_key(analysis.regions, id), do: id
+    words = @built_words * length(built)
+
+    with {:ok, budget} <- Budget.grow(state.budget, words) do
+      built = Enum.group_by(built, &(analysis |> Regions.place(&1) |> elem(0)))
+      {:ok, %{state | budget: budget, built: built}}
     end
   end
 
@@ -761,7 +876,7 @@ defmodule Crawler.Analysis.Render do
   end
 
   defp parent_edits(%{mapping: :identity, span: {offset, _length}}, edits, state) do
-    with {:ok, budget} <- Budget.charge(state.budget, Budget.cost(:edit, length(edits))),
+    with {:ok, budget} <- Budget.grow(state.budget, @mapped_words * length(edits)),
          do:
            {:ok, Enum.map(edits, fn {{at, len}, value} -> {{offset + at, len}, value} end),
             %{state | budget: budget}}
@@ -778,12 +893,14 @@ defmodule Crawler.Analysis.Render do
     with {:ok, budget} <- Budget.reserve(state.budget, hold),
          {:ok, mapped, state} <-
            mapped_edits(SourceRegion.mapping(region), edits, %{state | budget: budget}) do
-      retained =
-        Enum.reduce(mapped, Budget.cost(:edit, length(mapped)), fn {_span, value}, n ->
-          n + byte_size(value) + Budget.cost(:binary)
+      {words, bytes} =
+        Enum.reduce(mapped, {@mapped_words * length(mapped), 0}, fn {_span, value}, {words, n} ->
+          size = byte_size(value)
+          {words + Budget.binary_words(size), n + Budget.binary_bytes(size)}
         end)
 
-      with {:ok, budget} <- Budget.settle(state.budget, hold, retained),
+      with {:ok, budget} <- Budget.release(state.budget, hold),
+           {:ok, budget} <- Budget.grow(budget, words, bytes),
            do: {:ok, mapped, %{state | budget: budget}}
     end
   end
@@ -866,7 +983,7 @@ defmodule Crawler.Analysis.Render do
   end
 
   defp batch(source, edits, state) do
-    scratch = Budget.cost(:edit, length(edits)) * 3
+    scratch = Budget.heap(@batch_words, length(edits))
 
     with {:ok, budget} <- Budget.reserve(state.budget, scratch) do
       edits = Enum.uniq(edits)

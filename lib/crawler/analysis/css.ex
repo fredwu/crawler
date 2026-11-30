@@ -4,9 +4,10 @@ defmodule Crawler.Analysis.CSS do
   alias Crawler.Parser.CssParser.DocumentStyles
   alias Crawler.Parser.CssParser.Variables
 
-  def sheets_result(analysis, ids, bases, budget, eligible \\ fn _ -> true end) do
-    ids
-    |> Enum.reduce_while({:ok, [], budget, 0}, fn id, {:ok, sheets, budget, order} ->
+  @doc "The sheets of the regions, each with its number among the children of a document."
+  def sheets_result(analysis, regions, bases, budget, eligible \\ fn _ -> true end) do
+    regions
+    |> Enum.reduce_while({:ok, [], budget}, fn {id, order}, {:ok, sheets, budget} ->
       region = analysis.regions[id]
 
       if region.kind == :css and eligible.(region) do
@@ -18,16 +19,16 @@ defmodule Crawler.Analysis.CSS do
                  Budget.cost(:list_cell, length(region.facts.resources)) + Budget.cost(:map_entry)
                ) do
           imports = Enum.filter(region.facts.resources, &(Map.get(&1, :kind) == :import))
-          {:cont, {:ok, [Map.put(sheet, :imports, imports) | sheets], budget, order + 1}}
+          {:cont, {:ok, [Map.put(sheet, :imports, imports) | sheets], budget}}
         else
           error -> {:halt, error}
         end
       else
-        {:cont, {:ok, sheets, budget, order + 1}}
+        {:cont, {:ok, sheets, budget}}
       end
     end)
     |> case do
-      {:ok, sheets, budget, _order} -> {:ok, Enum.reverse(sheets), budget}
+      {:ok, sheets, budget} -> {:ok, Enum.reverse(sheets), budget}
       error -> error
     end
   end

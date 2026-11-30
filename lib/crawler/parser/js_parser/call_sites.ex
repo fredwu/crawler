@@ -5,7 +5,10 @@ defmodule Crawler.Parser.JsParser.CallSites do
   # source. The caller rejects a site inside a string, a comment, or a name.
   # Bytes are matched, so a script that is not UTF-8 stays scannable.
 
-  @anchors ["new", "import", "importScripts", "navigator", "audioWorklet", "paintWorklet"]
+  # A compiled pattern takes about 2,300 bytes for each state, so it has only the
+  # first letters. A longer anchor comes before the one that starts it.
+  @anchors ["new", "importScripts", "import", "navigator", "audioWorklet", "paintWorklet"]
+  @starts @anchors |> Enum.map(&binary_part(&1, 0, 3)) |> Enum.uniq()
 
   defguardp is_digit(byte) when byte in ?0..?9
 
@@ -20,23 +23,34 @@ defmodule Crawler.Parser.JsParser.CallSites do
   # Reduces `{kind, start, paren}` in source order. One anchor is searched at a
   # time, so that no list of all anchors is built.
   def reduce(source, acc, fun),
-    do: reduce(source, 0, :binary.compile_pattern(@anchors), acc, fun)
+    do: reduce(source, 0, :binary.compile_pattern(@starts), acc, fun)
 
   defp reduce(source, from, pattern, acc, fun) do
     case :binary.match(source, pattern, scope: {from, byte_size(source) - from}) do
-      {at, len} ->
-        acc =
-          case site(source, at, at + len, binary_part(source, at, len)) do
-            {_kind, _start, _paren} = site -> fun.(site, acc)
-            nil -> acc
-          end
-
-        reduce(source, at + len, pattern, acc, fun)
+      {at, _size} ->
+        {next, acc} = anchored(source, at, anchor(source, at), acc, fun)
+        reduce(source, next, pattern, acc, fun)
 
       :nomatch ->
         acc
     end
   end
+
+  defp anchored(_source, at, nil, acc, _fun), do: {at + 1, acc}
+
+  defp anchored(source, at, anchor, acc, fun) do
+    stop = at + byte_size(anchor)
+    site = site(source, at, stop, anchor)
+    {stop, if(site, do: fun.(site, acc), else: acc)}
+  end
+
+  for anchor <- @anchors do
+    defp anchor(source, at)
+         when binary_part(source, at, byte_size(unquote(anchor))) == unquote(anchor),
+         do: unquote(anchor)
+  end
+
+  defp anchor(_source, _at), do: nil
 
   # Returns the index after the tokens. Each token can follow a gap.
   def follow(_source, nil, _tokens), do: nil

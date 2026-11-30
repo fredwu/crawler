@@ -11,6 +11,9 @@ defmodule Crawler.HTMLSpans.Markup do
   @tag_words 40
   @attribute_words 40
 
+  @doc "The heap words of a tag that is read, with this number of attributes."
+  def words(attributes), do: @tag_words + @attribute_words * attributes
+
   def next_result(body, offset, foreign?, project, budget) do
     tail = binary_part(body, offset, byte_size(body) - offset)
 
@@ -25,6 +28,13 @@ defmodule Crawler.HTMLSpans.Markup do
       read_result(body, start, :discard, Budget.unlimited())
 
     {finish, complete?}
+  end
+
+  @doc "The attributes of the tag that starts here."
+  def tag_result(body, start, project, budget) do
+    with {:ok, {_finish, _complete?, attributes}, budget} <-
+           read_result(body, start, project, budget),
+         do: {:ok, attributes, budget}
   end
 
   def attributes_result(source, project, budget) do

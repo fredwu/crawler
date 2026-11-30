@@ -5,6 +5,8 @@ defmodule Crawler.Analysis.Interpretation do
   alias Crawler.Analysis.CSS
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Occurrence
+  alias Crawler.Analysis.Regions
+  alias Crawler.Analysis.SourceRegion
   alias Crawler.HTMLReferences
   alias Crawler.HTMLSpans
   alias Crawler.ImportMap
@@ -37,14 +39,13 @@ defmodule Crawler.Analysis.Interpretation do
            ),
          :ok <- validate_snapshot(context, analysis),
          {:ok, budget} <- snapshot_facts(context, budget),
-         {:ok, state} <- interpret(analysis.root, context, %{state | budget: budget}) do
+         root = analysis.regions[analysis.root],
+         {:ok, state} <- interpret(root, context, %{state | budget: budget}) do
       {:ok, Enum.reverse(state.occurrences), state.budget}
     end
   end
 
-  defp interpret(id, opts, state) do
-    region = state.analysis.regions[id]
-
+  defp interpret(%{id: id} = region, opts, state) do
     case region.kind do
       kind when kind in [:html, :xml] ->
         document(region, opts, state)
@@ -58,7 +59,7 @@ defmodule Crawler.Analysis.Interpretation do
           base = opts[:referrer_url] || opts[:url]
 
           with {:ok, sheets, budget} <-
-                 CSS.sheets_result(state.analysis, [id], %{id => base}, state.budget),
+                 CSS.sheets_result(state.analysis, [{id, 0}], %{id => base}, state.budget),
                {:ok, snapshot, budget} <-
                  CSS.snapshot_result(state.analysis, sheets, opts, budget) do
             css(region, with_snapshot(opts, snapshot), %{state | budget: budget})
@@ -107,13 +108,7 @@ defmodule Crawler.Analysis.Interpretation do
                  state
                  | budget: budget
                }),
-             {:ok, state} <-
-               walk_document(prepared, analysis, {:ok, state}, fn _tag,
-                                                                  children,
-                                                                  base,
-                                                                  {:ok, state} ->
-                 collect_child_css_groups(children, base, prepared.options, analysis, state)
-               end),
+             {:ok, state} <- collect_nested_css_groups(prepared, analysis, state),
              {:ok, budget} <- Budget.release(state.budget, prepared.scratch) do
           {:ok, %{state | budget: budget}}
         end
@@ -123,7 +118,7 @@ defmodule Crawler.Analysis.Interpretation do
         base = opts[:referrer_url] || opts[:url]
 
         with {:ok, sheets, budget} <-
-               CSS.sheets_result(analysis, [id], %{id => base}, state.budget),
+               CSS.sheets_result(analysis, [{id, 0}], %{id => base}, state.budget),
              do: add_css_group(sheets, opts, analysis, %{state | budget: budget})
 
       _kind ->
@@ -131,16 +126,14 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp collect_child_css_groups(children, base, opts, analysis, state) do
-    current = entry_options(opts, base)
-
-    Enum.reduce_while(children, {:ok, state}, fn child, {:ok, state} ->
+  # Only a child with a region of its own can be a document.
+  defp collect_nested_css_groups(prepared, analysis, state) do
+    Enum.reduce_while(prepared.region.children, {:ok, state}, fn child, {:ok, state} ->
+      %{metadata: %{tag: tag}} = analysis.regions[child]
+      base = XMLSpans.effective_base(tag, prepared.base, prepared.bases)
+      current = entry_options(prepared.options, base)
       collect_child_css_groups(child, current, analysis, state)
     end)
-    |> case do
-      {:ok, state} -> {:cont, {:ok, state}}
-      error -> {:halt, error}
-    end
   end
 
   defp collect_child_css_groups(child, opts, analysis, state) do
@@ -171,7 +164,7 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   defp prepare_document(region, opts, analysis, budget) do
-    hold = Enum.reduce(region.facts.tags, 0, &max(Crawler.Analysis.policy_scratch(&1), &2))
+    hold = SourceRegion.policy_scratch(region)
 
     with {:ok, budget} <- Budget.reserve(budget, hold),
          {:ok, prepared, budget} <- prepare_document_reserved(region, opts, analysis, budget),
@@ -196,16 +189,11 @@ defmodule Crawler.Analysis.Interpretation do
 
       document = %{options: opts, region: region, base: base, bases: bases, scratch: scratch}
 
-      {styles, _state} =
-        walk_document(document, analysis, {%{}, nil}, fn _tag, children, base, {styles, nil} ->
-          {:cont, {style_bases(children, base, analysis, styles), nil}}
-        end)
-
       with {:ok, sheets, budget} <-
              CSS.sheets_result(
                analysis,
-               region.children,
-               styles,
+               Regions.numbered_children(analysis, region),
+               style_bases(document, analysis),
                budget,
                &css_region_enabled?(&1, opts)
              ) do
@@ -219,57 +207,36 @@ defmodule Crawler.Analysis.Interpretation do
 
   defp element_bases(_region, _base, budget), do: {:ok, %{}, budget}
 
-  defp style_bases(children, base, analysis, styles) do
-    Enum.reduce(children, styles, fn id, styles ->
-      if analysis.regions[id].kind == :css, do: Map.put(styles, id, base), else: styles
+  defp style_bases(document, analysis) do
+    for id <- document.region.children,
+        %{kind: :css, metadata: %{tag: tag}} <- [analysis.regions[id]],
+        into: %{},
+        do: {id, XMLSpans.effective_base(tag, document.base, document.bases)}
+  end
+
+  # Reduces the tags with their children and their base.
+  defp walk_document(%{region: region} = document, analysis, acc, fun) do
+    Regions.walk(analysis, region, acc, fn tag, children, acc ->
+      fun.(tag, children, XMLSpans.effective_base(tag, document.base, document.bases), acc)
     end)
   end
-
-  # Reduces the tags with their children and their base. The children of a
-  # document are in the order of its tags.
-  defp walk_document(%{region: region} = document, analysis, acc, fun),
-    do: walk_tags(region.facts.tags, region.children, document, analysis.regions, acc, fun)
-
-  defp walk_tags([], _children, _document, _regions, acc, _fun), do: acc
-
-  defp walk_tags([%{closing?: true} | tags], children, document, regions, acc, fun),
-    do: walk_tags(tags, children, document, regions, acc, fun)
-
-  defp walk_tags([%{in_template?: true} | tags], children, document, regions, acc, fun),
-    do: walk_tags(tags, children, document, regions, acc, fun)
-
-  defp walk_tags([tag | tags], children, document, regions, acc, fun) do
-    {own, children} = own_children(children, tag.span, regions, [])
-    base = XMLSpans.effective_base(tag, document.base, document.bases)
-
-    case fun.(tag, own, base, acc) do
-      {:cont, acc} -> walk_tags(tags, children, document, regions, acc, fun)
-      {:halt, acc} -> acc
-    end
-  end
-
-  defp own_children([id | rest] = children, span, regions, own) do
-    case regions[id].metadata.tag.span do
-      ^span -> own_children(rest, span, regions, [id | own])
-      _other -> {Enum.reverse(own), children}
-    end
-  end
-
-  defp own_children([], _span, _regions, own), do: {Enum.reverse(own), []}
 
   # The bases of the stylesheets live only while one document is interpreted.
   @style_words 16
 
   defp document_scratch(region, analysis) do
     styles = Enum.count(region.children, &(analysis.regions[&1].kind == :css))
-    Budget.cost(:context) + Budget.heap(@style_words, styles)
+
+    Budget.cost(:context) + Budget.heap(@style_words, styles) + SourceRegion.read_scratch(region)
   end
 
   defp html_document_base(region, opts, base, budget) do
     tag =
       if region.kind == :html or Crawler.MediaType.xhtml?(opts[:content_type]) do
-        Enum.find_value(region.facts.tags, fn tag ->
-          tag.name == "base" and not tag.closing? and tag.namespace == :html and
+        region
+        |> SourceRegion.tags("base")
+        |> Enum.find_value(fn tag ->
+          not tag.closing? and tag.namespace == :html and
             not tag.in_template? and not tag.in_shadow_root? and
             List.keyfind(HTMLSpans.policy_attributes(tag), "href", 0)
         end)
@@ -328,9 +295,9 @@ defmodule Crawler.Analysis.Interpretation do
         current = entry_options(walk.opts, base)
 
         with {:ok, candidate, budget} <- manifest_result(tag, state.budget) do
-          ids = if candidate and walk.manifest, do: [], else: children
+          children = if candidate and walk.manifest, do: [], else: children
 
-          case document_children(ids, current, %{state | budget: budget}) do
+          case document_children(children, current, %{state | budget: budget}) do
             {:ok, state, current} ->
               walk = %{
                 walk
@@ -359,8 +326,6 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   defp robots_options(region, opts, budget) do
-    tags = region.facts.tags
-
     cond do
       opts[:respect_robots] == false ->
         {:ok, Map.put(opts, :robots_nofollow, false), budget}
@@ -369,16 +334,30 @@ defmodule Crawler.Analysis.Interpretation do
         {:ok, Map.put(opts, :robots_nofollow, true), budget}
 
       true ->
-        with {:ok, budget} <- Budget.charge(budget, Budget.cost(:list_cell, length(tags))) do
-          meta =
-            if region.kind == :html or Crawler.MediaType.xhtml?(opts[:content_type]),
-              do: Enum.filter(tags, &(&1.namespace == :html)),
-              else: []
-
-          with {:ok, nofollow, budget} <- Directives.nofollow_result(meta, opts, budget),
-               do: {:ok, Map.put(opts, :robots_nofollow, nofollow), budget}
-        end
+        with {:ok, nofollow, budget} <- nofollow_result(region, opts, budget),
+             do: {:ok, Map.put(opts, :robots_nofollow, nofollow), budget}
     end
+  end
+
+  @doc "Whether the headers of the options, or the document, forbid to follow links."
+  def nofollow_result(region, opts, budget) do
+    meta =
+      if region.kind == :html or Crawler.MediaType.xhtml?(opts[:content_type]),
+        do: region |> SourceRegion.tags("meta") |> Enum.filter(&(&1.namespace == :html)),
+        else: []
+
+    {words, bytes} =
+      Enum.reduce(meta, {0, 0}, fn tag, {words, bytes} ->
+        {tag_words, tag_bytes} = HTMLSpans.reference_tag_size(tag)
+        {words + tag_words, bytes + tag_bytes}
+      end)
+
+    hold = Budget.heap(words) + bytes
+
+    with {:ok, budget} <- Budget.reserve(budget, hold),
+         {:ok, nofollow, budget} <- Directives.nofollow_result(meta, opts, budget),
+         {:ok, budget} <- Budget.release(budget, hold),
+         do: {:ok, nofollow, budget}
   end
 
   defp document_css(sheets, opts, analysis, budget) do
@@ -397,19 +376,17 @@ defmodule Crawler.Analysis.Interpretation do
     |> Map.put(:css_revision, snapshot.revision)
   end
 
-  defp document_children(ids, opts, state) do
-    Enum.reduce_while(ids, {:ok, state, opts}, fn id, {:ok, state, opts} ->
-      region = state.analysis.regions[id]
-
+  defp document_children(regions, opts, state) do
+    Enum.reduce_while(regions, {:ok, state, opts}, fn region, {:ok, state, opts} ->
       cond do
         region.kind == :import_map ->
           import_map_child(region, opts, state)
 
         region.metadata[:name] == "srcdoc" ->
-          continue(interpret(id, srcdoc_options(opts, region), state), opts)
+          continue(interpret(region, srcdoc_options(opts, region), state), opts)
 
         true ->
-          continue(interpret(id, opts, state), opts)
+          continue(interpret(region, opts, state), opts)
       end
     end)
   end
@@ -526,15 +503,27 @@ defmodule Crawler.Analysis.Interpretation do
           do: carry(context, :style_group, opts[:style_group]),
           else: context
 
-      region
-      |> attribute_facts()
-      |> Enum.reduce_while({:ok, state}, fn fact, {:ok, state} ->
-        attribute_fact(region, tag, attrs, name, fact, context, opts, state)
-      end)
+      with {:ok, budget} <- decoded_value(region, state.budget) do
+        region
+        |> attribute_facts()
+        |> Enum.reduce_while({:ok, %{state | budget: budget}}, fn fact, {:ok, state} ->
+          attribute_fact(region, tag, attrs, name, fact, context, opts, state)
+        end)
+      end
     else
       {:ok, state}
     end
   end
+
+  # The occurrences of the region have parts of its source, which is a new binary
+  # when it has segments.
+  defp decoded_value(%{metadata: %{attribute: %{segments: segments}}, source: source}, budget)
+       when segments != nil do
+    size = byte_size(source)
+    Budget.grow(budget, Budget.binary_words(size), Budget.binary_bytes(size))
+  end
+
+  defp decoded_value(_region, budget), do: {:ok, budget}
 
   # The whole value of a plain attribute is its one fact.
   defp attribute_facts(%{facts: :value, source: source}), do: [{0, byte_size(source), source}]
@@ -1298,7 +1287,7 @@ defmodule Crawler.Analysis.Interpretation do
          span,
          value,
          url,
-         {context, context_key},
+         {context, context_digest},
          encoding,
          element,
          opts,
@@ -1311,7 +1300,7 @@ defmodule Crawler.Analysis.Interpretation do
     %Occurrence{
       id:
         {state.analysis.revision, state.analysis.mode,
-         {region.id, span, url, source_role, context_key}},
+         {region.id, span, url, source_role, context_digest}},
       region: region.id,
       source_role: source_role,
       span: span,
@@ -1374,29 +1363,32 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  # The struct, its identity, its span, and its cells.
-  @occurrence_words 41
+  # The struct, its identity, its span, its value, and its cells.
+  @occurrence_words 47
 
-  # The resolver charged the bytes of the URL, which pay one word of a short one.
+  # The resolver charged the bytes of the URL, which pay one word of it.
   defp occurrence_words(url, encoding, extras) do
-    @occurrence_words + url_words(byte_size(url)) + if(is_tuple(encoding), do: 8, else: 0) +
+    @occurrence_words + Budget.binary_words(byte_size(url)) - 1 +
+      if(is_tuple(encoding), do: 8, else: 0) +
       if(map_size(Map.get(extras, :metadata, %{})) > 0, do: 8, else: 0) +
       6 * length(List.wrap(extras[:integrity]))
   end
-
-  defp url_words(size) when size <= 64, do: Budget.binary_words(size) - 1
-  defp url_words(_size), do: 0
 
   # References often have equal contexts. They share one copy of each recent one.
   @recent_contexts 8
   # A context and its key, with their key tuples, and their entry.
   @context_words 60
 
+  # An identity has the digest of the context key, so a copy of the occurrences
+  # does not copy the key for each of them.
+  defp context_digest(context),
+    do: :crypto.hash(:sha256, :erlang.term_to_binary(context_key(context), [:deterministic]))
+
   defp share_context(%{contexts: contexts} = state, context) do
     case Enum.find(contexts, fn {recent, _key} -> recent === context end) do
       nil ->
         with {:ok, budget} <- Budget.grow(state.budget, @context_words) do
-          shared = {context, context_key(context)}
+          shared = {context, context_digest(context)}
           contexts = [shared | Enum.take(contexts, @recent_contexts - 1)]
           {:ok, shared, %{state | contexts: contexts, budget: budget}}
         end

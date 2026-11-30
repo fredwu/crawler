@@ -7,6 +7,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
   alias Crawler.HTMLSpans
   alias Crawler.HTMLSpans.CharacterReferences
   alias Crawler.HTMLSpans.Markup
+  alias Crawler.HTMLSpans.Tags
 
   @segment_words 9
   @reference {CharacterReferences, :attribute_reference, 2}
@@ -215,7 +216,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     assert calls[{Markup, :read_result, 4}] == 1
   end
 
-  test "the copy of an upper case name stays charged while its element is open or its tag kept" do
+  test "the copy of an upper case name is charged while its element is open and when it is read" do
     size = 10_000
     open = fn letter -> "<" <> String.duplicate(letter, size) <> ">" end
 
@@ -238,8 +239,10 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     [part, copy] =
       for letter <- ["a", "A"] do
         source = "<" <> String.duplicate(letter, size) <> " href=x></a>"
-        assert {:ok, [_tag], budget} = HTMLSpans.reference_tags_result(source, budget(10))
-        budget.retained
+        assert {:ok, tags, _budget} = HTMLSpans.reference_tags_result(source, budget(10))
+        assert [%{name: name}] = Enum.to_list(Tags.stream(tags, source))
+        assert name == String.duplicate("a", size)
+        tags.read
       end
 
     assert copy - part >= size

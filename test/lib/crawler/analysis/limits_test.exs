@@ -346,8 +346,8 @@ defmodule Crawler.Analysis.SharedBudgetTest do
   end
 
   test "root body backing is distinct while allocated lexical footprint is inherited" do
-    source = String.duplicate("plain text ", 10_000)
-    assert {:ok, analysis} = Analysis.analyze(source, max_total_bytes: 90_112)
+    source = String.duplicate("plain text ", 20_000)
+    assert {:ok, analysis} = Analysis.analyze(source, max_total_bytes: 176_128)
     assert analysis.stats.bytes > analysis.budget.limit
     assert analysis.budget.retained < byte_size(source)
     assert {:ok, refs} = Analysis.occurrences_result(analysis, @opts)
@@ -357,7 +357,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
   end
 
   test "explicit decoder seed carries converted root backing without resetting authority" do
-    opts = Map.put(@opts, :max_total_bytes, 98_304)
+    opts = Map.put(@opts, :max_total_bytes, 196_608)
     assert {:ok, limits} = Crawler.Analysis.Limits.new(opts)
     fresh = Budget.new(limits)
     assert {:ok, seed} = Budget.charge(fresh, 4_096, facts: 2)
@@ -420,10 +420,10 @@ defmodule Crawler.Analysis.SharedBudgetTest do
     large =
       ~s|<script type="importmap">["\\n| <> String.duplicate("x", 100_000) <> ~s|",]</script>|
 
-    assert {:ok, _root, small_regions, _stats, small_budget} =
+    assert {:ok, _root, small_regions, _places, _stats, small_budget} =
              Crawler.Analysis.Lexical.run(small, opts, limits, seed)
 
-    assert {:ok, _root, large_regions, _stats, large_budget} =
+    assert {:ok, _root, large_regions, _places, _stats, large_budget} =
              Crawler.Analysis.Lexical.run(large, opts, limits, seed)
 
     assert map_size(small_regions) == 1

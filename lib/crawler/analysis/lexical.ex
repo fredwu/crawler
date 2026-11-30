@@ -4,10 +4,12 @@ defmodule Crawler.Analysis.Lexical do
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.DocumentHeaders
   alias Crawler.Analysis.Limits
+  alias Crawler.Analysis.Regions
   alias Crawler.Analysis.SourceRegion
   alias Crawler.HTMLReferences
   alias Crawler.HTMLRefresh
   alias Crawler.HTMLSpans
+  alias Crawler.HTMLSpans.Tags
   alias Crawler.ImportMap.JSON
   alias Crawler.MediaType
   alias Crawler.Parser.CssParser
@@ -20,12 +22,16 @@ defmodule Crawler.Analysis.Lexical do
   # A region with its metadata, its spans, its place in the map of the regions, and
   # its cell in the children of its parent.
   @region_words 26
+  # The tags of a page, with the handle of their index.
+  @tags_words 16
   # The decoded URL of a fact, its span, and its cell.
   @fact_words 12
 
   def run(source, opts, limits, budget) do
     state = %{
       regions: %{},
+      places: <<>>,
+      read: 0,
       next: 0,
       bytes: 0,
       scans: %{},
@@ -38,8 +44,8 @@ defmodule Crawler.Analysis.Lexical do
          {:ok, budget} <- Budget.begin_work(budget, 0),
          {:ok, root, state} <-
            region(source, kind(opts), nil, nil, nil, %{}, 0, %{state | budget: budget}) do
-      {:ok, root, state.regions, %{scans: state.scans, regions: state.next, bytes: state.bytes},
-       state.budget}
+      stats = %{scans: state.scans, regions: state.next, bytes: state.bytes}
+      {:ok, root, state.regions, :binary.copy(state.places), stats, state.budget}
     else
       {:error, reason, _budget} -> {:error, reason}
       error -> error
@@ -129,8 +135,14 @@ defmodule Crawler.Analysis.Lexical do
   defp scan(source, :html, metadata, state) do
     with {:ok, headers, budget} <- header_tags(metadata, state),
          {:ok, tags, budget} <- HTMLSpans.reference_tags_result(source, budget),
-         {:ok, budget} <- Budget.charge(budget, Budget.cost(:list_cell, length(headers))) do
-      {:ok, %{tags: headers ++ tags, instructions: []}, budget}
+         {:ok, budget} <- Budget.grow(budget, @tags_words) do
+      tags = %{
+        tags
+        | headers: headers,
+          policy: Enum.reduce(headers, tags.policy, &max(Crawler.Analysis.policy_scratch(&1), &2))
+      }
+
+      {:ok, %{tags: tags, instructions: []}, budget}
     end
   end
 
@@ -300,7 +312,22 @@ defmodule Crawler.Analysis.Lexical do
 
   defp header_tags(_metadata, state), do: {:ok, [], state.budget}
 
-  defp children(%{kind: kind} = item, depth, state) when kind in [:html, :xml] do
+  defp children(%{kind: :html, facts: %{tags: tags}} = item, depth, state) do
+    with {:ok, budget} <- Budget.reserve(state.budget, tags.read),
+         start = {:ok, [], %{state | budget: budget}, -length(tags.headers), 0},
+         {:ok, children, state, _number, facts} <-
+           tags
+           |> Tags.stream(item.source)
+           |> Enum.reduce_while(start, &numbered_tag(&1, &2, item, depth)),
+         {:ok, budget} <- Budget.release(state.budget, tags.read) do
+      tags = %{tags | read: tags.read + facts}
+      facts = %{item.facts | tags: tags}
+
+      {:ok, %{item | facts: facts, children: Enum.reverse(children)}, %{state | budget: budget}}
+    end
+  end
+
+  defp children(%{kind: :xml} = item, depth, state) do
     Enum.reduce_while(item.facts.tags, {:ok, [], state}, fn
       %{closing?: true}, result ->
         {:cont, result}
@@ -309,7 +336,7 @@ defmodule Crawler.Analysis.Lexical do
         {:cont, result}
 
       tag, {:ok, children, state} ->
-        case tag_children(item, tag, depth, state) do
+        case tag_children(item, tag, nil, depth, state) do
           {:ok, ids, state} -> {:cont, {:ok, Enum.reverse(ids, children), state}}
           {:error, _reason} = error -> {:halt, error}
         end
@@ -401,49 +428,104 @@ defmodule Crawler.Analysis.Lexical do
     end
   end
 
-  defp tag_children(item, tag, depth, state) do
+  # The facts of the attributes of one tag are read again together.
+  defp numbered_tag(tag, {:ok, children, state, number, most}, item, depth) do
+    case tag_children(item, tag, number, depth, %{state | read: 0}) do
+      {:ok, ids, state} ->
+        {:cont, {:ok, Enum.reverse(ids, children), state, number + 1, max(most, state.read)}}
+
+      error ->
+        {:halt, error}
+    end
+  end
+
+  # A tag of a page has a number. Its regions share it, when they keep it.
+  defp tag_children(item, tag, number, depth, state) do
     hold = Crawler.Analysis.policy_scratch(tag)
 
     with {:ok, budget} <- Budget.reserve(state.budget, hold) do
       attrs = HTMLSpans.active_attributes(tag, item.kind)
 
       with {:ok, attr_ids, state} <-
-             attr_children(item, tag, attrs, depth, %{state | budget: budget}),
+             attr_children(item, tag, number, attrs, depth, %{state | budget: budget}),
            {:ok, text_ids, state} <- text_child(item, tag, depth, state),
-           {:ok, budget} <- Budget.release(state.budget, hold) do
-        {:ok, attr_ids ++ text_ids, %{state | budget: budget}}
+           {:ok, budget} <- Budget.release(state.budget, hold),
+           ids = attr_ids ++ text_ids,
+           {:ok, budget} <- keep_tag(budget, tag, number, ids) do
+        {:ok, ids, %{state | budget: budget}}
       end
     end
   end
 
-  defp attr_children(item, tag, attrs, depth, state) do
-    Enum.reduce_while(attrs, {:ok, [], state}, fn attr, {:ok, ids, state} ->
-      kind = attribute_kind(tag, attr)
+  defp keep_tag(budget, _tag, _number, []), do: {:ok, budget}
+  defp keep_tag(budget, _tag, number, _ids) when number == nil or number < 0, do: {:ok, budget}
 
-      if kind == nil or (not is_tuple(attr.value_span) and tag[:header?] != true) do
-        {:cont, {:ok, ids, state}}
-      else
-        attribute_region(item, tag, attr, kind, depth, ids, state)
+  defp keep_tag(budget, tag, _number, _ids) do
+    {words, bytes} = HTMLSpans.reference_tag_size(tag)
+    Budget.grow(budget, words, bytes)
+  end
+
+  defp attr_children(item, tag, number, attrs, depth, state) do
+    Enum.reduce_while(attrs, {:ok, [], state, 0}, fn attr, {:ok, ids, state, place} ->
+      case attr_child(item, tag, number, attr, place, depth, state) do
+        {:ok, id, state} -> {:cont, {:ok, [id | ids], state, place + 1}}
+        {:ok, state} -> {:cont, {:ok, ids, state, place + 1}}
+        error -> {:halt, error}
       end
     end)
     |> case do
-      {:ok, ids, state} -> {:ok, Enum.reverse(ids), state}
+      {:ok, ids, state, _place} -> {:ok, Enum.reverse(ids), state}
       error -> error
     end
   end
 
-  defp attribute_region(item, tag, attr, kind, depth, ids, state) do
+  defp attr_child(item, tag, number, attr, place, depth, state) do
+    kind = attribute_kind(tag, attr)
+
+    cond do
+      kind == nil or (not is_tuple(attr.value_span) and tag[:header?] != true) ->
+        {:ok, state}
+
+      kind == :attribute and number != nil and number >= 0 ->
+        attribute_place(item, number, attr, place, depth, state)
+
+      true ->
+        attribute_region(item, tag, attr, kind, depth, state)
+    end
+  end
+
+  # The facts of the attribute are read again with it.
+  defp attribute_place(item, number, attr, place, depth, state) do
+    with {:ok, _check} <- Budget.count(state.budget, :regions),
+         {:ok, _source, _mapping, budget} <- attribute_source(item, attr, state.budget),
+         size = byte_size(attr.decoded),
+         :ok <- Limits.check(size, state.limits.max_bytes, :source_bytes),
+         {:ok, budget} <- Budget.grow(budget, 0, Regions.place_bytes(), regions: 1),
+         :ok <- Limits.check(state.next + 1, state.limits.max_regions, :source_regions),
+         :ok <- Limits.check(depth + 1, state.limits.max_depth, :source_depth),
+         {:ok, _facts, scanned} <-
+           scan(attr.decoded, :attribute, %{name: attr.name}, %{state | budget: budget}),
+         {bytes, _words} = growth = Budget.growth(scanned, budget),
+         {:ok, budget} <- Budget.shrink(scanned, growth) do
+      {:ok,
+       %{
+         state
+         | budget: budget,
+           next: state.next + 1,
+           bytes: state.bytes + size,
+           read: state.read + bytes,
+           scans: Map.update(state.scans, :attribute, 1, &(&1 + 1)),
+           places: Regions.put_place(state.places, state.next, item.id, number, place)
+       }}
+    end
+  end
+
+  defp attribute_region(item, tag, attr, kind, depth, state) do
     with {:ok, _check} <- Budget.count(state.budget, :regions),
          {:ok, source, mapping, budget} <- attribute_source(item, attr, state.budget) do
       state = %{state | budget: budget}
       metadata = attribute_metadata(kind, tag, attr)
-
-      case region(source, kind, item.id, attr.value_span, mapping, metadata, depth + 1, state) do
-        {:ok, id, state} -> {:cont, {:ok, [id | ids], state}}
-        error -> {:halt, error}
-      end
-    else
-      error -> {:halt, error}
+      region(source, kind, item.id, attr.value_span, mapping, metadata, depth + 1, state)
     end
   end
 
