@@ -574,9 +574,9 @@ defmodule Crawler.Parser.CssSheets do
         error
 
       {:ok, snapshot, result} ->
-        kept = Map.take(result, [:outcome, :urls])
+        kept = %{outcome: result.outcome, urls: MapSet.new(result.urls)}
 
-        with {:ok, size} <- Retained.bytes(kept, snapshot.output_capacity),
+        with {:ok, size} <- kept_bytes(kept, snapshot),
              actual = size + @result_bytes,
              :ok <- Store.commit_resource(snapshot.output_receipt, actual),
              {:ok, ref} <-
@@ -608,6 +608,12 @@ defmodule Crawler.Parser.CssSheets do
         end
     end
   end
+
+  # The result also pays for what its group keeps of registrations whose receipts end.
+  @group_parts [:joined, :failed, :pending, :slots]
+
+  defp kept_bytes(result, snapshot),
+    do: Retained.bytes({result, Map.take(snapshot.group, @group_parts)}, snapshot.output_capacity)
 
   defp prepare_group(raw, opts) do
     source = raw.source_revision
@@ -1073,15 +1079,15 @@ defmodule Crawler.Parser.CssSheets do
       %{revision: ^revision} = job ->
         before = committed(state, key)
 
-        emitted = MapSet.union(job.group.emitted, MapSet.new(result.urls))
-
+        # A picture that an earlier revision named is not looked for. If one names it
+        # again, it joins the job that it has.
         group = %{
           job.group
           | revision: revision,
             outcome: result.outcome,
             output_receipt: receipt,
             output_bytes: result.bytes,
-            emitted: MapSet.union(emitted, before.emitted)
+            emitted: result.urls
         }
 
         active = MapSet.new(Map.values(group.sheet_receipts))

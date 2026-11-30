@@ -219,6 +219,80 @@ defmodule Crawler.CssSettlementTest do
     assert needed <= capacity
   end
 
+  # A sheet that replaces the one before it names other pictures.
+  test "a group keeps the pictures of its last revision, and is charged for them" do
+    opts = Map.put(options("css-replaced"), :max_css_pictures, 1_000)
+
+    for count <- [1, 12] do
+      for n <- 1..count do
+        name = String.duplicate("long-name-#{n}-", 40)
+        rules = for m <- 1..8, do: "a#{m}{background:var(--x#{m},url(#{name}#{m}.png))}"
+        assert {:ok, _context} = Execution.run(opts, &resolve(&1, Enum.join(rules)))
+      end
+
+      run = {opts.scope, opts.generation}
+
+      wait(fn ->
+        refute is_map_key(
+                 :sys.get_state(CssSheets).jobs,
+                 {opts.scope, opts.generation, opts.style_group}
+               )
+      end)
+
+      group = :sys.get_state(CssSheets).scopes[run].groups[opts.style_group]
+
+      urls =
+        for %{token: %{value: value}} <- group.outcome.pictures,
+            do: "https://css.test/dir/" <> value
+
+      assert Enum.sort(group.emitted) == Enum.sort(urls)
+
+      receipt = receipt_record(group.output_receipt)
+      assert {:ok, kept} = Retained.bytes({group.outcome, group.emitted}, 10_000_000)
+      assert receipt.actual >= kept
+    end
+  end
+
+  # The registration of a failed import has no sheet, so its receipt ends with its revision.
+  test "a group is charged for the imports that failed and the sheets that joined" do
+    opts = Map.put(options("css-failed"), :max_css_pictures, 1_000)
+
+    assert {:ok, _context} =
+             Execution.run(opts, &resolve(&1, "a{background:var(--x,url(a.png))}"))
+
+    for count <- [1, 40] do
+      for n <- 1..count do
+        url = "https://css.test/" <> String.duplicate("missing-#{n}-", 60)
+        assert CssSheets.settle(%{opts | url: url}) |> is_list()
+      end
+
+      run = {opts.scope, opts.generation}
+      key = {opts.scope, opts.generation, opts.style_group}
+      wait(fn -> refute is_map_key(:sys.get_state(CssSheets).jobs, key) end)
+      group = :sys.get_state(CssSheets).scopes[run].groups[opts.style_group]
+      assert MapSet.size(group.failed) >= count
+
+      receipts = [group.output_receipt | Map.keys(group.receipts)]
+      charged = receipts |> Enum.map(&receipt_record(&1).actual) |> Enum.sum()
+      held = Map.take(group, [:outcome, :emitted, :failed, :joined, :pending, :sheets, :slots])
+      assert {:ok, kept} = Retained.bytes(held, 10_000_000)
+      assert charged >= kept
+    end
+  end
+
+  test "a picture that a revision names again is found again" do
+    opts = Map.put(options("css-again"), :max_css_pictures, 1_000)
+    set = %{opts | url: "https://css.test/b/set.css"}
+    use = %{opts | url: "https://css.test/a/use.css"}
+    assert {:ok, _} = Execution.run(use, &resolve(&1, "a{background:var(--bg)}"))
+
+    for name <- ["one", "two", "one"] do
+      assert {:ok, context} = Execution.run(set, &resolve(&1, ":root{--bg:url(#{name}.png)}"))
+      assert [%{value: value, base: "https://css.test/a/use.css"}] = context.css_tokens.root
+      assert value == name <> ".png"
+    end
+  end
+
   # What each computation could take beside its input, and the last grant before it.
   defp granted(fun) do
     patterns = [
