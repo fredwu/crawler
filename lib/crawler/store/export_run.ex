@@ -621,17 +621,23 @@ defmodule Crawler.Store.ExportRun do
   defp role(job),
     do: if(Job.option(job, :html_tag) in @document_tags, do: :document, else: :asset)
 
-  @doc "Records that a document of the run succeeded. A control job has no page."
-  def document(state, _key, %{kind: kind}) when kind in [:robots, :sitemap], do: state
+  @doc "Records that a document of the run succeeded or failed. A control job has no page."
+  def document(state, _key, %{kind: kind}, _outcome) when kind in [:robots, :sitemap], do: state
 
-  def document(state, key, job) do
-    with %{document?: false} = record <- state.exports[key],
+  def document(state, _key, _job, %{reason: :control_document}), do: state
+
+  def document(state, key, job, %{status: status}) when status in [:succeeded, :failed] do
+    field = if status == :succeeded, do: :document?, else: :failed_document?
+
+    with %{^field => false} = record <- state.exports[key],
          :document <- role(job) do
-      put(state, key, %{record | document?: true})
+      put(state, key, %{record | field => true})
     else
       _ -> state
     end
   end
+
+  def document(state, _key, _job, _outcome), do: state
 
   defp document_limit(state, key, reason) do
     case state.exports[key] do
@@ -1371,13 +1377,9 @@ defmodule Crawler.Store.ExportRun do
 
   # A page that its server or the crawl's own rules refused is missing from the
   # archive by choice. One that failed is not, so a run whose pages all failed has no
-  # archive either.
-  defp reached(%{helper: %{manifest: %{interpretations: none, targets: targets}}})
-       when map_size(none) == 0 do
-    if Enum.any?(targets, fn {_target, %{outcome: outcome}} -> outcome == :failed end),
-      do: {:error, {:snapshot, :no_page}},
-      else: :ok
-  end
+  # archive either, whatever assets they led to.
+  defp reached(%{failed_document?: true, document?: false}),
+    do: {:error, {:snapshot, :no_page}}
 
   defp reached(_record), do: :ok
 
@@ -2377,6 +2379,7 @@ defmodule Crawler.Store.ExportRun do
         limit: nil,
         document_limit: nil,
         document?: false,
+        failed_document?: false,
         waiters: %{},
         css_epoch: 0,
         settling: %{},

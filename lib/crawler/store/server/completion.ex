@@ -91,10 +91,7 @@ defmodule Crawler.Store.Server.Completion do
         do: Shared.stop_at_job_limit(state, job, outcome.reason),
         else: state
 
-    state =
-      if outcome.status == :succeeded and outcome.reason != :control_document,
-        do: ExportRun.document(state, {scope, generation}, job),
-        else: state
+    state = ExportRun.document(state, {scope, generation}, job, outcome)
 
     if Crawler.Job.Outcome.uncounted?(outcome) and
          Shared.current_work?(state, nil, scope, generation, queue) do

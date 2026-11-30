@@ -89,16 +89,20 @@ defmodule Crawler.Export.FlatArchiveTest do
     assert judged.(%{}) == open.exports[key]
   end
 
-  test "an asset that succeeds is no page", c do
+  test "an asset that succeeds or fails is no page", c do
     opts = crawl(c, 1)
     ready_export(opts)
     key = {opts.scope, opts.generation}
     state = put_in(:sys.get_state(Store).exports[key].document?, false)
-    document? = &ExportRun.document(state, key, %{opts: &1}).exports[key].document?
 
-    assert document?.(%{html_tag: "a"})
-    refute document?.(%{html_tag: "img"})
-    refute document?.(%{})
+    for {status, field} <- [succeeded: :document?, failed: :failed_document?] do
+      outcome = Crawler.Job.Outcome.new(status)
+      noted? = &Map.get(ExportRun.document(state, key, %{opts: &1}, outcome).exports[key], field)
+
+      assert noted?.(%{html_tag: "a"})
+      refute noted?.(%{html_tag: "img"})
+      refute noted?.(%{})
+    end
   end
 
   test "a script that is too large to analyze does not refuse the archive", c do

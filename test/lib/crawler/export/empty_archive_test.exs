@@ -8,6 +8,13 @@ defmodule Crawler.Export.EmptyArchiveTest do
     import Plug.Conn
 
     def init(status), do: status
+
+    def call(%{path_info: ["a.png"]} = conn, _status),
+      do: conn |> put_resp_content_type("image/png") |> send_resp(200, "png")
+
+    def call(conn, :image),
+      do: conn |> put_resp_content_type("text/html") |> send_resp(200, "<img src='/a.png'>")
+
     def call(conn, 200), do: conn |> put_resp_content_type("text/html") |> send_resp(200, "<p>x")
     def call(conn, status), do: send_resp(conn, status, "")
   end
@@ -16,6 +23,13 @@ defmodule Crawler.Export.EmptyArchiveTest do
     @moduledoc false
     @behaviour Crawler.Parser.Spec
     def parse(_page), do: raise("internal")
+  end
+
+  defmodule ScraperRaises do
+    @moduledoc false
+    @behaviour Crawler.Scraper.Spec
+    def scrape(%{opts: %{html_tag: "a"}}), do: raise("internal")
+    def scrape(page), do: {:ok, page}
   end
 
   setup do
@@ -45,6 +59,15 @@ defmodule Crawler.Export.EmptyArchiveTest do
       if state == :failed, do: assert(export.reason == {:snapshot, :no_page})
       refute File.exists?(c.root)
     end
+  end
+
+  # The image is found before the scraper ends, and succeeds on its own.
+  test "an asset of a root that failed does not publish an archive without a page", c do
+    assert {:failed, export} =
+             archive(c, :image, assets: ["images"], scraper: ScraperRaises)
+
+    assert %{state: :failed, ready?: false, reason: {:snapshot, :no_page}} = export
+    refute File.exists?(c.root)
   end
 
   defp archive(c, status, options \\ []) do
