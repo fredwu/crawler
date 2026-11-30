@@ -479,7 +479,6 @@ defmodule Crawler.Store.SchedulerTest do
       assert {nil, state} = unused(state)
       state = Scheduler.release(state, c.claim)
       assert {%{receipt: :body}, state} = unused(state)
-      assert state.initial_sources == %{}
       assert {nil, state} = unused(state)
 
       {:accepted, later, state} =
@@ -536,12 +535,77 @@ defmodule Crawler.Store.SchedulerTest do
       end
     end
 
+    # The sharer's cookies are no longer those that the response was sent for.
+    test "goes when the job that could still use it requests its own response", c do
+      {:accepted, second, state} =
+        Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+
+      state = finish(state, c.claim, limit())
+      assert {nil, state} = unused(state)
+      {:ok, claim, :interpret, job, state} = checkout(drain(state), c.opts.queue)
+      state = Scheduler.invalidate(state, job.representation_id)
+      assert {nil, state} = unused(state)
+      state = Scheduler.park(state, claim)
+      {:ok, ^second, state} = Scheduler.take_fork(state)
+      state = Scheduler.reattempt(state, second, make_ref())
+      assert {%{receipt: :body}, state} = unused(state)
+      assert {nil, _state} = unused(state)
+    end
+
+    test "goes when the job that could still use it leaves for another response", c do
+      {:accepted, second, state} =
+        Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+
+      state = finish(state, c.claim, limit())
+      {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
+      state = Scheduler.park(state, claim)
+      assert {nil, state} = unused(state)
+      state = Scheduler.reattempt(state, second, make_ref())
+      assert {%{receipt: :body}, _state} = unused(state)
+    end
+
     # A new root crawl interprets the kept response of a failed job again.
     for ending <- [:failed, :rejected, :succeeded] do
       test "stays after a job that #{ending}", c do
         state = finish(c.state, c.claim, Outcome.new(unquote(ending), :parser))
         assert {nil, _state} = unused(state)
       end
+    end
+  end
+
+  describe "a source that gave way" do
+    setup do
+      {opts, prepared} = request()
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:ok, claim, :fetch, _job, state} = checkout(state, opts.queue)
+      {:ok, state} = Scheduler.publish(state, claim, source())
+      state = finish(state, claim, Outcome.new(:failed, :parser))
+      {:ok, id, state} = Scheduler.take_oldest_source(state)
+      assert Scheduler.idle_source?(state, id)
+      {_source, state} = Scheduler.evict_source(state, id)
+      %{opts: opts, prepared: prepared, owner: owner, id: id, state: state}
+    end
+
+    test "is requested again by a new root, under the same representation", c do
+      assert {:existing, owner, _} = Scheduler.admit(c.state, c.opts, c.prepared)
+      assert owner == c.owner
+      state = %{c.state | notifications: Ring.new(), notification_runs: %{}}
+      {:accepted, root, state} = Scheduler.admit(state, c.opts, c.prepared, :fetch, :root)
+      assert root != c.owner
+      assert {:ok, claim, :fetch, %{id: ^root}, state} = checkout(drain(state), c.opts.queue)
+      assert {:ok, state} = Scheduler.publish(state, claim, source())
+      assert Map.keys(state.representations) == [c.id]
+    end
+
+    test "keeps its identity when the cookies change, also while it is requested again", c do
+      opts = %{c.opts | cookie_proof: make_ref()}
+      assert {:existing, owner, _} = Scheduler.admit(c.state, opts, c.prepared)
+      assert owner == c.owner
+      other = %{opts | javascript_goal: :module}
+      {:accepted, second, state} = Scheduler.admit(c.state, other, c.prepared)
+      assert {:ok, _claim, :fetch, %{id: ^second}, state} = checkout(drain(state), opts.queue)
+      assert {:existing, ^owner, _} = Scheduler.admit(state, opts, c.prepared)
+      assert {:existing, ^second, _} = Scheduler.admit(state, other, c.prepared)
     end
   end
 
@@ -561,10 +625,10 @@ defmodule Crawler.Store.SchedulerTest do
 
   # The source that goes, as the Store takes it.
   defp unused(state) do
-    case Scheduler.take_unused_source(state) do
+    case Scheduler.take_unused(state) do
       :empty -> {nil, state}
-      {:ok, nil, state} -> unused(state)
-      {:ok, source, state} -> {source, state}
+      {:ok, _id, false, state} -> unused(state)
+      {:ok, id, true, state} -> Scheduler.evict_source(state, id)
     end
   end
 

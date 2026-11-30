@@ -1059,9 +1059,9 @@ defmodule Crawler.Store do
   defp with_credit(request, deadline, retry?, delay, wait) do
     case request.(retry?) do
       {:error, :credit_busy} ->
-        wait = register_wait(wait)
+        {next, wait} = register_wait(wait)
 
-        with :retry <- await_credit(wait, delay, deadline),
+        with :retry <- if(next == :wait, do: await_credit(wait, delay, deadline), else: next),
              :ok <- Crawler.Deadline.check(deadline) do
           with_credit(request, deadline, true, min(delay * 2, 50), wait)
         else
@@ -1082,12 +1082,13 @@ defmodule Crawler.Store do
     press? = System.monotonic_time(:millisecond) >= wait.press_at
 
     case GenServer.call(__MODULE__, {:await_credit, lease, wait.ref, press?}) do
-      :ok -> %{wait | registered?: true}
-      {:error, :stale} -> wait
+      :ok -> {:wait, %{wait | registered?: true}}
+      :retry -> {:retry, wait}
+      {:error, :stale} -> {:wait, wait}
     end
   end
 
-  defp register_wait(wait), do: wait
+  defp register_wait(wait), do: {:wait, wait}
 
   defp await_credit(%{ref: ref}, delay, deadline) do
     receive do

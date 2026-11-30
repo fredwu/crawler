@@ -268,16 +268,16 @@ defmodule Crawler.Store.CreditWaitsTest do
   for end? <- [false, true] do
     @tag end?: end?
     test "what a #{if end?, do: "cancelled", else: "paused"} crawl holds", %{end?: end?} do
-      crawl = crawl_body(8_000_000)
+      crawl = crawl_body(8_000_000, store: Store)
       Crawler.pause(crawl)
       held = run_bytes(crawl)
       assert held > 8_000_000
       other = start(1_000_000)
-      worker = start(free_credit() - 4_000_000)
+      worker = start(free_credit() - 8_000_000)
       CreditWaits.quiet?(:sys.get_state(Store), :store) |> assert()
 
-      # Its caches go first; what it stored is only released when it is cancelled.
-      wanted = if end?, do: 8_000_000, else: 20_000_000
+      # Its caches go first; a page that it stored is only released when it is cancelled.
+      wanted = if end?, do: 14_000_000, else: 20_000_000
       assert wait_for(worker, wanted) == :credit_busy
       refute_credit([worker])
 
@@ -631,8 +631,14 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert {:ok, %{state: :succeeded, reason: nil}} = Crawler.run_status(crawl)
   end
 
-  test "a crawl that exceeds the budget stores what fits and gives the rest up" do
+  test "a crawl whose files exceed the budget together goes on without the first ones" do
     crawl = crawl_images(20, 8_000_000)
+    assert {:ok, %{state: :succeeded, reason: nil}} = Crawler.run_status(crawl)
+  end
+
+  # What a store keeps for the user does not give way.
+  test "a crawl that exceeds the budget stores what fits and gives the rest up" do
+    crawl = crawl_images(20, 8_000_000, store: Store)
 
     assert {:ok, %{state: :limited, reason: {:limit, :max_retained_bytes}}} =
              Crawler.run_status(crawl)
@@ -643,9 +649,9 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert stored >= 3
     %{credit: credit, holds: holds} = :sys.get_state(Store)
 
-    # Those of the images that were not stored are gone; the root page's is kept.
+    # Those of the images that were not stored are gone.
     sources = Enum.count(holds.receipts, fn {_receipt, held} -> is_map_key(held, :source) end)
-    assert sources == stored + 1
+    assert sources in [stored, stored + 1]
     assert {credit.waits, credit.asked, credit.tried} == {%{}, %{}, %{}}
   end
 
@@ -739,18 +745,27 @@ defmodule Crawler.Store.CreditWaitsTest do
     result
   end
 
-  # Asks once, as `Store.with_credit/2` does, and registers the wait.
+  # Asks as `Store.with_credit/2` does, until nothing gives way for it, and registers
+  # the wait.
   defp wait_for(pid, bytes) do
+    with :retry <- ask(pid, bytes), do: wait_for(pid, bytes)
+  end
+
+  defp ask(pid, bytes) do
     run(pid, fn %{execution_lease: lease} ->
       case GenServer.call(Store, {:reserve_resource, lease, :scratch, bytes, self()}) do
         {:ok, _receipt} ->
           :ok
 
         {:error, :credit_busy} ->
-          :ok = GenServer.call(Store, {:await_credit, lease, make_ref(), false})
-          :credit_busy
+          register(lease)
       end
     end)
+  end
+
+  defp register(lease) do
+    wait = GenServer.call(Store, {:await_credit, lease, make_ref(), false})
+    if wait == :ok, do: :credit_busy, else: wait
   end
 
   # Every wait has to be asked again, and refused, before one of them gets the limit.
@@ -800,16 +815,16 @@ defmodule Crawler.Store.CreditWaitsTest do
     ledger.limit - ledger.used - ledger.budget.global
   end
 
-  defp crawl_body(bytes) do
+  defp crawl_body(bytes, opts \\ []) do
     body = :binary.copy("x", bytes)
-    crawl("http://localhost/1.png", &image(&1, body))
+    crawl("http://localhost/1.png", opts, &image(&1, body))
   end
 
-  defp crawl_images(count, bytes) do
+  defp crawl_images(count, bytes, opts \\ []) do
     body = :binary.copy("x", bytes)
     html = Enum.map_join(1..count, &"<img src=\"/#{&1}.png\">")
 
-    crawl("http://localhost/", fn
+    crawl("http://localhost/", opts, fn
       %{request_path: "/"} = conn ->
         conn |> Plug.Conn.put_resp_content_type("text/html") |> Plug.Conn.send_resp(200, html)
 
@@ -823,19 +838,19 @@ defmodule Crawler.Store.CreditWaitsTest do
 
   # The adapter's closure is in the options that every job keeps, so it must not
   # hold the bodies.
-  defp crawl(url, plug) do
+  defp crawl(url, opts, plug) do
     :persistent_term.put(__MODULE__, plug)
     on_exit(fn -> :persistent_term.erase(__MODULE__) end)
 
-    {:ok, crawl} =
-      start_crawl(url,
-        assets: ["images"],
-        max_depths: 2,
-        workers: 10,
-        respect_robots: false,
-        req_options: [plug: &__MODULE__.respond/1]
-      )
+    defaults = [
+      assets: ["images"],
+      max_depths: 2,
+      workers: 10,
+      respect_robots: false,
+      req_options: [plug: &__MODULE__.respond/1]
+    ]
 
+    {:ok, crawl} = start_crawl(url, Keyword.merge(defaults, opts))
     await_idle(crawl)
     wait(fn -> assert CreditWaits.quiet?(:sys.get_state(Store), :store) end)
     crawl

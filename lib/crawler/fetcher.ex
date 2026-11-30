@@ -19,6 +19,7 @@ defmodule Crawler.Fetcher do
   alias Crawler.Fetcher.Recorder
   alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Retryable
+  alias Crawler.Fetcher.StagedSource
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.Parser
   alias Crawler.Parser.CssSheets
@@ -154,7 +155,12 @@ defmodule Crawler.Fetcher do
     with :ok <- Store.note_response(opts, nil), do: make_request(opts)
   end
 
-  defp make_request(%{scheduler_mode: :interpret} = opts), do: Store.response_source(opts)
+  defp make_request(%{scheduler_mode: :interpret} = opts) do
+    case Store.response_source(opts) do
+      {:staged, staged} -> StagedSource.read(opts, staged)
+      result -> result
+    end
+  end
 
   defp make_request(%{prepared_request: prepared, scheduler_claim: _} = opts) do
     funded = min(opts.max_body, @initial_body)
@@ -252,7 +258,8 @@ defmodule Crawler.Fetcher do
 
     with {:ok, bound, workspace} <- key_bound(opts),
          {:ok, opts} <- retain_page_metadata(nil, response, opts, [workspace]),
-         {:ok, body, opts, pipeline} <- decode_page(body, opts, bound),
+         decoded? = Req.Response.get_private(response, :crawler_source_decoded, false),
+         {:ok, body, opts, pipeline} <- decode_page(body, opts, bound, decoded?),
          :ok <- Client.witness_source(opts, body, pipeline.decoder_seed),
          :ok <- note_picture_type(opts),
          {:ok, opts} <- record_referrer_url(response, opts),
@@ -413,7 +420,7 @@ defmodule Crawler.Fetcher do
     end)
   end
 
-  defp decode_page(body, opts, bound) do
+  defp decode_page(body, opts, bound, decoded?) do
     budget = Budget.new(Crawler.Limits.analysis(opts))
 
     pipeline = %{
@@ -422,6 +429,7 @@ defmodule Crawler.Fetcher do
       unavailable: 0,
       budget: budget,
       decoder_seed: nil,
+      decoded?: decoded?,
       key_bound: bound,
       lexical: nil
     }
@@ -467,6 +475,9 @@ defmodule Crawler.Fetcher do
 
     with {:ok, receipt, capacity} <- reserve_staged(opts, pipeline, :response, available, false),
          {:ok, seed} <- Budget.charge(pipeline.budget, available - capacity) do
+      # Without a type nothing is converted.
+      opts = if pipeline.decoded?, do: %{opts | content_type: nil}, else: opts
+
       case Charset.decode_owned_result(body, opts, seed) do
         {:ok, decoded, budget, ownership} ->
           {:ok, receipt, restore.(seed), {decoded, restore.(budget), ownership}}

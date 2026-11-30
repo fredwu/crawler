@@ -1,0 +1,679 @@
+defmodule Crawler.Store.IdleSourcesTest do
+  # Sync because the tests look at all sources that the Store holds.
+  use Crawler.TestCase, async: false
+
+  alias Crawler.Store
+  alias Crawler.Store.CreditWaits
+  alias Crawler.Store.Resources
+  alias Crawler.Store.SourceManager
+
+  @body 1_000_000
+
+  setup do
+    empty_store()
+    :persistent_term.put(__MODULE__, {self(), %{}})
+    on_exit(fn -> :persistent_term.erase(__MODULE__) end)
+    :ok
+  end
+
+  describe "without a lack of memory" do
+    test "no source goes, and nothing is requested twice" do
+      crawl = crawl(["/a", "/b", "/c"])
+      assert in_memory() == ["/a", "/b", "/c"]
+      refer(crawl, "/a")
+      refer(crawl, "/b")
+      assert in_memory() == ["/a", "/b", "/c"]
+      assert requests() == ["/a", "/b", "/c"]
+    end
+
+    test "a reservation that fits takes nothing from anyone" do
+      crawl(["/a", "/b"])
+      assert {:ok, _, _} = reserve(free() - 12_000_000)
+      assert in_memory() == ["/a", "/b"]
+    end
+  end
+
+  describe "when memory is short" do
+    test "the source that was used the longest time ago goes first" do
+      crawl = crawl(["/a", "/b", "/c"])
+      refer(crawl, "/a")
+      assert evict(1) == ["/a", "/c"]
+      assert evict(1) == ["/a"]
+      assert evict(1) == []
+    end
+
+    test "a reservation takes only what it needs, before it waits" do
+      crawl(["/a", "/b", "/c", "/d"])
+
+      # One and a half megabytes are missing.
+      assert {:ok, _, _} = reserve(free() - 4_500_000)
+      assert in_memory() == ["/c", "/d"]
+    end
+
+    test "an execution that has to wait takes the oldest ones first" do
+      crawl(["/a", "/b", "/c"])
+      free = free()
+
+      in_execution(fn owned ->
+        {:ok, _} = Store.reserve_resource(owned, :scratch, free - 9_000_000)
+        {:ok, _} = Store.reserve_resource(owned, :scratch, 8_000_000)
+        {:ok, _} = Store.reserve_resource(owned, :scratch, 5_000_000)
+      end)
+
+      assert in_memory() == []
+      assert waits() == %{}
+    end
+
+    test "an execution that cannot begin takes them too" do
+      ["/a", "/b"] |> crawl() |> drop_caches()
+      fill_all()
+      assert in_execution(fn _owned -> :began end) == :ok
+      assert in_memory() == []
+    end
+
+    test "a completed job leaves room for small growth that cannot wait" do
+      crawl = crawl(for(index <- 1..12, do: "/#{index}"))
+      drop_caches(crawl)
+      assert free() < 16_777_216
+      update(&SourceManager.relieve(&1, {crawl.scope, crawl.generation}))
+      assert free() >= 16_777_216
+      assert "/12" in in_memory()
+      refute "/1" in in_memory()
+    end
+
+    test "a page that its caller still holds stays" do
+      page =
+        Crawler.Fetcher.fetch(%{
+          scope: make_ref(),
+          url: url("/a"),
+          html_tag: "img",
+          respect_robots: false,
+          max_body: 1_100_000,
+          req_options: [plug: &__MODULE__.respond/1]
+        })
+
+      assert byte_size(page.body) == @body
+      assert evict(1) == ["/a"]
+    end
+
+    test "a source whose caches are in use stays" do
+      crawl(["/a"])
+      [{id, %{links: links}}] = Map.to_list(:sys.get_state(Store).source_caches)
+      used = Crawler.Frontier.Ring.put(links, make_ref())
+      update(&put_in(&1.source_caches[id].links, used))
+      assert evict(1) == ["/a"]
+      update(&put_in(&1.source_caches[id].links, links))
+      assert evict(1) == []
+    end
+
+    test "a worker that cannot begin takes them too" do
+      crawl(for(index <- 1..14, do: "/#{index}"))
+      fill_all()
+      assert length(in_memory()) == 14
+      assert {:ok, %{state: :succeeded}} = Crawler.run_status(crawl(["/c"]))
+      assert "/c" in in_memory()
+      refute "/1" in in_memory()
+    end
+
+    # An adapter that returns a whole body reserves the body limit before it asks.
+    test "the reservation of a whole body does not need all of them gone" do
+      crawl(for(index <- 1..40, do: "/#{index}"))
+      wait(fn -> assert :sys.get_state(Store).source_caches == %{} or free() < 33_554_432 end)
+      count = length(in_memory())
+      assert count > 30
+      assert {:ok, %{state: :succeeded}} = Crawler.run_status(crawl(["/a"], max_body: 10_485_760))
+      assert "/a" in in_memory()
+      assert length(in_memory()) >= count - 20
+    end
+
+    test "each run only gives up its own for its own cap" do
+      crawl(["/a"])
+      capped = crawl(["/b", "/c"], max_retained_bytes: 20_000_000)
+      run = {capped.scope, capped.generation}
+      free = 20_000_000 - run(:sys.get_state(Store), capped).used
+      update(&elem(SourceManager.make_room(&1, run, free + 500_000), 1))
+      assert in_memory() == ["/a", "/c"]
+    end
+
+    test "a job that can still use a source keeps it" do
+      hold("/b")
+      crawl = crawl(["/a"], [], false)
+      wait(fn -> assert in_memory() == ["/a"] end)
+      {:ok, _} = Crawler.crawl_reference(url("/b"), crawl)
+      assert_receive {:held, "/b", handler}
+
+      # One worker, so it waits for that.
+      {:ok, _} = Crawler.crawl_reference(url("/a"), other(crawl))
+      assert evict(1) == ["/a"]
+      send(handler, :go)
+      await_idle(crawl)
+      assert requests() == ["/a", "/b"]
+      assert evict(1) == ["/a"]
+    end
+
+    test "a page that a store keeps for the user stays" do
+      crawl = crawl(["/a", "/b"], store: Store)
+      assert evict(10 * @body) == ["/a", "/b"]
+      for path <- ["/a", "/b"], do: assert(byte_size(page(crawl, path).body) == @body)
+    end
+
+    test "the caches of a source go with it, and everything is refunded" do
+      crawl = crawl(["/page"], assets: [], max_depths: 1)
+      assert map_size(:sys.get_state(Store).source_caches) == 1
+      assert evict(1) == []
+
+      wait(fn ->
+        state = :sys.get_state(Store)
+        assert state.source_caches == %{}
+        assert state.source_cache_bytes == 0
+        assert Enum.all?(state.resources.receipts, fn {_, r} -> r.kind not in [:analysis] end)
+        assert run(state, crawl) == nil
+      end)
+    end
+  end
+
+  describe "after a source went" do
+    test "a later reference sends its own request, once" do
+      crawl = crawl(["/a"])
+      assert evict(1) == []
+      refer(crawl, "/a")
+      assert requests() == ["/a", "/a"]
+      assert in_memory() == ["/a"]
+      refer(crawl, "/a", :script)
+      assert requests() == ["/a", "/a"]
+    end
+
+    for evict? <- [false, true] do
+      @tag evict?: evict?
+      test "a followed reference is not followed again with other cookies, gone: #{evict?}", c do
+        crawl = crawl(["/a"])
+        completed = Store.ops_count(crawl.scope)
+        if c.evict?, do: assert(evict(1) == [])
+
+        # Cookies of another site change nothing about the request.
+        :ok = Store.save_cookies(crawl.scope, "https://other.test/", ["id=1"], crawl.generation)
+        {:ok, same} = Crawler.crawl_reference(url("/a"), crawl)
+        assert same.target_handle == crawl.target_handle
+        await_idle(crawl)
+        assert requests() == ["/a"]
+        assert Store.ops_count(crawl.scope) == completed
+      end
+    end
+
+    test "a page is counted once" do
+      crawl = crawl(["/page"], assets: [])
+      completed = Store.ops_count(crawl.scope)
+      evict(1)
+      refer(crawl, "/page")
+      assert Store.ops_count(crawl.scope) == completed
+    end
+
+    test "a forced crawl starts as without it" do
+      crawl = crawl(["/a"])
+      evict(1)
+      {:ok, forced} = Crawler.crawl(url("/a"), Map.put(crawl, :force, true))
+      await_idle(forced)
+      assert requests() == ["/a", "/a"]
+      assert forced.generation != crawl.generation
+    end
+
+    test "a paused crawl requests it when it is resumed" do
+      crawl = crawl(["/a"])
+      Crawler.pause(crawl)
+      assert evict(1) == []
+      {:ok, _} = Crawler.crawl_reference(url("/a"), other(crawl))
+      assert requests() == ["/a"]
+      Crawler.resume(crawl)
+      wait(fn -> assert requests() == ["/a", "/a"] end)
+      await_idle(crawl)
+    end
+  end
+
+  describe "in an archive" do
+    setup do
+      {:ok, parent} = archive_parent()
+      %{root: Path.join(parent, "archive")}
+    end
+
+    test "a later reference reads the staged bytes, whatever the site serves now", c do
+      crawl = open_archive(c, "/a")
+      assert evict(1) == []
+      assert staged(crawl) == ["/a"]
+      serve("/a", "another version")
+      assert refer_open(crawl, "/a") == :succeeded
+      assert close_archive(crawl) == :ready
+      assert requests() == ["/a", "/gate"]
+      assert @body in sizes(c.root)
+      refute byte_size("another version") in sizes(c.root)
+    end
+
+    test "the charge is what is kept to read them, and ends with the run", c do
+      crawl = open_archive(c, "/a")
+      before = :sys.get_state(Store)
+      held = before.resources.used
+      evict(1)
+      state = :sys.get_state(Store)
+      %{staged: staged} = source(state, crawl, "/a")
+      assert held - state.resources.used > @body
+      assert staged.bytes == 512 + byte_size(staged.head)
+      key = {crawl.scope, crawl.generation}
+      was = Map.get(before.source_cache_run_bytes, key, 0)
+
+      wait(fn ->
+        state = :sys.get_state(Store)
+
+        assert state.source_cache_bytes in [
+                 staged.bytes,
+                 before.source_cache_bytes + staged.bytes
+               ]
+
+        assert state.source_cache_run_bytes[key] in [staged.bytes, was + staged.bytes]
+      end)
+
+      assert :erts_debug.flat_size(staged) * 8 + byte_size(staged.head) <= staged.bytes
+      assert close_archive(crawl) == :ready
+      Crawler.stop(crawl)
+
+      wait(fn ->
+        state = :sys.get_state(Store)
+        assert state.source_cache_bytes == 0
+        assert state.source_cache_run_bytes == %{}
+        assert state.resources.used == 0
+      end)
+    end
+
+    test "staged bytes that have changed are not used", c do
+      crawl = open_archive(c, "/a")
+      evict(1)
+      path = staged_path(crawl)
+      File.chmod!(path, 0o600)
+      File.write!(path, :binary.copy("y", @body))
+      assert refer_open(crawl, "/a") == :failed
+      refute close_archive(crawl) == :ready
+      assert requests() == ["/a", "/gate"]
+      refute File.exists?(c.root)
+    end
+
+    test "a text that was decoded for the archive is not decoded again", c do
+      serve("/a", "<p>caf\xE9</p>", "text/html; charset=windows-1252")
+      crawl = open_archive(c, "/a")
+      evict(1)
+      assert staged(crawl) == ["/a"]
+      assert refer_open(crawl, "/a") == :succeeded
+      assert close_archive(crawl) == :ready
+      assert requests() == ["/a", "/gate"]
+      texts = for path <- files(c.root), do: File.read!(path)
+      assert Enum.any?(texts, &(&1 =~ "café"))
+      refute Enum.any?(texts, &(&1 =~ "cafÃ©"))
+    end
+
+    test "a response that the archive does not have is requested again", c do
+      crawl = open_archive(c, "/a")
+
+      # A job that ended before it staged anything.
+      update(fn state ->
+        key = {crawl.scope, crawl.generation}
+        put_in(state.exports[key].helper.manifest.responses, %{})
+      end)
+
+      evict(1)
+      assert staged(crawl) == []
+      state = :sys.get_state(Store)
+      assert %{status: :vacant, source: nil, evicted?: true} = representation(state, crawl, "/a")
+      Crawler.stop(crawl)
+    end
+
+    test "the source of a job that a limit ended is read from the stage too", c do
+      crawl = open_archive(c, "/a")
+
+      # The job staged it before a limit ended it.
+      update(fn state ->
+        id = representation_id(state, crawl, "/a")
+        owner = state.scheduler.representations[id].owner
+        limited = Crawler.Job.Outcome.new(:limited, {:limit, :analysis_bytes})
+        state = put_in(state.scheduler.frontier.jobs[owner].outcome, limited)
+        unused = Crawler.Frontier.Ring.put(state.scheduler.unused, id)
+        SourceManager.release_unused(put_in(state.scheduler.unused, unused), 1)
+      end)
+
+      assert in_memory() == []
+      assert staged(crawl) == ["/a"]
+      Crawler.stop(crawl)
+    end
+
+    test "a response that cookies made stale is requested again, and its stage record goes", c do
+      crawl = open_archive(c, "/a")
+      evict(1)
+
+      update(fn state ->
+        id = representation_id(state, crawl, "/a")
+        %{source: source} = value = state.scheduler.representations[id]
+        stale = %{source.reuse | dependency: {:redirect_jar, make_ref()}}
+        value = %{value | source: %{source | reuse: stale}}
+        put_in(state.scheduler.representations[id], value)
+      end)
+
+      {:ok, _} = Crawler.crawl_reference(url("/a"), other(crawl))
+      wait(fn -> assert Enum.count(requests(), &(&1 == "/a")) == 2 end)
+      wait(fn -> assert staged(crawl) == [] end)
+      Crawler.stop(crawl)
+    end
+
+    test "a write that is not done holds its source", c do
+      crawl = open_archive(c, "/a")
+      state = :sys.get_state(Store)
+      %{receipt: receipt} = source(state, crawl, "/a")
+      update(&%{&1 | holds: Crawler.Store.Holds.put(&1.holds, receipt, :export)})
+      assert evict(1) == ["/a"]
+      update(&%{&1 | holds: Crawler.Store.Holds.drop(&1.holds, receipt, :export)})
+      assert evict(1) == []
+      Crawler.stop(crawl)
+    end
+
+    test "a crawl that is cancelled while it reads leaves nothing behind", c do
+      crawl = open_archive(c, "/a")
+      evict(1)
+      %{filesystem: filesystem} = :sys.get_state(Store).exports[{crawl.scope, crawl.generation}]
+      reader = read_gate()
+      {:ok, _} = Crawler.crawl_reference(url("/a"), other(crawl))
+      assert_receive {:reading, ^reader, executor}
+      monitors = for pid <- [executor, filesystem], do: Process.monitor(pid)
+      Crawler.stop(crawl)
+      for monitor <- monitors, do: assert_receive({:DOWN, ^monitor, :process, _, _})
+
+      wait(fn ->
+        state = :sys.get_state(Store)
+        assert {state.resources.used, state.source_cache_bytes} == {0, 0}
+        assert state.executions == %{}
+      end)
+    end
+  end
+
+  test "a stall gives up the idle sources before a wait" do
+    ["/a", "/b"] |> crawl() |> drop_caches()
+    assert CreditWaits.quiet?(:sys.get_state(Store), :store)
+    update(fn state -> elem({true, _} = SourceManager.give_up(state, :store), 1) end)
+    assert in_memory() == []
+    update(fn state -> elem({false, _} = SourceManager.give_up(state, :store), 1) end)
+  end
+
+  test "one turn gives up a bounded number of sources" do
+    crawl = crawl(for(index <- 1..100, do: "/s#{index}"))
+    run = {crawl.scope, crawl.generation}
+    update(&elem(SourceManager.make_room(&1, run, 67_108_864), 1))
+    assert length(in_memory()) == 36
+  end
+
+  # The requests of a crawl with one worker come in order.
+  defp crawl([first | rest], opts \\ [], idle? \\ true) do
+    defaults = [
+      scope: make_ref(),
+      assets: ["images"],
+      html_tag: "img",
+      javascript_goal: :script,
+      workers: 1,
+      max_depths: 5,
+      respect_robots: false,
+      retries: 0,
+      max_body: 1_100_000,
+      req_options: [plug: &__MODULE__.respond/1]
+    ]
+
+    {:ok, crawl} = start_crawl(url(first), Keyword.merge(defaults, opts))
+    if idle?, do: await_idle(crawl)
+
+    for path <- rest do
+      {:ok, _} = Crawler.crawl_reference(url(path), crawl)
+      await_idle(crawl)
+    end
+
+    crawl
+  end
+
+  # The same response for another context.
+  defp other(crawl, goal \\ :module), do: Map.put(crawl, :javascript_goal, goal)
+
+  defp refer(crawl, path, goal \\ :module) do
+    {:ok, _} = Crawler.crawl_reference(url(path), other(crawl, goal))
+    await_idle(crawl)
+  end
+
+  # An archive closes when its crawl has nothing left to do.
+  defp open_archive(c, path) do
+    hold("/gate")
+    crawl = archive(c, path)
+    {:ok, _} = Crawler.crawl_reference(url("/gate"), crawl)
+    assert_receive {:held, "/gate", gate}
+    Process.put(:gate, gate)
+    wait(fn -> assert idle_source?(crawl, path) end)
+    crawl
+  end
+
+  defp archive(c, path),
+    do: crawl([path], [save_to: c.root, workers: 2], false)
+
+  defp idle_source?(crawl, path) do
+    state = :sys.get_state(Store)
+    id = representation_id(state, crawl, path)
+    id && Crawler.Store.Scheduler.idle_source?(state.scheduler, id) and quiet?(state, crawl, id)
+  end
+
+  defp quiet?(state, crawl, id) do
+    export = state.exports[{crawl.scope, crawl.generation}]
+    is_map_key(export.helper.manifest.responses, id) and export.custody == %{}
+  end
+
+  defp refer_open(crawl, path) do
+    {:ok, reference} = Crawler.crawl_reference(url(path), other(crawl))
+    outcome = wait(fn -> assert Store.target_outcome(reference.target_handle) end)
+    outcome.status
+  end
+
+  defp close_archive(crawl) do
+    send(Process.get(:gate), :go)
+
+    wait(fn ->
+      assert {:ok, %{state: state}} = Crawler.export_status(crawl)
+      assert state in [:ready, :failed, :limited, :cancelled]
+      state
+    end)
+  end
+
+  defp archive_parent do
+    parent = Path.join(physical_tmp(), unique_scope("idle-sources"))
+    File.mkdir!(parent)
+    File.chmod!(parent, 0o700)
+    on_exit(fn -> File.rm_rf!(parent) end)
+    {:ok, parent}
+  end
+
+  defp files(root),
+    do: root |> Path.join("**") |> Path.wildcard() |> Enum.filter(&File.regular?/1)
+
+  defp sizes(root), do: for(path <- files(root), do: File.stat!(path).size)
+
+  defp staged_path(crawl) do
+    export = :sys.get_state(Store).exports[{crawl.scope, crawl.generation}]
+    [plan] = for {_, %{kind: :source} = plan} <- export.helper.staged, do: plan
+    receipt = :sys.get_state(export.filesystem).receipt
+    Path.join([receipt.stage, "source", plan.path])
+  end
+
+  # The next read of a staged source waits here.
+  defp read_gate do
+    test = self()
+    ref = make_ref()
+    hook = make_ref()
+
+    callback = fn
+      :armed, {:in, {:"$gen_call", {worker, _}, {:execution, _, {:export, _, command}}}}, _
+      when elem(command, 0) == :filesystem ->
+        :erlang.suspend_process(worker)
+        send(test, {:reading, ref, worker})
+        :done
+
+      state, _event, _ ->
+        state
+    end
+
+    :ok = :sys.install(Store, {hook, callback, :armed})
+    on_exit(fn -> :sys.remove(Store, hook) end)
+    ref
+  end
+
+  defp url(path), do: "http://idle.test" <> path
+
+  defp hold(path), do: configure(path, :hold)
+  defp serve(path, body, type \\ "image/png"), do: configure(path, {body, type})
+
+  defp configure(path, value) do
+    {test, paths} = :persistent_term.get(__MODULE__)
+    :persistent_term.put(__MODULE__, {test, Map.put(paths, path, value)})
+  end
+
+  def respond(conn) do
+    {test, paths} = :persistent_term.get(__MODULE__)
+    path = conn.request_path
+    send(test, {:request, path})
+    {body, type} = answer(paths[path], path, test)
+    conn |> Plug.Conn.put_resp_header("content-type", type) |> Plug.Conn.send_resp(200, body)
+  end
+
+  defp answer(:hold, path, test) do
+    send(test, {:held, path, self()})
+
+    receive do
+      :go -> {"gate", "image/png"}
+    end
+  end
+
+  defp answer({_body, _type} = response, _path, _test), do: response
+  defp answer(nil, "/page", _test), do: {"<p>page</p>", "text/html"}
+  defp answer(nil, "/s" <> _, _test), do: {"small", "image/png"}
+  defp answer(nil, _path, _test), do: {:binary.copy("x", @body), "image/png"}
+
+  defp requests do
+    receive do
+      {:request, path} ->
+        Process.put(:requests, requested() ++ [path])
+        requests()
+    after
+      0 -> requested()
+    end
+  end
+
+  defp requested, do: Process.get(:requests, [])
+
+  defp update(callback) do
+    :sys.replace_state(Store, callback)
+    :ok
+  end
+
+  # Makes `bytes` more room, and tells what is left.
+  defp evict(bytes) do
+    update(&elem(SourceManager.make_room(&1, {:none, :none}, free(&1) + bytes), 1))
+    in_memory()
+  end
+
+  defp in_memory, do: sources(:sys.get_state(Store))
+
+  defp sources(state) do
+    paths =
+      for {_, %{status: :ready, source: %{receipt: _, value: response}}} <-
+            state.scheduler.representations,
+          do: URI.parse(Req.Response.get_private(response, :crawler_url)).path
+
+    Enum.sort(paths)
+  end
+
+  defp staged(crawl) do
+    state = :sys.get_state(Store)
+    for path <- ["/a"], match?(%{staged: _}, source(state, crawl, path)), do: path
+  end
+
+  defp source(state, crawl, path), do: representation(state, crawl, path).source
+
+  defp representation(state, crawl, path),
+    do: state.scheduler.representations[representation_id(state, crawl, path)]
+
+  defp representation_id(state, crawl, path) do
+    Enum.find_value(state.scheduler.frontier.jobs, fn {_, %{job: job}} ->
+      if job.logical_key == url(path) and elem(job.authority, 0) == crawl.scope,
+        do: job.representation_id
+    end)
+  end
+
+  defp page(crawl, path), do: Store.find({url(path), crawl.scope})
+  defp run(state, crawl), do: state.resources.runs[{crawl.scope, crawl.generation}]
+  defp waits, do: :sys.get_state(Store).credit.waits
+
+  defp free(state \\ :sys.get_state(Store)) do
+    ledger = Crawler.Store.ResourceManager.ledger(state)
+
+    Resources.capacity(ledger, {:none, :none}, %{external_frontier_bytes: ledger.budget.global}).global
+  end
+
+  defp in_execution(callback) do
+    opts = %{scope: make_ref(), max_analysis_bytes: 67_108_864, attempt_timeout: 60_000}
+
+    Crawler.Execution.run(opts, fn owned ->
+      callback.(owned)
+      :ok
+    end)
+  end
+
+  # The caches of sources go first.
+  defp drop_caches(crawl) do
+    paths = in_memory()
+    fill_all()
+    run = {crawl.scope, crawl.generation}
+    count = map_size(:sys.get_state(Store).source_caches)
+    for _ <- 1..div(count + 7, 8), do: update(&elem(SourceManager.relieve_wait(&1, run), 1))
+    wait(fn -> assert :sys.get_state(Store).source_caches == %{} end)
+    assert in_memory() == paths
+  end
+
+  # Holds `bytes` and reserves 6 MB, up to what the Store can give.
+  defp reserve(bytes) do
+    test = self()
+
+    in_execution(fn owned ->
+      for _ <- 1..16, do: {:ok, _} = Store.reserve_resource(owned, :scratch, div(bytes, 16))
+      send(test, Store.reserve_resource_up_to(owned, :analysis, 6_000_000))
+    end)
+
+    assert_receive {:ok, _, 6_000_000} = reply
+    reply
+  end
+
+  # Leaves less than an execution needs to begin, until the test ends.
+  defp fill_all, do: spawn_filler(free() - 100_000, &fill/1)
+
+  defp fill(owned) do
+    {:ok, receipt} = Store.reserve_resource(owned, :scratch, 0)
+    lease = owned.execution_lease
+    extend = &GenServer.call(Store, {:extend_resource, lease, receipt, &1})
+    replies = 1_024 |> Stream.iterate(&(&1 + 1_024)) |> Stream.map(extend)
+    assert Enum.find(replies, &(&1 != :ok)) == {:error, :credit_busy}
+  end
+
+  defp spawn_filler(bytes, then) do
+    test = self()
+
+    pid =
+      spawn_link(fn ->
+        in_execution(fn owned ->
+          for _ <- 1..16, do: {:ok, _} = Store.reserve_resource(owned, :scratch, div(bytes, 16))
+          then.(owned)
+          send(test, :filled)
+
+          receive do
+            :done -> :ok
+          end
+        end)
+      end)
+
+    assert_receive :filled
+    on_exit(fn -> Process.exit(pid, :kill) end)
+  end
+end

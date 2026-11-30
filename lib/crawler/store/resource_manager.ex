@@ -8,6 +8,7 @@ defmodule Crawler.Store.ResourceManager do
   alias Crawler.Store.Holds
   alias Crawler.Store.Page
   alias Crawler.Store.Resources
+  alias Crawler.Store.SourceManager
   alias Crawler.Store.State
 
   @doc """
@@ -109,6 +110,25 @@ defmodule Crawler.Store.ResourceManager do
     case runs[run] do
       nil -> 0
       record -> record.tally.open
+    end
+  end
+
+  @doc """
+  Makes room for an up-to reservation, so that an analysis takes less than it asks
+  for only when what no job needs has given way. Another kind asks for all that it
+  could ever take, and is content with what keeps it from waiting.
+  """
+  def make_room(state, arena, kind, bytes) do
+    case state.resources.arenas[arena] do
+      %{open?: true, run: run} = record ->
+        share = div(state.resources.limit, 8)
+        wanted = min(bytes, record.cap - record.granted + record.free) - record.free
+        wanted = if kind == :analysis, do: wanted, else: min(wanted, share)
+        wanted = if wanted > share, do: wanted + share, else: wanted
+        elem(SourceManager.make_room(state, run, wanted), 1)
+
+      _ ->
+        state
     end
   end
 

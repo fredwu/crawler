@@ -207,6 +207,8 @@ defmodule Crawler.Store.ResourceOps do
 
   defp operate(state, %{work?: true} = context, {:reserve_up_to, kind, maximum, holder}, _results) do
     if live?(holder) do
+      state = ResourceManager.make_room(state, context.arena, kind, maximum)
+
       operation =
         Resources.reserve_up_to(
           ResourceManager.ledger(state),

@@ -45,31 +45,44 @@ defmodule Crawler.Store.CreditWaits do
             check: nil,
             version: 0
 
-  @doc "Registers that the execution of `lease` waits. With `press?`, it has waited long."
+  @doc """
+  Registers that the execution of `lease` waits. With `press?`, it has waited long.
+  It does not wait, but asks again, when sources that no job needs gave way.
+  """
   def register(state, lease, worker, ref, press?) do
     with true <- Shared.resource_execution_current?(state, lease, worker),
          %{arena: arena} <- state.executions[lease],
          %{open?: true, run: run} <- state.resources.arenas[arena] do
-      state = leave(state, arena)
-      ancestors = ancestors(state, state.executions[lease].observer)
-      state = Enum.reduce(ancestors, state, &block(&2, &1, {:child, run}))
-      resources = Resources.await(state.resources, arena)
-      resources = if press?, do: Resources.press(resources, arena), else: resources
-      wait = %{worker: worker, ref: ref, run: run, ancestors: ancestors, woken?: false}
-      credit = state.credit
+      case SourceManager.relieve_wait(state, run) do
+        {true, state} ->
+          {:retry, state}
 
-      credit = %{
-        credit
-        | waits: Map.put(credit.waits, arena, wait),
-          capped: cap(credit.capped, state.resources, run, 1),
-          asked: Map.delete(credit.asked, arena),
-          version: credit.version + 1
-      }
-
-      {:ok, %{state | resources: resources, credit: credit}}
+        {false, state} ->
+          wait(state, lease, arena, run, %{worker: worker, ref: ref, press?: press?})
+      end
     else
       _ -> {{:error, :stale}, state}
     end
+  end
+
+  defp wait(state, lease, arena, run, %{worker: worker, ref: ref, press?: press?}) do
+    state = leave(state, arena)
+    ancestors = ancestors(state, state.executions[lease].observer)
+    state = Enum.reduce(ancestors, state, &block(&2, &1, {:child, run}))
+    resources = Resources.await(state.resources, arena)
+    resources = if press?, do: Resources.press(resources, arena), else: resources
+    wait = %{worker: worker, ref: ref, run: run, ancestors: ancestors, woken?: false}
+    credit = state.credit
+
+    credit = %{
+      credit
+      | waits: Map.put(credit.waits, arena, wait),
+        capped: cap(credit.capped, state.resources, run, 1),
+        asked: Map.delete(credit.asked, arena),
+        version: credit.version + 1
+    }
+
+    {:ok, %{state | resources: resources, credit: credit}}
   end
 
   @doc "Ends the wait of `lease`, whose request was answered or given up."

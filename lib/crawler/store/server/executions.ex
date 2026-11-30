@@ -447,6 +447,8 @@ defmodule Crawler.Store.Server.Executions do
     run = Map.take(opts, [:scope, :generation, :max_retained_bytes])
     held = CreditWaits.ancestors(state, opts[:execution_observer])
     domain = blocked_domain(state, opts)
+    key = {opts[:scope], opts[:generation]}
+    {_evicted?, state} = SourceManager.relieve_wait(state, key)
     refused = mark_claim(state, opts, {run, ResourceManager.free(state, run)})
 
     waits =

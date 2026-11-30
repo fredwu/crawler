@@ -22,6 +22,7 @@ defmodule Crawler.Store.Server.Jobs do
   alias Crawler.Store.Server.Robots
   alias Crawler.Store.Server.Shared
   alias Crawler.Store.Settlements
+  alias Crawler.Store.SourceManager
   alias Crawler.Store.State
 
   import Crawler.Store.ResourceOps, only: [is_size: 1]
@@ -407,50 +408,10 @@ defmodule Crawler.Store.Server.Jobs do
            Crawler.Store.Scheduler.response(state.scheduler, opts.representation_id) do
       {reusable?, state} = Shared.reusable_source(state, source.reuse, opts)
 
-      if not reusable? do
-        scheduler = Crawler.Store.Scheduler.invalidate(state.scheduler, opts.representation_id)
-
-        state =
-          if is_nil(opts[:queue]) do
-            execution = Map.put(state.executions[opts.execution_lease], :direct_retry?, true)
-
-            %{
-              state
-              | executions: Map.put(state.executions, opts.execution_lease, execution),
-                scheduler: scheduler
-            }
-          else
-            %{state | scheduler: Crawler.Store.Scheduler.park(scheduler, opts.scheduler_claim)}
-          end
-
-        {:reply, {:error, :representation_deferred}, Shared.schedule_frontier(state)}
-      else
-        {reply, state} =
-          ResourceManager.transition(
-            state,
-            Resources.retain_from(
-              ResourceManager.ledger(state),
-              source.receipt,
-              arena,
-              opts.execution_lease,
-              self(),
-              worker,
-              :backing
-            )
-          )
-
-        if reply == :ok do
-          {_, state} =
-            ResourceManager.transition(
-              state,
-              Resources.adopt(state.resources, source.receipt, worker)
-            )
-
-          state = Shared.remember_physical_source(state, opts.execution_lease, source.value)
-          {:reply, {:ok, source.value}, state}
-        else
-          {:reply, ResourceManager.credit_reply(state, reply, opts.execution_lease), state}
-        end
+      cond do
+        not reusable? -> defer_representation(state, opts)
+        is_map_key(source, :staged) -> staged_reply(state, opts, source)
+        true -> source_reply(state, opts, source, arena, worker)
       end
     else
       _ -> {:reply, {:error, :stale}, state}
@@ -670,7 +631,7 @@ defmodule Crawler.Store.Server.Jobs do
     state = dispatch_direct(state, 16)
     state = notify_direct(state, 16)
     state = retire_direct(state, 16)
-    state = release_unused_sources(state, 16)
+    state = SourceManager.release_unused(state, 16)
     scheduler = state.scheduler
 
     Enum.each(queues, fn queue ->
@@ -1130,13 +1091,7 @@ defmodule Crawler.Store.Server.Jobs do
         state =
           if marker, do: Crawler.Store.CustomStorage.retire_marker(state, marker), else: state
 
-        state =
-          if source,
-            do: %{state | holds: Holds.drop(state.holds, source.receipt, :source)},
-            else: state
-
-        state =
-          if source, do: Crawler.Store.SourceManager.release_source(state, source), else: state
+        state = if source, do: SourceManager.release_source(state, source), else: state
 
         {robots_more?, state} = Robots.retire_robots_receipt(state, key)
         {aliases_more?, state} = Settlements.retire_one(state, key)
@@ -1154,25 +1109,74 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
-  defp release_unused_sources(state, 0), do: state
+  # The source cannot be used, so the job waits for its own response.
+  defp defer_representation(state, opts) do
+    scheduler = Crawler.Store.Scheduler.invalidate(state.scheduler, opts.representation_id)
 
-  defp release_unused_sources(state, remaining) do
-    case Crawler.Store.Scheduler.take_unused_source(state.scheduler) do
-      :empty ->
-        state
+    state =
+      if is_nil(opts[:queue]) do
+        execution = Map.put(state.executions[opts.execution_lease], :direct_retry?, true)
 
-      {:ok, source, scheduler} ->
-        %{state | scheduler: scheduler}
-        |> retire_replaced_source(source, nil)
-        |> release_unused_sources(remaining - 1)
+        %{
+          state
+          | executions: Map.put(state.executions, opts.execution_lease, execution),
+            scheduler: scheduler
+        }
+      else
+        %{state | scheduler: Crawler.Store.Scheduler.park(scheduler, opts.scheduler_claim)}
+      end
+
+    {:reply, {:error, :representation_deferred}, Shared.schedule_frontier(state)}
+  end
+
+  # The execution reads the body from the stage, for itself.
+  defp staged_reply(state, opts, source) do
+    case SourceManager.staged_source(state, source.staged) do
+      {:ok, staged} ->
+        response = :erlang.binary_to_term(staged.head)
+        state = Shared.remember_physical_source(state, opts.execution_lease, response)
+        {:reply, {:staged, staged}, state}
+
+      :error ->
+        defer_representation(state, opts)
+    end
+  end
+
+  defp source_reply(state, opts, source, arena, worker) do
+    {reply, state} =
+      ResourceManager.transition(
+        state,
+        Resources.retain_from(
+          ResourceManager.ledger(state),
+          source.receipt,
+          arena,
+          opts.execution_lease,
+          self(),
+          worker,
+          :backing
+        )
+      )
+
+    if reply == :ok do
+      {_, state} =
+        ResourceManager.transition(
+          state,
+          Resources.adopt(state.resources, source.receipt, worker)
+        )
+
+      state = Shared.remember_physical_source(state, opts.execution_lease, source.value)
+      {:reply, {:ok, source.value}, state}
+    else
+      {:reply, ResourceManager.credit_reply(state, reply, opts.execution_lease), state}
     end
   end
 
   defp retire_replaced_source(state, %{receipt: ref} = source, replacement)
-       when ref != replacement do
-    state = %{state | holds: Holds.drop(state.holds, ref, :source)}
-    Crawler.Store.SourceManager.release_source(state, source)
-  end
+       when ref != replacement,
+       do: SourceManager.release_source(state, source)
+
+  defp retire_replaced_source(state, %{staged: _} = source, _replacement),
+    do: SourceManager.release_source(state, source)
 
   defp retire_replaced_source(state, _source, _replacement), do: state
 
@@ -1283,7 +1287,12 @@ defmodule Crawler.Store.Server.Jobs do
          handle,
          admission
        ) do
-    if admission == :ok or
+    {evicted?, candidate} =
+      if match?({:blocked, _}, admission),
+        do: SourceManager.relieve_wait(candidate, {scope, generation}),
+        else: {false, candidate}
+
+    if admission == :ok or evicted? or
          (match?({:blocked, _}, admission) and ResourceManager.releasable?(candidate)) do
       candidate =
         if reset? and Map.has_key?(state.scopes, scope) do

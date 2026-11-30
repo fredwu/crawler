@@ -9,6 +9,7 @@ defmodule Crawler.Store.SourceManager do
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.Retained
+  alias Crawler.Store.Scheduler
   alias Crawler.Store.SourceCache
 
   @root_host 4096
@@ -455,8 +456,13 @@ defmodule Crawler.Store.SourceManager do
 
   def retire_source(state, _source), do: state
 
-  def release_source(state, %{receipt: ref} = source),
-    do: state |> retire_source(source) |> defer_release(ref)
+  def release_source(state, %{receipt: ref} = source) do
+    state = %{state | holds: Holds.drop(state.holds, ref, :source)}
+    state |> retire_source(source) |> defer_release(ref)
+  end
+
+  def release_source(state, %{staged: %{run: run, bytes: bytes}}),
+    do: account_run(state, run, -bytes)
 
   # Rows that one relief visits.
   @relief 8
@@ -469,8 +475,198 @@ defmodule Crawler.Store.SourceManager do
   def relieve(state, run) do
     case state.resources.runs[run] do
       nil -> state
-      record -> relieve(state, run, pressure(state, run, record), @relief)
+      record -> relieve_run(state, run, record)
     end
+  end
+
+  # The sources stay while there are caches to give up.
+  defp relieve_run(state, run, record) do
+    case relieve_caches(state, run, pressure(state, run, record, 2)) do
+      {true, state} -> state
+      {false, state} -> trim(state, run)
+    end
+  end
+
+  defp relieve_caches(state, run, pressure) do
+    kept = Ring.size(state.source_cache_order)
+    state = relieve(state, run, pressure, @relief)
+    {Ring.size(state.source_cache_order) < kept, state}
+  end
+
+  # Sources that one turn gives up, and that it finds in use, at most.
+  @evictions 64
+  @misses 8
+
+  # Small growth that cannot wait needs room before the budget is full.
+  defp trim(state, run) do
+    limit = state.resources.limit
+    free = capacity(state, run)
+    run_limit = state.resources.runs[run].limit
+    {domain, short} = shortage(run, free, div(limit, 4), div(run_limit, 4))
+    elem(evict_sources(state, domain, short), 1)
+  end
+
+  @doc """
+  Gives up the sources that were used the longest time ago and that no job needs,
+  until `bytes` are free for `run`, or a turn's work is done. Answers whether it did.
+  """
+  def make_room(state, run, bytes) do
+    {domain, short} = shortage(run, capacity(state, run), bytes, bytes)
+    evict_sources(state, domain, short)
+  end
+
+  @doc """
+  Makes more room for a wait, unless half of its budgets is free already: what it
+  waits for is then what other work holds for a moment. Caches go before sources.
+  Answers whether something went.
+  """
+  def relieve_wait(state, run) do
+    free = capacity(state, run)
+    limit = state.resources.limit
+    own = with %{limit: own} <- state.resources.runs[run], do: own
+    own = own || limit
+    domain = if free.run - div(own, 2) < free.global - div(limit, 2), do: run, else: :store
+
+    if 2 * free.global < limit or 2 * free.run < own do
+      case relieve_caches(state, run, domain) do
+        {true, state} -> {true, state}
+        {false, state} -> evict_sources(state, domain, div(limit, 8))
+      end
+    else
+      {false, state}
+    end
+  end
+
+  # What the run frees counts for the Store too.
+  defp shortage(run, free, global, own) do
+    domain = if free.run < own, do: run, else: :store
+    {domain, max(global - free.global, own - free.run)}
+  end
+
+  @doc "Gives up sources that nothing can use any more, such as a job's that a limit ended."
+  def release_unused(state, 0), do: state
+
+  def release_unused(state, remaining) do
+    case Scheduler.take_unused(state.scheduler) do
+      :empty ->
+        state
+
+      {:ok, id, unused?, scheduler} ->
+        state = %{state | scheduler: scheduler}
+        state = if unused?, do: drop_unused(state, id), else: state
+        release_unused(state, remaining - 1)
+    end
+  end
+
+  defp drop_unused(state, id) do
+    case state.scheduler.representations[id] do
+      %{status: :ready, source: %{receipt: ref} = source} ->
+        %{run: run} = Resources.receipt(state.resources, ref)
+        staged = staged(state, run, id, source)
+        if staged == :pending, do: state, else: drop_source(state, id, source, staged)
+
+      %{status: :private} ->
+        {source, scheduler} = Scheduler.evict_source(state.scheduler, id)
+        release_source(%{state | scheduler: scheduler}, source)
+    end
+  end
+
+  defp evict_sources(state, domain, bytes, evictions \\ @evictions),
+    do: evict_sources(state, domain, bytes, evictions, @misses, false)
+
+  defp evict_sources(state, _domain, bytes, evictions, misses, evicted?)
+       when bytes <= 0 or evictions == 0 or misses == 0,
+       do: {evicted?, state}
+
+  defp evict_sources(state, domain, bytes, evictions, misses, evicted?) do
+    case Scheduler.take_oldest_source(state.scheduler) do
+      :empty ->
+        {evicted?, state}
+
+      {:ok, id, scheduler} ->
+        case evict_source(%{state | scheduler: scheduler}, id, domain) do
+          {:ok, freed, state} ->
+            evict_sources(state, domain, bytes - freed, evictions - 1, misses, true)
+
+          {:kept, state} ->
+            evict_sources(state, domain, bytes, evictions, misses - 1, evicted?)
+        end
+    end
+  end
+
+  # A job that still has a use for it puts it back when it ends. A page that a store
+  # keeps holds the body for as long as it stays.
+  defp evict_source(state, id, domain) do
+    with %{status: :ready, source: %{receipt: ref} = source} <-
+           state.scheduler.representations[id],
+         true <- Scheduler.idle_source?(state.scheduler, id),
+         true <- Holds.count(state.holds, ref, :page) == 0,
+         %{run: run, actual: bytes} = receipt <- Resources.receipt(state.resources, ref) do
+      staged = staged(state, run, id, source)
+
+      if (domain == :store or domain === run) and staged != :pending and
+           idle_receipt?(state, source, receipt),
+         do: {:ok, bytes, drop_source(state, id, source, staged)},
+         else: {:kept, %{state | scheduler: Scheduler.keep_source(state.scheduler, id)}}
+    else
+      _ -> {:kept, state}
+    end
+  end
+
+  # Nothing but the representation, and its caches, holds the body.
+  defp idle_receipt?(state, source, receipt) do
+    Map.keys(receipt.holders) == [self()] and
+      state.holds.receipts
+      |> Map.get(source.receipt, %{})
+      |> Map.keys()
+      |> Enum.all?(&(&1 in [:source, :source_cache])) and
+      idle_caches?(state, source)
+  end
+
+  defp idle_caches?(state, %{lexical: id}) when is_map_key(state.source_caches, id),
+    do: idle?(state.source_caches[id])
+
+  defp idle_caches?(_state, _source), do: true
+
+  defp drop_source(state, id, %{receipt: ref} = source, staged) do
+    {_source, scheduler} = Scheduler.evict_source(state.scheduler, id, staged)
+    state = %{state | scheduler: scheduler, holds: Holds.drop(state.holds, ref, :source)}
+    state = state |> retire_source(source) |> ResourceManager.release_owner(ref)
+    if staged, do: charge_staged(state, staged), else: state
+  end
+
+  defp charge_staged(state, %{run: run, bytes: bytes}) do
+    state = %{state | source_cache_bytes: state.source_cache_bytes + bytes}
+    account_run(state, run, bytes)
+  end
+
+  # What a job needs to read the response from the stage of its archive. An archive
+  # has one version of a response, so one that it has staged is not requested again.
+  defp staged(state, run, id, source) do
+    with %{failure: nil, helper: %{manifest: manifest, staged: plans}} <- state.exports[run],
+         %{source_handle: operation} <- manifest.responses[id] do
+      case plans[operation] do
+        %{} -> staged_response(run, operation, source)
+        nil -> :pending
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  @staged_host 512
+
+  defp staged_response(run, operation, source) do
+    head = :erlang.term_to_binary(%{source.value | body: nil}, [:compressed])
+    %{run: run, operation: operation, head: head, bytes: @staged_host + byte_size(head)}
+  end
+
+  @doc "The plan and the head of a staged response, while its archive has it."
+  def staged_source(state, %{run: run, operation: operation, head: head}) do
+    with %{failure: nil, epoch: epoch, helper: %{staged: %{^operation => plan}}} <-
+           state.exports[run],
+         do: {:ok, %{epoch: epoch, plan: plan, head: head}},
+         else: (_ -> :error)
   end
 
   defp relieve(state, _run, :none, _left), do: state
@@ -495,10 +691,16 @@ defmodule Crawler.Store.SourceManager do
   end
 
   @doc """
-  Gives up every cache of `domain`, the Store or a run, that no execution uses.
-  Answers whether there was one.
+  Gives up every cache of `domain`, the Store or a run, that no execution uses, and
+  the sources that no job needs. Answers whether there was one.
   """
   def give_up(state, domain) do
+    {caches?, state} = give_up_caches(state, domain)
+    {sources?, state} = evict_sources(state, domain, state.resources.limit, 4 * @evictions)
+    {caches? or sources?, state}
+  end
+
+  defp give_up_caches(state, domain) do
     idle =
       for {id, row} <- state.source_caches,
           idle?(row) and (domain == :store or row.run === domain),
@@ -513,15 +715,20 @@ defmodule Crawler.Store.SourceManager do
     {idle != [], state}
   end
 
-  defp pressure(state, {scope, generation} = run, record) do
-    options = ResourceManager.options(state, %{scope: scope, generation: generation})
-    free = Resources.capacity(state.resources, run, options)
+  # Whether less than the `share`th part of a budget is free.
+  defp pressure(state, run, record, share) do
+    free = capacity(state, run)
 
     cond do
-      2 * free.global < state.resources.limit -> :store
-      2 * free.run < record.limit -> :run
+      share * free.global < state.resources.limit -> :store
+      share * free.run < record.limit -> run
       true -> :none
     end
+  end
+
+  defp capacity(state, {scope, generation} = run) do
+    options = ResourceManager.options(state, %{scope: scope, generation: generation})
+    Resources.capacity(state.resources, run, options)
   end
 
   defp idle?(row) do
@@ -556,16 +763,24 @@ defmodule Crawler.Store.SourceManager do
   defp evicting?(_state, %{lexical: _}, _revision), do: false
   defp evicting?(state, _source, revision), do: Map.has_key?(state.source_caches, revision)
 
-  def drain(state) do
-    state = %{state | source_cache_scheduled?: false}
+  # Items that one turn cleans up.
+  @drains 8
 
+  def drain(state) do
+    %{state | source_cache_scheduled?: false} |> drain_items(@drains) |> schedule_pending()
+  end
+
+  defp drain_items(state, 0), do: state
+
+  defp drain_items(state, remaining) do
     case Ring.take(state.source_cache_pending) do
       :empty ->
         state
 
       {:ok, item, pending} ->
-        state = %{state | source_cache_pending: pending}
-        state |> drain_item(item) |> schedule_pending()
+        %{state | source_cache_pending: pending}
+        |> drain_item(item)
+        |> drain_items(remaining - 1)
     end
   end
 
@@ -943,6 +1158,9 @@ defmodule Crawler.Store.SourceManager do
         end
 
       %{source: nil} ->
+        :private
+
+      %{source: %{staged: _}} ->
         :private
 
       _ ->
