@@ -42,7 +42,7 @@ defmodule Crawler.Mixfile do
       {:unicode_idna, "~> 0.2.0"},
       {:opq, "~> 4.0 and >= 4.0.5"},
       {:jason, "~> 1.4"},
-      {:recode, "~> 0.8", only: :dev},
+      {:recode, "~> 0.9", only: :dev},
       {:ex_doc, ">= 0.0.0", only: :dev},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:plug, "~> 1.20.4", only: :test}
