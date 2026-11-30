@@ -23,6 +23,23 @@ defmodule Crawler.ExecutionTest do
     refute_received :stale_callback
   end
 
+  test "a nested execution of another scope without a run is refused" do
+    store = Process.whereis(Store)
+    scope = make_ref()
+    other = make_ref()
+    on_exit(fn -> Store.dispose_scope(scope) end)
+
+    assert Execution.run(%{scope: scope}, fn _ ->
+             Execution.run(%{scope: other}, fn _ -> :ran end)
+           end) == {:error, :stale}
+
+    assert Process.whereis(Store) == store
+    refute is_map_key(:sys.get_state(Store).scopes, other)
+
+    opts = Crawler.Options.assign_defaults(%{scope: scope, generation: nil})
+    assert Store.begin_execution(opts, Deadline.after_ms(5_000)) == {:error, :stale}
+  end
+
   test "intentional retirement returns typed stale without leaking its revocation signal" do
     scope = make_ref()
     generation = Store.generation(scope)

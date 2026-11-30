@@ -29,9 +29,9 @@ defmodule Crawler.Store.Server.Scopes do
     end
   end
 
-  def handle({:bind_execution_run, opts}, _from, state, lease) do
+  def handle({:bind_execution_run, opts}, _from, unbound, lease) do
     scope = opts[:scope]
-    state = if is_nil(opts[:generation]), do: State.ensure_scope(state, scope), else: state
+    state = if is_nil(opts[:generation]), do: State.ensure_scope(unbound, scope), else: unbound
     generation = opts[:generation] || State.generation(state, scope)
 
     if Shared.current_work?(state, lease, scope, generation, opts[:queue]) do
@@ -54,7 +54,9 @@ defmodule Crawler.Store.Server.Scopes do
       state = Authority.sync(%{State.put_scope(state, scope, record) | scope_runs: runs})
       {:reply, Map.merge(opts, %{generation: generation, run_deadline: deadline}), state}
     else
-      {:reply, opts, state}
+      # Work without a run has no authority that a later check could refuse.
+      reply = if opts[:generation], do: opts, else: {:error, :stale}
+      {:reply, reply, unbound}
     end
   end
 

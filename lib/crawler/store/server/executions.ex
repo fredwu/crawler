@@ -62,7 +62,8 @@ defmodule Crawler.Store.Server.Executions do
   def handle({:begin_execution, opts, deadline}, {worker, _}, state, lease) do
     with :ok <- limits(opts),
          true <-
-           Shared.current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) and
+           not is_nil(opts[:generation]) and
+             Shared.current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) and
              Crawler.Deadline.check(deadline) == :ok do
       lease = make_ref()
       run = {opts[:scope], opts[:generation]}

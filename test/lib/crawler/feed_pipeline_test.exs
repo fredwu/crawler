@@ -1,5 +1,5 @@
 defmodule Crawler.FeedPipelineTest do
-  # Sync because a test reads the executions right after its own has returned,
+  # Sync because a test reads the Store right after its own execution has returned,
   # and beside other modules the Store can still be releasing it.
   use ExUnit.Case, async: false
 
@@ -117,10 +117,13 @@ defmodule Crawler.FeedPipelineTest do
     }
 
     assert Crawler.Sitemap.ingest(opts, "<rss/>") == true
-    state = :sys.get_state(Store)
-    assert state.scopes[scope].control_documents == 1
+    assert :sys.get_state(Store).scopes[scope].control_documents == 1
 
-    assert Enum.all?(state.executions, fn {_lease, execution} -> execution.opts.scope != scope end)
+    # The signal of the executor's end can arrive after its answer.
+    wait(fn ->
+      executions = Map.values(:sys.get_state(Store).executions)
+      assert Enum.all?(executions, &(&1.opts.scope != scope))
+    end)
 
     assert Crawler.Sitemap.ingest(Map.put(opts, :max_body, 0), "<rss/>") ==
              {:error, {:limit, :max_body}}
