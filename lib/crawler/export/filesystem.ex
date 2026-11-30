@@ -281,8 +281,8 @@ defmodule Crawler.Export.Filesystem do
       monitor: monitor,
       receipt: receipt,
       tickets: %{},
-      paths: MapSet.new(),
-      staged: %{},
+      # Each path that was reserved, with the file that it has if it is staged.
+      paths: %{},
       bytes: 0,
       metadata_bytes: 0,
       files: 0,
@@ -610,7 +610,7 @@ defmodule Crawler.Export.Filesystem do
            true <-
              area != :metadata or state.metadata_bytes + bytes <= limits.max_metadata_bytes or
                {:error, :metadata_limit},
-           false <- MapSet.member?(state.paths, {area, path}) do
+           false <- is_map_key(state.paths, {area, path}) do
         :ok
       else
         true -> {:error, :eexist}
@@ -623,7 +623,7 @@ defmodule Crawler.Export.Filesystem do
       state = %{
         state
         | tickets: Map.put(state.tickets, ticket, {area, path, bytes}),
-          paths: MapSet.put(state.paths, {area, path}),
+          paths: Map.put(state.paths, {area, path}, :reserved),
           files: state.files + 1,
           bytes: state.bytes + bytes,
           metadata_bytes: state.metadata_bytes + if(area == :metadata, do: bytes, else: 0)
@@ -672,7 +672,7 @@ defmodule Crawler.Export.Filesystem do
   defp digested(error, _bytes), do: error
 
   defp record_file(state, area, path, size, {:ok, id, digest}),
-    do: {:ok, %{state | staged: Map.put(state.staged, {area, path}, {id, size, digest})}}
+    do: {:ok, %{state | paths: %{state.paths | {area, path} => {id, size, digest}}}}
 
   defp record_file(state, _area, _path, _size, error), do: {error, %{state | poisoned: true}}
 
@@ -686,7 +686,7 @@ defmodule Crawler.Export.Filesystem do
   defp byte_size_or(_bytes), do: -1
 
   defp staged_file(state, area, path, bytes) do
-    with {id, ^bytes, digest} <- state.staged[{area, path}],
+    with {id, ^bytes, digest} <- state.paths[{area, path}],
          full = Path.join(area_path(state.receipt, area), path),
          :ok <- matches(full, id) do
       {{:ok, {full, id, digest}}, state}
@@ -698,12 +698,12 @@ defmodule Crawler.Export.Filesystem do
 
   defp discard_staged(state, area, path) do
     with :ok <- writable(state),
-         {id, size, _digest} <- state.staged[{area, path}],
+         {id, size, _digest} <- state.paths[{area, path}],
          :ok <- write_boundaries(state.receipt, area),
          :ok <- remove_matching(Path.join(area_path(state.receipt, area), path), id) do
       %{
         state
-        | staged: Map.delete(state.staged, {area, path}),
+        | paths: %{state.paths | {area, path} => :reserved},
           files: state.files - 1,
           bytes: state.bytes - size,
           metadata_bytes: state.metadata_bytes - if(area == :metadata, do: size, else: 0)
