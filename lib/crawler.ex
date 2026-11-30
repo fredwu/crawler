@@ -138,7 +138,8 @@ defmodule Crawler do
   end
 
   @doc """
-  Pauses the crawler.
+  Pauses the crawler. A worker that the queue has already started continues, and
+  can still take a job that is admitted after the pause.
   """
   def pause(opts), do: OPQ.pause(opts[:queue])
 

@@ -4,6 +4,7 @@ defmodule Crawler.Export.FlatArchiveTest do
 
   import Crawler.FlatArchiveHelpers
   import Crawler.ManagedSnapshotHelpers
+  import Crawler.TestHelpers, only: [wait: 2]
 
   alias Crawler.Frontier
   alias Crawler.Store
