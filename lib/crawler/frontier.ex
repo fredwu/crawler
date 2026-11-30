@@ -40,7 +40,11 @@ defmodule Crawler.Frontier do
   # URLs that they have. The row stays after the claim, but it is not the frontier's.
   @page_bytes 640
 
+  # A job's place in the representation that it shares.
+  @sharer_bytes 16
+
   def claim_bytes, do: @claim_bytes
+  def sharer_bytes, do: @sharer_bytes
 
   @doc "What the Store keeps of a job that ran, beside what the frontier has of it."
   def page_bytes(%{logical_key: url}) when is_binary(url), do: @page_bytes + 3 * byte_size(url)
@@ -117,7 +121,8 @@ defmodule Crawler.Frontier do
           representation_key: representation_key,
           representation_class: identity.representation_class,
           request: shared.request,
-          copy: shared.copy
+          copy: shared.copy,
+          moves: 0
         }
 
         run = %{
@@ -183,7 +188,9 @@ defmodule Crawler.Frontier do
         key = run_key(job)
         representation_key = {key, identity.representation}
 
-        delta = max(shared.metadata - record.charge.metadata, 0)
+        # Each representation that the job was in can still have its place.
+        places = record.moves * @sharer_bytes
+        delta = max(shared.metadata - record.charge.metadata + places, 0) + @sharer_bytes
         active = delta + shared.active - left
 
         payload_delta =
@@ -252,6 +259,7 @@ defmodule Crawler.Frontier do
                 representation_class: identity.representation_class,
                 request: shared.request,
                 copy: shared.copy,
+                moves: record.moves + 1,
                 charge: %{metadata: record.charge.metadata + delta, payload: shared.payload}
             }
 
@@ -1454,7 +1462,7 @@ defmodule Crawler.Frontier do
       run: run,
       request: request_id,
       copy: copy,
-      metadata: @record_bytes + logical_bytes + request_bytes + bytes,
+      metadata: @record_bytes + @sharer_bytes + logical_bytes + request_bytes + bytes,
       payload: own,
       context: context + added,
       active: context_used + request_used,

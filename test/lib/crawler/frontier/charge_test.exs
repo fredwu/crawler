@@ -43,6 +43,58 @@ defmodule Crawler.Frontier.ChargeTest do
     assert charged >= size(state) - size(before)
   end
 
+  @many %{
+    max_pending: 20_000,
+    max_frontier_bytes: 1_000_000_000,
+    max_retained_bytes: 1_000_000_000
+  }
+
+  # The representation lists each job that can use it besides its owner.
+  for count <- [1, 100, 10_000] do
+    test "#{count} jobs that share a representation are charged for their places in it", c do
+      {_opts, prepared} = request(c, 0)
+      scheduler = %{Scheduler.new() | frontier: Frontier.new(@many)}
+      owner = sharers(scheduler, c, prepared, 0..0)
+      state = sharers(owner, c, prepared, 1..unquote(count))
+      assert [{id, %{sharers: sharers}}] = Map.to_list(state.representations)
+      assert length(sharers) == unquote(count)
+      assert bytes(state) - bytes(owner) >= shared_size(state) - shared_size(owner)
+
+      without = put_in(state.representations[id].sharers, [])
+      places = shared_size(state) - shared_size(without)
+      assert places <= unquote(count) * Frontier.sharer_bytes()
+    end
+  end
+
+  test "each representation that a job moves to is charged for its place in it", c do
+    c = Map.put(c, :proof, make_ref())
+    state = admit(Scheduler.new(), c, 1..2)
+    [one, two] = Map.keys(state.frontier.jobs)
+    charge = & &1.frontier.jobs[two].charge.metadata
+
+    Enum.reduce(1..20, state, fn _, state ->
+      id = state.frontier.jobs[one].job.representation_id
+      {_run, identity} = state.frontier.jobs[one].representation_key
+      {:ok, frontier} = Frontier.wait(state.frontier, two, :fork)
+      {opts, prepared} = request(c, 2)
+
+      {:ok, %{representation_id: ^id}, next} =
+        Frontier.rebind(
+          frontier,
+          two,
+          %Identity{representation: identity, interpretation: {"https://charge.test/two", %{}}},
+          opts,
+          prepared,
+          0
+        )
+
+      {:ok, next} = Frontier.resume(next, two)
+      next = %{state | frontier: next}
+      assert charge.(next) >= charge.(state) + Frontier.sharer_bytes()
+      next
+    end)
+  end
+
   test "five thousand waiting pages of an archive crawl fit the default frontier", c do
     c = Map.put(c, :proof, make_ref())
     limits = %{max_pending: 5_000}
@@ -329,6 +381,20 @@ defmodule Crawler.Frontier.ChargeTest do
 
   defp referrer(n), do: "https://charge.test/hub/page-#{div(n, 50)}"
   defp big(n), do: String.duplicate("#{n}", 40_000)
+
+  # Jobs of one request that interpret its response as different pages.
+  defp sharers(state, c, prepared, range) do
+    {opts, _prepared} = request(c, 0)
+
+    Enum.reduce(range, state, fn n, state ->
+      url = "https://charge.test/shared/#{n}"
+      opts = opts |> Map.merge(@many) |> Map.put(:url, url) |> copy()
+      {:accepted, _target, state} = Scheduler.admit(state, opts, copy(prepared))
+      state
+    end)
+  end
+
+  defp shared_size(state), do: 8 * :erts_debug.size_shared(state)
 
   # Each job comes in its own message, so jobs share nothing.
   defp admit(state, c, range) do
