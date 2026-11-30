@@ -1369,6 +1369,16 @@ defmodule Crawler.Store.ExportRun do
   defp reached(%{document_limit: limit, document?: false}) when not is_nil(limit),
     do: {:error, limit}
 
+  # A page that its server or the crawl's own rules refused is missing from the
+  # archive by choice. One that failed is not, so a run whose pages all failed has no
+  # archive either.
+  defp reached(%{helper: %{manifest: %{interpretations: none, targets: targets}}})
+       when map_size(none) == 0 do
+    if Enum.any?(targets, fn {_target, %{outcome: outcome}} -> outcome == :failed end),
+      do: {:error, {:snapshot, :no_page}},
+      else: :ok
+  end
+
   defp reached(_record), do: :ok
 
   # The write reserved this record's charge, so the confirmation cannot be

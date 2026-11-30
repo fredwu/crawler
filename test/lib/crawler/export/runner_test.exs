@@ -102,6 +102,15 @@ defmodule Crawler.Export.RunnerTest do
     assert_no_run_grants(opts)
   end
 
+  test "a run whose only target failed publishes no archive", c do
+    opts = ended(c.opts, {:error, :fixture_failure})
+    closed = close(opts)
+    task = Task.async(fn -> Runner.finalize(opts, closed) end)
+    assert Task.await(task, 10_000) == {:error, {:snapshot, :no_page}}
+    refute File.exists?(Path.join(c.root, "archive"))
+    assert_no_run_grants(opts)
+  end
+
   test "a retired parked finalizer cannot run or publish", c do
     opts = stage(c.opts, "/copy", "image/png", "png", :copy)
     closed = close(opts)

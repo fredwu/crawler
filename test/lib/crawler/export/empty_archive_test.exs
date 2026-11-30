@@ -1,0 +1,73 @@
+defmodule Crawler.Export.EmptyArchiveTest do
+  use Crawler.TestCase, async: true
+
+  import Crawler.TestHelpers, only: [physical_tmp: 0, wait: 2]
+
+  defmodule Site do
+    @moduledoc false
+    import Plug.Conn
+
+    def init(status), do: status
+    def call(conn, 200), do: conn |> put_resp_content_type("text/html") |> send_resp(200, "<p>x")
+    def call(conn, status), do: send_resp(conn, status, "")
+  end
+
+  defmodule Raises do
+    @moduledoc false
+    @behaviour Crawler.Parser.Spec
+    def parse(_page), do: raise("internal")
+  end
+
+  setup do
+    parent = Path.join(physical_tmp(), "empty-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
+    File.mkdir!(parent)
+    File.chmod!(parent, 0o700)
+    on_exit(fn -> File.rm_rf!(parent) end)
+    %{root: Path.join(parent, "archive")}
+  end
+
+  # The archive is complete without a page that its server refused.
+  test "a root that its server refused leaves an empty archive", c do
+    assert {:rejected, %{state: :ready, reason: nil, artifacts: 0}} = archive(c, 404)
+    assert File.regular?(Path.join(c.root, "manifest.json"))
+  end
+
+  for {name, status, options} <- [
+        {"raised", 200, [parser: Raises]},
+        {"could not be analyzed by the crawl", 200, [max_retained_bytes: 2_000_000]},
+        {"failed at its server", 500, []}
+      ] do
+    test "a root that #{name} publishes no archive", c do
+      {state, export} = archive(c, unquote(status), unquote(options))
+      assert state in [:failed, :limited]
+      refute export.ready?
+      assert export.state == state
+      if state == :failed, do: assert(export.reason == {:snapshot, :no_page})
+      refute File.exists?(c.root)
+    end
+  end
+
+  defp archive(c, status, options \\ []) do
+    {:ok, opts} =
+      Crawler.crawl(
+        "http://empty.test/",
+        [
+          scope: make_ref(),
+          save_to: c.root,
+          respect_robots: false,
+          retries: 0,
+          req_options: [plug: {Site, status}, retry: false]
+        ] ++ options
+      )
+
+    on_exit(fn -> Crawler.stop(opts) end)
+
+    wait(5_000, fn ->
+      {:ok, export} = Crawler.export_status(opts)
+      {:ok, run} = Crawler.run_status(opts)
+      assert run.terminal?
+      refute export.state in [:admitting, :finalizing]
+      {run.state, export}
+    end)
+  end
+end
