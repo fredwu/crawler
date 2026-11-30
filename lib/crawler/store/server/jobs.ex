@@ -231,7 +231,7 @@ defmodule Crawler.Store.Server.Jobs do
          lease when is_reference(lease) <- state.execution_workers[worker],
          %{
            status: :returned,
-           direct_retry?: true,
+           direct_retry?: reason,
            arena: arena,
            observer: caller,
            deadline: ^deadline,
@@ -244,9 +244,10 @@ defmodule Crawler.Store.Server.Jobs do
          true <- Shared.current_work?(state, execution, scope, generation, nil),
          scheduler = Crawler.Store.Scheduler.park(state.scheduler, claim, :direct_retry),
          %{status: {:waiting, :direct_retry}} <- scheduler.frontier.jobs[job.id] do
+      state = drop_held(state, arena, worker, reason)
       {_, state} = ResourceManager.transition(state, Resources.close(state.resources, arena))
       state = Executions.release_execution(state, lease)
-      state = Completion.reattempt_representation(%{state | scheduler: scheduler}, job, job.id)
+      state = retry_representation(%{state | scheduler: scheduler}, job, reason)
       state = %{state | waiting_bytes: state.waiting_bytes + bytes}
       state = enroll_direct(state, from, job.id, deadline, true, bytes, caller)
       Process.demonitor(monitor, [:flush])
@@ -414,6 +415,7 @@ defmodule Crawler.Store.Server.Jobs do
         true -> source_reply(state, opts, source, arena, worker)
       end
     else
+      {:error, :response_unavailable} -> reacquire(state, opts)
       _ -> {:reply, {:error, :stale}, state}
     end
   end
@@ -1109,13 +1111,48 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
+  # The source gave way before the execution began, so the job requests it again.
+  defp reacquire(state, opts) do
+    claim = opts.scheduler_claim
+
+    if Crawler.Store.Scheduler.lost_source?(state.scheduler, claim) and
+         Crawler.Store.Scheduler.restarts?(state.scheduler, claim, :request) do
+      state = CreditWaits.restart(state, opts.execution_lease, :request)
+      {:reply, {:error, :representation_deferred}, state}
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
+  # The process of a direct fetch runs its job again, and has dropped what it held.
+  defp drop_held(state, _arena, _worker, :representation), do: state
+
+  defp drop_held(state, arena, worker, _credit) do
+    Enum.reduce(Resources.held(state.resources, arena), state, fn receipt, state ->
+      released = Resources.release(state.resources, receipt, worker)
+      elem(ResourceManager.transition(state, released), 1)
+    end)
+  end
+
+  # A job that gave way for credit keeps its representation.
+  defp retry_representation(state, job, :representation),
+    do: Completion.reattempt_representation(state, job, job.id)
+
+  defp retry_representation(state, job, from) do
+    {:ok, frontier} = Crawler.Frontier.resume(state.scheduler.frontier, job.id)
+    scheduler = %{state.scheduler | frontier: frontier}
+    scheduler = Crawler.Store.Scheduler.yielded(scheduler, job.id, job.representation_id, from)
+    %{state | scheduler: scheduler}
+  end
+
   # The source cannot be used, so the job waits for its own response.
   defp defer_representation(state, opts) do
     scheduler = Crawler.Store.Scheduler.invalidate(state.scheduler, opts.representation_id)
 
     state =
       if is_nil(opts[:queue]) do
-        execution = Map.put(state.executions[opts.execution_lease], :direct_retry?, true)
+        execution =
+          Map.put(state.executions[opts.execution_lease], :direct_retry?, :representation)
 
         %{
           state

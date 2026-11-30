@@ -1038,12 +1038,16 @@ defmodule Crawler.Store do
   @credit_backoff 2
   @credit_wait 5_000
   @credit_press 250
+  @credit_limit {:limit, :max_retained_bytes}
 
   @doc false
   # A reservation that current credit cannot pay waits, within the caller's
   # deadline, until other work has released enough. `request.(retry?)` is asked
   # again while it answers `{:error, :credit_busy}`. An execution registers its
-  # wait, and the Store ends it when nothing can help.
+  # wait, and the Store ends it when nothing can help. With `:credit_restart` in
+  # `opts` it can instead end with `{:error, :representation_deferred}`: the job runs
+  # again, from its `:request` or from its `:source`, and the caller must leave nothing
+  # behind that this would repeat.
   def with_credit(opts, request) do
     deadline =
       case opts[:crawler_deadline] do
@@ -1052,7 +1056,15 @@ defmodule Crawler.Store do
       end
 
     press_at = System.monotonic_time(:millisecond) + @credit_press
-    wait = %{lease: credit_lease(opts), ref: make_ref(), press_at: press_at, registered?: false}
+
+    wait = %{
+      lease: credit_lease(opts),
+      ref: make_ref(),
+      press_at: press_at,
+      restart: opts[:credit_restart],
+      registered?: false
+    }
+
     with_credit(request, deadline, false, @credit_backoff, wait)
   end
 
@@ -1065,9 +1077,9 @@ defmodule Crawler.Store do
              :ok <- Crawler.Deadline.check(deadline) do
           with_credit(request, deadline, true, min(delay * 2, 50), wait)
         else
-          _ ->
+          reason ->
             end_wait(wait)
-            {:error, {:limit, :max_retained_bytes}}
+            {:error, if(reason == :restart, do: :representation_deferred, else: @credit_limit)}
         end
 
       reply ->
@@ -1081,7 +1093,9 @@ defmodule Crawler.Store do
   defp register_wait(%{lease: lease} = wait) when is_reference(lease) do
     press? = System.monotonic_time(:millisecond) >= wait.press_at
 
-    case GenServer.call(__MODULE__, {:await_credit, lease, wait.ref, press?}) do
+    flags = %{press?: press?, restart: wait.restart}
+
+    case GenServer.call(__MODULE__, {:await_credit, lease, wait.ref, flags}) do
       :ok -> {:wait, %{wait | registered?: true}}
       :retry -> {:retry, wait}
       {:error, :stale} -> {:wait, wait}

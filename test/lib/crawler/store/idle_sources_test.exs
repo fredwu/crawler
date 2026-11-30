@@ -2,8 +2,10 @@ defmodule Crawler.Store.IdleSourcesTest do
   # Sync because the tests look at all sources that the Store holds.
   use Crawler.TestCase, async: false
 
+  alias Crawler.Frontier.Ring
   alias Crawler.Store
   alias Crawler.Store.CreditWaits
+  alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.SourceManager
 
@@ -44,10 +46,38 @@ defmodule Crawler.Store.IdleSourcesTest do
 
     test "a reservation takes only what it needs, before it waits" do
       crawl(["/a", "/b", "/c", "/d"])
+      update(&SourceManager.make_room(&1, {:none, :none}, free(&1) + 3_900_000))
+      wait(fn -> assert :sys.get_state(Store).source_caches == %{} end)
+      assert in_memory() == ["/a", "/b", "/c", "/d"]
 
       # One and a half megabytes are missing.
       assert {:ok, _, _} = reserve(free() - 4_500_000)
       assert in_memory() == ["/c", "/d"]
+    end
+
+    test "a reservation takes caches first, and no source for what they refund" do
+      crawl(["/a", "/b", "/c", "/d"])
+      assert {:ok, _, _} = reserve(free() - 4_500_000)
+      assert in_memory() == ["/a", "/b", "/c", "/d"]
+    end
+
+    test "what caches still refund is not taken a second time" do
+      crawl(["/a", "/b", "/c", "/d"])
+      free = free()
+
+      # Both ask before the refund of the first.
+      update(fn state ->
+        state = SourceManager.make_room(state, {:none, :none}, free + 1_900_000)
+        assert free(state) == free
+        again = SourceManager.make_room(state, {:none, :none}, free + 1_900_000)
+        assert again.source_cache_order == state.source_cache_order
+        again
+      end)
+
+      wait(fn -> assert map_size(:sys.get_state(Store).source_caches) == 2 end)
+      wait(fn -> assert free() >= free + 1_900_000 end)
+      assert in_memory() == ["/a", "/b", "/c", "/d"]
+      assert :sys.get_state(Store).source_cache_due == %{}
     end
 
     test "an execution that has to wait takes the oldest ones first" do
@@ -99,7 +129,7 @@ defmodule Crawler.Store.IdleSourcesTest do
     test "a source whose caches are in use stays" do
       crawl(["/a"])
       [{id, %{links: links}}] = Map.to_list(:sys.get_state(Store).source_caches)
-      used = Crawler.Frontier.Ring.put(links, make_ref())
+      used = Ring.put(links, make_ref())
       update(&put_in(&1.source_caches[id].links, used))
       assert evict(1) == ["/a"]
       update(&put_in(&1.source_caches[id].links, links))
@@ -107,7 +137,12 @@ defmodule Crawler.Store.IdleSourcesTest do
     end
 
     test "a worker that cannot begin takes them too" do
-      crawl(for(index <- 1..14, do: "/#{index}"))
+      crawl = crawl(for(index <- 1..14, do: "/#{index}"))
+      fill_all()
+
+      # Their caches would be enough.
+      for _ <- 1..2, do: update(&SourceManager.relieve(&1, {crawl.scope, crawl.generation}))
+      wait(fn -> assert :sys.get_state(Store).source_caches == %{} end)
       fill_all()
       assert length(in_memory()) == 14
       assert {:ok, %{state: :succeeded}} = Crawler.run_status(crawl(["/c"]))
@@ -131,7 +166,7 @@ defmodule Crawler.Store.IdleSourcesTest do
       capped = crawl(["/b", "/c"], max_retained_bytes: 20_000_000)
       run = {capped.scope, capped.generation}
       free = 20_000_000 - run(:sys.get_state(Store), capped).used
-      update(&elem(SourceManager.make_room(&1, run, free + 500_000), 1))
+      update(&SourceManager.evict_oldest(&1, run, free + 500_000))
       assert in_memory() == ["/a", "/c"]
     end
 
@@ -332,7 +367,7 @@ defmodule Crawler.Store.IdleSourcesTest do
         owner = state.scheduler.representations[id].owner
         limited = Crawler.Job.Outcome.new(:limited, {:limit, :analysis_bytes})
         state = put_in(state.scheduler.frontier.jobs[owner].outcome, limited)
-        unused = Crawler.Frontier.Ring.put(state.scheduler.unused, id)
+        unused = Ring.put(state.scheduler.unused, id)
         SourceManager.release_unused(put_in(state.scheduler.unused, unused), 1)
       end)
 
@@ -392,15 +427,86 @@ defmodule Crawler.Store.IdleSourcesTest do
   test "a stall gives up the idle sources before a wait" do
     ["/a", "/b"] |> crawl() |> drop_caches()
     assert CreditWaits.quiet?(:sys.get_state(Store), :store)
-    update(fn state -> elem({true, _} = SourceManager.give_up(state, :store), 1) end)
+    update(fn state -> elem({:freed, _} = SourceManager.give_up(state, :store, 1), 1) end)
     assert in_memory() == []
-    update(fn state -> elem({false, _} = SourceManager.give_up(state, :store), 1) end)
+    update(fn state -> elem({:none, _} = SourceManager.give_up(state, :store, 1), 1) end)
   end
+
+  describe "when the oldest sources are protected" do
+    # More than a turn looks at.
+    setup do
+      crawl = crawl(["/a"])
+      update(&SourceManager.make_room(&1, {:none, :none}, free(&1) + 900_000))
+      wait(fn -> assert :sys.get_state(Store).source_caches == %{} end)
+      assert in_memory() == ["/a"]
+      state = :sys.get_state(Store)
+      kept = for _ <- 1..600, do: make_ref()
+      ids = kept ++ [representation_id(state, crawl, "/a")]
+      update(&put_in(&1.scheduler.sources, ring(ids)))
+      on_exit(fn -> update(&put_in(&1.scheduler.sources, state.scheduler.sources)) end)
+    end
+
+    test "a wait gets what a later one gives" do
+      free = free()
+
+      in_execution(fn owned ->
+        for _ <- 1..16,
+            do: {:ok, _} = Store.reserve_resource(owned, :scratch, div(free - 600_000, 16))
+
+        {:ok, _} = Store.reserve_resource(owned, :scratch, 800_000)
+      end)
+
+      assert in_memory() == []
+    end
+
+    test "an execution that cannot begin gets what a later one gives" do
+      ledger = ResourceManager.ledger(:sys.get_state(Store))
+      on_exit(fn -> update(&put_in(&1.resources.limit, ledger.limit)) end)
+      update(&put_in(&1.resources.limit, ledger.used + ledger.budget.global))
+      assert in_execution(fn _owned -> :began end) == :ok
+      assert in_memory() == []
+    end
+
+    test "the look at all of them takes more than one turn, and ends" do
+      update(fn state ->
+        assert {:more, state} = SourceManager.give_up(state, :store, 1)
+        assert {:more, state} = SourceManager.give_up(state, :store, 1)
+        assert {:freed, state} = SourceManager.give_up(state, :store, 1)
+        assert sources(state) == []
+        assert {:none, state} = SourceManager.give_up(state, :store, 1)
+        state
+      end)
+    end
+
+    # Those of another run are put back.
+    test "the look at sources that stay in the order ends" do
+      state = :sys.get_state(Store)
+      [{id, value}] = Enum.filter(state.scheduler.representations, &ready?/1)
+      ids = [id | for(_ <- 1..299, do: make_ref())]
+      state = put_in(state.scheduler.representations, Map.new(ids, &{&1, value}))
+      state = put_in(state.scheduler.sources, ring(ids))
+      assert {:more, state} = SourceManager.give_up(state, {:none, :none}, 1)
+      assert Ring.size(state.scheduler.sources) == 300
+      assert {:none, _state} = SourceManager.give_up(state, {:none, :none}, 1)
+    end
+
+    test "the look begins again when something else changed meanwhile" do
+      state = :sys.get_state(Store)
+      assert {:more, state} = SourceManager.give_up(state, :store, 1)
+      assert {1, 345} = state.source_scan
+      state = put_in(state.scheduler.sources, ring(for(_ <- 1..700, do: make_ref())))
+      assert {:more, state} = SourceManager.give_up(state, :store, 2)
+      assert {2, 444} = state.source_scan
+    end
+  end
+
+  defp ready?({_id, value}), do: match?(%{status: :ready, source: %{receipt: _}}, value)
+  defp ring(ids), do: Enum.reduce(ids, Ring.new(), &Ring.put(&2, &1))
 
   test "one turn gives up a bounded number of sources" do
     crawl = crawl(for(index <- 1..100, do: "/s#{index}"))
     run = {crawl.scope, crawl.generation}
-    update(&elem(SourceManager.make_room(&1, run, 67_108_864), 1))
+    update(&SourceManager.evict_oldest(&1, run, 67_108_864))
     assert length(in_memory()) == 36
   end
 
@@ -442,6 +548,10 @@ defmodule Crawler.Store.IdleSourcesTest do
   defp open_archive(c, path) do
     hold("/gate")
     crawl = archive(c, path)
+
+    # Two workers send their requests in any order.
+    assert_receive {:request, ^path}
+    send(self(), {:request, path})
     {:ok, _} = Crawler.crawl_reference(url("/gate"), crawl)
     assert_receive {:held, "/gate", gate}
     Process.put(:gate, gate)
@@ -571,7 +681,7 @@ defmodule Crawler.Store.IdleSourcesTest do
 
   # Makes `bytes` more room, and tells what is left.
   defp evict(bytes) do
-    update(&elem(SourceManager.make_room(&1, {:none, :none}, free(&1) + bytes), 1))
+    update(&SourceManager.evict_oldest(&1, {:none, :none}, free(&1) + bytes))
     in_memory()
   end
 
@@ -608,7 +718,7 @@ defmodule Crawler.Store.IdleSourcesTest do
   defp waits, do: :sys.get_state(Store).credit.waits
 
   defp free(state \\ :sys.get_state(Store)) do
-    ledger = Crawler.Store.ResourceManager.ledger(state)
+    ledger = ResourceManager.ledger(state)
 
     Resources.capacity(ledger, {:none, :none}, %{external_frontier_bytes: ledger.budget.global}).global
   end

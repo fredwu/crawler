@@ -10,6 +10,7 @@ defmodule Crawler.Store.Server.Executions do
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.ResourceOps
   alias Crawler.Store.Resources
+  alias Crawler.Store.Scheduler
   alias Crawler.Store.Server.Completion
   alias Crawler.Store.Server.Cookies
   alias Crawler.Store.Server.Css
@@ -65,11 +66,7 @@ defmodule Crawler.Store.Server.Executions do
            not is_nil(opts[:generation]) and
              Shared.current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) and
              Crawler.Deadline.check(deadline) == :ok do
-      lease = make_ref()
-      run = {opts[:scope], opts[:generation]}
-      options = ResourceManager.options(state, opts)
-
-      acquire_execution(state, opts, deadline, worker, lease, run, options)
+      begin_execution(state, opts, deadline, worker)
     else
       {:error, :invalid_size} = error -> {:reply, error, state}
       false -> {:reply, {:error, :stale}, state}
@@ -282,6 +279,28 @@ defmodule Crawler.Store.Server.Executions do
       else: Map.put(index, key, ring)
   end
 
+  defp begin_execution(state, opts, deadline, worker) do
+    run = {opts[:scope], opts[:generation]}
+
+    case begins(state, opts, run) do
+      {true, state} ->
+        options = ResourceManager.options(state, opts)
+        acquire_execution(state, opts, deadline, worker, make_ref(), run, options)
+
+      {false, state} ->
+        limit = {:error, {:limit, :production_headroom}}
+        blocked_reply(state, opts, worker, deadline, limit)
+    end
+  end
+
+  # An execution that a callback waits for has its place already.
+  defp begins(state, opts, run) do
+    if opts[:scheduler_kind] == :fetch and
+         CreditWaits.ancestors(state, opts[:execution_observer]) == [],
+       do: CreditWaits.begins(state, run),
+       else: {true, state}
+  end
+
   defp acquire_execution(
          state,
          opts,
@@ -451,19 +470,40 @@ defmodule Crawler.Store.Server.Executions do
     {_evicted?, state} = SourceManager.relieve_wait(state, key)
     refused = mark_claim(state, opts, {run, ResourceManager.free(state, run)})
 
-    waits =
+    {found, waits} =
       if ResourceManager.releasable?(refused, domain, held),
-        do: refused,
-        else: elem(SourceManager.give_up(refused, domain), 1)
+        do: {:more, refused},
+        else: SourceManager.give_up(refused, domain, {:begin, domain, refused.resources.used})
 
-    if ResourceManager.releasable?(waits, domain, held) do
-      reason = {:begin, worker, deadline, run, ResourceManager.free(state, run)}
+    cond do
+      found == :none and not ResourceManager.releasable?(waits, domain, held) ->
+        {:reply, limit, begun(waits, opts)}
 
-      {:reply, {:error, :credit_busy},
-       Enum.reduce(held, waits, &CreditWaits.block(&2, &1, reason))}
-    else
-      {:reply, limit, begun(waits, opts)}
+      requeues?(waits, opts, deadline) ->
+        requeue(waits, opts)
+
+      true ->
+        reason = {:begin, worker, deadline, run, ResourceManager.free(state, run)}
+
+        {:reply, {:error, :credit_busy},
+         Enum.reduce(held, waits, &CreditWaits.block(&2, &1, reason))}
     end
+  end
+
+  # A job whose worker waits to begin does nothing with the time that it has for an
+  # attempt. With half of it gone, it waits in its queue instead.
+  defp requeues?(state, opts, %{kind: :attempt} = deadline) do
+    opts[:scheduler_kind] == :fetch and is_pid(opts[:queue]) and
+      2 * Crawler.Deadline.remaining(deadline) < opts[:attempt_timeout] and
+      Scheduler.restarts?(state.scheduler, opts[:scheduler_claim], :request)
+  end
+
+  defp requeues?(_state, _opts, _deadline), do: false
+
+  defp requeue(state, opts) do
+    {:ok, scheduler} = Scheduler.restart(state.scheduler, opts.scheduler_claim, :source)
+    state = mark_claim(%{state | scheduler: scheduler}, opts, nil)
+    {:reply, {:error, :representation_deferred}, Shared.schedule_frontier(state)}
   end
 
   defp blocked_domain(state, opts) do
@@ -474,6 +514,8 @@ defmodule Crawler.Store.Server.Executions do
 
   # The executions that wait for this one no longer wait for it to begin.
   defp begun(state, opts) do
+    scheduler = Scheduler.begun(state.scheduler, opts[:scheduler_claim])
+    state = %{state | scheduler: scheduler}
     ancestors = CreditWaits.ancestors(state, opts[:execution_observer])
     Enum.reduce(ancestors, mark_claim(state, opts, nil), &CreditWaits.unblock(&2, &1))
   end

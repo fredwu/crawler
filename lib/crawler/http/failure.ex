@@ -13,6 +13,8 @@ defmodule Crawler.HTTP.Failure do
   @impl true
   def message(%{reason: :stale}), do: "request execution is stale"
 
+  def message(%{reason: :representation_deferred}), do: "request runs again"
+
   def message(%{reason: {:redirect_rejected, url}}),
     do: "redirect rejected: #{Crawler.Diagnostics.url(url)}"
 
@@ -20,9 +22,9 @@ defmodule Crawler.HTTP.Failure do
   def message(%{reason: {:limit, key}}), do: "#{key} limit exceeded"
   def message(%{reason: {:rejected, _reason}}), do: "response accounting rejected"
 
-  # A port rejection keeps a limit, deadline, or stale reason. Any other
-  # reason is private Store detail, so it is wrapped.
-  defp tag(:stale), do: :stale
+  # A port rejection keeps a limit, deadline, or stale reason, and that the job
+  # runs again. Any other reason is private Store detail, so it is wrapped.
+  defp tag(reason) when reason in [:stale, :representation_deferred], do: reason
 
   defp tag({kind, _detail} = reason) when kind in [:limit, :deadline, :redirect_rejected],
     do: reason

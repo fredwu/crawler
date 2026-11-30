@@ -28,6 +28,7 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert wait_for(first, 20_000_000) == :credit_busy
     refute_credit([first, second])
     assert wait_for(second, 20_000_000) == :credit_busy
+    assert give_last(first, 20_000_000) == :credit_busy
     assert_receive {:credit, ^second, :limit}
     refute_credit([first, second])
 
@@ -54,6 +55,7 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert_receive {:credit, ^first, :retry}
     refute_credit([first, second])
     assert wait_for(first, 20_000_000) == :credit_busy
+    assert give_last(first, 20_000_000) == :credit_busy
     assert_receive {:credit, ^second, :limit}
     refute_credit([first, second])
   end
@@ -119,6 +121,7 @@ defmodule Crawler.Store.CreditWaitsTest do
     # Another run's work does not disturb what the run's cap decides.
     run(worker, fn owned -> {:ok, _} = Store.reserve_resource(owned, :scratch, 10_000) end)
     assert wait_for(second, 6_000_000) == :credit_busy
+    assert give_last(first, 6_000_000) == :credit_busy
     assert_receive {:credit, ^second, :limit}
     refute_credit([first, second])
     assert :sys.get_state(Store).credit.capped == %{{scope, generation} => 1}
@@ -764,8 +767,15 @@ defmodule Crawler.Store.CreditWaitsTest do
   end
 
   defp register(lease) do
-    wait = GenServer.call(Store, {:await_credit, lease, make_ref(), false})
+    flags = %{press?: false, restart: nil}
+    wait = GenServer.call(Store, {:await_credit, lease, make_ref(), flags})
     if wait == :ok, do: :credit_busy, else: wait
+  end
+
+  # Nothing can give way, so the oldest wait asks for what is left.
+  defp give_last(pid, bytes) do
+    assert_receive {:credit, ^pid, :retry}
+    wait_for(pid, bytes)
   end
 
   # Every wait has to be asked again, and refused, before one of them gets the limit.

@@ -16,16 +16,35 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
   test "a small page reserves a small share of the analysis budget", c do
     assert {1, reserved} = fetch(c, ~s|<p><a href="/next">next</a></p>|, "text/html")
     assert length(reserved) >= 3
-    assert Enum.all?(reserved, &(&1 < 300_000))
+    assert Enum.all?(reserved, &(&1 < 600_000))
   end
 
-  # A page of links only has far more references than the share of a page allows.
-  test "a page that outgrows its share is analyzed again with the whole budget", c do
-    html = String.duplicate("<a href=x>", 300)
-    assert {300, [share, whole, share, whole | _]} = fetch(c, html, "text/html")
+  test "the references of a page have a share that its tokens give", c do
+    html = String.duplicate("<p>some words <a href=x>here</a>", 30)
+    assert {30, [_decode, tokens, tokens, references]} = fetch(c, html, "text/html")
+    assert references > tokens
 
-    assert share == Budget.estimate(20_000_000, byte_size(html))
-    assert whole > 15_000_000
+    text = String.duplicate("<p>some words of some other kind", 30)
+    assert {0, [_decode, ^tokens, ^tokens, less]} = fetch(c, text, "text/html")
+    assert less < references
+  end
+
+  # A page of styles only has far more tokens than the share of a page allows.
+  test "a page that outgrows its share is analyzed again with a larger one", c do
+    rule = ".a b:hover{color:red;background:url(/img/a.png) no-repeat}"
+    html = "<style>#{String.duplicate(rule, 1_000)}</style>"
+    assert {_occurrences, [_decode, share, larger | _]} = fetch(c, html, "text/html")
+    assert share == Budget.estimate(20_000_000, byte_size(html), :page)
+    assert larger == 4 * share
+
+    # The first may be content with less. Another one waits for all.
+    assert [:reserve_up_to, :reserve_up_to, :reserve | _] = ops()
+  end
+
+  test "an image is decoded in no more than what that needs", c do
+    assert {0, [decode]} = fetch(c, String.duplicate("x", 900_000), "image/png")
+    assert decode == Budget.estimate(20_000_000, 900_000, :opaque)
+    assert decode < 300_000
   end
 
   test "a script starts with a share that its tokens fit in", c do
@@ -35,18 +54,17 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
              fetch(c, script, "text/javascript", %{html_tag: "script", assets: ["js"]})
 
     assert lexical == Budget.estimate(20_000_000, byte_size(script), :script)
-    assert Enum.all?(rest, &(&1 <= lexical))
+    assert Enum.all?(rest, &(&1 <= 2 * lexical))
   end
 
   test "a limit that the whole budget does not lift is reported once it was tried", c do
-    html = String.duplicate("<a href=x>", 2_500)
+    html = String.duplicate("<a href=x>", 1_500)
 
-    assert {{:error, {:limit, _key}}, reserved} =
-             fetch(c, html, "text/html", %{max_analysis_bytes: 6_000_000})
+    assert {{:error, {:limit, :analysis_bytes}}, reserved} =
+             fetch(c, html, "text/html", %{max_analysis_bytes: 2_000_000})
 
-    share = Budget.estimate(6_000_000, byte_size(html))
-    assert [^share, whole] = Enum.take(reserved, -2)
-    assert whole > 5_000_000
+    assert List.last(reserved) > 1_500_000
+    assert Enum.count(reserved, &(&1 == List.last(reserved))) == 1
   end
 
   for {name, seed} <- [empty: 0, used: 1_000_000] do
@@ -67,19 +85,54 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
     end
   end
 
-  test "work that fails for another reason is not repeated" do
-    limits = %{max_total_bytes: 20_000_000, max_facts: 10, max_regions: 10}
+  # No number of bytes lifts these, and a first attempt already waited for its credit.
+  for reason <- [:invalid, {:limit, :lexical_facts}, {:limit, :max_retained_bytes}] do
+    @tag reason: reason
+    test "work that fails with #{inspect(reason)} is not repeated", %{reason: reason} do
+      assert {attempts, {:error, ^reason}} = attempts(fn _ -> {:error, reason} end)
+      assert [{1, _share}] = attempts
+    end
+  end
+
+  test "work whose share was too small has four times as much, up to the whole budget" do
+    assert {attempts, {:error, {:limit, :analysis_bytes}}} =
+             attempts(fn _ -> {:error, {:limit, :analysis_bytes}} end)
+
+    share = Budget.estimate(5_000_000, 0)
+    assert attempts == [{1, share}, {2, 4 * share}, {3, 16 * share}, {4, 5_000_000}]
+  end
+
+  test "work that can have no more takes what it gets" do
+    assert {attempts, :done} =
+             attempts(fn
+               1 -> {:error, {:limit, :analysis_bytes}}
+               2 -> {:error, {:limit, :max_retained_bytes}}
+               :last -> :done
+             end)
+
+    assert [{1, _}, {2, _}, {:last, 5_000_000}] = attempts
+  end
+
+  defp attempts(result) do
+    limits = %{max_total_bytes: 5_000_000, max_facts: 10, max_regions: 10}
     budget = Budget.new(Map.merge(limits, %{max_occurrences: 10, max_edits: 10}))
     test = self()
 
-    assert {:error, :invalid} =
-             Budget.with_estimate(budget, 0, fn _budget, attempt, _restore ->
-               send(test, {:attempt, attempt})
-               {:error, :invalid}
-             end)
+    result =
+      Budget.with_estimate(budget, 0, fn budget, attempt, _restore ->
+        send(test, {:attempt, attempt, Budget.available(budget)})
+        result.(attempt)
+      end)
 
-    assert_received {:attempt, 1}
-    refute_received {:attempt, 2}
+    {received_attempts(), result}
+  end
+
+  defp received_attempts do
+    receive do
+      {:attempt, attempt, share} -> [{attempt, share} | received_attempts()]
+    after
+      0 -> []
+    end
   end
 
   defp fetch(c, body, type, options \\ %{}) do
@@ -91,8 +144,10 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
 
     watch = fn
       nil, {:in, {:"$gen_call", {executor, _}, {:resources, _, ops, _}}}, _name ->
-        for {:reserve_up_to, kind, bytes, _} <- ops, kind in [:analysis, :response] do
+        for {op, kind, bytes, _} <- ops,
+            kind == :analysis or {op, kind} == {:reserve_up_to, :response} do
           send(test, {:reserved, executor, bytes})
+          send(test, {:op, op})
         end
 
         nil
@@ -128,6 +183,14 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
     :ok = :sys.remove(Store, watch)
     assert_received {:executor, executor}
     {result, received(executor)}
+  end
+
+  defp ops do
+    receive do
+      {:op, op} -> [op | ops()]
+    after
+      0 -> []
+    end
   end
 
   defp received(executor) do

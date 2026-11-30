@@ -96,8 +96,8 @@ defmodule Crawler.Store.Server.Grants do
     end
   end
 
-  def handle({:await_credit, lease, ref, press?}, {worker, _}, state, _execution) do
-    {reply, state} = CreditWaits.register(state, lease, worker, ref, press?)
+  def handle({:await_credit, lease, ref, flags}, {worker, _}, state, _execution) do
+    {reply, state} = CreditWaits.register(state, lease, worker, ref, flags)
     {:reply, reply, state}
   end
 

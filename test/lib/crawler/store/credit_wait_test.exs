@@ -606,6 +606,76 @@ defmodule Crawler.Store.CreditWaitTest do
         do: assert(Resources.yields(with_budget(ledger), seen_by) == [List.last(small)])
   end
 
+  # Two large ones and six small ones, all of them waiting. The oldest large one can
+  # still need 10 MB, of which some bytes are missing.
+  defp stalled(missing) do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+
+    {waits, ledger} =
+      Enum.map_reduce([12_000_000, 11_000_000] ++ List.duplicate(900_000, 6), ledger, fn
+        bytes, ledger ->
+          {{arena, lease, receipt}, ledger} = open_body(ledger, 22_000_000)
+          {:ok, ledger, _} = Resources.extend(wide_budget(ledger), receipt, lease, bytes)
+          {arena, Resources.press(ledger, arena)}
+      end)
+
+    free = 10_000_000 + div(8_000_000, 4) - missing
+    used = ledger.limit - ledger.used - free
+    {waits, %{ledger | budget: %{free_budget() | global: used}}}
+  end
+
+  test "the newest small ones that can give way do so, until the oldest large one can go on" do
+    {[first, large | small], ledger} = stalled(2_500_000)
+    any = fn _ -> true end
+    newest = small |> Enum.reverse() |> Enum.take(3)
+
+    for seen_by <- [first, hd(small)],
+        do: assert(Resources.turn(ledger, seen_by, any) == {first, newest})
+
+    # Those that cannot are left out, and large ones come after the small ones.
+    among = &(&1 in [first, large, hd(small)])
+    assert Resources.turn(ledger, first, among) == {first, [hd(small), large]}
+    assert Resources.turn(ledger, first, fn _ -> false end) == {first, []}
+  end
+
+  test "as much as a small share is freed for a small one, whose need is not known" do
+    {small, ledger} =
+      Enum.map_reduce(1..6, Resources.new(%{max_retained_bytes: 64_000_000}), fn _, ledger ->
+        run = {make_ref(), make_ref()}
+        lease = make_ref()
+        opts = %{arena_cap: 30_000_000}
+        {{:ok, arena}, ledger, _} = Resources.acquire(ledger, run, lease, self(), 0, opts)
+        ledger = with_budget(ledger)
+        {{:ok, _}, ledger, _} = Resources.reserve(ledger, arena, lease, :scratch, 900_000)
+        {arena, Resources.press(ledger, arena)}
+      end)
+
+    newest = small |> Enum.reverse() |> Enum.take(2)
+    turn = Resources.turn(with_budget(ledger), List.last(small), fn _ -> true end)
+    assert turn == {hd(small), newest}
+  end
+
+  test "an arena for which nothing more can give way draws all that is left" do
+    {[first | _], ledger} = stalled(1_000_000)
+    assert {:error, {:limit, _}} = Resources.grow(ledger, first, 10_500_000)
+    last = Resources.give_last(ledger, first)
+    assert {:ok, %{used: used}} = Resources.grow(last, first, 10_500_000)
+    assert used + ledger.budget.global <= ledger.limit
+
+    {[first | _], ledger} = stalled(10_000_000)
+    last = Resources.give_last(ledger, first)
+    %{lease: lease} = ledger.arenas[first]
+    reserve = &Resources.reserve_up_to(&1, first, lease, :analysis, 20_000_000)
+    assert {{:error, {:limit, :max_retained_bytes}}, _, _} = reserve.(ledger)
+    assert {{:ok, _, capacity}, _, _} = reserve.(last)
+    assert capacity in 1_900_000..2_000_000
+
+    # Work that has no room to begin with is refused.
+    %{budget: budget} = last
+    full = %{last | budget: %{budget | global: budget.global + 1_100_000}}
+    assert {{:error, {:limit, :max_retained_bytes}}, _, _} = reserve.(full)
+  end
+
   # The Store has room, but the run has 8 MB. The oldest can still need 26 MB, and
   # each younger one releases 14 MB.
   test "waits that their run limits give way until the run has room for the oldest" do

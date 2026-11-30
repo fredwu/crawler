@@ -125,7 +125,7 @@ defmodule Crawler.Store.ResourceManager do
         wanted = min(bytes, record.cap - record.granted + record.free) - record.free
         wanted = if kind == :analysis, do: wanted, else: min(wanted, share)
         wanted = if wanted > share, do: wanted + share, else: wanted
-        elem(SourceManager.make_room(state, run, wanted), 1)
+        SourceManager.make_room(state, run, wanted)
 
       _ ->
         state
@@ -313,9 +313,13 @@ defmodule Crawler.Store.ResourceManager do
     state
   end
 
-  defp effect({:revoke_arena, arena}, state) do
+  defp effect({:revoke_arena, arena, run}, state) do
     Authority.revoke_arena(arena)
-    state |> CreditWaits.drop(arena) |> CreditWaits.unblock(arena)
+
+    state
+    |> CreditWaits.drop(arena)
+    |> CreditWaits.unblock(arena)
+    |> CreditWaits.close(arena, run)
   end
 
   defp effect({:drop_arena, arena}, state) do

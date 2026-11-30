@@ -473,6 +473,8 @@ defmodule Crawler.Execution do
       result = execute(admitted, deadline, callback, caller)
 
       if result == {:error, :representation_deferred} do
+        :erlang.garbage_collect()
+
         case Store.retry_direct(claim, deadline) do
           {:error, _} = error ->
             Store.complete_job(claim, Crawler.Job.Outcome.from_result(error), :local)

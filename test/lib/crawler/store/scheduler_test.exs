@@ -564,6 +564,20 @@ defmodule Crawler.Store.SchedulerTest do
       assert {%{receipt: :body}, _state} = unused(state)
     end
 
+    # The unused entry is taken while the first one still reads it.
+    test "goes with its last reader, which succeeds after another one invalidated it", c do
+      other = %{c.opts | javascript_goal: :module}
+      {:accepted, second, state} = Scheduler.admit(c.state, other, c.prepared)
+      {:ok, claim, :interpret, job, state} = checkout(drain(state), c.opts.queue)
+      state = state |> Scheduler.invalidate(job.representation_id) |> Scheduler.park(claim)
+      {:ok, ^second, state} = Scheduler.take_fork(state)
+      state = Scheduler.reattempt(state, second, make_ref())
+      assert {nil, state} = unused(state)
+      {:ok, state} = Scheduler.complete(state, c.claim, Outcome.new(:succeeded))
+      assert {nil, state} = unused(state)
+      assert {%{receipt: :body}, _state} = unused(Scheduler.release(state, c.claim))
+    end
+
     # A new root crawl interprets the kept response of a failed job again.
     for ending <- [:failed, :rejected, :succeeded] do
       test "stays after a job that #{ending}", c do
@@ -606,6 +620,88 @@ defmodule Crawler.Store.SchedulerTest do
       assert {:ok, _claim, :fetch, %{id: ^second}, state} = checkout(drain(state), opts.queue)
       assert {:existing, ^owner, _} = Scheduler.admit(state, opts, c.prepared)
       assert {:existing, ^second, _} = Scheduler.admit(state, other, c.prepared)
+    end
+  end
+
+  describe "the source of a job that gave way" do
+    setup do
+      {opts, prepared} = request()
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:ok, claim, :fetch, job, state} = checkout(state, opts.queue)
+      {:ok, state} = Scheduler.publish(state, claim, source())
+      id = job.representation_id
+      %{opts: opts, prepared: prepared, owner: owner, claim: claim, id: id, state: state}
+    end
+
+    test "can as well, and is requested again by that job", c do
+      refute Scheduler.idle_source?(c.state, c.id)
+      assert Scheduler.restarts?(c.state, c.claim, :request)
+      {:ok, state} = Scheduler.restart(c.state, c.claim, :request)
+      assert Scheduler.idle_source?(state, c.id)
+      assert {:ok, id, state} = Scheduler.take_oldest_source(state)
+      assert id == c.id
+      {_source, state} = Scheduler.evict_source(state, c.id)
+
+      # Another job for the same response waits for it.
+      other = %{c.opts | javascript_goal: :module}
+      {:accepted, second, state} = Scheduler.admit(state, other, c.prepared)
+      assert %{status: {:waiting, _}} = state.frontier.jobs[second]
+      owner = c.owner
+      assert {:ok, claim, :fetch, %{id: ^owner}, state} = checkout(drain(state), c.opts.queue)
+      assert {:ok, state} = Scheduler.publish(state, claim, source())
+      refute Scheduler.idle_source?(state, c.id)
+      assert {:ok, _claim, :interpret, %{id: ^second}, _} = checkout(drain(state), c.opts.queue)
+    end
+
+    test "can until the job begins again", c do
+      {:ok, state} = Scheduler.restart(c.state, c.claim, :request)
+      {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
+      assert Scheduler.idle_source?(state, c.id)
+      refute Scheduler.idle_source?(Scheduler.begun(state, claim), c.id)
+
+      {_source, state} = Scheduler.evict_source(state, c.id)
+      assert Scheduler.lost_source?(state, claim)
+      refute Scheduler.lost_source?(c.state, c.claim)
+      {:ok, state} = Scheduler.restart(state, claim, :request)
+      owner = c.owner
+      assert {:ok, _claim, :fetch, %{id: ^owner}, _} = checkout(drain(state), c.opts.queue)
+    end
+
+    test "stays when the job runs again from it", c do
+      assert Scheduler.restarts?(c.state, c.claim, :source)
+      {:ok, state} = Scheduler.restart(c.state, c.claim, :source)
+      refute Scheduler.idle_source?(state, c.id)
+      assert {:ok, _claim, :interpret, _job, _state} = checkout(drain(state), c.opts.queue)
+    end
+
+    test "stays when another job has it", c do
+      other = %{c.opts | javascript_goal: :module}
+      {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared)
+      {:ok, state} = Scheduler.restart(state, c.claim, :request)
+      refute Scheduler.idle_source?(state, c.id)
+    end
+
+    test "stays when several jobs that gave way have it", c do
+      other = %{c.opts | javascript_goal: :module}
+      {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared)
+      {:ok, second, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
+      {:ok, state} = Scheduler.restart(state, second, :request)
+      {:ok, state} = Scheduler.restart(state, c.claim, :request)
+      refute Scheduler.idle_source?(state, c.id)
+    end
+
+    test "a job cannot run again from what it has not got, or when it has ended", c do
+      refute Scheduler.restarts?(Scheduler.invalidate(c.state, c.id), c.claim, :source)
+      {:ok, state} = Scheduler.complete(c.state, c.claim, limit())
+      refute Scheduler.restarts?(state, c.claim, :request)
+      refute Scheduler.restarts?(state, make_ref(), :request)
+      assert MapSet.size(state.yielded) == 0
+    end
+
+    test "nothing is left of a job that gave way and has ended", c do
+      {:ok, state} = Scheduler.restart(c.state, c.claim, :request)
+      {:ok, claim, _mode, _job, state} = checkout(drain(state), c.opts.queue)
+      assert MapSet.size(finish(state, claim, limit()).yielded) == 0
     end
   end
 

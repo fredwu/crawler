@@ -21,6 +21,8 @@ defmodule Crawler.Store.State do
             export_drivers: %{},
             source_caches: %{},
             source_cache_bytes: 0,
+            source_cache_due: %{},
+            source_scan: nil,
             source_cache_run_bytes: %{},
             source_cache_run_refunds: %{},
             source_cache_refund_runs: Crawler.Frontier.Ring.new(),

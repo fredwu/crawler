@@ -27,7 +27,7 @@ defmodule Crawler.Store.Resources do
   Effects are `{:monitor, pid}`, `{:demonitor, pid}`,
   `{:put_arena, arena, lease, executor, run}`, `{:put_grant, ref, lease, pid,
   run, arena}`, `{:delete_grant, ref, pid}`, `{:revoke_run, run}`,
-  `{:revoke_arena, arena}`, `{:abandon, pid, ref, lease}`, and `:credit`.
+  `{:revoke_arena, arena, run}`, `{:abandon, pid, ref, lease}`, and `:credit`.
   Store coalesces credit wakes and maintains its fitting pending-handle index outside
   the executor pool. `admission/5` must also guard frontier metadata admission with
   the bookkeeping of the empty arena an execution starts with (`initial_arena/1`);
@@ -180,6 +180,7 @@ defmodule Crawler.Store.Resources do
       count: 0,
       open?: true,
       pressed?: false,
+      last?: false,
       waiting?: false,
       pending: 0,
       order: state.arena_next,
@@ -267,7 +268,7 @@ defmodule Crawler.Store.Resources do
       {:error, {:limit, :max_retained_bytes}} = error ->
         room = headroom(state, arena, target - record.free)
 
-        if room >= partial_floor(state, record.run),
+        if room >= least(state, record),
           do: grow(state, arena, record.free + room),
           else: error
 
@@ -275,6 +276,10 @@ defmodule Crawler.Store.Resources do
         result
     end
   end
+
+  # The last of the budget goes to work that could not even begin without it.
+  defp least(state, %{last?: true}), do: small(state)
+  defp least(state, record), do: partial_floor(state, record.run)
 
   defp partial_floor(state, run), do: div(min(state.limit, state.runs[run].limit), 8)
 
@@ -361,6 +366,35 @@ defmodule Crawler.Store.Resources do
     end
   end
 
+  @doc """
+  The wait whose turn it is in a stall that holds `arena`, and the younger ones that
+  give way to it: the newest of those that `yields?` allows, the small ones first,
+  until it can go on. What a small one needs is not known, so as much as a small
+  share is freed for it.
+  """
+  def turn(state, arena, yields?) do
+    small = waits(state, arena, Map.drop(state.waiters, Map.keys(state.large)))
+    large = waits(state, arena, state.large)
+    first = hd(large ++ small)
+
+    younger =
+      for other <- Enum.reverse(small) ++ Enum.reverse(large),
+          other != first and yields?.(other),
+          do: other
+
+    {first, give_way(younger, first, state, state.used - small(state))}
+  end
+
+  defp give_way([], _first, _state, _used), do: []
+
+  defp give_way([arena | younger], first, state, used) do
+    rest = without(state, arena)
+
+    if rest.used <= used and fits?(rest, first),
+      do: [arena],
+      else: [arena | give_way(younger, first, rest, used)]
+  end
+
   # The credit waits among `orders` that the same cap limits, the oldest first.
   defp waits(state, arena, orders) do
     run = state.arenas[arena].run
@@ -422,6 +456,13 @@ defmodule Crawler.Store.Resources do
     end
   end
 
+  @doc "The receipts of `arena` that its executor holds."
+  def held(state, arena) do
+    for {:grant, ref} <- entries(state, state.arenas[arena].executor),
+        match?(%{arena: ^arena}, state.receipts[ref]),
+        do: ref
+  end
+
   # What the ledger would be after `arena` ended. Credit that it transferred, or
   # that another process holds, stays.
   defp without(state, arena) do
@@ -433,9 +474,7 @@ defmodule Crawler.Store.Resources do
   defp released(state, arena) do
     %{executor: executor, free: free} = state.arenas[arena]
 
-    for {:grant, ref} <- entries(state, executor),
-        %{arena: ^arena} = receipt <- [state.receipts[ref]],
-        reduce: free do
+    for ref <- held(state, arena), receipt = state.receipts[ref], reduce: free do
       bytes -> bytes + receipt.holders[executor].metadata + sole_bytes(receipt)
     end
   end
@@ -520,6 +559,12 @@ defmodule Crawler.Store.Resources do
     end
   end
 
+  @doc "Lets an arena, for which nothing more can give way, draw all that is left."
+  def give_last(state, arena) do
+    record = %{state.arenas[arena] | last?: true}
+    %{state | arenas: Map.put(state.arenas, arena, record)}
+  end
+
   @doc """
   Whether the run's cap, rather than the Store's budget, is what limits large
   growth of `arena`, counting what each must leave for older large arenas. Only
@@ -546,7 +591,7 @@ defmodule Crawler.Store.Resources do
   # are exempt: they need no more, and they release what they take. Small growth
   # is not refused for it, so a body is left room for that too.
   defp headroom(%{budget: budget} = state, arena, needed) do
-    %{run: run, pressed?: pressed?, granted: granted} = state.arenas[arena]
+    %{run: run, pressed?: pressed?, last?: last?, granted: granted} = state.arenas[arena]
     record = state.runs[run]
     global = state.limit - state.used - budget.global
     run_room = record.limit - record.used - budget.run.(run)
@@ -554,7 +599,7 @@ defmodule Crawler.Store.Resources do
 
     reserve =
       cond do
-        needed <= margin -> 0
+        needed <= margin or last? -> 0
         pressed? -> div(margin, 4)
         true -> margin
       end
@@ -921,7 +966,9 @@ defmodule Crawler.Store.Resources do
             open_arenas: state.open_arenas - 1
         }
 
-        {state, effects} = maybe_drop_arena(state, arena, [{:revoke_arena, arena}, :credit])
+        {state, effects} =
+          maybe_drop_arena(state, arena, [{:revoke_arena, arena, record.run}, :credit])
+
         {:ok, state, effects(effects)}
 
       _ ->
@@ -1264,7 +1311,7 @@ defmodule Crawler.Store.Resources do
       {:put_arena, _, _, _, _} -> 1
       {:put_grant, _, _, _, _, _} -> 1
       {:revoke_run, _} -> 2
-      {:revoke_arena, _} -> 2
+      {:revoke_arena, _, _} -> 2
       {:drop_arena, _} -> 3
       {:drop_run, _} -> 3
       {:delete_grant, _, _} -> 3

@@ -507,12 +507,86 @@ defmodule Crawler.Store.SourceManager do
   end
 
   @doc """
-  Gives up the sources that were used the longest time ago and that no job needs,
-  until `bytes` are free for `run`, or a turn's work is done. Answers whether it did.
+  Makes `bytes` free for `run`, or does a turn's work for that: the oldest caches
+  that no execution uses go first, and sources only for what these do not refund.
   """
   def make_room(state, run, bytes) do
     {domain, short} = shortage(run, capacity(state, run), bytes, bytes)
-    evict_sources(state, domain, short)
+    short = short - due(state, domain, short)
+    {short, state} = relieve_for(state, domain, short, @relief)
+    elem(evict_sources(state, domain, short), 1)
+  end
+
+  @doc """
+  Gives up the sources that were used the longest time ago and that no job needs,
+  until `bytes` are free for `run`, or a turn's work is done.
+  """
+  def evict_oldest(state, run, bytes) do
+    {domain, short} = shortage(run, capacity(state, run), bytes, bytes)
+    elem(evict_sources(state, domain, short), 1)
+  end
+
+  # What caches that have been given up have still to refund.
+  defp due(_state, _domain, short) when short <= 0, do: 0
+
+  defp due(%{source_cache_scheduled?: false, source_cache_refund_scheduled?: false}, _, _),
+    do: 0
+
+  defp due(state, domain, _short) do
+    rows = for {_id, {run, bytes}} <- state.source_cache_due, in?(run, domain), do: bytes
+    runs = for {run, bytes} <- state.source_cache_run_refunds, in?(run, domain), do: bytes
+
+    receipts =
+      for {ref, _} <- state.source_cache_releases.members,
+          %{run: run} <- [Resources.receipt(state.resources, ref)],
+          in?(run, domain),
+          do: receipt_refund(state, ref, [])
+
+    common = if domain == :store, do: state.source_cache_refund, else: 0
+    Enum.sum(rows) + Enum.sum(runs) + Enum.sum(receipts) + common
+  end
+
+  defp in?(run, domain), do: domain == :store or run === domain
+
+  defp relieve_for(state, _domain, short, left) when short <= 0 or left == 0, do: {short, state}
+
+  defp relieve_for(state, domain, short, left) do
+    case Ring.take(state.source_cache_order) do
+      :empty ->
+        {short, state}
+
+      {:ok, id, order} ->
+        row = state.source_caches[id]
+        state = %{state | source_cache_order: order}
+
+        if idle?(row) and in?(row.run, domain),
+          do: relieve_for(evict(state, id, row), domain, short - refund(state, row), left - 1),
+          else: relieve_for(keep_cache(state, id), domain, short, left - 1)
+    end
+  end
+
+  defp keep_cache(state, id),
+    do: %{state | source_cache_order: Ring.put(state.source_cache_order, id)}
+
+  # What a row refunds when it goes: its own charge, and what nothing else holds.
+  defp refund(state, row) do
+    Enum.reduce(row.receipts, row.charge, fn ref, bytes ->
+      bytes + receipt_refund(state, ref, [:source_cache])
+    end)
+  end
+
+  defp receipt_refund(state, ref, kinds) do
+    held = state.holds.receipts |> Map.get(ref, %{}) |> Map.keys()
+
+    case Resources.receipt(state.resources, ref) do
+      %{actual: bytes, metadata: metadata, holders: holders}
+      when is_integer(bytes) and map_size(holders) == 1 and is_map_key(holders, self()) and
+             held == kinds ->
+        bytes + metadata + holders[self()].metadata
+
+      _ ->
+        0
+    end
   end
 
   @doc """
@@ -528,12 +602,17 @@ defmodule Crawler.Store.SourceManager do
     domain = if free.run - div(own, 2) < free.global - div(limit, 2), do: run, else: :store
 
     if 2 * free.global < limit or 2 * free.run < own do
-      case relieve_caches(state, run, domain) do
-        {true, state} -> {true, state}
-        {false, state} -> evict_sources(state, domain, div(limit, 8))
-      end
+      relieve_wait_in(state, run, domain, div(limit, 8))
     else
       {false, state}
+    end
+  end
+
+  # What has been given up is refunded before anything else goes.
+  defp relieve_wait_in(state, run, domain, bytes) do
+    case relieve_caches(state, run, domain) do
+      {true, state} -> {true, state}
+      {false, state} -> evict_sources(state, domain, bytes - due(state, domain, bytes))
     end
   end
 
@@ -571,11 +650,11 @@ defmodule Crawler.Store.SourceManager do
     end
   end
 
-  defp evict_sources(state, domain, bytes, evictions \\ @evictions),
-    do: evict_sources(state, domain, bytes, evictions, @misses, false)
+  defp evict_sources(state, domain, bytes),
+    do: evict_sources(state, domain, bytes, @evictions, @misses, false)
 
   defp evict_sources(state, _domain, bytes, evictions, misses, evicted?)
-       when bytes <= 0 or evictions == 0 or misses == 0,
+       when bytes <= 0 or evictions <= 0 or misses <= 0,
        do: {evicted?, state}
 
   defp evict_sources(state, domain, bytes, evictions, misses, evicted?) do
@@ -690,14 +769,34 @@ defmodule Crawler.Store.SourceManager do
     end
   end
 
+  # Sources that one turn looks at when nothing else can help.
+  @scan 256
+
   @doc """
   Gives up every cache of `domain`, the Store or a run, that no execution uses, and
-  the sources that no job needs. Answers whether there was one.
+  the sources that no job needs. Answers `:freed` when there was one, `:none` when
+  there is none, and `:more` while it has not looked at all sources. The look goes on
+  from where it was when it is asked again with the same `key`.
   """
-  def give_up(state, domain) do
+  def give_up(state, domain, key) do
     {caches?, state} = give_up_caches(state, domain)
-    {sources?, state} = evict_sources(state, domain, state.resources.limit, 4 * @evictions)
-    {caches? or sources?, state}
+    size = Ring.size(state.scheduler.sources)
+
+    left =
+      case state.source_scan do
+        {^key, left} -> min(left, size)
+        _ -> size
+      end
+
+    looked = min(left, @scan)
+    limit = state.resources.limit
+    {sources?, state} = evict_sources(state, domain, limit, looked, looked, false)
+
+    cond do
+      caches? or sources? -> {:freed, %{state | source_scan: nil}}
+      left > looked -> {:more, %{state | source_scan: {key, left - looked}}}
+      true -> {:none, %{state | source_scan: nil}}
+    end
   end
 
   defp give_up_caches(state, domain) do
@@ -742,6 +841,8 @@ defmodule Crawler.Store.SourceManager do
   # The representation forgets the cache first, so a reader that comes while the
   # cache drains works without one.
   defp evict(state, id, row) do
+    due = Map.put(state.source_cache_due, id, {row.run, refund(state, row)})
+    state = %{state | source_cache_due: due}
     representations = state.scheduler.representations
 
     representations =
@@ -977,6 +1078,7 @@ defmodule Crawler.Store.SourceManager do
     case adopt_publication(state, command, publication_result(cell, result)) do
       {:ok, state} ->
         {state, row} = transition_link(state, id, row, cell, command, result)
+        row = published(row, command, publication_result(cell, result))
         next = %{row | charge: row_charge(row)}
         state = update(state, id, fn _ -> next end)
         delta = next.charge - row.charge
@@ -1083,6 +1185,7 @@ defmodule Crawler.Store.SourceManager do
         root_charge: root,
         decoded: nil,
         retired?: false,
+        receipts: [],
         links: Ring.new(),
         ended: Ring.new()
       }
@@ -1190,6 +1293,13 @@ defmodule Crawler.Store.SourceManager do
   end
 
   defp adopt_publication(state, _command, _result), do: {:ok, state}
+
+  defp published(row, {:publish, _, entry}, :published) do
+    refs = [entry.copy_receipt | entry.retained_receipts ++ entry.backing_receipts]
+    %{row | receipts: Enum.uniq(refs ++ row.receipts)}
+  end
+
+  defp published(row, _command, _result), do: row
 
   defp effect({:release, ref}, state, _id) do
     last? = Holds.count(state.holds, ref, :source_cache) <= 1
@@ -1393,6 +1503,7 @@ defmodule Crawler.Store.SourceManager do
     state = %{
       state
       | source_caches: Map.delete(state.source_caches, id),
+        source_cache_due: Map.delete(state.source_cache_due, id),
         source_cache_order: Ring.delete(state.source_cache_order, id)
     }
 

@@ -132,7 +132,8 @@ defmodule Crawler.Charset do
 
   defp utf16_endian(_body), do: nil
 
-  defp textual?(type) do
+  @doc "Whether a body of this type is text, and is converted to UTF-8."
+  def textual?(type) do
     MediaType.text?(type) or MediaType.javascript?(type) or xml_document?(type)
   end
 

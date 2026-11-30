@@ -38,7 +38,13 @@ defmodule Crawler.HTTP.Execution do
         streams?: Transport.streams?(request)
       })
       |> Map.merge(
-        Map.take(context, [:control_accounting, :max_body, :body_receipt, :body_funded])
+        Map.take(context, [
+          :control_accounting,
+          :credit_restart,
+          :max_body,
+          :body_receipt,
+          :body_funded
+        ])
       )
 
     {Req.Request.merge_options(request, [{:crawler_deadline, deadline} | options]), live}

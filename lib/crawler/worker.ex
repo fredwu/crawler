@@ -60,6 +60,9 @@ defmodule Crawler.Worker do
       %Page{} = page ->
         parse_page(page, opts)
 
+      {:error, :representation_deferred} = deferred ->
+        deferred
+
       other ->
         opts.parser.parse(other)
         other

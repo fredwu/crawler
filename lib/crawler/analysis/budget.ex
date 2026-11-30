@@ -328,16 +328,20 @@ defmodule Crawler.Analysis.Budget do
   def refund(_budget, _bytes), do: {:error, :invalid_budget_charge}
 
   # Few documents need more than this for their bytes; one that does is analyzed
-  # again with its whole budget. Markup is charged for each reference that it has.
+  # again with a larger share. A page is mostly text, so what it costs to collect its
+  # references follows from what its tokens retain. The place in which a text names
+  # its charset is read in a workspace of its own.
   @estimate_base 262_144
-  @estimate_rates %{markup: 64, script: 32}
+  @estimate_rates %{markup: 64, page: 16, style: 26, script: 16, text: 5, opaque: 0}
+  @charset_workspace 327_680
 
   @doc """
   Runs `work` with a share of the budget that usually suffices for `bytes` of
-  source, and again with the whole budget when the share was too small. `work`
-  must be safe to repeat. It receives the budget, with the rest held as if it
-  were charged, the attempt (1 or 2), and a function that removes the held bytes
-  from a budget that continues this one.
+  source, and again with four times as much while the share was too small. `work`
+  must be safe to repeat. It receives the budget, with the rest held as if it were
+  charged, the attempt, and a function that removes the held bytes from a budget that
+  continues this one. The first attempt may make do with less than its share, and a
+  later one waits for all of it, unless it is `:last`, for which no more can be had.
   """
   def with_estimate(budget, bytes, kind \\ :markup, work)
 
@@ -346,18 +350,46 @@ defmodule Crawler.Analysis.Budget do
 
   def with_estimate(%__MODULE__{} = budget, bytes, kind, work) do
     available = available(budget)
-    held = available - estimate(available, bytes, kind)
-    restore = &unhold(&1, budget, held)
+    attempt(budget, work, 1, estimate(available, bytes, kind), available)
+  end
 
-    case work.(hold(budget, held), 1, restore) do
-      {:error, {:limit, _key}} when held > 0 -> work.(budget, 2, & &1)
-      result -> result
+  @counters Map.values(@errors)
+
+  defp attempt(budget, work, attempt, share, available) do
+    held = available - share
+
+    case work.(hold(budget, held), attempt, &unhold(&1, budget, held)) do
+      {:error, {:limit, key}} = error when key in @counters ->
+        error
+
+      {:error, {:limit, :max_retained_bytes}} = error when attempt == 1 ->
+        error
+
+      {:error, {:limit, :max_retained_bytes}} ->
+        work.(budget, :last, & &1)
+
+      {:error, {:limit, _key}} when held > 0 ->
+        attempt(budget, work, attempt + 1, min(available, 4 * share), available)
+
+      result ->
+        result
     end
   end
 
-  @doc "The share of `available` that usually suffices for `bytes` of source."
+  @doc """
+  The share of `available` that usually suffices for `bytes` of source. `kind` is
+  what the source is, or `{:collection, kind, retained}` for the references of one
+  whose tokens retain `retained` bytes. `:text` and `:opaque` are for its decoding.
+  """
   def estimate(available, bytes, kind \\ :markup),
-    do: min(available, @estimate_base + Map.fetch!(@estimate_rates, kind) * bytes)
+    do: min(available, @estimate_base + share(kind, bytes))
+
+  defp share({:collection, :page, retained}, bytes), do: min(40 * retained, 128 * bytes)
+  defp share({:collection, :style, retained}, _bytes), do: 12 * retained
+  defp share({:collection, :script, _retained}, bytes), do: 32 * bytes
+  defp share({:collection, kind, _retained}, bytes), do: share(kind, bytes)
+  defp share(:text, bytes), do: @charset_workspace + @estimate_rates.text * bytes
+  defp share(kind, bytes), do: Map.fetch!(@estimate_rates, kind) * bytes
 
   defp hold(budget, held) do
     retained = budget.retained + held
