@@ -77,6 +77,7 @@
 - A crawl whose pages load stylesheets no longer stalls until its deadline when the credit for a stylesheet group is short, and a group keeps about 9 KB of the retained budget instead of about 100 KB.
 - Read the archive metadata cap from `:max_staged_metadata_bytes` instead of `:max_file_bytes`.
 - An export no longer fails with `{:limit, :max_pending}` when many executions wait for one shared source, and those executions fail at once when the source fails.
+- An archive whose pages share stylesheets no longer fails now and then with `{:snapshot, :eexist}`: two refreshes of one file could write it at the same time.
 - Keep link discovery on link-rich pages, on pages with a large inline `data:` URL, and for long URLs under the default `:max_analysis_bytes`. JavaScript URL extraction is linear in the number of calls.
 - Render a long `srcset`, and analyze a page of many `srcdoc` frames, in linear work. Read the robots tags of a page one at a time, within the reserved memory.
 - Supervise CSS settlement runners under `Crawler.CssRunners`, and settle up to `:workers` stylesheet groups at once for each crawl.

@@ -443,6 +443,51 @@ defmodule Crawler.Store.ExportTest do
     assert {:ok, ^state} = Export.release_refresh(state, owner, [{target, 1}])
   end
 
+  # A job has its outcome before the export settles it, so a refresh can have its row.
+  test "a settlement does not hand out a row that a refresh has", c do
+    {state, target, _descriptor, bound, _ack} = copy_target(c, c.state, 1, %{})
+    owner = {make_ref(), make_ref()}
+    assert {:ok, [^target], 1, state} = Export.refresh_batch(state, 1, fn _ -> true end, owner)
+    assert {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
+    assert {:waiting, ^state} = Export.refresh_batch(state, 1, fn _ -> true end, {1, 2})
+    assert %{refreshing?: true, refresh_owner: ^owner, dirty?: true} = state.targets[target]
+
+    # The refresh that has it gives it back, or finds it.
+    assert {:ok, back} = Export.release_refresh(state, owner, [{target, 1}])
+    assert {:ok, [^target], 1, _state} = Export.refresh_batch(back, 1)
+    assert {:ok, clean, _released} = Export.discovered(state, target, 1, %{}, bound, %{})
+    assert {:done, ^clean} = Export.refresh_batch(clean, 1)
+  end
+
+  # A bound version is staged under its number, which the first refresh can be writing.
+  test "a refresh that a new group version takes over has a version of its own", c do
+    group = make_ref()
+    first = group_version(1)
+    {state, target, descriptor, _bound, _ack} = copy_target(c, c.state, 1, %{group => first})
+    [one, two] = for _ <- 1..2, do: {make_ref(), make_ref()}
+    assert {:ok, [^target], 1, state} = Export.refresh_batch(state, 1, fn _ -> true end, one)
+
+    assert {:existing, 1, state} =
+             Export.candidate(state, target, 1, descriptor, %{group => first}, one)
+
+    newest = group_version(2)
+    assert {:ok, state} = Export.invalidate(state, group, newest)
+    assert {:ok, [^target], _visits, state} = drain_owned(state, two)
+    assert %{version: 2, refresh_owner: ^two, refreshing?: true} = state.targets[target]
+
+    assert {:ok, version, _state} =
+             Export.candidate(state, target, 2, descriptor, %{group => newest}, two)
+             |> then(fn {_status, version, state} -> {:ok, version, state} end)
+
+    assert version >= 2
+
+    assert {:superseded, ^state} =
+             Export.candidate(state, target, 1, descriptor, %{group => newest}, one)
+
+    assert {:ok, ^state} = Export.release_refresh(state, one, [{target, 1}])
+    assert state.dirty_count == 1
+  end
+
   defp drain_owned(state, owner), do: Export.refresh_batch(state, 16, fn _ -> true end, owner)
 
   test "failed targets stop refresh and are omitted from bounded preparation", c do

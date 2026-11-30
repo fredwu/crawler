@@ -377,10 +377,12 @@ defmodule Crawler.Store.Export do
 
   defp settle_succeeded(state, target, row) do
     counts = %{unsettled: state.unsettled - 1, unprepared: state.unprepared + 1}
-    growth = if row.dirty?, do: ring_growth(state.dirty, target), else: 0
+    # A refresh can already have the row. It gives it back when it ends without it.
+    queue? = row.dirty? and not row.refreshing?
+    growth = if queue?, do: ring_growth(state.dirty, target), else: 0
 
     with {:ok, next} <- budget(state, counts, 0, true, {growth, 0}) do
-      dirty = if row.dirty?, do: Ring.put(next.dirty, target), else: next.dirty
+      dirty = if queue?, do: Ring.put(next.dirty, target), else: next.dirty
       rest(%{next | dirty: dirty}, target, row)
     end
   end
@@ -1013,7 +1015,7 @@ defmodule Crawler.Store.Export do
 
         next_row =
           if needs_refresh?,
-            do: %{row | dirty?: true, refreshing?: false, refresh_owner: nil},
+            do: taken_over(row),
             else: row
 
         next_group = %{group | cursor: %{cursor | after: sequence}}
@@ -1067,6 +1069,12 @@ defmodule Crawler.Store.Export do
         end
     end
   end
+
+  # The refresh that loses the row can be writing its version, under the version's name.
+  defp taken_over(%{refreshing?: true} = row),
+    do: %{row | refreshing?: false, refresh_owner: nil, version: row.version + 1}
+
+  defp taken_over(row), do: %{row | dirty?: true}
 
   defp requeue(state, id, row) do
     if row.dirty? and Map.has_key?(state.dirty.members, id) and not row.refreshing? do
