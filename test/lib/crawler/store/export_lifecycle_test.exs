@@ -925,7 +925,9 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
   # The pressure from another scope fills the Store-wide cap, which every run
   # shares, so this run's finalizer finds no direct-waiter room.
+  # What other tests left is released first, so the room does not grow afterwards.
   defp tighten_store_cap(opts) do
+    wait(fn -> assert Store.CreditWaits.quiet?(:sys.get_state(Store), :store) end)
     state = :sys.get_state(Store)
     options = Crawler.Store.ResourceManager.options(state, opts)
     original = state.resources.limit
