@@ -77,7 +77,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   ]
   @sheets [
     {"empty", "", [1]},
-    {"comments", "/**/", [300, 10_000]},
+    {"comments", "/**/", [300, 10_000, 100_000]},
     {"functions", "f(", [204, 5_000]},
     {"blocks", "a{", [204, 5_000]},
     {"strings", "'a' ", [5_000]},
@@ -822,7 +822,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   defp assert_covered(source, options) do
     options = options(options)
 
-    for {phase, work} <- [analysis: &analyze/2, all: &prepare/2] do
+    for {phase, work} <- phases(options) do
       {{budget, held}, live, heap} =
         traced(fn -> measure(work, source, options) end)
 
@@ -953,6 +953,18 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   defp analyze(source, options) do
     with {:ok, analysis} <- Analysis.analyze(source, options),
          do: {:ok, analysis, analysis.budget}
+  end
+
+  # What follows needs more than the terms of a stylesheet, which the groups read.
+  defp phases(%{content_type: "text/css"}),
+    do: [analysis: &analyze/2, groups: &group/2, all: &prepare/2]
+
+  defp phases(_options), do: [analysis: &analyze/2, all: &prepare/2]
+
+  defp group(source, options) do
+    with {:ok, analysis} <- Analysis.analyze(source, options),
+         {:ok, groups} <- Analysis.css_groups_result(analysis, options),
+         do: {:ok, {analysis, groups}, groups.budget}
   end
 
   defp prepare(source, options) do
