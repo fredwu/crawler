@@ -6,6 +6,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   # work also runs in a process that may not have more than `@copying` times its
   # charge with that heap: the VM ends a process that exceeds its limit.
   use ExUnit.Case, async: true
+  use Crawler.QuietVM
 
   alias Crawler.Analysis
   alias Crawler.Parser.Callbacks
@@ -13,11 +14,8 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   # The charge is at least 2 % above the heap and the binaries. The lowest margin
   # that a sweep over 12 sizes per text found is 13 %, on x86.
   @margin 1.02
-  # 99.5 % of the sweep need a factor of at most 1, and most others 1.35.
-  @copying 1.35
-  # A small heap grows in steps that do not depend on the document, and where they
-  # fall depends on when the VM interrupts the work. These are the words of one step.
-  @step 46_422
+  # 99.5 % of the sweep need a factor of at most 1, and one of the texts below 1.2.
+  @copying 1.25
   @module %{content_type: "text/javascript", javascript_goal: :module}
   @classic %{content_type: "text/javascript", javascript_goal: :script}
   @css %{content_type: "text/css"}
@@ -309,7 +307,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       @options options
       @unit unit
       @sizes sizes
-      test "the charge of a #{kind} covers its heap: #{name}" do
+      quiet_test "the charge of a #{kind} covers its heap: #{name}" do
         for size <- @sizes, do: assert_covered(repeat(@unit, size), @options)
       end
     end
@@ -319,7 +317,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       @source {open, unit, List.wrap(sizes), close}
       name = if cases == [], do: name, else: "one long #{name}"
 
-      test "the charge of a #{kind} covers its heap: #{name}" do
+      quiet_test "the charge of a #{kind} covers its heap: #{name}" do
         {open, unit, sizes, close} = @source
 
         for size <- sizes,
@@ -328,13 +326,13 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
   end
 
-  test "the charge of a classic worker script covers its heap" do
+  quiet_test "the charge of a classic worker script covers its heap" do
     options = Map.put(@classic, :worker_base, "https://example.test/worker.js")
     assert_covered("importScripts(" <> String.duplicate("'a',", 2_000) <> ")", options)
   end
 
   describe "under the default limits," do
-    test "a minified script of 1 MB is analyzed" do
+    quiet_test "a minified script of 1 MB is analyzed" do
       unit =
         ~S|function a(e,t){var n=e.b,r={k:t?1:0};return n.map(x=>x+"str")&&r}| <> "t.q(/a/g);"
 
@@ -342,21 +340,21 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert budget.peak <= 20_000_000
     end
 
-    test "a bundle of 1 MB with 200 imports is analyzed" do
+    quiet_test "a bundle of 1 MB with 200 imports is analyzed" do
       code = fill(~S|e.exports=function(t){return t.a?n(12):"b"},|, 4_950)
       source = Enum.map_join(1..200, "\n", &~s|import "./chunk-#{&1}.js";#{code}|)
       assert byte_size(source) > 990_000
       assert {_budget, 200} = analyzed(source, @module)
     end
 
-    test "a page of 1 MB with 2,000 links is analyzed" do
+    quiet_test "a page of 1 MB with 2,000 links is analyzed" do
       text = String.duplicate("lorem ipsum dolor sit amet ", 16)
       source = Enum.map_join(1..2_000, &~s|<p>See <a href="/wiki/Topic_#{&1}">it</a> #{text}</p>|)
       assert byte_size(source) > 950_000
       assert {_budget, 2_000} = analyzed(source, @html)
     end
 
-    test "a stylesheet of 500 KB with 1,000 URLs is analyzed" do
+    quiet_test "a stylesheet of 500 KB with 1,000 URLs is analyzed" do
       rule = ~S|.b:hover>.c[d="e"]{color:#fff;margin:0 1px 1rem;font:12px/1.5 "Arial"}|
 
       source =
@@ -366,7 +364,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert {_budget, 1_000} = analyzed(source, @css)
     end
 
-    test "a drawing of 100 KB is analyzed" do
+    quiet_test "a drawing of 100 KB is analyzed" do
       path = "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6z"
 
       for unit <- [
@@ -381,7 +379,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       end
     end
 
-    test "a feed of 100 KB is analyzed" do
+    quiet_test "a feed of 100 KB is analyzed" do
       prose = String.duplicate("&lt;p&gt;lorem ipsum&lt;/p&gt;", 20)
 
       items =
@@ -395,7 +393,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert {_budget, 0} = analyzed(source, @xml)
     end
 
-    test "a manifest of 20 KB is analyzed" do
+    quiet_test "a manifest of 20 KB is analyzed" do
       icons =
         Enum.map_join(1..220, ",", fn n ->
           ~s|{"src":"/icons/icon-#{n}.png","sizes":"192x192","type":"image/png","purpose":"any"}|
@@ -407,7 +405,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert budget.peak < 4_000_000
     end
 
-    test "a source map of 1 MB is analyzed" do
+    quiet_test "a source map of 1 MB is analyzed" do
       sources = Enum.map_join(1..300, ",", &~s|"../src/components/file-#{&1}.ts"|)
       names = Enum.map_join(1..20_000, ",", &~s|"name#{&1}"|)
       contents = Enum.map_join(1..300, ",", fn _n -> ~s|"#{fill("const a = b\\n", 1_500)}"| end)
@@ -421,7 +419,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert budget.peak < 2_000_000
     end
 
-    test "a page with an import map of 100 entries is analyzed" do
+    quiet_test "a page with an import map of 100 entries is analyzed" do
       entries =
         Enum.map_join(
           1..100,
@@ -438,7 +436,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert budget.peak < 1_000_000
     end
 
-    test "a shop page of 300 KB takes less than 2.5 MB" do
+    quiet_test "a shop page of 300 KB takes less than 2.5 MB" do
       source =
         "<link rel=stylesheet href=/a.css><script src=/a.js></script><style>" <>
           fill(".a:hover{color:#fff;margin:0 1px}", 60_000) <>
@@ -452,7 +450,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
 
     # Each card has five references.
-    test "a shop page of 1 MB that has only cards is analyzed" do
+    quiet_test "a shop page of 1 MB that has only cards is analyzed" do
       source = cards(1_250)
       assert byte_size(source) > 1_000_000
       assert {budget, 6_250} = analyzed(source, @html)
@@ -462,20 +460,20 @@ defmodule Crawler.Analysis.MemoryChargeTest do
       assert heap + max(held, live - byte_size(source)) < budget.peak
     end
 
-    test "a page of 5,000 plain links is analyzed" do
+    quiet_test "a page of 5,000 plain links is analyzed" do
       source = repeat(~s|<p><a href="/p/~">page ~</a></p>\n|, 5_000)
       assert {budget, 5_000} = analyzed(source, @html)
       assert budget.peak < 16_000_000
     end
 
-    test "a stylesheet of 2 MB without references is analyzed" do
+    quiet_test "a stylesheet of 2 MB without references is analyzed" do
       assert {_budget, 0} = analyzed(fill(".a-1{margin:1rem!important}", 2_000_000), @css)
     end
   end
 
   # The results of the phases before it are on the heap, and the garbage of the
   # phases is not.
-  test "the charge of a rendering covers its heap" do
+  quiet_test "the charge of a rendering covers its heap" do
     for {name, source, options} <- [
           {"cards", cards(20), @html},
           {"many cards", cards(400), @html},
@@ -499,7 +497,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
   end
 
-  test "an analysis fits exactly in its peak, and not in one byte less" do
+  quiet_test "an analysis fits exactly in its peak, and not in one byte less" do
     for {source, options} <- [
           {~s|import "./a.js";f(function(a){return{b:[`c${a}`]}})/*d*/|, @module},
           {~s|a{--b:url(c);background:var(--b,url(d))}/*e*/@import "f";|, @css},
@@ -520,7 +518,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   # What the owner gives back must not be on its heap any more.
-  test "a phase that ends leaves no garbage behind" do
+  quiet_test "a phase that ends leaves no garbage behind" do
     for source <- [String.duplicate("(", 5_000), String.duplicate("f('a');", 5_000)] do
       {heap, budget} =
         in_process(fn ->
@@ -532,7 +530,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
   end
 
-  test "a phase that fails leaves no garbage behind" do
+  quiet_test "a phase that fails leaves no garbage behind" do
     limited = Map.put(options(@svg), :max_total_bytes, 1_500_000)
 
     {:total_heap_size, words} =
@@ -545,7 +543,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     assert 8 * words < 65_536
   end
 
-  test "a phase that raises or throws leaves no garbage behind" do
+  quiet_test "a phase that raises or throws leaves no garbage behind" do
     for stop <- [&throw/1, &raise(inspect(&1)), &exit/1] do
       {:total_heap_size, words} =
         in_process(fn ->
@@ -567,7 +565,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   # The heap has room for the work, so only its binaries grow.
-  test "a phase leaves no dropped binary behind" do
+  quiet_test "a phase leaves no dropped binary behind" do
     value = String.duplicate("a", 500_000) <> "&amp;"
     source = ~s(<svg xmlns="http://www.w3.org/2000/svg" data-x="#{value}"/>)
     parent = self()
@@ -587,7 +585,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   # Each collection reads the results that the caller keeps.
-  test "a caller that keeps the results of small documents is not collected for each" do
+  quiet_test "a caller that keeps the results of small documents is not collected for each" do
     options = options(@html)
 
     collections =
@@ -622,7 +620,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
   end
 
-  test "the functions of the caller run with its own garbage collection" do
+  quiet_test "the functions of the caller run with its own garbage collection" do
     options = options(@html)
 
     swept = fn ->
@@ -652,7 +650,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
 
   # A document reserves the policy of its largest tag before its walk. The script
   # reads that policy again, beside the references that were found until then.
-  test "the policy of an inline script is reserved when it is read" do
+  quiet_test "the policy of an inline script is reserved when it is read" do
     page = fn type ->
       String.duplicate("<a href=x>", 300) <> "<script type='#{type}'>a</script>"
     end
@@ -673,7 +671,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
   end
 
   # A script that nothing reads has no policy to read again.
-  test "the policy of a disabled inline script is not reserved" do
+  quiet_test "the policy of a disabled inline script is not reserved" do
     spaces = String.duplicate(" ", 4_000)
     source = String.duplicate("<a href=x>", 300) <> "<script type='module#{spaces}'>a</script>"
     options = Map.merge(options(@html), %{assets: [], max_total_bytes: 3_200_000})
@@ -685,7 +683,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end)
   end
 
-  test "the measure of live binaries sees one that the work drops" do
+  quiet_test "the measure of live binaries sees one that the work drops" do
     {:done, live, _heap} =
       traced(fn ->
         binary = :crypto.strong_rand_bytes(200_000)
@@ -699,7 +697,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
 
   # A deep nest is refused where its levels exceed the limit, so the text behind
   # that place costs nothing.
-  test "the levels of a script are paid before they are built" do
+  quiet_test "the levels of a script are paid before they are built" do
     limited = Map.put(options(@module), :max_total_bytes, 2_000_000)
     deep = String.duplicate("(", 1_000)
 
@@ -733,7 +731,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
              "#{phase} of #{byte_size(source)} bytes holds #{heap} bytes of heap and #{binaries} " <>
                "of binaries, and is charged #{budget.peak}"
 
-      words = trunc(@copying * (budget.peak - binaries) / 8) + @step
+      words = trunc(@copying * (budget.peak - binaries) / 8)
 
       assert survives?(fn -> work.(source, options) end, words),
              "#{phase} of #{byte_size(source)} bytes is charged #{budget.peak} bytes, and needs " <>
