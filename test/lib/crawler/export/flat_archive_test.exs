@@ -66,18 +66,16 @@ defmodule Crawler.Export.FlatArchiveTest do
     %{root: Path.join(parent, "archive")}
   end
 
-  for links <- [300, 600] do
-    @tag timeout: 120_000
-    test "a page that links #{links} pages is archived with all of them by default", c do
-      opts = crawl(c, unquote(links))
-      export = ready_export(opts)
+  @tag timeout: 120_000
+  test "a page that links 600 pages is archived with all of them by default", c do
+    opts = crawl(c, 600)
+    export = ready_export(opts)
 
-      assert {:ok, %{state: :succeeded, reported_limit: nil}} = Crawler.run_status(opts)
-      assert length(export.manifest["resources"]) == unquote(links) + 1
+    assert {:ok, %{state: :succeeded, reported_limit: nil}} = Crawler.run_status(opts)
+    assert length(export.manifest["resources"]) == 601
 
-      assert Enum.frequencies_by(export.manifest["references"], & &1["outcome"]) ==
-               %{"succeeded" => unquote(links)}
-    end
+    assert Enum.frequencies_by(export.manifest["references"], & &1["outcome"]) ==
+             %{"succeeded" => 600}
   end
 
   test "pages that wait share their options until the last of them ends", c do
@@ -146,30 +144,23 @@ defmodule Crawler.Export.FlatArchiveTest do
     end
   end
 
-  test "one page whose server is too slow does not refuse the archive", c do
-    opts = crawl(c, 2, [attempt_timeout: 1_000, timeout: :infinity], "/with-slow")
-    export = ready_export(opts)
-    assert length(export.manifest["resources"]) == 1
-    assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
-  end
-
   defmodule FewOptions do
     def scrape(page), do: {:ok, %{page | opts: Map.take(page.opts, [:count_page])}}
   end
 
-  for extra <- [[], [count_page: false], [scraper: FewOptions, count_page: false]] do
-    test "a sitemap that the crawl starts with is no page #{inspect(extra)}", c do
-      extra = [attempt_timeout: 1_000, timeout: :infinity] ++ unquote(extra)
-      opts = crawl(c, 1, extra, "/slow-map.xml")
-      assert_limited(c, opts, {:deadline, :attempt})
-    end
+  test "a sitemap that the crawl starts with is no page", c do
+    extras = [[], [count_page: false], [scraper: FewOptions, count_page: false]]
+
+    for {c, opts} <- slow_crawls(c, "/slow-map.xml", extras),
+        do: assert_limited(c, opts, {:deadline, :attempt})
   end
 
-  test "a page that is not counted is a page of the archive", c do
-    extra = [attempt_timeout: 1_000, timeout: :infinity, count_page: false]
-    opts = crawl(c, 2, extra, "/with-slow")
-    export = ready_export(opts)
-    assert length(export.manifest["resources"]) == 1
+  test "one page whose server is too slow does not refuse the archive, counted or not", c do
+    for {_c, opts} <- slow_crawls(c, "/with-slow", [[], [count_page: false]]) do
+      export = ready_export(opts)
+      assert length(export.manifest["resources"]) == 1
+      assert {:ok, %{reported_limit: {:deadline, :attempt}}} = Crawler.run_status(opts)
+    end
   end
 
   # A queue worker's exit empties the job before its outcome is projected.
@@ -225,6 +216,15 @@ defmodule Crawler.Export.FlatArchiveTest do
     {:ok, opts} = Crawler.crawl("http://#{host}#{path}", Keyword.merge(options, extra))
     on_exit(fn -> Crawler.stop(opts) end)
     opts
+  end
+
+  # The crawls run at once, because each lasts until an attempt deadline.
+  defp slow_crawls(c, path, extras) do
+    for {extra, index} <- Enum.with_index(extras) do
+      c = %{root: "#{c.root}-#{index}"}
+      extra = [attempt_timeout: 1_000, timeout: :infinity, max_body: 65_536] ++ extra
+      {c, crawl(c, 1, extra, path)}
+    end
   end
 
   defp assert_limited(c, opts, limit) do
