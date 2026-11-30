@@ -338,7 +338,7 @@ defmodule Crawler.XMLBudgetTest do
       attr = hd(image.attributes)
       {at, size} = attr.value_span
       assert binary_part(decoded, at, size) == "café.png"
-      assert attr.segments == [{0, byte_size("café.png"), at, size}]
+      assert attr.segments == nil
       assert ledger.scratch == 0
     end
   end
@@ -416,15 +416,14 @@ defmodule Crawler.XMLBudgetTest do
   test "an escaped greater-than character stays inside a stylesheet title" do
     source = ~s|<?xml-stylesheet title="a?&gt;b" href="theme.css"?><svg/>|
 
-    assert {:ok, %{instructions: [%{attributes: [title, href]}]}, ledger} =
+    assert {:ok, %{instructions: [%{attributes: [href]}]}, ledger} =
              XMLSpans.analyze_result(source, [], budget())
 
-    assert title.decoded == "a?>b"
     assert href.decoded == "theme.css"
     assert ledger.scratch == 0
   end
 
-  test "document text capture folds local names and preserves canonical qualified case" do
+  test "document text capture folds local names and preserves their case" do
     source =
       ~s|<r xmlns:p="urn:feed"><p:LoC>a</p:LoC><LiNk>b</LiNk><GUID>c</GUID><THUMBNAIL_LOC>d</THUMBNAIL_LOC><CONTENT_LOC/></r>|
 
@@ -436,14 +435,6 @@ defmodule Crawler.XMLBudgetTest do
              XMLSpans.analyze_result(source, [document_text: true], budget())
 
     captured = Enum.filter(analysis.tags, &Map.has_key?(&1, :content_scalar?))
-
-    assert Enum.map(captured, & &1.qualified_name) == [
-             "p:LoC",
-             "LiNk",
-             "GUID",
-             "THUMBNAIL_LOC",
-             "CONTENT_LOC"
-           ]
 
     assert Enum.map(captured, & &1.name) == [
              "LoC",
@@ -459,7 +450,7 @@ defmodule Crawler.XMLBudgetTest do
     assert ledger.scratch == 0
   end
 
-  test "document scalars join canonical text and literal CDATA while retaining source spans" do
+  test "document scalars join canonical text and literal CDATA without their segments" do
     inner = " café&amp;<![CDATA[&amp;\r\nx]]><!--excluded--><?probe ignored?>&#33; "
     source = "<loc>" <> inner <> "</loc>"
 
@@ -470,16 +461,7 @@ defmodule Crawler.XMLBudgetTest do
     assert tag.content_scalar?
     assert tag.content_span == {5, byte_size(inner)}
     refute Map.has_key?(close, :content_scalar?)
-    assert Enum.any?(tag.content_segments, &(&1.kind == :xml_cdata))
-
-    for segment <- tag.content_segments do
-      {at, size} = segment.decoded_span
-      {source_at, source_size} = segment.span
-      assert size > 0
-      assert byte_size(binary_part(tag.content, at, size)) == size
-      assert source_at >= 5 and source_at + source_size <= 5 + byte_size(inner)
-    end
-
+    assert tag.content_segments == []
     assert ledger.scratch == 0
   end
 

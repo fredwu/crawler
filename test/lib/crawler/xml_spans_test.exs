@@ -28,11 +28,13 @@ defmodule Crawler.XMLSpansTest do
   test "self-closing script and style elements do not consume later XML" do
     source = ~s|<html xmlns="#{@html}"><script src="a.js"/><style/><a href="next"/></html>|
     assert {:ok, %{tags: tags}} = xml_analyze(source)
-    assert Enum.map(tags, & &1.name) == ["html", "script", "style", "a", "html"]
-    assert Enum.all?(tags, &is_nil(&1.content_span))
+    assert [html, script, style, anchor, %{closing?: true}] = tags
+    opening = [html, script, style, anchor]
+    assert Enum.map(opening, & &1.name) == ["html", "script", "style", "a"]
+    assert Enum.all?(opening, &is_nil(&1.content_span))
   end
 
-  test "namespaces use declared URIs and preserve qualified names and XML case" do
+  test "namespaces use declared URIs and preserve XML case" do
     source =
       ~s|<s:svg xmlns:s="#{@svg}" xmlns:q="#{@xlink}" xmlns:xlink="urn:other">| <>
         ~s|<s:feImage q:href="paint.png" xlink:href="other.png" href="plain.png"/>| <>
@@ -42,7 +44,6 @@ defmodule Crawler.XMLSpansTest do
              xml_analyze(source, content_type: "image/svg+xml")
 
     assert image.name == "feImage"
-    assert image.qualified_name == "s:feImage"
     assert image.namespace_uri == @svg
 
     assert Enum.map(image.attributes, &{&1.qualified_name, &1.namespace_uri}) ==
@@ -90,7 +91,7 @@ defmodule Crawler.XMLSpansTest do
 
       assert {:ok, %{tags: [wrapper, image, _close]}} = xml_analyze(source)
       assert wrapper.name == name
-      assert image.qualified_name == name <> ":image"
+      assert image.name == "image"
       assert image.namespace == :svg
       assert hd(image.attributes).decoded == "icon.png"
     end

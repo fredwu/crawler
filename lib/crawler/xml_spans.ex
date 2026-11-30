@@ -98,7 +98,7 @@ defmodule Crawler.XMLSpans do
         budget = release!(budget, type_scratch)
 
         state = %{
-          keep: Map.get(opts, :keep, :all),
+          keep: Map.get(opts, :keep, :control),
           stack: [],
           tags: [],
           contents: %{},
@@ -265,9 +265,6 @@ defmodule Crawler.XMLSpans do
   end
 
   defp nested_scalar(state), do: state
-
-  defp scalar_marker(tag, %{capture?: true}), do: Map.put(tag, :content_scalar?, true)
-  defp scalar_marker(tag, _document), do: tag
 
   defp valid_limits?(limits) do
     Enum.all?(limits, fn
@@ -441,19 +438,14 @@ defmodule Crawler.XMLSpans do
 
       tag = %{
         name: HTMLSpans.intern(local),
-        qualified_name: qualified,
         namespace: vocabulary(namespace),
         namespace_uri: namespace,
         closing?: false,
         self_closing?: self_closing?,
         span: {offset, finish - offset},
         attributes: attrs,
-        content_span: nil,
-        content: "",
-        content_segments: [],
         xml_base: bases,
-        in_template?: in_template?(state.stack),
-        in_shadow_root?: false
+        in_template?: in_template?(state.stack)
       }
 
       {kept, budget} = keep(tag, document, state.keep, budget)
@@ -474,7 +466,6 @@ defmodule Crawler.XMLSpans do
         frame = %{
           qualified_name: qualified,
           namespaces: namespaces,
-          tag: if(state.keep == :all, do: kept),
           start: offset,
           content_start: finish,
           template?: tag.in_template? or (local == "template" and namespace == @html),
@@ -485,7 +476,7 @@ defmodule Crawler.XMLSpans do
           text: [],
           text_size: 0,
           pieces: {0, 0},
-          segments: if(state.keep == :all or document == nil or not document.capture?, do: []),
+          segments: if(document == nil or not document.capture?, do: []),
           words: words,
           declared: declared,
           kept_before: kept_before
@@ -525,12 +516,6 @@ defmodule Crawler.XMLSpans do
   # The tags and the attributes that the caller reads. `:references` keeps those of
   # reference policy, and `:control` each opening tag, with the attributes that a
   # control document reads too.
-  defp keep(tag, document, :all, budget) do
-    tag = Map.put(tag, :active_attributes, HTMLSpans.attribute_projection(tag.attributes, :xml))
-    words = 2 * @reference_words + 2 * kept_words(tag.attributes)
-    {scalar_marker(tag, document), keep!(budget, words, tag.attributes)}
-  end
-
   defp keep(%{in_template?: true}, _document, :references, budget), do: {nil, budget}
 
   defp keep(tag, document, mode, budget) do
@@ -660,8 +645,6 @@ defmodule Crawler.XMLSpans do
 
   # The frame has the values of its declarations and its base, and so do the tags
   # that are kept from it on. A kept tag pays for those of its attributes.
-  defp declare(_tag, _kept, :all, budget), do: {{0, 0}, budget}
-
   defp declare(tag, kept, mode, budget) do
     declared =
       Enum.filter(tag.attributes, fn attr ->
@@ -700,7 +683,7 @@ defmodule Crawler.XMLSpans do
           else: state
 
       budget = release_declared(frame.declared, frame.kept_before, state.tag_count, budget)
-      {tag, budget} = closing_tag(state.keep, frame, {offset, finish + 1 - offset}, budget)
+      {tag, budget} = closing_tag(state.keep, budget)
       state = %{add_tag(state, tag) | stack: rest, budget: budget}
       state = if frame.capture?, do: add_content(state, frame, offset), else: state
 
@@ -713,23 +696,11 @@ defmodule Crawler.XMLSpans do
 
   defp closing(_body, _offset, _state), do: {:error, :invalid_xml}
 
-  defp closing_tag(:references, _frame, _span, budget),
+  defp closing_tag(:references, budget),
     do: {nil, shrink_heap!(budget, @closing_words)}
 
-  defp closing_tag(:control, _frame, _span, budget),
+  defp closing_tag(:control, budget),
     do: {@closing_tag, shrink_heap!(budget, @closing_words - 4)}
-
-  defp closing_tag(:all, frame, span, budget) do
-    tag = %{
-      Map.delete(frame.tag, :content_scalar?)
-      | closing?: true,
-        span: span,
-        attributes: [],
-        active_attributes: []
-    }
-
-    {tag, budget}
-  end
 
   defp add_content(state, frame, finish) do
     budget = grow!(state.budget, @content_words)
@@ -800,8 +771,6 @@ defmodule Crawler.XMLSpans do
       _other -> {:error, :invalid_xml}
     end
   end
-
-  defp instruction_attributes(attrs, %{keep: :all}, budget), do: {attrs, budget}
 
   defp instruction_attributes(attrs, state, budget) do
     read = Budget.growth(budget, state.budget)
@@ -924,8 +893,7 @@ defmodule Crawler.XMLSpans do
          decoded: decoded,
          span: {span_start, finish + 1 - span_start},
          value_span: {quote_at + 1, finish - quote_at - 1},
-         segments: segments,
-         terminal_slash?: false
+         segments: segments
        }, finish + 1, budget}
     else
       {:error, _reason} = error -> error
