@@ -110,13 +110,13 @@ Each crawl is bounded. These are per-crawl options too, with the same applicatio
 | `:max_css_work` | `100_000` | CSS graph work for one stylesheet group. |
 | `:max_css_pictures` | `10_000` | Resolved CSS images in one stylesheet group. |
 | `:max_css_depth` | `256` | CSS graph depth. |
-| `:max_manifest_bytes` | `4_194_304` | Archive manifest bookkeeping. |
+| `:max_manifest_bytes` | `16_777_216` | Archive manifest bookkeeping, about 3 KB for a small page. |
 | `:max_artifacts` | `10_000` | Files in an archive. |
 | `:max_edges` | `100_000` | References between archive files. |
 | `:max_staged_bytes` | `268_435_456` | Disk bytes that an archive stages. |
 | `:max_staged_metadata_bytes` | `134_217_728` | Disk bytes of staged archive metadata. |
 | `:max_file_bytes` | `33_554_432` | Bytes of one staged archive file. |
-| `:max_files` | `10_000` | Staged archive files. |
+| `:max_files` | `20_000` | Staged archive files. A page has three: its source, its analysis, and its output. |
 | `:max_fs_entries` | `40_000` | Entries in the archive filesystem journal. |
 | `:max_fs_journal_bytes` | `8_388_608` | Bytes of the archive filesystem journal. |
 | `:max_cookies` | `3_000` | Cookies in the scope jar. The oldest cookie is evicted first. |
