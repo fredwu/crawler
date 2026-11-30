@@ -454,7 +454,7 @@ defmodule Crawler.Store.ExportTest do
     assert {:error, :inactive_target} = Export.discovered(state, target, 1, %{}, %{}, [])
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     assert {:done, state} = Export.prepare(state, token, nil, 1)
-    assert {:ok, snapshot, _state} = Export.seal(state, token)
+    assert {:ok, snapshot, _state} = seal(state, token)
     assert snapshot.artifacts == %{}
   end
 
@@ -474,7 +474,7 @@ defmodule Crawler.Store.ExportTest do
 
   test "owner terminal projection is monotonic and keeps helper debit", c do
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
-    {:ok, _snapshot, state} = Export.seal(state, token)
+    {:ok, _snapshot, state} = seal(state, token)
     debit = state.charged_bytes
     {:ok, ended} = Export.terminate(state, Outcome.new(:cancelled, :owner_revoked))
     assert ended.manifest.state == :cancelled
@@ -490,7 +490,7 @@ defmodule Crawler.Store.ExportTest do
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     {:done, state} = Export.prepare(state, token, nil, 16)
-    {:ok, snapshot, state} = Export.seal(state, token)
+    {:ok, snapshot, state} = seal(state, token)
     edges = state.manifest.edges
     interpretations = state.manifest.interpretations
 
@@ -563,10 +563,10 @@ defmodule Crawler.Store.ExportTest do
     assert {:error, :closed_export} = Export.close(state, c.epoch, proof, c.finalizer)
     assert {:error, :closed_export} = Export.admit(state, c.epoch, job(c))
     assert {:error, :closed_export} = Export.invalidate(state, make_ref(), group_version(1))
-    assert {:ok, _snapshot, sealed} = Export.seal(state, token)
+    assert {:ok, _snapshot, sealed} = seal(state, token)
     assert sealed.finalizer.id == finalizer.id
     assert sealed.manifest.seal_token == proof.seal_token
-    assert {:error, :stale_close} = Export.seal(sealed, token)
+    assert {:error, :stale_close} = seal(sealed, token)
   end
 
   test "preparing registers recorded discoveries and closes admission and discovery", c do
@@ -574,7 +574,7 @@ defmodule Crawler.Store.ExportTest do
     {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    assert {:error, :pending_preparation} = Export.seal(state, token)
+    assert {:error, :pending_preparation} = seal(state, token)
     assert {:error, :closed_export} = Export.candidate(state, target, 1, descriptor, %{})
     assert {:error, :closed_export} = Export.discovered(state, target, 1, %{}, bound, [])
 
@@ -584,9 +584,9 @@ defmodule Crawler.Store.ExportTest do
     assert {:error, :stale_close} = Export.prepare(state, make_ref(), nil, 16)
     assert {:done, state} = Export.prepare(state, token, nil, 16)
     assert state.unprepared == 0
-    assert state.targets[target].edges == nil
+    refute Map.has_key?(state.targets, target)
     assert {:done, ^state} = Export.prepare(state, token, nil, 16)
-    assert {:ok, snapshot, _sealed} = Export.seal(state, token)
+    assert {:ok, snapshot, _sealed} = seal(state, token)
     assert snapshot.artifacts[target].render_mode == :copy
     assert snapshot.edges[target] == %{}
   end
@@ -601,7 +601,7 @@ defmodule Crawler.Store.ExportTest do
              Export.discovered(state, target, 1, %{}, bound, Enum.reverse([%{} | edges]))
 
     {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, edges)
-    assert state.targets[target].edges == edges
+    assert state.targets[target].edges == %{{nil, "https://example.test/child"} => 0}
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     assert state.manifest.interpretations == %{}
@@ -610,8 +610,8 @@ defmodule Crawler.Store.ExportTest do
     assert state.manifest.interpretations[target].analysis_revision ==
              descriptor.analysis_revision
 
-    assert state.manifest.interpretations[target].occurrences_handle == bound.operation
-    assert {:ok, _snapshot, _sealed} = Export.seal(state, token)
+    assert state.manifest.interpretations[target].analysis_handle == bound.operation
+    assert {:ok, _snapshot, _sealed} = seal(state, token)
   end
 
   test "a replaced bound version releases its staged metadata but keeps the lexical one", c do
@@ -664,7 +664,7 @@ defmodule Crawler.Store.ExportTest do
     {:done, state} = Export.prepare(state, token, cursor, 1)
     assert Map.has_key?(state.manifest.interpretations, right_id)
     assert {:done, ^state} = Export.prepare(state, token, nil, 2)
-    {:ok, snapshot, sealed} = Export.seal(state, token)
+    {:ok, snapshot, sealed} = seal(state, token)
     assert {:local, "./" <> _} = Manifest.resolve(snapshot, left_id, hd(left_edges))
     assert {:local, "./" <> _} = Manifest.resolve(snapshot, right_id, hd(right_edges))
     assert snapshot.artifacts[left_id].path != snapshot.artifacts[right_id].path
@@ -672,18 +672,20 @@ defmodule Crawler.Store.ExportTest do
   end
 
   test "every visited row counts against a preparation batch, whatever its outcome", c do
-    failed = fn state ->
-      job = job(c)
-      {:ok, state} = Export.admit(state, c.epoch, job)
-      {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(:failed, :network))
+    memberships = %{make_ref() => group_version(1)}
+
+    # A stylesheet names the failed target, so it keeps its row.
+    failed = fn number, state ->
+      {state, target, _descriptor, _bound, _ack} = copy_target(c, state, number, memberships)
+      {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:failed, :network))
       state
     end
 
-    state = Enum.reduce(1..20, c.state, fn _, state -> failed.(state) end)
+    state = Enum.reduce(2..21, c.state, failed)
     {state, target, _descriptor, bound, _ack} = copy_target(c, state, 1)
     {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, [])
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
-    state = Enum.reduce(1..11, state, fn _, state -> failed.(state) end)
+    state = Enum.reduce(22..32, state, failed)
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
 
     # A batch that prepares nothing still ends, and moves the cursor.
@@ -693,11 +695,11 @@ defmodule Crawler.Store.ExportTest do
     assert {:more, 23, state} = Export.prepare(state, token, 15, 8)
     assert state.unprepared == 0
     assert {:done, ^state} = Export.prepare(state, token, 23, 8)
-    assert {:ok, snapshot, _state} = Export.seal(state, token)
+    assert {:ok, snapshot, _state} = seal(state, token)
     assert Map.keys(snapshot.artifacts) == [target]
   end
 
-  test "the seal's credit is measured exactly before the snapshot is built", c do
+  test "the seal's credit is measured before the snapshot is built", c do
     failed = job(c)
     {:ok, state} = Export.admit(c.state, c.epoch, failed)
     {:ok, state} = Export.settle(state, c.epoch, failed.id, Outcome.new(:failed, :network))
@@ -718,23 +720,201 @@ defmodule Crawler.Store.ExportTest do
     for state <- [c.state, copies, state] do
       {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
       {:done, state} = Export.prepare(state, token, nil, 16)
-      assert {:ok, snapshot_bytes, payload_bytes} = Export.seal_bytes(state, token, 4_000_000)
+      assert {:ok, targets, nil, bytes} = Export.batch(state, nil, 4_000_000)
+      assert Enum.sort(targets) == succeeded(state)
 
-      {:ok, snapshot, sealed} = Export.seal(state, token)
-      handles = for {_, a} <- snapshot.artifacts, do: [a.source_handle, a.analysis_handle]
-      payload = %{snapshot: snapshot, staged: Map.take(sealed.staged, List.flatten(handles))}
-      assert Retained.copy_bytes(snapshot, 4_000_000) == {:ok, snapshot_bytes}
-      assert Retained.copy_bytes(payload, 4_000_000) == {:ok, payload_bytes}
+      {:ok, sealed} = Export.seal(state, token)
+      payload = Export.payload(sealed, targets)
+      assert Map.keys(payload.snapshot.artifacts) |> Enum.sort() == Enum.sort(targets)
+      assert {:ok, copy} = Retained.copy_bytes(payload, 4_000_000)
+      # A batch counts each plan and each linked target for every artifact that has it.
+      assert copy <= bytes
+      assert {:ok, ^targets, nil, ^bytes} = Export.batch(state, nil, bytes)
+      assert {:ok, ^targets, nil, ^bytes} = Export.batch(sealed, nil, bytes)
 
-      assert {:ok, _, _} = Export.seal_bytes(state, token, payload_bytes)
+      assert {:error, {:limit, :max_retained_bytes}} = Export.batch(state, nil, 0)
 
-      for limit <- [0, snapshot_bytes - 1, payload_bytes - 1] do
-        assert {:error, {:limit, :max_retained_bytes}} = Export.seal_bytes(state, token, limit)
+      # What does not fit beside the rest has a batch of its own.
+      if targets != [] do
+        assert {:ok, first, cursor, less} = Export.batch(state, nil, bytes - 1)
+        assert less < bytes
+        assert {:ok, last, nil, _bytes} = Export.batch(state, cursor, bytes)
+        assert first ++ last == targets
       end
 
-      assert {:error, :stale_close} = Export.seal_bytes(state, make_ref(), 4_000_000)
-      assert {:error, :stale_close} = Export.seal_bytes(sealed, token, 4_000_000)
+      assert {:error, :stale_close} = Export.seal(state, make_ref())
+      assert {:error, :stale_close} = Export.seal(sealed, token)
     end
+  end
+
+  defp succeeded(state) do
+    targets = for {target, %{outcome: :succeeded}} <- state.manifest.targets, do: target
+    Enum.sort(targets)
+  end
+
+  test "a target that rests keeps its analysis when an old discovery of it ends late", c do
+    {state, target, _descriptor, bound, edges, plan} = rewrite_target(c, c.state, 1, nil)
+    {:ok, state, []} = Export.discovered(state, target, 1, %{}, bound, edges)
+    {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
+    assert {:ok, ^state, []} = Export.discard_bound(state, target, bound, "metadata/")
+    assert {:error, :inactive_target} = Export.discovered(state, target, 1, %{}, bound, edges)
+
+    late = %{plan | path: "metadata/late.bin"}
+    {state, operation, _ack} = stage(state, late)
+    late_bound = %{bound | operation: operation}
+
+    assert {:ok, next, [^late]} = Export.discard_bound(state, target, late_bound, "metadata/")
+    assert Map.keys(next.staged) == Map.keys(state.staged) -- [operation]
+  end
+
+  describe "an archive of five thousand small pages" do
+    @pages 5_000
+    @index 400
+
+    # Each index page links to 400 pages, as a crawl finds them: an index page is
+    # discovered before its pages are known, and everything settles before the seal.
+    test "fits the default limits, and is charged for at least what it takes", c do
+      limits = Crawler.Limits.defaults() |> Map.new() |> Crawler.Limits.export()
+      {:ok, state} = Export.new(c.state.manifest.id, c.state.run, c.epoch, limits)
+      pages = Enum.map(1..@pages, fn _ -> job(c) end)
+      template = page_template(c)
+
+      state =
+        pages
+        |> Enum.chunk_every(@index)
+        |> Enum.with_index(@pages + 1)
+        |> Enum.reduce(state, fn {children, number}, state ->
+          state = archive_page(c, state, template, job(c), number, links(children, number))
+          first = number - @pages - 1
+
+          children
+          |> Enum.with_index(first * @index + 1)
+          |> Enum.reduce(state, fn {job, n}, state ->
+            archive_page(c, state, template, job, n, [])
+          end)
+        end)
+
+      assert_charged(state)
+      assert map_size(state.staged) == 2 * (@pages + 13)
+
+      {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
+      state = prepare_all(state, token, nil)
+      assert state.targets == %{}
+      assert_charged(state)
+
+      {:ok, sealed} = Export.seal(state, token)
+      assert charge(sealed) < charge(state)
+      {batches, rendered} = render_all(c, sealed, nil, [])
+      assert Enum.sum(Enum.map(batches, &length/1)) == @pages + 13
+      assert length(batches) < 120
+      assert_charged(rendered)
+    end
+  end
+
+  # What the archive takes in the Store, and for each file in the filesystem owner.
+  defp assert_charged(state) do
+    taken = 8 * :erts_debug.size_shared(state)
+    assert taken <= charge(state)
+    assert charge(state) <= state.manifest.limits.max_manifest_bytes
+  end
+
+  defp charge(state), do: state.descriptor_bytes + state.manifest.metadata_bytes
+
+  defp page_template(c) do
+    {_state, _target, _descriptor, bound, _edges, plan} = rewrite_target(c, c.state, 1, nil)
+    %{plan: plan, bound: bound}
+  end
+
+  defp links(children, number) do
+    for {child, index} <- Enum.with_index(children) do
+      %{
+        id: index,
+        source_revision: revision(number),
+        target: child.id,
+        url: "https://example.test/section/#{number}/page-#{index}"
+      }
+    end
+  end
+
+  defp revision(number), do: :crypto.hash(:sha256, "revision #{number}")
+
+  defp archive_page(c, state, template, job, number, edges) do
+    {:ok, state} = Export.admit(state, c.epoch, job)
+    id = public_id(number)
+    source_revision = make_ref()
+    path = "sources/" <> id
+    {:ok, source} = StagedIO.plan_source(path, "page #{number}", source_revision, :borrowed)
+    {state, source_operation, _ack} = stage(state, source)
+    url = "https://example.test/section/#{number}/page"
+
+    {:ok, state} =
+      Export.response(state, c.epoch, job.id, source_operation, "text/html", url)
+
+    analysis = %{
+      template.plan
+      | path: "metadata/lexical/" <> id,
+        digest: revision(:erlang.phash2({:file, number})),
+        source_revision: source_revision,
+        source_digest: source.digest,
+        source_path: path,
+        analysis_revision: revision(number),
+        css_revision: nil,
+        edges_digest: Plan.edge_digest(edges)
+    }
+
+    {state, operation, _ack} = stage(state, analysis)
+
+    descriptor = %{
+      source_operation: source_operation,
+      lexical_operation: operation,
+      source_revision: source_revision,
+      analysis_revision: analysis.analysis_revision,
+      public_id: id,
+      render_mode: :rewrite
+    }
+
+    bound = %{
+      operation: operation,
+      source_revision: source_revision,
+      analysis_revision: analysis.analysis_revision,
+      css_stamp: nil,
+      edges_digest: analysis.edges_digest
+    }
+
+    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{})
+    {:ok, state, []} = Export.discovered(state, job.id, 1, %{}, bound, edges)
+    {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(:succeeded))
+    state
+  end
+
+  defp prepare_all(state, token, cursor) do
+    case Export.prepare(state, token, cursor, 16) do
+      {:more, next, state} -> prepare_all(state, token, next)
+      {:done, state} -> state
+    end
+  end
+
+  # A batch takes no more than its reply pays for, whatever the number of pages.
+  defp render_all(c, state, cursor, batches) do
+    {:ok, targets, next, bytes} = Export.batch(state, cursor, 4_194_304)
+    payload = Export.payload(state, targets)
+    assert 8 * :erts_debug.flat_size(payload) <= bytes
+    assert bytes <= 524_288
+
+    state =
+      Enum.reduce(targets, state, fn target, state ->
+        {:ok, plan} =
+          StagedIO.plan_bytes(:archive, payload.snapshot.artifacts[target].path, "output")
+
+        {state, operation, _ack} = stage(state, plan, target)
+        seal = payload.snapshot.seal_token
+        {:ok, state} = Export.rendered(state, c.epoch, seal, target, operation)
+        {:ok, state} = Export.drop_output(state, operation)
+        state
+      end)
+
+    batches = [targets | batches]
+    if next, do: render_all(c, state, next, batches), else: {batches, state}
   end
 
   # Another target whose artifact copies the same response.
@@ -755,7 +935,7 @@ defmodule Crawler.Store.ExportTest do
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     {:done, state} = Export.prepare(state, token, nil, 16)
-    {:ok, snapshot, state} = Export.seal(state, token)
+    {:ok, snapshot, state} = seal(state, token)
     {:ok, plan} = StagedIO.plan_bytes(:archive, snapshot.artifacts[target].path, "output")
     charge = &(&1.descriptor_bytes + &1.manifest.metadata_bytes)
     render = &Export.rendered(&1, c.epoch, snapshot.seal_token, &2, &3)
@@ -768,7 +948,8 @@ defmodule Crawler.Store.ExportTest do
     assert {:error, :unrendered_artifact} = render.(paid, make_ref(), operation)
     assert {:error, :unrendered_artifact} = render.(paid, target, make_ref())
     assert {:ok, done} = render.(paid, target, operation)
-    assert charge.(done) == charge.(paid)
+    # The confirmed output needs neither its write nor its path any more.
+    assert charge.(done) < charge.(paid)
     assert done.manifest.rendered == %{target => operation}
     assert done.prepaid == %{}
     assert {:error, :unrendered_artifact} = render.(done, target, operation)
@@ -815,7 +996,7 @@ defmodule Crawler.Store.ExportTest do
 
   test "a finalizer cannot become ready without output coverage or after termination", c do
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
-    {:ok, snapshot, state} = Export.seal(state, token)
+    {:ok, snapshot, state} = seal(state, token)
     seal = snapshot.seal_token
     validate = &Export.validate_commit(&1, c.epoch, seal, &2, &3)
 
@@ -847,7 +1028,7 @@ defmodule Crawler.Store.ExportTest do
 
   test "public status derives from the manifest and exposes no private authority", c do
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
-    {:ok, _snapshot, state} = Export.seal(state, token)
+    {:ok, _snapshot, state} = seal(state, token)
     public = Export.status(state)
     assert public.state == :finalizing
 
@@ -919,6 +1100,13 @@ defmodule Crawler.Store.ExportTest do
     assert state.manifest.state == :admitting
   end
 
+  # The first batch's snapshot, with the sealed state.
+  defp seal(state, token) do
+    with {:ok, sealed} <- Export.seal(state, token),
+         {:ok, targets, _next, _bytes} <- Export.batch(sealed, nil, 4_000_000),
+         do: {:ok, Export.payload(sealed, targets).snapshot, sealed}
+  end
+
   defp job(c, attrs \\ []) do
     Job.new(
       :fetch,
@@ -927,7 +1115,7 @@ defmodule Crawler.Store.ExportTest do
     )
   end
 
-  defp public_id(n), do: n |> Integer.to_string(16) |> String.pad_leading(24, "0")
+  defp public_id(n), do: n |> Integer.to_string() |> String.pad_leading(24, "0")
   defp group_version(serial), do: %{serial: serial, revision: make_ref()}
 
   defp proof(state) do

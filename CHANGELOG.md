@@ -70,6 +70,7 @@
 - Admit concurrent crawls and archives while other crawls hold memory credit. Work that the Store funds waits within its deadline instead of failing with `{:limit, :max_retained_bytes}`.
 - Measure a direct fetch against both the shared budget and its own run's `:max_retained_bytes`.
 - Publish a managed archive of many small pages under the default limits; about 12 pages used to fail with `{:limit, :max_manifest_bytes}` or `{:limit, :max_retained_bytes}`.
+- Publish a managed archive of 5,000 small pages under the default limits. Pages share their archive bookkeeping, the archive is finished in batches, and the defaults of `:max_manifest_bytes` (16 MiB) and `:max_files` (20,000) have room for what is left.
 - Read the archive metadata cap from `:max_staged_metadata_bytes` instead of `:max_file_bytes`.
 - An export no longer fails with `{:limit, :max_pending}` when many executions wait for one shared source, and those executions fail at once when the source fails.
 - Keep link discovery on link-rich pages, on pages with a large inline `data:` URL, and for long URLs under the default `:max_analysis_bytes`. JavaScript URL extraction is linear in the number of calls.

@@ -7,6 +7,7 @@ defmodule Crawler.Export.RuntimeTest do
   alias Crawler.Execution
   alias Crawler.Export.Client
   alias Crawler.Export.Filesystem
+  alias Crawler.Export.Finalizer
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
@@ -83,7 +84,7 @@ defmodule Crawler.Export.RuntimeTest do
       assert {:error, :wrong_job_kind} =
                Runtime.link(runtime, nil, runtime.job.id, %{}, rendered, funding)
 
-      assert {:error, :wrong_job_kind} = Runtime.public_manifest(runtime, nil, 1_024, funding)
+      assert {:error, :wrong_job_kind} = Runtime.public_manifest(runtime, nil, nil, funding)
       assert {:error, :wrong_job_kind} = Runtime.prepare(runtime)
       assert_same_ledger(before, :sys.get_state(Store))
       # The refused preparation did not seal the filesystem.
@@ -352,7 +353,12 @@ defmodule Crawler.Export.RuntimeTest do
                assert receipt(overlap).actual == nil
 
                assert {:ok, operation} =
-                        Runtime.public_manifest(runtime, payload.snapshot, 1_000_000, funding)
+                        Runtime.public_manifest(
+                          runtime,
+                          payload.snapshot.id,
+                          Finalizer.entries(),
+                          funding
+                        )
 
                bytes = record(runtime).helper.staged[operation].bytes
                assert receipt(overlap).actual == bytes

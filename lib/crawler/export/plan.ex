@@ -2,8 +2,11 @@ defmodule Crawler.Export.Plan do
   @moduledoc false
 
   # A staging plan: the descriptor of one private staged file, without its
-  # payload. `measure/2` is the structural tariff that plans, manifest
-  # records, and replayed metadata are charged by.
+  # payload. A metadata plan has what its reader reserves before it reads: the
+  # analysis limit, the occurrence count, and the sizes. The file itself, which
+  # the digest pins, has the budgets. `measure/2` is the structural tariff that
+  # plans, manifest records, and replayed metadata are charged by, and `entry/4`
+  # that of a record in one of the export's maps.
 
   alias Crawler.Store.Retained
 
@@ -21,10 +24,8 @@ defmodule Crawler.Export.Plan do
     :css_revision,
     :source_path,
     :source_bytes,
-    :analysis_budget,
-    :original_budget,
-    :bound_budget,
-    :decoded_bytes,
+    :limit,
+    :occurrences,
     :read_capacity,
     :edges_digest,
     :unavailable,
@@ -34,6 +35,38 @@ defmodule Crawler.Export.Plan do
 
   def measure(term, limit) when is_integer(limit) and limit >= 0,
     do: walk(term, 0, 0, limit)
+
+  # A map of records is a tree, in which an entry takes at most 34 bytes beside its
+  # key and value. The records of one kind share their keys.
+  @entry_bytes 40
+  @word 8
+
+  @doc """
+  What an entry of a large map takes that has a reference or another handle as
+  its key, and a flat map, a struct, or a tuple as its value. The values of
+  `shared` fields are terms that another record of the same owner pays.
+  """
+  def entry(key, record, limit, shared \\ []) do
+    with {:ok, used} <- add(@entry_bytes, 0, limit),
+         {:ok, used} <- walk(key, 0, used, limit),
+         do: record(record, shared, used, limit)
+  end
+
+  defp record(record, shared, used, limit) when is_map(record) do
+    with {:ok, used} <- add(used, @word * (3 + map_size(record)), limit) do
+      record
+      |> Map.drop(shared)
+      |> Map.values()
+      |> Enum.reduce_while({:ok, used}, fn value, {:ok, used} ->
+        value(walk(value, 1, used, limit))
+      end)
+    end
+  end
+
+  defp record(record, _shared, used, limit), do: walk(record, 0, used, limit)
+
+  defp value({:ok, _used} = measured), do: {:cont, measured}
+  defp value(error), do: {:halt, error}
 
   def edge_digest(occurrences) do
     occurrences

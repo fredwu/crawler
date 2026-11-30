@@ -108,7 +108,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       assert replay.bound.budget.retained ==
                unavailable + plan.read_capacity -
-                 elem(Plan.measure(Map.delete(original, :budget), plan.decoded_bytes), 1)
+                 elem(Plan.measure(Map.delete(original, :budget), plan.read_capacity), 1)
 
       assert replay.bound.budget.limit == 16_000_000
       assert replay.bound.budget.counts == bound.budget.counts
@@ -196,9 +196,8 @@ defmodule Crawler.Export.StagedFinalizerTest do
                  root: :borrowed
                })
 
-      assert plan.analysis_budget === analysis.budget
-      assert plan.original_budget === original.budget
-      assert plan.bound_budget === bound.budget
+      assert plan.limit === bound.budget.limit
+      assert plan.occurrences === bound.budget.counts.occurrences
 
       assert {:ok, short} =
                Store.reserve_resource(c.opts, :analysis, bound.budget.retained - unavailable - 1)
@@ -441,8 +440,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert {:ok, replay} = StagedIO.replay(plan, c.receipt, funding)
       assert replay.bound.budget.counts == counts
       assert replay.bound.budget.peak >= peak
-      assert replay.bound.budget.caps == plan.bound_budget.caps
-      assert replay.bound.budget.limit == plan.bound_budget.limit
+      assert replay.bound.budget.limit == plan.limit
     end)
   end
 
@@ -467,13 +465,9 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert replay.bound.budget.counts == bound.budget.counts
       assert replay.bound.budget.limit == 16_000_000
 
-      {:ok, original_bytes} = Plan.measure(Map.delete(original, :budget), plan.decoded_bytes)
-
-      assert replay.bound.budget.retained ==
-               plan.decoded_bytes + plan.bytes - original_bytes
-
-      assert replay.bound.budget.retained <
-               bound.budget.retained + plan.decoded_bytes + plan.bytes
+      {:ok, original_bytes} = Plan.measure(Map.delete(original, :budget), plan.read_capacity)
+      assert replay.bound.budget.retained == plan.read_capacity - original_bytes
+      assert replay.bound.budget.retained < bound.budget.retained + plan.read_capacity
 
       assert {:ok, _} = Analysis.continuation_budget(replay.analysis, replay.bound)
       assert replay.bound.budget.peak >= bound.budget.peak
@@ -547,7 +541,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       assert {:error, {:limit, :analysis_bytes}} =
                StagedIO.replay(
-                 %{plan | bound_budget: %{plan.bound_budget | limit: plan.read_capacity}},
+                 %{plan | limit: plan.read_capacity},
                  c.receipt,
                  c.funding
                )
@@ -598,7 +592,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       assert {:error, :metadata_capsule_mismatch} =
                StagedIO.replay(
-                 %{plan | original_budget: %{plan.original_budget | retained: 0}},
+                 %{plan | occurrences: plan.occurrences + 1},
                  c.receipt,
                  c.funding
                )
@@ -652,7 +646,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
         resource(c, pipeline, second, second_source, "text/html", "b", fn _ -> first.id end)
 
       seal = make_ref()
-      {:ok, snapshot, manifest} = Manifest.seal(pipeline.manifest, c.epoch, seal)
+      {:ok, snapshot, manifest} = seal(pipeline.manifest, c.epoch, seal)
       pipeline = %{pipeline | manifest: manifest}
       assert length(Manifest.artifacts(snapshot)) == 2
       refute File.exists?(Path.join(c.root, "archive"))
@@ -677,8 +671,15 @@ defmodule Crawler.Export.StagedFinalizerTest do
           %{pipeline | manifest: manifest}
         end)
 
-      {:ok, plan, bytes} =
-        Finalizer.public_manifest(snapshot, @limits.max_manifest_bytes, c.funding)
+      limit = @limits.max_manifest_bytes
+      assert {:ok, bound} = Finalizer.entry_bytes(Finalizer.entries(), snapshot, limit)
+      entries = Finalizer.add_entries(Finalizer.entries(), snapshot)
+      assert entries.bytes <= bound
+
+      assert {:error, {:limit, :max_manifest_bytes}} =
+               Finalizer.entry_bytes(entries, snapshot, entries.bytes + bound - 1)
+
+      {:ok, plan, bytes} = Finalizer.public_manifest(snapshot.id, entries, c.funding)
 
       refute bytes =~ "secret"
       {pipeline, manifest_operation} = stage(c, pipeline, plan, bytes)
@@ -712,11 +713,11 @@ defmodule Crawler.Export.StagedFinalizerTest do
           first.id
         end)
 
-      {:ok, snapshot, _manifest} = Manifest.seal(pipeline.manifest, c.epoch, make_ref())
+      {:ok, snapshot, _manifest} = seal(pipeline.manifest, c.epoch, make_ref())
       metadata = pipeline.staged[snapshot.artifacts[first.id].analysis_handle]
 
       assert {:ok, sized, full} = Finalizer.workspace(metadata, snapshot.edges[first.id])
-      assert full == metadata.bound_budget.limit - metadata.unavailable
+      assert full == metadata.limit - metadata.unavailable
       assert sized < div(full, 10)
 
       assert {:ok, expected, full_stats} =
@@ -758,7 +759,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       pipeline = interpretation(pipeline, target, String.duplicate("c", 24), :copy)
       {:ok, manifest} = Manifest.settle(pipeline.manifest, target.id, Outcome.new(:succeeded))
-      {:ok, snapshot, manifest} = Manifest.seal(manifest, c.epoch, :seal)
+      {:ok, snapshot, manifest} = seal(manifest, c.epoch, :seal)
       pipeline = %{pipeline | manifest: manifest}
       path = snapshot.artifacts[target.id].path
       assert path =~ ".css"
@@ -854,7 +855,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
           %{pipeline | manifest: manifest}
         end)
 
-      {:ok, snapshot, manifest} = Manifest.seal(pipeline.manifest, c.epoch, :seal)
+      {:ok, snapshot, manifest} = seal(pipeline.manifest, c.epoch, :seal)
       pipeline = %{pipeline | manifest: manifest}
       assert snapshot.artifacts[first.id].source_revision == source_revision
       assert snapshot.artifacts[second.id].source_revision == source_revision
@@ -874,7 +875,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
         assert output =~ "https://example.test/child"
       end
 
-      refute inspect(Manifest.public_manifest(snapshot)) =~ "secret"
+      refute inspect(Finalizer.add_entries(Finalizer.entries(), snapshot)) =~ "secret"
     end)
   end
 
@@ -906,6 +907,21 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert Manifest.status(c.pipeline.manifest).state == :admitting
       refute File.exists?(Path.join(c.root, "archive"))
     end)
+  end
+
+  defp put_edges(state, source, occurrences) do
+    revision = state.interpretations[source].analysis_revision
+
+    with {:ok, edges} <- Manifest.edges(occurrences, revision),
+         do: Manifest.put_edges(state, source, edges)
+  end
+
+  # The snapshot of every artifact, with the sealed manifest.
+  defp seal(state, epoch, token) do
+    with {:ok, sealed} <- Manifest.seal(state, epoch, token) do
+      targets = for {target, %{outcome: :succeeded}} <- sealed.targets, do: target
+      {:ok, Manifest.snapshot(sealed, targets), sealed}
+    end
   end
 
   defp analyze(source, type, resolver, unavailable \\ 0) do
@@ -1029,7 +1045,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
         render_mode: :copy
       })
 
-    {:ok, manifest} = Manifest.put_edges(manifest, target.id, [])
+    {:ok, manifest} = put_edges(manifest, target.id, [])
     %{pipeline | manifest: manifest}
   end
 
@@ -1042,11 +1058,10 @@ defmodule Crawler.Export.StagedFinalizerTest do
         source_revision: metadata.source_revision,
         render_mode: :rewrite,
         analysis_revision: metadata.analysis_revision,
-        analysis_handle: operation,
-        occurrences_handle: operation
+        analysis_handle: operation
       })
 
-    {:ok, manifest} = Manifest.put_edges(manifest, target.id, edges)
+    {:ok, manifest} = put_edges(manifest, target.id, edges)
     %{pipeline | manifest: manifest}
   end
 

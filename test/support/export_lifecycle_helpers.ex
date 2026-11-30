@@ -8,6 +8,7 @@ defmodule Crawler.ExportLifecycleHelpers do
 
   alias Crawler.Execution
   alias Crawler.Export.Filesystem
+  alias Crawler.Export.Finalizer
   alias Crawler.Export.Runtime
   alias Crawler.Store
   alias Crawler.Store.Authority
@@ -79,7 +80,8 @@ defmodule Crawler.ExportLifecycleHelpers do
                Crawler.Export.Client.seal(owned, export.epoch, closed.close_token)
 
       assert snapshot.artifacts == %{}
-      assert snapshot.targets[opts.target_handle].outcome == :failed
+      record = :sys.get_state(Store).exports[filesystem.run]
+      assert record.helper.manifest.targets[opts.target_handle].outcome == :failed
       assert Authority.resource_current?(snapshot_receipt, owned.execution_lease, self())
 
       assert {:ok, overlap} =
@@ -93,8 +95,8 @@ defmodule Crawler.ExportLifecycleHelpers do
       assert {:ok, operation} =
                Runtime.public_manifest(
                  runtime,
-                 snapshot,
-                 owned.max_manifest_bytes,
+                 snapshot.id,
+                 Finalizer.entries(),
                  funding
                )
 

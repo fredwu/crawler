@@ -84,8 +84,8 @@ defmodule Crawler.Export.Finalizer do
   sized workspace that reaches its limit can retry under `full`.
   """
   def workspace(%Plan{kind: :metadata} = metadata, edges) when is_map(edges) do
-    full = max(metadata.bound_budget.limit - metadata.unavailable, metadata.read_capacity + 1)
-    longest = Enum.reduce(edges, 0, fn {_id, edge}, longest -> max(longest, url_bytes(edge)) end)
+    full = max(metadata.limit - metadata.unavailable, metadata.read_capacity + 1)
+    longest = Enum.reduce(edges, 0, fn {{_, url}, _}, longest -> max(longest, byte_size(url)) end)
     sized = metadata.read_capacity + 1 + increment(metadata, longest)
     {:ok, min(sized, full), full}
   end
@@ -101,23 +101,18 @@ defmodule Crawler.Export.Finalizer do
   # mappings), each occurrence keeps its selection, edits and replacement, and
   # one resolution at a time holds 512 bytes per byte of its URL.
   defp increment(metadata, longest),
-    do:
-      4 * metadata.source_bytes + 6_144 * metadata.bound_budget.counts.occurrences +
-        1_024 * longest + 131_072
-
-  defp url_bytes(%{url: url}) when is_binary(url), do: byte_size(url)
-  defp url_bytes(_edge), do: 0
+    do: 4 * metadata.source_bytes + 6_144 * metadata.occurrences + 1_024 * longest + 131_072
 
   # The funding's overlap pays every analysis allocation above the unavailable
   # lineage, so a render may use only the smaller of the budget and the funding.
   defp room(metadata, funding),
-    do: min(metadata.bound_budget.limit - metadata.unavailable, funding.overlap_capacity)
+    do: min(metadata.limit - metadata.unavailable, funding.overlap_capacity)
 
   # Charges the budget room that the funding does not cover before the render
   # starts, so the render fails with the budget's own limit error instead of
   # allocating past its workspace.
   defp confine(bound, metadata, room) do
-    case metadata.bound_budget.limit - metadata.unavailable - room do
+    case metadata.limit - metadata.unavailable - room do
       0 ->
         {:ok, bound, 0}
 
@@ -147,20 +142,100 @@ defmodule Crawler.Export.Finalizer do
     end
   end
 
-  @doc "The caller supplies the existing normalized manifest memory bound."
-  def public_manifest(snapshot, max_bytes, funding)
-      when is_integer(max_bytes) and max_bytes > 0 do
-    with :ok <- StagedIO.authorized(funding, max_bytes),
-         manifest = Manifest.public_manifest(snapshot),
-         {:ok, metadata_bytes} <- Plan.measure(manifest, max_bytes),
-         {:ok, output_bound} <- json_bound(manifest, max_bytes - metadata_bytes),
-         :ok <- StagedIO.authorized(funding, metadata_bytes + output_bound),
-         {:ok, bytes} <- Jason.encode(manifest),
-         :ok <- StagedIO.authorized(funding, metadata_bytes + output_bound),
-         true <- byte_size(bytes) <= output_bound or {:error, :manifest_size_mismatch},
+  # An artifact's place in the list of entries and in its sorted copy, with the
+  # headers of its two texts.
+  @entry_bytes 320
+  # The names and the punctuation of one encoded resource or reference.
+  @object_bytes 80
+  @manifest_bytes 256
+
+  @doc "The encoded entries of a public manifest, of no artifact yet."
+  def entries, do: %{list: [], bytes: 0, text: 0}
+
+  @doc """
+  What `add_entries/2` takes for the artifacts of a snapshot, measured before it
+  encodes them. A text counts twice, because the VM can give a binary that grows
+  twice the room that it needs. All entries are bounded by `limit`.
+  """
+  def entry_bytes(entries, snapshot, limit) do
+    {text, count} = text_bytes(snapshot)
+    bytes = 2 * text + count * @entry_bytes
+
+    if entries.bytes + bytes <= limit,
+      do: {:ok, bytes},
+      else: {:error, {:limit, :max_manifest_bytes}}
+  end
+
+  defp text_bytes(snapshot) do
+    Enum.reduce(Manifest.artifacts(snapshot), {0, 0}, fn {source, artifact}, {text, count} ->
+      references = Manifest.references(snapshot, source, artifact)
+      {text + object_bytes(Manifest.resource(artifact), references), count + 1}
+    end)
+  end
+
+  defp object_bytes(resource, references) do
+    Enum.reduce([resource | references], 0, fn object, bytes ->
+      Enum.reduce(object, bytes + @object_bytes, fn {_key, value}, bytes ->
+        bytes + value_bytes(value)
+      end)
+    end)
+  end
+
+  defp value_bytes(value) when is_binary(value), do: escaped_bytes(value, 2)
+  defp value_bytes(_value), do: 20
+
+  defp escaped_bytes(<<byte, rest::binary>>, bytes) when byte < 0x20,
+    do: escaped_bytes(rest, bytes + 6)
+
+  defp escaped_bytes(<<byte, rest::binary>>, bytes) when byte in [?", ?\\],
+    do: escaped_bytes(rest, bytes + 2)
+
+  defp escaped_bytes(<<_byte, rest::binary>>, bytes), do: escaped_bytes(rest, bytes + 1)
+  defp escaped_bytes(<<>>, bytes), do: bytes
+
+  @doc "Encodes the artifacts of a snapshot for the public manifest."
+  def add_entries(entries, snapshot) do
+    Enum.reduce(Manifest.artifacts(snapshot), entries, fn {source, artifact}, entries ->
+      resource = Jason.encode!(Manifest.resource(artifact))
+      references = encode_all(Manifest.references(snapshot, source, artifact))
+      text = byte_size(resource) + byte_size(references) + 2
+
+      %{
+        list: [{artifact.path, resource, references} | entries.list],
+        bytes: entries.bytes + 2 * text + @entry_bytes,
+        text: entries.text + text
+      }
+    end)
+  end
+
+  defp encode_all(references),
+    do: Enum.reduce(references, "", &append(&2, Jason.encode!(&1)))
+
+  defp append("", entry), do: entry
+  defp append(text, entry), do: <<text::binary, ",", entry::binary>>
+
+  @doc "The size that `public_manifest/3` can have, and the workspace that it needs."
+  def manifest_bytes(entries), do: entries.text + @manifest_bytes
+
+  @doc "The public manifest, which lists its artifacts by their paths."
+  def public_manifest(id, entries, funding) do
+    with :ok <- StagedIO.authorized(funding, manifest_bytes(entries)),
+         sorted = Enum.sort(entries.list),
+         resources = for({_path, resource, _references} <- sorted, do: resource),
+         references = for({_path, _resource, text} <- sorted, text != "", do: text),
+         bytes = encode(id, resources, references),
+         true <- byte_size(bytes) <= manifest_bytes(entries) or {:error, :manifest_size_mismatch},
          {:ok, plan} <- StagedIO.plan_bytes(:archive, "manifest.json", bytes) do
       {:ok, plan, bytes}
     end
+  end
+
+  defp encode(id, resources, references) do
+    list = fn texts ->
+      %Jason.Fragment{encode: fn _opts -> ["[", Enum.intersperse(texts, ","), "]"] end}
+    end
+
+    id |> Manifest.public_manifest(list.(resources), list.(references)) |> Jason.encode!()
   end
 
   defp output(bytes, type, stats) do
@@ -175,36 +250,4 @@ defmodule Crawler.Export.Finalizer do
       {:ok, bytes, stats}
     end
   end
-
-  defp json_bound(value, limit) when is_map(value) do
-    Enum.reduce_while(value, {:ok, 2}, fn {key, entry}, {:ok, used} ->
-      with {:ok, key_bytes} <- json_bound(Atom.to_string(key), limit - used),
-           {:ok, value_bytes} <- json_bound(entry, limit - used - key_bytes - 2),
-           {:ok, next} <- fit(used + key_bytes + value_bytes + 2, limit) do
-        {:cont, {:ok, next}}
-      else
-        error -> {:halt, error}
-      end
-    end)
-  end
-
-  defp json_bound(value, limit) when is_list(value) do
-    Enum.reduce_while(value, {:ok, 2}, fn entry, {:ok, used} ->
-      case json_bound(entry, limit - used - 1) do
-        {:ok, bytes} -> {:cont, fit(used + bytes + 1, limit)}
-        error -> {:halt, error}
-      end
-    end)
-  end
-
-  defp json_bound(value, limit) when is_binary(value), do: fit(2 + 6 * byte_size(value), limit)
-
-  defp json_bound(value, limit) when is_integer(value),
-    do: fit(byte_size(Integer.to_string(value)), limit)
-
-  defp json_bound(nil, limit), do: fit(4, limit)
-  defp json_bound(value, limit) when is_atom(value), do: json_bound(Atom.to_string(value), limit)
-
-  defp fit(bytes, limit) when bytes <= limit, do: {:ok, bytes}
-  defp fit(_bytes, _limit), do: {:error, {:limit, :max_manifest_bytes}}
 end

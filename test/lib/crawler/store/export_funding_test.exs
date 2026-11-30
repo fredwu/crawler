@@ -67,13 +67,13 @@ defmodule Crawler.Store.ExportFundingTest do
     end
 
     test "a seal reserves its snapshot charge under the #{cap} cap", c do
-      assert_sealed(c, unquote(cap), 1, 1_024)
+      assert_sealed(c, unquote(cap), 65_536)
     end
 
     test "a seal reserves its snapshot charge together with reply credit under the #{cap} cap",
          c do
-      # The reply of this many targets outgrows the receipt reserved for it.
-      assert_sealed(c, unquote(cap), 300, 8_192)
+      # The reply outgrows the receipt reserved for it.
+      assert_sealed(c, unquote(cap), 128)
     end
   end
 
@@ -162,8 +162,8 @@ defmodule Crawler.Store.ExportFundingTest do
       assert_receive {:admitted, run, target, admitted}
       wait(fn -> assert Crawler.Store.ExportRun.quiescent?(:sys.get_state(Store), run) end)
       settled = :sys.get_state(Store).exports[run]
-      refute Map.has_key?(admitted.helper.targets, target)
-      assert Map.has_key?(settled.helper.targets, target)
+      refute Map.has_key?(admitted.helper.manifest.targets, target)
+      assert Map.has_key?(settled.helper.manifest.targets, target)
       assert settled.reserved_bytes <= admitted.reserved_bytes
     end
   end
@@ -498,8 +498,8 @@ defmodule Crawler.Store.ExportFundingTest do
     assert Map.has_key?(state.resources.receipts[backing].holders, Process.whereis(Store))
   end
 
-  defp assert_sealed(c, cap, targets, step) do
-    opts = failed_targets(c.opts, targets)
+  defp assert_sealed(c, cap, reserved) do
+    opts = failed_targets(c.opts, 1)
     assert {:ok, closed} = StoreInspection.close_export(opts)
 
     assert {:ok, :sealed} =
@@ -507,11 +507,11 @@ defmodule Crawler.Store.ExportFundingTest do
                {:ok, _context} = Client.context(owned)
                {:ok, _filesystem} = Client.filesystem(owned, closed.epoch)
                {:ok, :done} = prepare_all(owned, closed, nil)
-               {:ok, receipt} = Store.reserve_resource(owned, :snapshot, 65_536)
+               {:ok, receipt} = Store.reserve_resource(owned, :snapshot, reserved)
                command = {:funded_reply, receipt, {:seal, closed.epoch, closed.close_token}}
                trace = trace_seals()
-               {:ok, payload} = send_with_rising_credit(c, owned, cap, step, command)
-               assert map_size(payload.snapshot.targets) == targets
+               {:ok, payload} = send_with_rising_credit(c, owned, cap, 128, command)
+               assert payload.snapshot.artifacts == %{}
                # Every refused command was refused before it built the snapshot.
                assert seals(trace) == 1
                {:ok, :sealed}

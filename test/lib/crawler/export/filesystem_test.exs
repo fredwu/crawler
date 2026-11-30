@@ -146,6 +146,22 @@ defmodule Crawler.Export.FilesystemTest do
     assert {:ok, :aborted} = FS.abort(owner)
   end
 
+  test "the charge of a staged file bounds what the actor keeps for it", %{root: root} do
+    {:ok, fs, _receipt} = acquire(root, "archive")
+    held = fn -> 8 * :erts_debug.size_shared(:sys.get_state(fs).paths) end
+    before = held.()
+
+    paths =
+      for n <- 1..100 do
+        path = "lexical/" <> String.pad_leading("#{n}", 24, "0")
+        {:ok, _ticket} = FS.stage(fs, make_ref(), :metadata, path, "x", 5_000)
+        path
+      end
+
+    assert held.() - before <= Enum.sum(Enum.map(paths, &Crawler.Export.Manifest.file_bytes/1))
+    assert {:ok, :aborted} = FS.abort(fs)
+  end
+
   test "an archive link shares its verified staged source and promotes once", %{root: root} do
     {:ok, owner, receipt} = acquire(root, "archive")
     assert {:ok, _} = FS.stage(owner, make_ref(), :source, "image.bin", "pixels", 5_000)

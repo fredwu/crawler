@@ -206,11 +206,6 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
     assert_receive {:parser_called, "https://discovery-policy.test/tokens.css", _, _}
     assert_receive {:parser_called, "https://discovery-policy.test/shown.png", _, _}
 
-    assert target_row(direct).version > before.version
-    assert target_row(parsed).version > 1
-    refute target_row(direct).dirty?
-    refute target_row(parsed).dirty?
-
     resources = manifest(c)
     roots = Enum.filter(resources, &(&1["url"] == opts.url))
     assert length(roots) == 2

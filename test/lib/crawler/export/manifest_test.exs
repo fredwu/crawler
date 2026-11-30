@@ -80,7 +80,7 @@ defmodule Crawler.Export.ManifestTest do
         |> edges(:page, refs)
         |> settle(:page)
 
-      assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+      assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
       assert {:local, first} = Manifest.resolve(snapshot, :page, hd(refs))
       assert {:local, second} = Manifest.resolve(snapshot, :page, Enum.at(refs, 1))
       assert {:local, classic} = Manifest.resolve(snapshot, :page, Enum.at(refs, 2))
@@ -114,7 +114,7 @@ defmodule Crawler.Export.ManifestTest do
         end
       )
 
-    assert {:ok, snapshot, state} = Manifest.seal(state, :epoch, :seal)
+    assert {:ok, snapshot, state} = seal(state, :epoch, :seal)
 
     for source <- [:html, :css, :js],
         do: assert({:local, _} = Manifest.resolve(snapshot, source, refs[source]))
@@ -140,13 +140,13 @@ defmodule Crawler.Export.ManifestTest do
           do: state,
           else: state |> admit(:target, :target_rep) |> settle(:target, status)
 
-      assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+      assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
 
       assert {:online, "https://example.com/extensionless"} =
                Manifest.resolve(snapshot, :page, ref)
 
       assert ref.fragment == "anchor"
-      assert length(Manifest.public_manifest(snapshot).resources) == 1
+      assert length(public(snapshot).resources) == 1
     end
   end
 
@@ -159,8 +159,8 @@ defmodule Crawler.Export.ManifestTest do
       |> edges(:page, [occurrence(:edge, nil)])
       |> settle(:page)
 
-    assert {:ok, snapshot, state} = Manifest.seal(state, :epoch, :seal)
-    public = Manifest.public_manifest(snapshot)
+    assert {:ok, snapshot, state} = seal(state, :epoch, :seal)
+    public = public(snapshot)
     assert Map.keys(hd(public.resources)) |> Enum.sort() == [:content_type, :id, :path, :url]
     text = inspect(public)
 
@@ -170,7 +170,6 @@ defmodule Crawler.Export.ManifestTest do
           "authorization",
           "source_handle",
           "analysis_handle",
-          "occurrences_handle",
           "page_rep"
         ],
         do: refute(text =~ private)
@@ -182,36 +181,36 @@ defmodule Crawler.Export.ManifestTest do
 
   test "success without a staged compatible interpretation cannot seal" do
     state = new() |> admit(:page, :rep) |> settle(:page)
-    assert {:error, :unstaged_success} = Manifest.seal(state, :epoch, :seal)
+    assert {:error, :unstaged_success} = seal(state, :epoch, :seal)
     state = state |> response(:rep) |> interpretation(:page, "p")
-    assert {:error, :unstaged_success} = Manifest.seal(state, :epoch, :seal)
-    assert {:ok, _, _} = state |> edges(:page, []) |> Manifest.seal(:epoch, :seal)
+    assert {:error, :unstaged_success} = seal(state, :epoch, :seal)
+    assert {:ok, _, _} = state |> edges(:page, []) |> seal(:epoch, :seal)
   end
 
   test "pending source IO, outcomes and stale epochs block sealing" do
     state = admit(new(), :page, :rep)
-    assert {:error, :pending_outcomes} = Manifest.seal(state, :epoch, :seal)
+    assert {:error, :pending_outcomes} = seal(state, :epoch, :seal)
     assert {:ok, state} = Manifest.reserve(state, :ticket, :source, "one.bin", 1)
-    assert {:error, :pending_writes} = Manifest.seal(state, :epoch, :seal)
-    assert {:error, :stale_epoch} = Manifest.seal(state, :old_epoch, :seal)
+    assert {:error, :pending_writes} = seal(state, :epoch, :seal)
+    assert {:error, :stale_epoch} = seal(state, :old_epoch, :seal)
   end
 
   test "sealing closes admission, source mutation and a second seal" do
     state = complete()
-    assert {:ok, _, state} = Manifest.seal(state, :epoch, :seal)
+    assert {:ok, _, state} = seal(state, :epoch, :seal)
 
     assert {:error, :closed_export} =
              Manifest.admit(state, :late, :late_rep, :late_interpretation)
 
     assert {:error, :closed_export} = Manifest.put_response(state, :rep, %{})
     assert {:error, :closed_export} = Manifest.reserve(state, :late, :source, "late.bin", 1)
-    assert {:error, :closed_export} = Manifest.seal(state, :epoch, :other_seal)
+    assert {:error, :closed_export} = seal(state, :epoch, :other_seal)
   end
 
   test "occurrence bindings cannot select another target or source revision" do
     ref = occurrence(:edge, :target)
     state = complete([ref])
-    assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+    assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
 
     assert {:error, :invalid_occurrence_binding} =
              Manifest.resolve(snapshot, :page, %{ref | target: :other})
@@ -250,7 +249,7 @@ defmodule Crawler.Export.ManifestTest do
     duplicate = occurrence(:same, nil)
 
     assert {:error, :duplicate_occurrence} =
-             Manifest.put_edges(state, :page, [duplicate, duplicate])
+             put_edges(state, :page, [duplicate, duplicate])
   end
 
   test "opaque payload handles do not cause bodies, analysis or outcome reasons to be retained" do
@@ -287,22 +286,21 @@ defmodule Crawler.Export.ManifestTest do
              })
 
     assert {:error, :copy_has_occurrences} =
-             Manifest.put_edges(state, :image, [occurrence(:edge, nil)])
+             Manifest.put_edges(state, :image, %{{nil, "https://example.com/"} => 0})
 
     state = state |> edges(:image, []) |> settle(:image)
-    assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+    assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
     assert snapshot.artifacts.image.render_mode == :copy
     assert snapshot.artifacts.image.analysis_handle == nil
-    assert snapshot.artifacts.image.occurrences_handle == nil
     assert String.ends_with?(snapshot.artifacts.image.path, ".png")
   end
 
   test "large real occurrence IDs use the bounded metadata envelope rather than a second identity" do
     state = new() |> admit(:page, :rep) |> response(:rep) |> interpretation(:page, "p")
     ref = %{occurrence(:edge, nil) | id: {:source, String.duplicate("context", 100)}}
-    assert {:ok, state} = Manifest.put_edges(state, :page, [ref])
+    assert {:ok, state} = put_edges(state, :page, [ref])
     state = settle(state, :page)
-    assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+    assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
     assert {:online, _} = Manifest.resolve(snapshot, :page, ref)
 
     state =
@@ -351,11 +349,11 @@ defmodule Crawler.Export.ManifestTest do
       new(%{max_edges: 1}) |> admit(:page, :rep) |> response(:rep) |> interpretation(:page, "p")
 
     assert {:error, {:limit, :max_edges}} =
-             Manifest.put_edges(state, :page, [occurrence(:one, nil), occurrence(:two, nil)])
+             put_edges(state, :page, [occurrence(:one, nil), occurrence(:two, nil)])
   end
 
   test "ready requires every rendered file and the public manifest before promotion acknowledgment" do
-    assert {:ok, snapshot, state} = Manifest.seal(complete(), :epoch, :seal)
+    assert {:ok, snapshot, state} = seal(complete(), :epoch, :seal)
     assert Manifest.status(state).state == :finalizing
     assert {:error, :unrendered_artifact} = Manifest.ready(state, :seal, :manifest)
     path = snapshot.artifacts.page.path
@@ -371,7 +369,7 @@ defmodule Crawler.Export.ManifestTest do
 
   for terminal <- [:failed, :cancelled] do
     test "#{terminal} cannot become ready and a sealed token cannot bypass revocation" do
-      assert {:ok, _, state} = Manifest.seal(complete(), :epoch, :seal)
+      assert {:ok, _, state} = seal(complete(), :epoch, :seal)
 
       result =
         case unquote(terminal) do
@@ -385,6 +383,33 @@ defmodule Crawler.Export.ManifestTest do
       assert {:error, :closed_export} =
                Manifest.reserve(state, :archive, :archive, "manifest.json", 1)
     end
+  end
+
+  defp put_edges(state, source, occurrences) do
+    revision = state.interpretations[source].analysis_revision
+
+    with {:ok, edges} <- Manifest.edges(occurrences, revision),
+         do: Manifest.put_edges(state, source, edges)
+  end
+
+  # The snapshot of every artifact, with the sealed manifest.
+  defp seal(state, epoch, token) do
+    with {:ok, sealed} <- Manifest.seal(state, epoch, token) do
+      targets = for {target, %{outcome: :succeeded}} <- sealed.targets, do: target
+      {:ok, Manifest.snapshot(sealed, targets), sealed}
+    end
+  end
+
+  defp public(snapshot) do
+    artifacts = Manifest.artifacts(snapshot)
+    resources = for {_, artifact} <- artifacts, do: Manifest.resource(artifact)
+
+    references =
+      Enum.flat_map(artifacts, fn {source, artifact} ->
+        Manifest.references(snapshot, source, artifact)
+      end)
+
+    Manifest.public_manifest(snapshot.id, resources, references)
   end
 
   defp new(overrides \\ %{}) do
@@ -429,8 +454,7 @@ defmodule Crawler.Export.ManifestTest do
       source_revision: :revision,
       analysis_revision: :revision,
       render_mode: :rewrite,
-      analysis_handle: :analysis,
-      occurrences_handle: :occurrences
+      analysis_handle: :analysis
     }
 
   defp interpretation(state, target, id) do
@@ -439,7 +463,7 @@ defmodule Crawler.Export.ManifestTest do
   end
 
   defp edges(state, target, refs) do
-    {:ok, state} = Manifest.put_edges(state, target, refs)
+    {:ok, state} = put_edges(state, target, refs)
     state
   end
 

@@ -6,6 +6,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
 
   alias Crawler.Deadline
   alias Crawler.Execution
+  alias Crawler.Export.Finalizer
   alias Crawler.Export.Paths
   alias Crawler.Export.Runtime
   alias Crawler.Export.Stage
@@ -297,20 +298,15 @@ defmodule Crawler.ManagedSnapshotHelpers do
     end)
   end
 
-  # Funds the manifest like `Crawler.Export.Runner`: up to its cap, as far as
-  # the Store-wide budget allows now.
+  # Funds the manifest like `Crawler.Export.Runner`.
   defp public_manifest(owned, runtime, snapshot) do
-    with {:ok, receipt, capacity} <-
-           Store.reserve_resource_up_to(owned, :snapshot, owned.max_manifest_bytes) do
-      try do
-        credit = %{retained: [], backing: [], overlap: receipt, unavailable: 0}
+    entries = Finalizer.add_entries(Finalizer.entries(), snapshot)
 
-        with {:ok, funding} <- Store.resource_funding(owned, credit),
-             do: Runtime.public_manifest(runtime, snapshot, capacity, funding)
-      after
-        Store.release_resource(receipt)
-      end
-    end
+    workspace(
+      owned,
+      Finalizer.manifest_bytes(entries),
+      &Runtime.public_manifest(runtime, snapshot.id, entries, &1)
+    )
   end
 
   defp workspace(owned, bytes, consume) do

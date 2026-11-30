@@ -17,7 +17,7 @@ defmodule Crawler.Export.EndingCreditTest do
     ready_export(published)
     Crawler.stop(published)
 
-    limited = crawl(c, "#{prefix}/", archive_root(), max_manifest_bytes: 24_576)
+    limited = crawl(c, "#{prefix}/", archive_root(), max_manifest_bytes: 12_288)
     assert {:ok, %{state: :limited}} = terminal_export(limited)
     await_idle(limited)
     Crawler.stop(limited)

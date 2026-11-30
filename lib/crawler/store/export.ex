@@ -12,9 +12,13 @@ defmodule Crawler.Store.Export do
   Source and metadata payloads stay on disk. Descriptors, helper records and the
   Manifest share the caller's manifest metadata cap. Pending writes share the
   existing file and staged-byte caps. A superseded bound version is released
-  when a newer one replaces it. Record tariffs are the structural walk of
-  the export plan measure (Crawler.Export.Plan), which overcharges the measured heap of these records;
-  they include prepaid ordered-index and optional ring slots. Counters are charged
+  when a newer one replaces it. A target that has settled and that no stylesheet
+  can change keeps only what its preparation needs, and one that did not succeed
+  keeps its Manifest record alone. Record tariffs are the structural walk of
+  the export plan measure (Crawler.Export.Plan) without the terms that a record
+  shares with another one of this state, which overcharges the measured heap of
+  these records; they include prepaid ordered-index and optional ring slots.
+  Counters are charged
   at a fixed width, so a transition that only counts, settles, requeues, or
   refunds never grows the charge.
   """
@@ -35,7 +39,17 @@ defmodule Crawler.Store.Export do
     :render_mode
   ]
   @bound_keys [:operation, :source_revision, :analysis_revision, :css_stamp, :edges_digest]
-  @row_overhead 256
+  # A row's entries in the ordered index and the ring, beside its own.
+  @row_overhead 128
+  @order_bytes 48
+  @group_overhead 256
+  # What a descriptor and a bound version have from their staged plans.
+  @descriptor_shared [:source_revision, :analysis_revision]
+  @bound_shared [:source_revision, :analysis_revision, :edges_digest]
+  # What the analysis of a resting target has from its source's plan.
+  @rest_shared [:source_path, :source_digest, :source_revision]
+  # What a row charges by rules of its own.
+  @row_parts [:memberships, :descriptor, :bound, :edges]
   # Counters are measured as this value, the widest that they can reach.
   @counter 1_152_921_504_606_846_975
   # A group's record, beside its id, with a cursor and the two versions it names.
@@ -99,7 +113,7 @@ defmodule Crawler.Store.Export do
         {:ok, manifest} ->
           row = new_row(state.sequence)
 
-          with {:ok, cost} <- row_cost(job.id, row, state),
+          with {:ok, cost} <- row_cost(row, state),
                {:ok, next} <-
                  budget(
                    %{state | manifest: manifest},
@@ -136,8 +150,8 @@ defmodule Crawler.Store.Export do
       dirty?: true,
       refreshing?: false,
       refresh_owner: nil,
-      prepared: nil,
       edges: nil,
+      resting: nil,
       stale_bound: nil,
       sequence: sequence,
       membership_charge: 0
@@ -150,7 +164,7 @@ defmodule Crawler.Store.Export do
   settlement cannot be refused.
   """
   def admission_bytes(state, %Job{} = job) do
-    with {:ok, row} <- row_cost(job.id, new_row(@counter), state),
+    with {:ok, row} <- row_cost(new_row(@counter), state),
          do:
            {:ok,
             row + Manifest.admission_bytes(job.id, job.representation_id, job.interpretation_id)}
@@ -163,7 +177,7 @@ defmodule Crawler.Store.Export do
   """
   def invalidation_bytes(group, limit) do
     with {:ok, bytes} <- Plan.measure(group, limit),
-         do: {:ok, @row_overhead + bytes + @group_bytes}
+         do: {:ok, @group_overhead + bytes + @group_bytes}
   end
 
   defp admit_manifest(state, job) do
@@ -194,16 +208,19 @@ defmodule Crawler.Store.Export do
          true <- not Map.has_key?(state.pending, operation) or {:error, :operation_exists},
          {:ok, manifest} <-
            Manifest.reserve(state.manifest, operation, plan.area, plan.path, plan.bytes),
-         {:ok, cost} <- plan_cost(state, operation, plan),
+         {:ok, cost} <- plan_cost(state, plan),
          prepaid = if(target, do: Manifest.rendered_bytes(target, operation), else: 0),
          {:ok, next} <- charge(%{state | manifest: manifest}, cost + prepaid) do
       prepaid = if target, do: Map.put(next.prepaid, operation, target), else: next.prepaid
-      {:ok, %{next | pending: Map.put(next.pending, operation, plan), prepaid: prepaid}}
+
+      {:ok,
+       %{next | pending: Map.put(next.pending, operation, {operation, plan}), prepaid: prepaid}}
     end
   end
 
+  # The staged plan has the operation and the path from its write.
   def written(state, operation) do
-    with %Plan{} = plan <- state.pending[operation],
+    with {operation, %Plan{} = plan} <- state.pending[operation],
          {:ok, manifest} <- Manifest.written(state.manifest, operation) do
       {:ok,
        %{
@@ -226,7 +243,7 @@ defmodule Crawler.Store.Export do
   @doc "Release a staged write that no record references any more."
   def release(state, operation) do
     with %Plan{} = plan <- state.staged[operation],
-         {:ok, cost} <- plan_cost(state, operation, plan),
+         {:ok, cost} <- plan_cost(state, plan),
          {:ok, manifest} <- Manifest.release(state.manifest, operation),
          {:ok, next} <- charge(%{state | manifest: manifest}, -cost) do
       {:ok, plan, %{next | staged: Map.delete(next.staged, operation)}}
@@ -267,10 +284,28 @@ defmodule Crawler.Store.Export do
          %{^operation => ^target} <- state.prepaid,
          {:ok, next} <- charge(state, -Manifest.rendered_bytes(target, operation)) do
       next = %{next | prepaid: Map.delete(next.prepaid, operation)}
-      change(next, Manifest.rendered(next.manifest, seal_token, target, operation))
+
+      with {:ok, next} <-
+             change(next, Manifest.rendered(next.manifest, seal_token, target, operation)),
+           do: drop_analysis(next, target)
     else
       %{} -> {:error, :unrendered_artifact}
       error -> error
+    end
+  end
+
+  # Only the target's own render reads its analysis.
+  defp drop_analysis(state, target) do
+    handle = state.manifest.interpretations[target].analysis_handle
+
+    case state.staged do
+      %{^handle => plan} ->
+        with {:ok, cost} <- plan_cost(state, plan),
+             {:ok, next} <- charge(state, -cost),
+             do: {:ok, %{next | staged: Map.delete(next.staged, handle)}}
+
+      _ ->
+        {:ok, state}
     end
   end
 
@@ -278,7 +313,7 @@ defmodule Crawler.Store.Export do
   def drop_output(state, operation) do
     case state.staged do
       %{^operation => %Plan{kind: :archive} = plan} ->
-        with {:ok, cost} <- plan_cost(state, operation, plan),
+        with {:ok, cost} <- plan_cost(state, plan),
              {:ok, next} <- charge(state, -cost),
              do: {:ok, %{next | staged: Map.delete(next.staged, operation)}}
 
@@ -315,10 +350,8 @@ defmodule Crawler.Store.Export do
   def settle(state, epoch, target, %Outcome{} = outcome) do
     with :ok <- admitting(state),
          true <- epoch === state.epoch or {:error, :stale_epoch},
-         {:ok, row} <- target(state, target) do
-      if outcome(state, target) === outcome.status do
-        record = state.manifest.targets[target]
-
+         %{} = record <- state.manifest.targets[target] || {:error, :unknown_target} do
+      if record.outcome === outcome.status do
         if (is_nil(outcome.representation_id) or
               outcome.representation_id === record.representation_id) and
              (is_nil(outcome.interpretation_id) or
@@ -326,44 +359,102 @@ defmodule Crawler.Store.Export do
            do: {:existing, state},
            else: {:error, :outcome_identity_mismatch}
       else
-        settle_new(state, epoch, target, row, outcome)
+        settle_new(state, epoch, target, outcome)
       end
     end
   end
 
-  defp settle_new(state, epoch, target, row, outcome) do
+  defp settle_new(state, epoch, target, outcome) do
     with :ok <- open(state, epoch),
          {:ok, manifest} <- Manifest.settle(state.manifest, target, outcome) do
-      success? = outcome.status == :succeeded
+      row = state.targets[target]
 
-      next_row =
-        if success?, do: row, else: %{row | dirty?: false, refreshing?: false, refresh_owner: nil}
-
-      counts = %{
-        unsettled: state.unsettled - 1,
-        unprepared: state.unprepared + if(success?, do: 1, else: 0),
-        dirty_count: state.dirty_count - if(not success? and row.dirty?, do: 1, else: 0)
-      }
-
-      with {:ok, delta} <- row_delta(state, target, row, next_row),
-           growth = if(success? and row.dirty?, do: ring_growth(state.dirty, target), else: 0),
-           {:ok, next} <- budget(%{state | manifest: manifest}, counts, delta, true, {growth, 0}) do
-        dirty =
-          cond do
-            not success? -> Ring.delete(next.dirty, target)
-            row.dirty? -> Ring.put(next.dirty, target)
-            true -> next.dirty
-          end
-
-        {:ok,
-         %{
-           next
-           | targets: Map.put(next.targets, target, next_row),
-             dirty: dirty
-         }}
-      end
+      if outcome.status == :succeeded,
+        do: settle_succeeded(%{state | manifest: manifest}, target, row),
+        else: settle_ended(%{state | manifest: manifest}, target, row)
     end
   end
+
+  defp settle_succeeded(state, target, row) do
+    counts = %{unsettled: state.unsettled - 1, unprepared: state.unprepared + 1}
+    growth = if row.dirty?, do: ring_growth(state.dirty, target), else: 0
+
+    with {:ok, next} <- budget(state, counts, 0, true, {growth, 0}) do
+      dirty = if row.dirty?, do: Ring.put(next.dirty, target), else: next.dirty
+      rest(%{next | dirty: dirty}, target, row)
+    end
+  end
+
+  # A target that did not succeed needs no row, unless a stylesheet names it.
+  defp settle_ended(state, target, row) do
+    counts = %{
+      unsettled: state.unsettled - 1,
+      dirty_count: state.dirty_count - if(row.dirty?, do: 1, else: 0)
+    }
+
+    next_row = %{row | dirty?: false, refreshing?: false, refresh_owner: nil}
+    kept? = row.memberships != %{}
+
+    with {:ok, delta} <- row_delta(state, row, if(kept?, do: next_row)),
+         {:ok, next} <- budget(state, counts, delta) do
+      next = %{next | dirty: Ring.delete(next.dirty, target)}
+
+      if kept?,
+        do: {:ok, %{next | targets: Map.put(next.targets, target, next_row)}},
+        else: {:ok, drop_row(next, target, row)}
+    end
+  end
+
+  defp drop_row(state, target, row) do
+    %{
+      state
+      | targets: Map.delete(state.targets, target),
+        order: :gb_trees.delete(row.sequence, state.order)
+    }
+  end
+
+  # A clean target that has succeeded and is in no CSS group changes no more. Its
+  # row and its metadata plan drop what only a refresh reads.
+  defp rest(state, target, %{dirty?: false, memberships: none, bound: %{}} = row)
+       when map_size(none) == 0 do
+    if outcome(state, target) == :succeeded,
+      do: rest_row(state, target, row),
+      else: {:ok, state}
+  end
+
+  defp rest(state, _target, _row), do: {:ok, state}
+
+  defp rest_row(state, target, row) do
+    %{render_mode: mode, public_id: id} = row.descriptor
+    resting = {mode, id, row.bound.operation}
+    next_row = %{row | descriptor: nil, bound: nil, resting: resting}
+
+    with {:ok, delta} <- row_delta(state, row, next_row),
+         {:ok, staged, refund} <- rest_plan(state, row),
+         {:ok, next} <- charge(%{state | staged: staged}, -refund),
+         {:ok, next} <- budget(next, %{}, delta, false) do
+      {:ok, %{next | targets: Map.put(next.targets, target, next_row)}}
+    end
+  end
+
+  defp rest_plan(state, %{descriptor: %{render_mode: :rewrite} = descriptor, bound: bound}) do
+    source = state.staged[descriptor.source_operation]
+    plan = state.staged[bound.operation]
+
+    rested = %{
+      plan
+      | source_path: source.path,
+        source_digest: source.digest,
+        source_revision: source.source_revision,
+        edges_digest: nil
+    }
+
+    with {:ok, before} <- plan_cost(state, plan),
+         {:ok, kept} <- plan_cost(state, rested),
+         do: {:ok, Map.replace!(state.staged, bound.operation, rested), before - kept}
+  end
+
+  defp rest_plan(state, _row), do: {:ok, state.staged, 0}
 
   def candidate(state, target, expected_version, descriptor, memberships, owner \\ nil) do
     with :ok <- admitting(state),
@@ -372,6 +463,7 @@ defmodule Crawler.Store.Export do
          :ok <- descriptor(state, target, descriptor),
          :ok <- same_lexical(row.descriptor, descriptor),
          :ok <- membership_versions(state, memberships),
+         descriptor = staged_descriptor(state, descriptor),
          :ok <- candidate_preflight(state, target, row, descriptor, memberships) do
       if row.descriptor === descriptor and versions(row.memberships) === memberships do
         {:existing, row.version, state}
@@ -392,7 +484,7 @@ defmodule Crawler.Store.Export do
                  refreshing?: not is_nil(owner),
                  refresh_owner: owner
              },
-             {:ok, delta} <- row_delta(state, target, row, next_row),
+             {:ok, delta} <- row_delta(state, row, next_row),
              {:ok, group_delta} <- membership_group_delta(state, memberships, additions),
              {:ok, next} <-
                budget(
@@ -433,7 +525,10 @@ defmodule Crawler.Store.Export do
         requeue(state, target, row)
       else
         with :ok <- bound(state, row, bound),
-             :ok <- edges(bound, edges) do
+             :ok <- edges(bound, edges),
+             {:ok, edges} <- Manifest.edges(edges, bound.analysis_revision) do
+          bound = staged_bound(state, bound)
+
           if not row.dirty? and row.bound === bound and
                stored_versions?(row.memberships, expected_group_versions) do
             {:existing, state}
@@ -469,7 +564,7 @@ defmodule Crawler.Store.Export do
              refreshing?: false,
              refresh_owner: nil
          },
-         {:ok, delta} <- row_delta(state, target, row, next_row),
+         {:ok, delta} <- row_delta(state, row, next_row),
          {:ok, next} <-
            budget(
              state,
@@ -487,7 +582,35 @@ defmodule Crawler.Store.Export do
           dirty: Ring.delete(next.dirty, target)
       }
 
-      release_superseded(next, superseded(row, bound), [])
+      with {:ok, next, released} <- release_superseded(next, superseded(row, bound), []),
+           {:ok, next} <- rest(next, target, next_row),
+           do: {:ok, next, released}
+    end
+  end
+
+  defp staged_descriptor(state, descriptor) do
+    plan = state.staged[descriptor.lexical_operation] || %{analysis_revision: nil}
+    source = state.staged[descriptor.source_operation]
+
+    %{
+      descriptor
+      | source_revision: source.source_revision,
+        analysis_revision: plan.analysis_revision
+    }
+  end
+
+  defp staged_bound(state, bound) do
+    case state.staged[bound.operation] do
+      %Plan{kind: :metadata} = plan ->
+        %{
+          bound
+          | source_revision: plan.source_revision,
+            analysis_revision: plan.analysis_revision,
+            edges_digest: plan.edges_digest
+        }
+
+      %Plan{kind: :source} = plan ->
+        %{bound | source_revision: plan.source_revision}
     end
   end
 
@@ -501,7 +624,7 @@ defmodule Crawler.Store.Export do
     with %{} = row <- state.targets[target],
          %Plan{kind: :metadata, path: path} <- state.staged[operation],
          true <- String.starts_with?(path, prefix),
-         false <- operation in [row.stale_bound, row.bound && row.bound.operation] do
+         false <- operation in recorded(row) do
       release_superseded(state, [operation], [])
     else
       _ -> {:ok, state, []}
@@ -509,6 +632,9 @@ defmodule Crawler.Store.Export do
   end
 
   def discard_bound(state, _target, _bound, _prefix), do: {:ok, state, []}
+
+  defp recorded(%{resting: {_mode, _id, operation}}), do: [operation]
+  defp recorded(row), do: [row.stale_bound, row.bound && row.bound.operation]
 
   defp stale_bound(%{bound: %{operation: operation}}), do: operation
   defp stale_bound(%{stale_bound: operation}), do: operation
@@ -655,7 +781,7 @@ defmodule Crawler.Store.Export do
       {sequence, id, next} ->
         row = state.targets[id]
 
-        if outcome(state, id) == :succeeded and is_nil(row.prepared) do
+        if row && outcome(state, id) == :succeeded do
           with {:ok, state} <- prepare_row(state, id, row),
                do: prepare_rows(state, next, remaining - 1, sequence)
         else
@@ -664,19 +790,32 @@ defmodule Crawler.Store.Export do
     end
   end
 
-  defp prepare_row(state, target, %{bound: %{operation: operation}, edges: edges} = row)
-       when is_list(edges) do
-    with %Plan{} <- state.staged[operation] || {:error, :unstaged_metadata},
-         {:ok, manifest} <- register(state, target, row.descriptor, operation, edges),
-         next_row = %{row | prepared: operation, edges: nil, descriptor: nil, bound: nil},
-         {:ok, delta} <- row_delta(state, target, row, next_row),
-         {:ok, next} <-
-           budget(%{state | manifest: manifest}, %{unprepared: state.unprepared - 1}, delta) do
-      {:ok, %{next | targets: Map.put(next.targets, target, next_row)}}
-    end
+  defp prepare_row(state, target, %{resting: {mode, id, operation}} = row),
+    do: prepare_row(state, target, row, {mode, id, operation})
+
+  defp prepare_row(state, target, %{bound: %{operation: operation}, descriptor: %{}} = row) do
+    %{render_mode: mode, public_id: id} = row.descriptor
+    prepare_row(state, target, row, {mode, id, operation})
   end
 
   defp prepare_row(_state, _target, _row), do: {:error, :unstaged_metadata}
+
+  # The Manifest has all that a prepared target needs, so its row ends. Its place in
+  # the order remains.
+  defp prepare_row(state, target, %{edges: %{} = edges} = row, {mode, id, operation}) do
+    with %Plan{} <- state.staged[operation] || {:error, :unstaged_metadata},
+         {:ok, manifest} <- register(state, target, mode, id, operation, edges),
+         {:ok, cost} <- row_cost(row, state),
+         {:ok, next} <-
+           budget(
+             %{state | manifest: manifest},
+             %{unprepared: state.unprepared - 1},
+             @order_bytes - cost
+           ),
+         do: {:ok, %{next | targets: Map.delete(next.targets, target)}}
+  end
+
+  defp prepare_row(_state, _target, _row, _recorded), do: {:error, :unstaged_metadata}
 
   @doc "The targets that a `prepare/4` of `limit` after `cursor` visits."
   def sequenced(state, cursor, limit) do
@@ -693,61 +832,98 @@ defmodule Crawler.Store.Export do
     end
   end
 
+  @batch 64
+  @batch_bytes 262_144
+  @batch_visits 1_024
+
   @doc """
-  What `seal/2` of this state takes, measured from the retained records before
-  anything is built: `{:ok, snapshot, payload}`. `snapshot` bytes copy its
-  snapshot. `payload` bytes copy the finalizer's reply, the snapshot and the
-  staged plans that its artifacts name.
+  The next sealed targets after `cursor`, in admission order, whose artifacts the
+  finalizer takes together, as `{:ok, targets, next, bytes}`. `next` is the cursor
+  of the rest, if there is one. `bytes` copy the batch's `payload/2`, and are
+  measured from the retained records before anything is built. The state of a
+  batch is one that `seal/2` would accept, or has sealed.
   """
-  def seal_bytes(state, token, limit) do
-    with :ok <- sealable(state, token),
-         {:ok, snapshot} <-
+  def batch(state, cursor, limit) do
+    with :ok <- sealed_or_sealable(state),
+         {:ok, bytes} <-
            Manifest.snapshot_bytes(state.manifest, state.close_proof.seal_token, limit),
-         {:ok, payload} <- Retained.copy_bytes(%{snapshot: nil, staged: %{}}, limit),
-         {:ok, payload} <- staged_bytes(state, snapshot + payload, limit),
-         do: {:ok, snapshot, payload}
+         {:ok, payload} <- Retained.copy_bytes(%{snapshot: nil, staged: %{}}, limit) do
+      iterator = :gb_trees.iterator_from((cursor || -1) + 1, state.order)
+      take_batch(state, iterator, {[], cursor, bytes + payload, @batch_visits}, limit)
+    end
   end
 
-  # A source that several artifacts share is copied once.
-  defp staged_bytes(state, bytes, limit) do
-    result =
-      Enum.reduce_while(state.manifest.targets, {:ok, bytes, 0, MapSet.new()}, fn
-        {target, %{outcome: :succeeded, representation_id: representation}},
-        {:ok, bytes, count, sources} ->
-          source = state.manifest.responses[representation].source_handle
-          analysis = state.manifest.interpretations[target].analysis_handle
-          handles = if MapSet.member?(sources, source), do: [analysis], else: [source, analysis]
+  defp sealed_or_sealable(%{phase: :sealed}), do: :ok
+  defp sealed_or_sealable(state), do: sealable(state, state.close_proof.close_token)
 
-          case plan_bytes(state, handles, bytes, count, limit) do
-            {:ok, bytes, count} -> {:cont, {:ok, bytes, count, MapSet.put(sources, source)}}
-            error -> {:halt, error}
-          end
+  defp take_batch(state, iterator, {targets, cursor, bytes, visits}, limit) do
+    case :gb_trees.next(iterator) do
+      :none ->
+        {:ok, Enum.reverse(targets), nil, bytes}
 
-        _target, result ->
-          {:cont, result}
-      end)
+      _next when visits == 0 or length(targets) == @batch or bytes > @batch_bytes ->
+        {:ok, Enum.reverse(targets), cursor, bytes}
 
-    with {:ok, bytes, count, _sources} <- result,
-         bytes = bytes + count * Retained.entry_bytes(count),
-         true <- bytes <= limit or {:error, {:limit, :max_retained_bytes}},
-         do: {:ok, bytes}
+      {sequence, target, next} ->
+        case target_bytes(state, target, limit - bytes) do
+          {:ok, nil} ->
+            take_batch(state, next, {targets, sequence, bytes, visits - 1}, limit)
+
+          {:ok, more} ->
+            batch = {[target | targets], sequence, bytes + more, visits - 1}
+            take_batch(state, next, batch, limit)
+
+          # A target that does not fit beside others has a batch of its own.
+          _error when targets != [] ->
+            {:ok, Enum.reverse(targets), cursor, bytes}
+
+          error ->
+            error
+        end
+    end
   end
 
-  defp plan_bytes(_state, _handles, bytes, _count, limit) when bytes > limit,
+  # A target that did not succeed has no artifact.
+  defp target_bytes(state, target, limit) do
+    with :succeeded <- outcome(state, target),
+         {:ok, bytes} <- Manifest.artifact_bytes(state.manifest, target, limit) do
+      plan_bytes(state, handles(state, target), bytes, limit)
+    else
+      {:error, _reason} = error -> error
+      _outcome -> {:ok, nil}
+    end
+  end
+
+  defp handles(state, target) do
+    representation = state.manifest.targets[target].representation_id
+    source = state.manifest.responses[representation].source_handle
+    [source, state.manifest.interpretations[target].analysis_handle]
+  end
+
+  defp plan_bytes(_state, _handles, bytes, limit) when bytes > limit,
     do: {:error, {:limit, :max_retained_bytes}}
 
-  defp plan_bytes(_state, [], bytes, count, _limit), do: {:ok, bytes, count}
+  defp plan_bytes(_state, [], bytes, _limit), do: {:ok, bytes}
 
-  defp plan_bytes(state, [handle | handles], bytes, count, limit) do
+  defp plan_bytes(state, [handle | handles], bytes, limit) do
     case state.staged do
       %{^handle => plan} ->
         with {:ok, key} <- Retained.copy_bytes(handle, limit),
-             {:ok, plan} <- Retained.copy_bytes(plan, limit),
-             do: plan_bytes(state, handles, bytes + key + plan, count + 1, limit)
+             {:ok, plan} <- Retained.copy_bytes(plan, limit) do
+          entry = Retained.entry_bytes(2 * @batch)
+          plan_bytes(state, handles, bytes + key + plan + entry, limit)
+        end
 
       _ ->
-        plan_bytes(state, handles, bytes, count, limit)
+        plan_bytes(state, handles, bytes, limit)
     end
+  end
+
+  @doc "The finalizer's copy of a batch: its snapshot, and the plans of its files."
+  def payload(%{phase: :sealed} = state, targets) do
+    handles = Enum.flat_map(targets, &handles(state, &1))
+    snapshot = Manifest.snapshot(state.manifest, targets)
+    %{snapshot: snapshot, staged: Map.take(state.staged, handles)}
   end
 
   defp sealable(state, token) do
@@ -760,12 +936,9 @@ defmodule Crawler.Store.Export do
   @doc "Call only inside the owner's atomic admission/quiescence transition."
   def seal(state, token) do
     with :ok <- sealable(state, token),
-         {:ok, snapshot, manifest} <-
+         {:ok, manifest} <-
            Manifest.seal(state.manifest, state.epoch, state.close_proof.seal_token),
-         {:ok, next} <-
-           budget(%{state | manifest: manifest}, %{phase: :sealed}, 0) do
-      {:ok, snapshot, next}
-    end
+         do: budget(%{state | manifest: manifest}, %{phase: :sealed}, 0)
   end
 
   @doc "Revoke only after the owner closes every prepared filesystem gate."
@@ -805,7 +978,7 @@ defmodule Crawler.Store.Export do
             else
               next_row = %{row | refreshing?: true, refresh_owner: owner}
 
-              with {:ok, delta} <- row_delta(state, id, row, next_row),
+              with {:ok, delta} <- row_delta(state, row, next_row),
                    {:ok, next} <- budget(state, %{}, delta) do
                 refresh(
                   %{next | dirty: ring, targets: Map.put(next.targets, id, next_row)},
@@ -850,7 +1023,7 @@ defmodule Crawler.Store.Export do
         next_group = %{group | cursor: %{cursor | after: sequence}}
         dirty_count = state.dirty_count + if(next_row.dirty? and not row.dirty?, do: 1, else: 0)
 
-        with {:ok, row_delta} <- row_delta(state, target_id, row, next_row),
+        with {:ok, row_delta} <- row_delta(state, row, next_row),
              {:ok, group_delta} <- group_delta(state, id, group, next_group),
              {:ok, next} <-
                budget(
@@ -905,7 +1078,7 @@ defmodule Crawler.Store.Export do
     else
       next_row = %{row | dirty?: true, refreshing?: false, refresh_owner: nil}
 
-      with {:ok, delta} <- row_delta(state, id, row, next_row),
+      with {:ok, delta} <- row_delta(state, row, next_row),
            {:ok, next} <-
              budget(
                state,
@@ -1019,7 +1192,7 @@ defmodule Crawler.Store.Export do
 
   defp bound(_state, _row, _bound), do: {:error, :invalid_bound}
 
-  defp register(state, target, %{render_mode: :copy, public_id: id}, _operation, []) do
+  defp register(state, target, :copy, id, _operation, edges) when map_size(edges) == 0 do
     representation = state.manifest.targets[target].representation_id
 
     with %{source_revision: revision} <- state.manifest.responses[representation],
@@ -1029,10 +1202,10 @@ defmodule Crawler.Store.Export do
              source_revision: revision,
              render_mode: :copy
            }),
-         do: Manifest.put_edges(manifest, target, [])
+         do: Manifest.put_edges(manifest, target, edges)
   end
 
-  defp register(state, target, %{render_mode: :rewrite, public_id: id}, operation, edges) do
+  defp register(state, target, :rewrite, id, operation, edges) do
     metadata = state.staged[operation]
 
     with {:ok, manifest} <-
@@ -1041,13 +1214,12 @@ defmodule Crawler.Store.Export do
              source_revision: metadata.source_revision,
              render_mode: :rewrite,
              analysis_revision: metadata.analysis_revision,
-             analysis_handle: operation,
-             occurrences_handle: operation
+             analysis_handle: operation
            }),
          do: Manifest.put_edges(manifest, target, edges)
   end
 
-  defp register(_state, _target, _descriptor, _operation, _edges),
+  defp register(_state, _target, _mode, _id, _operation, _edges),
     do: {:error, :invalid_preparation}
 
   defp membership_versions(state, memberships) when is_map(memberships) do
@@ -1086,7 +1258,7 @@ defmodule Crawler.Store.Export do
                version: row.version + 1,
                membership_charge: association_cost
            },
-           {:ok, delta} <- row_delta(state, id, row, header),
+           {:ok, delta} <- row_delta(state, row, header),
            {:ok, _prepaid} <-
              budget(
                state,
@@ -1296,17 +1468,15 @@ defmodule Crawler.Store.Export do
 
   defp preparing(_state, _token), do: {:error, :stale_close}
 
-  defp target(state, id) do
-    case Map.fetch(state.targets, id) do
-      {:ok, row} -> {:ok, row}
-      :error -> {:error, :unknown_target}
-    end
-  end
-
   defp active_target(state, id) do
-    with {:ok, row} <- target(state, id),
+    with true <- is_map_key(state.manifest.targets, id) or {:error, :unknown_target},
          true <- active?(state, id) or {:error, :inactive_target},
-         do: {:ok, row}
+         %{resting: nil} = row <- state.targets[id] || {:error, :unknown_target} do
+      {:ok, row}
+    else
+      %{} -> {:error, :inactive_target}
+      error -> error
+    end
   end
 
   defp active?(state, id), do: outcome(state, id) in [nil, :succeeded]
@@ -1339,19 +1509,33 @@ defmodule Crawler.Store.Export do
   defp opaque_tuple?(value, index),
     do: opaque?(elem(value, index)) and opaque_tuple?(value, index + 1)
 
-  defp row_cost(id, row, state) do
-    with {:ok, header} <- measured({id, Map.delete(row, :memberships)}, state, @row_overhead),
-         do: {:ok, header + row.membership_charge}
+  defp row_cost(nil, _state), do: {:ok, 0}
+
+  # The Manifest's record of the target pays for its ID.
+  defp row_cost(row, state) do
+    limit = state.manifest.limits.max_manifest_bytes
+
+    with {:ok, header} <- Plan.entry(nil, row, limit, @row_parts),
+         {:ok, descriptor} <- fields(row.descriptor, limit, @descriptor_shared),
+         {:ok, bound} <- fields(row.bound, limit, @bound_shared),
+         {:ok, edges} <- Plan.measure(row.edges, limit) do
+      {:ok, @row_overhead + header + descriptor + bound + edges + row.membership_charge}
+    else
+      _ -> {:error, {:limit, :max_manifest_bytes}}
+    end
   end
 
-  defp row_delta(state, id, old, new) do
-    with {:ok, before} <- row_cost(id, old, state),
-         {:ok, after_cost} <- row_cost(id, new, state),
+  defp fields(nil, _limit, _shared), do: {:ok, 0}
+  defp fields(record, limit, shared), do: Plan.entry(nil, record, limit, shared)
+
+  defp row_delta(state, old, new) do
+    with {:ok, before} <- row_cost(old, state),
+         {:ok, after_cost} <- row_cost(new, state),
          do: {:ok, after_cost - before}
   end
 
   defp group_cost(state, id, group),
-    do: measured({id, Map.drop(group, [:members])}, state, @row_overhead)
+    do: measured({id, Map.drop(group, [:members])}, state, @group_overhead)
 
   defp group_delta(state, id, old, new) do
     with {:ok, before} <- if(is_nil(old), do: {:ok, 0}, else: group_cost(state, id, old)),
@@ -1425,8 +1609,14 @@ defmodule Crawler.Store.Export do
 
   defp ring_growth(ring, id), do: if(Map.has_key?(ring.members, id), do: 0, else: 1)
 
-  defp plan_cost(state, operation, plan) do
-    case Plan.measure({operation, plan}, state.manifest.limits.max_manifest_bytes) do
+  # The Manifest's record of the write pays for its operation and its path, and a
+  # resting target's source for what its analysis has from it.
+  defp plan_cost(state, plan) do
+    limit = state.manifest.limits.max_manifest_bytes
+    rests? = plan.kind == :metadata and is_nil(plan.edges_digest)
+    shared = if rests?, do: [:path | @rest_shared], else: [:path]
+
+    case Plan.entry(nil, plan, limit, shared) do
       {:ok, cost} -> {:ok, cost}
       {:error, _reason} -> {:error, {:limit, :max_manifest_bytes}}
     end

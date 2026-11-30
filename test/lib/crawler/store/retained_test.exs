@@ -123,13 +123,20 @@ defmodule Crawler.Store.RetainedTest do
     state = manifest(@large)
     seal = make_ref()
 
+    targets = Map.keys(state.targets)
     assert {:ok, bytes} = Manifest.snapshot_bytes(state, seal, @limit)
-    assert {:ok, snapshot, _sealed} = Manifest.seal(state, state.epoch, seal)
+
+    bytes =
+      Enum.reduce(targets, bytes, fn target, bytes ->
+        {:ok, more} = Manifest.artifact_bytes(state, target, @limit)
+        bytes + more
+      end)
+
+    assert {:ok, sealed} = Manifest.seal(state, state.epoch, seal)
+    assert sealed.metadata_bytes < state.metadata_bytes
+    snapshot = Manifest.snapshot(sealed, targets)
     assert map_size(snapshot.artifacts) == @large
     assert bytes >= 8 * :erts_debug.flat_size(snapshot)
-
-    assert {:error, {:limit, :max_retained_bytes}} =
-             Manifest.snapshot_bytes(state, seal, bytes - 1)
   end
 
   test "an export of ten thousand settled targets measures its seal" do
@@ -144,11 +151,10 @@ defmodule Crawler.Store.RetainedTest do
 
     finalizer = %{job(state.run) | kind: :finalize}
     assert {:ok, token, state} = Export.close(state, state.epoch, proof, finalizer)
-    assert {:ok, snapshot, payload} = Export.seal_bytes(state, token, @limit)
-    assert {:ok, sealed, _state} = Export.seal(state, token)
-    assert map_size(sealed.targets) == @large
-    assert snapshot >= 8 * :erts_debug.flat_size(sealed)
-    assert payload > snapshot
+    assert {:ok, [], nil, bytes} = Export.batch(state, nil, @limit)
+    assert {:ok, sealed} = Export.seal(state, token)
+    assert bytes >= 8 * :erts_debug.flat_size(Export.payload(sealed, []))
+    assert map_size(sealed.manifest.targets) == @large
   end
 
   # Entries the iterator already took out of the map, without the chain's tail.
@@ -195,7 +201,7 @@ defmodule Crawler.Store.RetainedTest do
           render_mode: :copy
         })
 
-      {:ok, state} = Manifest.put_edges(state, target, [])
+      {:ok, state} = Manifest.put_edges(state, target, %{})
       {:ok, state} = Manifest.settle(state, target, Outcome.new(:succeeded))
       state
     end)

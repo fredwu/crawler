@@ -147,6 +147,14 @@ defmodule Crawler.Store.Server.Exports do
          state,
          opts,
          job,
+         {:funded_reply, receipt, {:sealed, epoch, seal, cursor}}
+       ),
+       do: Crawler.Store.ExportRun.sealed(state, opts, job, receipt, epoch, seal, cursor)
+
+  defp export_transition(
+         state,
+         opts,
+         job,
          {:funded_reply, receipt, {:refresh_batch, epoch, limit, metadata}}
        ),
        do:

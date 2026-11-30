@@ -97,7 +97,7 @@ defmodule Crawler.Export.ArchiveObservablesTest do
   test "an export limit reports the limit, publishes nothing, and removes its staging", c do
     prefix = serve_site(c.site)
     root = archive_root()
-    opts = crawl(c, "#{prefix}/", root, max_manifest_bytes: 24_576)
+    opts = crawl(c, "#{prefix}/", root, max_manifest_bytes: 12_288)
 
     assert {:ok, %{state: :limited, reason: {:limit, :max_manifest_bytes}, ready?: false}} =
              terminal_export(opts)

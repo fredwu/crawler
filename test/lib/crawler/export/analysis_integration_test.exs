@@ -48,7 +48,7 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
         end)
 
       state = resource(state, :page, :page_rep, analysis.revision, "p", "text/html", refs)
-      assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+      assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
 
       assert {:ok, output, stats} =
                Analysis.render_with_stats(analysis, refs, &Manifest.resolve(snapshot, :page, &1))
@@ -61,7 +61,7 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
       refute output =~ "integrity="
       refute output =~ "<base href="
       refute output =~ "password"
-      refute inspect(Manifest.public_manifest(snapshot)) =~ "password"
+      refute inspect(public(snapshot)) =~ "password"
     end
   end
 
@@ -74,7 +74,7 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
     assert {:ok, [ref]} = Analysis.occurrences(analysis, opts)
     {:ok, state} = Manifest.new(String.duplicate("e", 24), :epoch, @limits)
     state = resource(state, :page, :page_rep, analysis.revision, "p", "image/svg+xml", [ref])
-    assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+    assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
 
     assert {:ok, output} =
              Analysis.render(analysis, [ref], &Manifest.resolve(snapshot, :page, &1))
@@ -121,16 +121,15 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
             analysis_revision: analysis.revision,
             render_mode: :rewrite,
             analysis_handle: {:analysis, goal},
-            occurrences_handle: {:refs, goal},
             public_id: String.duplicate(if(goal == :script, do: "s", else: "m"), 24)
           })
 
-        {:ok, state} = Manifest.put_edges(state, goal, refs)
+        {:ok, state} = put_edges(state, goal, refs)
         {:ok, state} = Manifest.settle(state, goal, Outcome.new(:succeeded))
         state
       end)
 
-    assert {:ok, snapshot, _} = Manifest.seal(state, :epoch, :seal)
+    assert {:ok, snapshot, _} = seal(state, :epoch, :seal)
     assert snapshot.artifacts.script.source_handle == snapshot.artifacts.module.source_handle
 
     for {goal, {analysis, refs}} <- contexts do
@@ -139,6 +138,33 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
 
       assert output == ~s|import("https://example.test/child.js");|
     end
+  end
+
+  defp put_edges(state, source, occurrences) do
+    revision = state.interpretations[source].analysis_revision
+
+    with {:ok, edges} <- Manifest.edges(occurrences, revision),
+         do: Manifest.put_edges(state, source, edges)
+  end
+
+  # The snapshot of every artifact, with the sealed manifest.
+  defp seal(state, epoch, token) do
+    with {:ok, sealed} <- Manifest.seal(state, epoch, token) do
+      targets = for {target, %{outcome: :succeeded}} <- sealed.targets, do: target
+      {:ok, Manifest.snapshot(sealed, targets), sealed}
+    end
+  end
+
+  defp public(snapshot) do
+    artifacts = Manifest.artifacts(snapshot)
+    resources = for {_, artifact} <- artifacts, do: Manifest.resource(artifact)
+
+    references =
+      Enum.flat_map(artifacts, fn {source, artifact} ->
+        Manifest.references(snapshot, source, artifact)
+      end)
+
+    Manifest.public_manifest(snapshot.id, resources, references)
   end
 
   defp resource(state, target, representation, revision, public_id, type, refs) do
@@ -165,11 +191,10 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
         analysis_revision: revision,
         render_mode: :rewrite,
         analysis_handle: {:analysis, target},
-        occurrences_handle: {:occurrences, target},
         public_id: String.duplicate(public_id, 24)
       })
 
-    {:ok, state} = Manifest.put_edges(state, target, refs)
+    {:ok, state} = put_edges(state, target, refs)
     {:ok, state} = Manifest.settle(state, target, Outcome.new(:succeeded))
     state
   end

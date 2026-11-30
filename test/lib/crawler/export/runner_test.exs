@@ -352,6 +352,7 @@ defmodule Crawler.Export.RunnerTest do
   test "a copy whose custody does not fit beside a render in flight waits for that render", c do
     c = stage_rewrite_before_copy(c, 8)
     opts = c.opts
+    targets = export_targets(opts)
     closed = close(opts)
     watch(hold_renders(self()))
     watch(watch_writes(self()))
@@ -369,7 +370,7 @@ defmodule Crawler.Export.RunnerTest do
 
     assert Task.await(task, 10_000) == {:ok, :committed}
     assert_received {:write_sent, ^executor, ^path}
-    assert length(manifest(c)["resources"]) == length(export_targets(opts))
+    assert length(manifest(c)["resources"]) == length(targets)
     assert_no_run_grants(opts)
   end
 

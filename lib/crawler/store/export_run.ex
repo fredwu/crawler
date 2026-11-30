@@ -4,6 +4,7 @@ defmodule Crawler.Store.ExportRun do
   alias Crawler.Export.Filesystem
   alias Crawler.Export.Plan
   alias Crawler.Frontier
+  alias Crawler.Frontier.Copies
   alias Crawler.Frontier.Ring
   alias Crawler.Job
   alias Crawler.Job.Outcome
@@ -232,7 +233,8 @@ defmodule Crawler.Store.ExportRun do
     with %{failure: nil, helper: %{phase: :admitting} = helper} = record <- state.exports[run],
          %{job: %{kind: kind} = job} when kind in [:fetch, :interpret] <-
            state.scheduler.frontier.jobs[target],
-         false <- Map.has_key?(helper.targets, target) or Map.has_key?(record.settling, target),
+         false <-
+           Map.has_key?(helper.manifest.targets, target) or Map.has_key?(record.settling, target),
          {:ok, bytes} <- Export.admission_bytes(helper, job) do
       # The reservation keeps its own map entry.
       bytes = bytes + @settling_bytes
@@ -323,8 +325,6 @@ defmodule Crawler.Store.ExportRun do
   end
 
   @context_bytes 65_536
-  # An assignment's entry in its record.
-  @assigned_overhead 128
   @max_waiters 16
 
   def filesystem(state, opts, epoch, reference, receipt) do
@@ -1277,8 +1277,6 @@ defmodule Crawler.Store.ExportRun do
     )
   end
 
-  # A closed export refreshes no target, so a prepared target needs only its
-  # public ID.
   defp end_discovery(reply, record, targets) do
     result =
       Enum.reduce_while(targets, {:ok, record}, fn target, {:ok, record} ->
@@ -1291,15 +1289,20 @@ defmodule Crawler.Store.ExportRun do
     with {:ok, record} <- result, do: {:reply, {:ok, reply}, record}
   end
 
+  # A target that has settled, and that no stylesheet can change, dispatches no more.
+  defp rested(record, target) do
+    case record.helper.targets do
+      %{^target => %{resting: resting}} when not is_nil(resting) -> end_discovery(record, target)
+      _ -> {:ok, record}
+    end
+  end
+
+  # A target that is refreshed no more needs only its public ID.
   defp end_discovery(record, target) do
     case record.target_contexts do
-      %{^target => %{dispatch_context: dispatch} = assigned} when not is_nil(dispatch) ->
-        kept = %{assigned | dispatch_context: nil}
-
-        with {:ok, before} <- assigned_bytes(record, assigned),
-             {:ok, bytes} <- assigned_bytes(record, kept),
-             {:ok, helper} <- Export.charge(record.helper, bytes - before) do
-          contexts = Map.put(record.target_contexts, target, kept)
+      %{^target => %{dispatch_context: {_dispatch, bytes}} = assigned} ->
+        with {:ok, helper} <- Export.charge(record.helper, -bytes) do
+          contexts = %{record.target_contexts | target => %{assigned | dispatch_context: nil}}
           {:ok, %{record | helper: helper, target_contexts: contexts}}
         end
 
@@ -1308,19 +1311,49 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
+  @doc "Seals the export, and answers with the first batch of its artifacts."
   def seal(state, opts, job, receipt, epoch, token) do
     with {:ok, %{limit: nil} = record, capacity} <-
            finalizer_receipt(state, opts, job, receipt, epoch),
          :ok <- reached(record),
-         {:ok, bytes, reserved} <- reserve_seal(state, opts, receipt, record, capacity, token),
-         {:ok, payload, record} <- sealed(record, token),
-         {:ok, reserved} <- grow_owner(reserved, opts, record),
+         true <-
+           match?(%{close_proof: %{close_token: ^token}}, record.helper) or {:error, :stale_close} do
+      batch(state, opts, receipt, record, capacity, nil, &Export.seal(&1, token))
+    else
+      {:ok, %{limit: limit}, _capacity} -> {{:error, limit}, state}
+      {:error, _reason} = error -> {error, state}
+    end
+  end
+
+  @doc "Answers with the batch of sealed artifacts after `cursor`."
+  def sealed(state, opts, job, receipt, epoch, seal, cursor) do
+    with {:ok, record, capacity} <- finalizer_receipt(state, opts, job, receipt, epoch),
+         true <-
+           match?(%{phase: :sealed, close_proof: %{seal_token: ^seal}}, record.helper) or
+             {:error, :stale_seal} do
+      batch(state, opts, receipt, record, capacity, cursor, &{:ok, &1})
+    else
+      {:error, _reason} = error -> {error, state}
+    end
+  end
+
+  # Charges the owner's copy of the batch and raises the reply receipt, both to what
+  # the retained records measure, before the batch is built. The owner keeps no
+  # copy, so its charge ends with this turn. A refusal changes nothing, so a seal
+  # that is sent again also reserves before it builds.
+  defp batch(state, opts, receipt, record, capacity, cursor, seal) do
+    with {:ok, targets, next, bytes} <-
+           Export.batch(record.helper, cursor, reply_ceiling(opts, capacity)),
+         {:ok, reserved} <- grow_owner(state, opts, record, bytes),
+         {:ok, reserved} <-
+           extend_reply(reserved, receipt, opts.execution_lease, capacity, bytes),
+         {:ok, helper} <- seal.(record.helper),
+         payload =
+           helper |> Export.payload(targets) |> Map.merge(%{targets: targets, next: next}),
+         {:ok, reserved} <- grow_owner(reserved, opts, %{record | helper: helper}),
          {:ok, next} <- commit_reply(reserved, opts, receipt, max(bytes, capacity), bytes) do
       {{:ok, payload}, next}
     else
-      {:ok, %{limit: limit}, _capacity} ->
-        {{:error, limit}, state}
-
       {:unfunded, error} ->
         {ResourceManager.shortfall_reply(state, error, opts.execution_lease), state}
 
@@ -1337,29 +1370,6 @@ defmodule Crawler.Store.ExportRun do
     do: {:error, limit}
 
   defp reached(_record), do: :ok
-
-  # Charges the owner's snapshot and raises the reply receipt, both to what the
-  # retained records measure, before the snapshot is built. The records' measure
-  # covers the built reply, which is not walked again. The owner keeps no
-  # snapshot, so its charge ends with this turn. A refusal changes nothing, so a
-  # seal that is sent again also reserves before it builds.
-  defp reserve_seal(state, opts, receipt, record, capacity, token) do
-    with {:ok, snapshot, payload} <-
-           Export.seal_bytes(record.helper, token, reply_ceiling(opts, capacity)),
-         {:ok, state} <- grow_owner(state, opts, record, snapshot),
-         {:ok, state} <- extend_reply(state, receipt, opts.execution_lease, capacity, payload),
-         do: {:ok, payload, state}
-  end
-
-  defp sealed(record, token) do
-    with {:ok, snapshot, helper} <- Export.seal(record.helper, token),
-         handles =
-           Enum.flat_map(snapshot.artifacts, fn {_target, artifact} ->
-             [artifact.source_handle, artifact.analysis_handle]
-           end),
-         payload = %{snapshot: snapshot, staged: Map.take(helper.staged, handles)},
-         do: {:ok, payload, %{record | helper: helper}}
-  end
 
   # The write reserved this record's charge, so the confirmation cannot be
   # short of credit.
@@ -1529,7 +1539,7 @@ defmodule Crawler.Store.ExportRun do
         assignment(record, job.id, job.representation_id, assigned)
 
       assigned ->
-        dispatch = dispatch_context(record, assigned.dispatch_context)
+        dispatch = dispatch_context(assigned.dispatch_context)
 
         assignment(record, job.id, job.representation_id, %{assigned | dispatch_context: dispatch})
     end
@@ -1553,25 +1563,18 @@ defmodule Crawler.Store.ExportRun do
   defp bound_prefix(%{public_id: public}), do: "metadata/bound/" <> public <> "/"
 
   # Targets share one dispatch base; each target retains only the keys it changes.
-  defp dispatch_context(record, {:delta, changed, removed}),
-    do: record.dispatch_base |> Map.drop(removed) |> Map.merge(changed)
+  defp dispatch_context({dispatch, _bytes}), do: Job.Options.all(dispatch)
+  defp dispatch_context(nil), do: nil
 
-  defp dispatch_context(_record, dispatch), do: dispatch
-
-  defp dispatch_delta(%{dispatch_base: nil} = record, dispatch) do
+  defp share_dispatch(%{dispatch_base: nil} = record, dispatch) do
     with {:ok, bytes} <- Retained.copy_bytes(dispatch, record.limits.max_manifest_bytes),
          {:ok, helper} <- Export.charge(record.helper, bytes),
-         do: {:ok, {:delta, %{}, []}, %{record | helper: helper, dispatch_base: dispatch}}
+         do: {:ok, {dispatch, 0}, %{record | helper: helper, dispatch_base: dispatch}}
   end
 
-  defp dispatch_delta(record, dispatch) do
-    base = record.dispatch_base
-
-    changed =
-      Map.filter(dispatch, fn {key, value} -> Map.get(base, key, make_ref()) !== value end)
-
-    removed = for key <- Map.keys(base), not Map.has_key?(dispatch, key), do: key
-    {:ok, {:delta, changed, removed}, record}
+  defp share_dispatch(record, dispatch) do
+    {dispatch, bytes, _seen} = Copies.share_options(dispatch, record.dispatch_base, %{})
+    {:ok, {dispatch, bytes}, record}
   end
 
   defp opaque_id(export, target) do
@@ -1621,12 +1624,11 @@ defmodule Crawler.Store.ExportRun do
           do: Map.put(dispatch, :worker_base, final_url),
           else: dispatch
 
-      with {:ok, delta, record} <- dispatch_delta(record, dispatch),
-           assigned = assignment(record, job),
-           assigned = Map.take(assigned, [:public_id, :discovery_mode]),
-           assigned = Map.put(assigned, :dispatch_context, delta),
+      with {:ok, {_dispatch, own} = shared, record} <- share_dispatch(record, dispatch),
+           %{public_id: public, discovery_mode: mode} = assignment(record, job),
+           assigned = %{public_id: public, discovery_mode: mode, dispatch_context: shared},
            {:ok, bytes} <- assigned_bytes(record, assigned),
-           {:ok, helper} <- Export.charge(record.helper, bytes) do
+           {:ok, helper} <- Export.charge(record.helper, bytes + own) do
         {:ok,
          %{
            record
@@ -1637,9 +1639,12 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
+  # The Manifest's record of the target pays for its ID.
   defp assigned_bytes(record, assigned) do
-    with {:ok, bytes} <- Retained.copy_bytes(assigned, record.limits.max_manifest_bytes),
-         do: {:ok, bytes + @assigned_overhead}
+    limit = record.limits.max_manifest_bytes
+
+    with {:error, _} <- Plan.entry(nil, assigned, limit, [:dispatch_context]),
+         do: {:error, {:limit, :max_manifest_bytes}}
   end
 
   def source(state, opts, epoch, job, operation, content_type, final_url) do
@@ -1791,6 +1796,8 @@ defmodule Crawler.Store.ExportRun do
              true <-
                (is_map(descriptor) and descriptor[:public_id] === public) or
                  {:error, :invalid_public_id} do
+          descriptor = %{descriptor | public_id: public}
+
           case Export.candidate(record.helper, target, version, descriptor, memberships, owner) do
             {status, next_version, helper} when status in [:ok, :existing] ->
               {:reply, {:ok, next_version}, %{record | helper: helper}}
@@ -2091,7 +2098,7 @@ defmodule Crawler.Store.ExportRun do
       bound = if row.bound, do: staged[row.bound.operation]
 
       assigned = record.target_contexts[id]
-      dispatch = dispatch_context(record, assigned.dispatch_context)
+      dispatch = dispatch_context(assigned.dispatch_context)
       representation = helper.manifest.targets[id].representation_id
 
       assignment =
@@ -2209,7 +2216,8 @@ defmodule Crawler.Store.ExportRun do
         fn record ->
           case Export.discovered(record.helper, target, version, groups, bound, edges) do
             {:ok, helper, released} ->
-              {:reply, {:ok, released}, %{record | helper: helper}}
+              with {:ok, record} <- rested(%{record | helper: helper}, target),
+                   do: {:reply, {:ok, released}, record}
 
             {:existing, helper} ->
               {:reply, {:ok, []}, %{record | helper: helper}}
@@ -2267,8 +2275,9 @@ defmodule Crawler.Store.ExportRun do
 
       record ->
         with {:ok, helper} <- admit(record.helper, record.epoch, job),
-             {:ok, helper} <- settle_helper(helper, record.epoch, job.id, outcome) do
-          record = settling(%{record | helper: helper}, job.id)
+             {:ok, helper} <- settle_helper(helper, record.epoch, job.id, outcome),
+             {:ok, record} <- rested(%{record | helper: helper}, job.id) do
+          record = settling(record, job.id)
           {:ok, progress(put(state, key, record), key)}
         else
           error -> error

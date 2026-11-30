@@ -3,7 +3,8 @@ defmodule Crawler.Export.StagedIO do
   Bounded private staging plans, encodings and verified reads. Call from a funded
   producer or finalizer.
 
-  Plans contain descriptors and trusted budget capsules, never payloads. The
+  Plans contain descriptors and the digest of their file, never payloads. A
+  metadata file has its trusted budget capsules, which the digest pins. The
   owner must reserve Resources credit before sending any backing to a worker.
   `Funding.validate/4` validates that reservation against the real ledger. At use time,
   the worker checks the existing protected Authority grant and execution lease.
@@ -26,7 +27,7 @@ defmodule Crawler.Export.StagedIO do
   Retained credit pays existing structures, backing credit proves borrowed root
   bytes, and overlap credit pays incremental allocations; the roles never pool.
   Replay validates both collections, then drops the decoded original collection
-  before render. Its immutable disk copy and trusted budget capsule remain.
+  before render. Its immutable disk copy remains.
   """
 
   alias Crawler.Analysis
@@ -49,12 +50,12 @@ defmodule Crawler.Export.StagedIO do
     end
   end
 
-  defp producer_authorized(funding, plan) do
+  defp producer_authorized(funding, plan, budget) do
     with :ok <- authorized(funding, plan.bytes),
          true <- funding.unavailable == plan.unavailable or {:error, :funding_lineage_mismatch},
-         true <- plan.bound_budget.retained >= plan.unavailable or {:error, :invalid_lineage},
+         true <- budget.retained >= plan.unavailable or {:error, :invalid_lineage},
          true <-
-           funding.retained_capacity >= plan.bound_budget.retained - plan.unavailable or
+           funding.retained_capacity >= budget.retained - plan.unavailable or
              {:error, {:limit, :retained_capacity}},
          :ok <- root_authorized(funding, plan.root_ownership, plan.root_bytes) do
       :ok
@@ -83,7 +84,6 @@ defmodule Crawler.Export.StagedIO do
          | kind: :source,
            area: :source,
            source_revision: source_revision,
-           source_digest: plan.digest,
            root_ownership: root_ownership,
            root_bytes: :binary.referenced_byte_size(bytes)
        }}
@@ -154,10 +154,8 @@ defmodule Crawler.Export.StagedIO do
          source_bytes: source.bytes,
          analysis_revision: analysis.revision,
          css_revision: css_revision,
-         analysis_budget: analysis.budget,
-         original_budget: original.budget,
-         bound_budget: bound.budget,
-         decoded_bytes: decoded_bytes,
+         limit: budget.limit,
+         occurrences: budget.counts.occurrences,
          read_capacity: replacement,
          edges_digest: Plan.edge_digest(bound.occurrences),
          unavailable: unavailable,
@@ -172,7 +170,7 @@ defmodule Crawler.Export.StagedIO do
 
   @doc "Encode the planned bundle; the caller passes the same inputs it planned."
   def encode(%Plan{kind: :metadata} = plan, analysis, original, bound, funding) do
-    with :ok <- producer_authorized(funding, plan),
+    with :ok <- producer_authorized(funding, plan, bound.budget),
          {:ok, reserved} <- Budget.reserve(bound.budget, plan.bytes) do
       lineage = %{unavailable: plan.unavailable, root: plan.root_ownership}
 
@@ -200,15 +198,12 @@ defmodule Crawler.Export.StagedIO do
   def replay(%Plan{kind: :metadata} = plan, receipt, funding) do
     with :ok <- authorized(funding, plan.read_capacity + 1),
          true <- funding.unavailable == plan.unavailable or {:error, :funding_lineage_mismatch},
-         {:ok, empty} <-
-           Budget.refund(
-             plan.bound_budget,
-             plan.bound_budget.retained - plan.unavailable
-           ),
-         {:ok, reserved} <- Budget.reserve(empty, plan.read_capacity + 1),
+         true <-
+           plan.unavailable + plan.read_capacity < plan.limit or
+             {:error, {:limit, :analysis_bytes}},
          {:ok, bytes} <- read_exact(plan, receipt),
          {:ok, source} <- read_exact(source_plan(plan), receipt) do
-      decode(plan, bytes, source, reserved, funding)
+      decode(plan, bytes, source, funding)
     end
   end
 
@@ -221,22 +216,30 @@ defmodule Crawler.Export.StagedIO do
       digest: plan.source_digest
     }
 
-  defp decode(_plan, <<131, 80, _::binary>>, _source, _reserved, _funding),
+  # Of what a metadata file takes to read, the rest is its encoding.
+  defp decoded_bytes(plan), do: plan.read_capacity - plan.bytes
+
+  defp decode(_plan, <<131, 80, _::binary>>, _source, _funding),
     do: {:error, :compressed_metadata}
 
-  defp decode(plan, bytes, source, reserved, funding) do
+  defp decode(plan, bytes, source, funding) do
+    decoded = decoded_bytes(plan)
+
     with :ok <- authorized(funding, plan.read_capacity + 1),
          {stripped, used} <- :erlang.binary_to_term(bytes, [:safe, :used]),
          true <- used == plan.bytes or {:error, :trailing_metadata},
          {:ok, bundle} <- attach(stripped, source),
          :ok <- capsules(plan, bundle),
-         {:ok, measured} <- Plan.measure(bundle, plan.decoded_bytes),
-         true <- measured == plan.decoded_bytes or {:error, :metadata_shape_mismatch},
+         {:ok, measured} <- Plan.measure(bundle, decoded),
+         true <- measured == decoded or {:error, :metadata_shape_mismatch},
+         held = bundle.bound.budget,
+         {:ok, empty} <- Budget.refund(held, held.retained - plan.unavailable),
+         {:ok, reserved} <- Budget.reserve(empty, plan.read_capacity + 1),
          {:ok, budget} <- Budget.settle(reserved, plan.read_capacity + 1, plan.read_capacity),
          {:ok, original_bytes} <-
-           Plan.measure(Map.delete(bundle.original, :budget), plan.decoded_bytes),
+           Plan.measure(Map.delete(bundle.original, :budget), decoded),
          {:ok, budget} <- Budget.refund(budget, original_bytes) do
-      analysis = %{bundle.analysis | budget: %{budget | counts: plan.analysis_budget.counts}}
+      analysis = %{bundle.analysis | budget: %{budget | counts: bundle.analysis.budget.counts}}
       bound = %{bundle.bound | budget: budget}
 
       with {:ok, _} <- Analysis.continuation_budget(analysis, bound),
@@ -244,7 +247,7 @@ defmodule Crawler.Export.StagedIO do
         {:ok,
          %{
            analysis: analysis,
-           original_budget: plan.original_budget,
+           original_budget: bundle.original.budget,
            bound: bound,
            css_revision: plan.css_revision,
            source_revision: plan.source_revision
@@ -272,8 +275,8 @@ defmodule Crawler.Export.StagedIO do
          css_revision == plan.css_revision and
          lineage == %{unavailable: plan.unavailable, root: plan.root_ownership} and
          byte_size(analysis.regions[analysis.root].source) <= plan.root_bytes and
-         analysis.budget == plan.analysis_budget and
-         original.budget == plan.original_budget and bound.budget == plan.bound_budget and
+         bound.budget.limit == plan.limit and
+         bound.budget.counts.occurrences == plan.occurrences and
          original.source_revision == plan.analysis_revision and
          bound.source_revision == plan.analysis_revision and
          same_bindings?(original.occurrences, bound.occurrences),

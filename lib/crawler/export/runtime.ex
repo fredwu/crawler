@@ -117,9 +117,10 @@ defmodule Crawler.Export.Runtime do
     end
   end
 
-  def public_manifest(runtime, snapshot, max_manifest_bytes, %Funding{} = funding) do
+  @doc "Stage the public manifest of the export `id` from `Finalizer.add_entries/2`."
+  def public_manifest(runtime, id, entries, %Funding{} = funding) do
     with :ok <- finalizer(runtime),
-         {:ok, plan, bytes} <- Finalizer.public_manifest(snapshot, max_manifest_bytes, funding),
+         {:ok, plan, bytes} <- Finalizer.public_manifest(id, entries, funding),
          :ok <- narrow(funding, bytes),
          do: write_plan(runtime, plan, bytes, funding)
   end

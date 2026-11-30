@@ -1,8 +1,8 @@
 defmodule Crawler.Export.Renders do
   @moduledoc false
 
-  # Renders a sealed snapshot's artifacts with bounded concurrency inside the
-  # finalizer execution.
+  # Renders one batch of a sealed export's artifacts with bounded concurrency
+  # inside the finalizer execution.
   #
   # Each rewritten artifact renders in a linked helper process. The executor
   # reserves the helper's workspace with the helper as a second holder, so the
@@ -22,7 +22,7 @@ defmodule Crawler.Export.Renders do
   # until it is staged. When no render is left to drain, the executor gives the
   # other parked outputs up and renders them again later, so that the last
   # request waits alone through the Store's credit back-off, as a serial render
-  # would. Artifacts start in snapshot order, and a failure reports the first
+  # would. Artifacts start in batch order, and a failure reports the first
   # failing artifact in that order.
 
   alias Crawler.Deadline
@@ -49,11 +49,11 @@ defmodule Crawler.Export.Renders do
     failure: nil
   ]
 
-  def run(owned, runtime, %{snapshot: snapshot, staged: staged}, workers) do
+  def run(owned, runtime, %{snapshot: snapshot, staged: staged, targets: targets}, workers) do
     queue =
-      snapshot.artifacts
+      targets
       |> Enum.with_index()
-      |> Enum.map(fn {{target, artifact}, index} -> {index, target, artifact, :sized} end)
+      |> Enum.map(fn {target, index} -> {index, target, snapshot.artifacts[target], :sized} end)
 
     loop(%__MODULE__{
       owned: owned,
@@ -406,9 +406,9 @@ defmodule Crawler.Export.Renders do
   # its edges, the artifacts those edges name, and its two staged plans.
   defp slice(state, target, artifact, edges) do
     artifacts =
-      Enum.reduce(edges, %{target => artifact}, fn {_id, edge}, artifacts ->
-        case Map.fetch(state.snapshot.artifacts, edge.target) do
-          {:ok, child} -> Map.put(artifacts, edge.target, child)
+      Enum.reduce(edges, %{target => artifact}, fn {{child, _url}, _indexes}, artifacts ->
+        case Map.fetch(state.snapshot.artifacts, child) do
+          {:ok, found} -> Map.put(artifacts, child, found)
           :error -> artifacts
         end
       end)
@@ -431,8 +431,9 @@ defmodule Crawler.Export.Renders do
     ]
 
     with {:ok, bytes} <- measure_all(terms, limit) do
-      Enum.reduce_while(edges, {:ok, bytes + @slice_overhead}, fn {_id, edge}, {:ok, bytes} ->
-        case Plan.measure(Map.get(state.snapshot.artifacts, edge.target), limit) do
+      Enum.reduce_while(edges, {:ok, bytes + @slice_overhead}, fn {{child, _url}, _indexes},
+                                                                  {:ok, bytes} ->
+        case Plan.measure(Map.get(state.snapshot.artifacts, child), limit) do
           {:ok, more} -> {:cont, {:ok, bytes + more + 96}}
           error -> {:halt, error}
         end

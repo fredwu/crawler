@@ -94,20 +94,16 @@ defmodule Crawler.Export.StageTest do
       lexical = bound
       assert bound.path == export.assignment.lexical_path
       assert bound.source_path == export.assignment.source_path
-      assert row.edges == Plan.compact_edges(prepared.collection.occurrences)
+      assert row.edges == %{{nil, "https://stage.test/child"} => [1, 0]}
 
       assert [_one] =
                Path.wildcard(Path.join([runtime.recovery_receipt.stage, "metadata", "**", "*"]))
                |> Enum.filter(&File.regular?/1)
 
       assert lexical.analysis_revision === prepared.analysis.revision
-      assert lexical.original_budget === prepared.collection.budget
-      assert bound.original_budget === prepared.collection.budget
-      assert bound.bound_budget.counts === prepared.collection.budget.counts
-      assert bound.bound_budget.retained > prepared.collection.budget.retained
+      assert bound.occurrences === prepared.collection.budget.counts.occurrences
       assert bound.unavailable === page.credit.unavailable
-      assert bound.bound_budget.limit === prepared.analysis.budget.limit
-      assert bound.bound_budget.caps === prepared.analysis.budget.caps
+      assert bound.limit === prepared.analysis.budget.limit
       assert bound.edges_digest === Plan.edge_digest(prepared.collection.occurrences)
       assert bound.source_revision === page.source_revision
       refute bound.analysis_revision === page.source_revision
@@ -932,7 +928,7 @@ defmodule Crawler.Export.StageTest do
 
                        with_funding(
                          owned,
-                         plan.bound_budget.limit - plan.unavailable,
+                         plan.limit - plan.unavailable,
                          plan.unavailable,
                          fn funding ->
                            assert {:ok, output_plan, bytes, stats} =
@@ -971,10 +967,8 @@ defmodule Crawler.Export.StageTest do
                                     Path.basename(snapshot.artifacts[child].path) <> "#loop"
 
                            assert output =~ "https://stage.test/missing#safe"
-                           assert stats.budget.caps === plan.bound_budget.caps
-
-                           assert stats.budget.counts.occurrences ===
-                                    plan.bound_budget.counts.occurrences
+                           assert stats.budget.limit === plan.limit
+                           assert stats.budget.counts.occurrences === plan.occurrences
 
                            assert is_reference(operation)
                            :ok
@@ -1257,7 +1251,8 @@ defmodule Crawler.Export.StageTest do
 
         key = {runtime.opts.scope, runtime.opts.generation}
         target = runtime.job.id
-        %{bound: bound, edges: edges, descriptor: descriptor} = row(runtime)
+        %{bound: bound, descriptor: descriptor} = row(runtime)
+        edges = Plan.compact_edges(page.interpretation.occurrences)
         plan = helper(runtime).staged[bound.operation]
         second = make_ref()
         third = make_ref()
@@ -1450,9 +1445,10 @@ defmodule Crawler.Export.StageTest do
                          Stage.refresh(runtime, batch, fn row, replay, credit, _consume ->
                            assert replay.source_revision === row.descriptor.source_revision
                            assert replay.analysis.revision === row.descriptor.analysis_revision
-                           assert replay.original_budget === row.lexical.original_budget
-                           assert replay.bound.budget.counts === row.lexical.bound_budget.counts
-                           assert replay.bound.budget.peak >= row.lexical.bound_budget.peak
+                           assert replay.original_budget.limit === row.lexical.limit
+
+                           assert replay.bound.budget.counts.occurrences ===
+                                    row.lexical.occurrences
 
                            assert replay.analysis.limits ===
                                     Map.new(

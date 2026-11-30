@@ -15,7 +15,9 @@ defmodule Crawler.Export.Manifest do
   analysis, archive outputs, and the public manifest. The filesystem owner separately
   enforces actual writes. Reservations stay charged until `release/2` drops an
   unpublished staged file that no record references, or the export ends.
-  Record charges are the structural walk of the export plan measure (Crawler.Export.Plan).
+  A record charges what it takes beside the terms that other records have
+  (`Crawler.Export.Plan.entry/4`). A write also pays its entry in the filesystem
+  owner. A rendered output is remembered by its target alone.
   """
 
   alias Crawler.Export.Paths
@@ -37,6 +39,11 @@ defmodule Crawler.Export.Manifest do
     :max_file_bytes,
     :max_files
   ]
+  # An entry in a set of the manifest, beside the term that it has.
+  @set_entry 40
+  # What the filesystem owner keeps for a staged file beside its path.
+  @file_bytes 224
+
   @derive {Inspect, only: [:id, :state, :bytes, :files, :metadata_bytes]}
   defstruct [
     :id,
@@ -52,7 +59,7 @@ defmodule Crawler.Export.Manifest do
     public_ids: MapSet.new(),
     representation_ids: MapSet.new(),
     writes: %{},
-    written_paths: MapSet.new(),
+    paths: %{},
     rendered: %{},
     bytes: 0,
     files: 0,
@@ -118,7 +125,7 @@ defmodule Crawler.Export.Manifest do
 
   @doc "The charge of the record that `admit/4` stores."
   def admission_bytes(target, representation_id, interpretation_id) do
-    charge(target, %{
+    charge(:targets, target, %{
       representation_id: representation_id,
       interpretation_id: interpretation_id,
       outcome: nil
@@ -131,7 +138,7 @@ defmodule Crawler.Export.Manifest do
          true <- Paths.relative_file?(path) or {:error, :invalid_staged_path},
          true <- (is_integer(bytes) and bytes >= 0) or {:error, :invalid_size},
          false <- Map.has_key?(state.writes, ticket),
-         false <- MapSet.member?(state.written_paths, {area, path}),
+         false <- path_reserved?(state, area, path),
          :ok <- bound(bytes, state.limits.max_file_bytes, :max_file_bytes),
          :ok <- bound(state.bytes + bytes, state.limits.max_staged_bytes, :max_staged_bytes),
          :ok <- bound(state.files + 1, state.limits.max_files, :max_files),
@@ -142,20 +149,14 @@ defmodule Crawler.Export.Manifest do
              state.limits.max_staged_metadata_bytes,
              :max_staged_metadata_bytes
            ),
-         {:ok, state} <-
-           put_record(state, :writes, ticket, %{
-             area: area,
-             path: path,
-             bytes: bytes,
-             written?: false
-           }) do
+         {:ok, state} <- put_record(state, :writes, ticket, {area, path, bytes, false}) do
       {:ok,
        %{
          state
          | bytes: state.bytes + bytes,
            files: state.files + 1,
            staged_metadata_bytes: state.staged_metadata_bytes + metadata,
-           written_paths: MapSet.put(state.written_paths, {area, path})
+           paths: put_path(state.paths, area, path)
        }}
     else
       true -> {:error, :reservation_exists}
@@ -164,19 +165,31 @@ defmodule Crawler.Export.Manifest do
   end
 
   def written(state, ticket) do
-    with :ok <- active(state), %{written?: false} = record <- state.writes[ticket] do
-      put_record(state, :writes, ticket, %{record | written?: true})
+    with :ok <- active(state), {area, path, bytes, false} <- state.writes[ticket] do
+      put_record(state, :writes, ticket, {area, path, bytes, true})
     else
       nil -> {:error, :unknown_reservation}
-      %{written?: true} -> {:error, :already_written}
+      {_area, _path, _bytes, true} -> {:error, :already_written}
       error -> error
     end
   end
 
-  @doc "Drop a written, unreferenced staged write while admitting, refunding its budgets."
+  defp path_reserved?(state, area, path),
+    do: match?(%{^area => %{^path => _}}, state.paths)
+
+  # Each area has its own paths, so that a path needs no key beside it.
+  defp put_path(paths, area, path),
+    do: Map.update(paths, area, %{path => true}, &Map.put(&1, path, true))
+
+  defp drop_path(paths, area, path), do: Map.update!(paths, area, &Map.delete(&1, path))
+
+  @doc """
+  Drop a written, unreferenced staged write while admitting, refunding its budgets.
+  No later version of a file has its path.
+  """
   def release(state, ticket) do
     with :ok <- admitting(state),
-         %{written?: true, area: area, bytes: bytes} = record <- state.writes[ticket],
+         {area, path, bytes, true} = record <- state.writes[ticket],
          true <- area in [:source, :metadata] or {:error, :invalid_area} do
       metadata = if area == :metadata, do: bytes, else: 0
 
@@ -184,14 +197,15 @@ defmodule Crawler.Export.Manifest do
        %{
          state
          | writes: Map.delete(state.writes, ticket),
-           metadata_bytes: state.metadata_bytes - charge(ticket, record),
+           paths: drop_path(state.paths, area, path),
+           metadata_bytes: state.metadata_bytes - charge(:writes, ticket, record),
            bytes: state.bytes - bytes,
            files: state.files - 1,
            staged_metadata_bytes: state.staged_metadata_bytes - metadata
        }}
     else
       nil -> {:error, :unknown_reservation}
-      %{} -> {:error, :unknown_reservation}
+      {_area, _path, _bytes, false} -> {:error, :unknown_reservation}
       error -> error
     end
   end
@@ -206,7 +220,7 @@ defmodule Crawler.Export.Manifest do
          true <-
            (handle?(attrs[:source_handle]) and handle?(attrs[:source_revision])) or
              {:error, :invalid_source},
-         %{area: :source, written?: true} <- state.writes[attrs[:source_ticket]],
+         {:source, _path, _bytes, true} <- state.writes[attrs[:source_ticket]],
          {:ok, url} <- Paths.online(attrs[:final_url]),
          :ok <-
            bound(
@@ -217,7 +231,6 @@ defmodule Crawler.Export.Manifest do
       record = %{
         source_handle: attrs.source_handle,
         source_revision: attrs.source_revision,
-        source_ticket: attrs.source_ticket,
         content_type: Paths.content_type(attrs[:content_type]),
         url: url
       }
@@ -226,7 +239,7 @@ defmodule Crawler.Export.Manifest do
     else
       true -> {:error, :response_exists}
       nil -> {:error, :unstaged_source}
-      %{} -> {:error, :unstaged_source}
+      {_area, _path, _bytes, _written?} -> {:error, :unstaged_source}
       error -> error
     end
   end
@@ -237,26 +250,13 @@ defmodule Crawler.Export.Manifest do
          %{source_revision: revision} <- state.responses[admitted.representation_id],
          true <- attrs[:source_revision] === revision or {:error, :source_revision_mismatch},
          {:ok, payload} <- payload(attrs),
-         {:ok, path} <-
-           Paths.artifact(
-             attrs[:public_id],
-             state.responses[admitted.representation_id].content_type
-           ),
+         true <- Paths.public_id?(attrs[:public_id]) or {:error, :invalid_public_id},
          false <- Map.has_key?(state.interpretations, target),
          false <- MapSet.member?(state.public_ids, attrs.public_id),
          :ok <-
            bound(map_size(state.interpretations) + 1, state.limits.max_artifacts, :max_artifacts),
-         {:ok, state} <-
-           put_record(
-             state,
-             :interpretations,
-             target,
-             Map.merge(payload, %{
-               id: attrs.public_id,
-               path: path,
-               source_revision: revision
-             })
-           ) do
+         record = interpretation(payload, attrs.public_id),
+         {:ok, state} <- put_record(state, :interpretations, target, record) do
       {:ok, %{state | public_ids: MapSet.put(state.public_ids, attrs.public_id)}}
     else
       true -> {:error, :artifact_exists}
@@ -265,20 +265,29 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  def put_edges(state, source, occurrences) when is_list(occurrences) do
+  @doc "Stores the `edges/2` of an interpretation's occurrences."
+  def put_edges(state, source, edges) when is_map(edges) do
+    count = edge_count(edges)
+
     with :ok <- admitting(state),
-         %{analysis_revision: revision, render_mode: mode} <- state.interpretations[source],
-         true <- mode != :copy or occurrences == [] or {:error, :copy_has_occurrences},
+         %{render_mode: mode} <- state.interpretations[source],
+         true <- mode != :copy or edges == %{} or {:error, :copy_has_occurrences},
          false <- Map.has_key?(state.edges, source),
-         :ok <- bound(state.edge_count + length(occurrences), state.limits.max_edges, :max_edges),
-         {:ok, edges} <- edges(occurrences, revision),
+         :ok <- bound(state.edge_count + count, state.limits.max_edges, :max_edges),
          {:ok, state} <- put_record(state, :edges, source, edges) do
-      {:ok, %{state | edge_count: state.edge_count + map_size(edges)}}
+      {:ok, %{state | edge_count: state.edge_count + count}}
     else
       true -> {:error, :edges_exist}
       nil -> {:error, :unknown_artifact}
       error -> error
     end
+  end
+
+  defp edge_count(edges) do
+    Enum.reduce(edges, 0, fn
+      {_edge, indexes}, count when is_list(indexes) -> count + length(indexes)
+      _edge, count -> count + 1
+    end)
   end
 
   def settle(state, target, %Outcome{} = outcome) do
@@ -298,45 +307,40 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  @response_keys [:source_handle, :content_type, :url]
+  defp written?(state), do: Enum.all?(state.writes, fn {_, write} -> elem(write, 3) end)
 
   @doc "Whether `seal/3` would accept this manifest. It builds nothing."
   def sealable(state, epoch, token) do
     with :ok <- admitting(state),
          true <- epoch === state.epoch or {:error, :stale_epoch},
          true <- handle?(token) or {:error, :invalid_seal},
-         true <-
-           Enum.all?(state.writes, fn {_, write} -> write.written? end) or
-             {:error, :pending_writes},
+         true <- written?(state) or {:error, :pending_writes},
          true <-
            Enum.all?(state.targets, fn {_, target} -> not is_nil(target.outcome) end) or
              {:error, :pending_outcomes},
          do: eligible(state)
   end
 
+  # A snapshot is a map of artifacts and one of edges, which a batch or a page with
+  # many links makes a tree.
+  @snapshot_entry Retained.entry_bytes(33, nil)
+
   @doc """
-  The bytes that a copy of `seal/3`'s snapshot takes, measured from the records
-  of a sealable manifest before the snapshot exists.
+  The bytes that a copy of an empty snapshot takes, and what `target`, which has
+  succeeded, adds to a snapshot that has it. Both are measured before the snapshot
+  exists.
   """
-  def snapshot_bytes(state, token, limit) do
-    skeleton = %Snapshot{
-      id: state.id,
-      seal_token: token,
-      artifacts: %{},
-      targets: %{},
-      edges: %{}
-    }
+  def snapshot_bytes(state, token, limit),
+    do: Retained.copy_bytes(%{empty_snapshot(state) | seal_token: token}, limit)
 
-    artifacts = Enum.count(state.targets, fn {_, record} -> record.outcome == :succeeded end)
+  def artifact_bytes(state, target, limit) do
+    record = state.targets[target]
+    edges = state.edges[target]
+    terms = [target, target, artifact(state, target, record), edges]
 
-    entries = %{
-      target: Retained.entry_bytes(map_size(state.targets)),
-      artifact: 2 * Retained.entry_bytes(artifacts)
-    }
-
-    with {:ok, bytes} <- Retained.copy_bytes(skeleton, limit) do
-      Enum.reduce_while(state.targets, {:ok, bytes}, fn {target, record}, {:ok, bytes} ->
-        case target_bytes(state, target, record, entries, limit - bytes) do
+    with {:ok, bytes} <- sum_bytes(terms, 2 * @snapshot_entry, limit) do
+      Enum.reduce_while(edges, {:ok, bytes}, fn {{child, _url}, _indexes}, {:ok, bytes} ->
+        case child_bytes(state, child, limit - bytes) do
           {:ok, more} -> {:cont, {:ok, bytes + more}}
           error -> {:halt, error}
         end
@@ -344,32 +348,13 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  # Each target is measured alone, so the walk's own bounds hold for one target
-  # and not for the number of them.
-  defp target_bytes(state, target, record, entries, limit) do
-    with {:ok, bytes} <- sum_bytes([target, record], entries.target, limit),
-         {:ok, more} <- artifact_bytes(state, target, record, entries.artifact, limit - bytes),
-         do: {:ok, bytes + more}
+  # A child that has not succeeded has only its outcome.
+  defp child_bytes(state, child, limit) do
+    case child(state, child) do
+      nil -> {:ok, 0}
+      record -> sum_bytes([child, record], @snapshot_entry, limit)
+    end
   end
-
-  # One entry of the artifacts and one of the edges, each under its own copy of
-  # the target's key.
-  defp artifact_bytes(state, target, %{outcome: :succeeded} = record, entries, limit) do
-    response = state.responses[record.representation_id]
-    artifact = state.interpretations[target]
-    fields = Retained.entry_bytes(map_size(artifact) + length(@response_keys))
-
-    terms = [
-      target,
-      target,
-      artifact,
-      state.edges[target] | Map.values(Map.take(response, @response_keys))
-    ]
-
-    sum_bytes(terms, entries + fields * length(@response_keys), limit)
-  end
-
-  defp artifact_bytes(_state, _target, _record, _entries, _limit), do: {:ok, 0}
 
   defp sum_bytes(terms, base, limit) do
     Enum.reduce_while(terms, {:ok, base}, fn term, {:ok, bytes} ->
@@ -380,37 +365,103 @@ defmodule Crawler.Export.Manifest do
     end)
   end
 
+  @doc "Ends admission. `snapshot/2` then reads what the finalizer renders."
   def seal(state, epoch, token) do
-    with :ok <- sealable(state, epoch, token) do
-      artifacts =
-        for {target, %{outcome: :succeeded} = record} <- state.targets, into: %{} do
-          response = state.responses[record.representation_id]
+    with :ok <- sealable(state, epoch, token),
+         do: {:ok, %{forget_staged(state) | state: :finalizing, seal_token: token}}
+  end
 
-          {target, Map.merge(state.interpretations[target], Map.take(response, @response_keys))}
-        end
+  @doc """
+  The artifacts of `targets`, which have succeeded, with their edges, and of each
+  target that an edge names, what a reference to it needs.
+  """
+  def snapshot(%{state: :finalizing} = state, targets) do
+    edges = Map.take(state.edges, targets)
 
-      snapshot = %Snapshot{
-        id: state.id,
-        seal_token: token,
-        artifacts: artifacts,
-        targets: state.targets,
-        edges: Map.take(state.edges, Map.keys(artifacts))
-      }
+    children =
+      for {_source, edges} <- edges, {{child, _url}, _indexes} <- edges, reduce: %{} do
+        children -> put_child(children, child, child(state, child))
+      end
 
-      {:ok, snapshot, %{state | state: :finalizing, seal_token: token}}
+    {artifacts, others} = Map.split_with(children, &is_map_key(elem(&1, 1), :path))
+    own = for target <- targets, into: artifacts, do: {target, artifact(state, target)}
+    %{empty_snapshot(state) | artifacts: own, targets: others, edges: edges}
+  end
+
+  defp put_child(children, _child, nil), do: children
+  defp put_child(children, child, record), do: Map.put(children, child, record)
+
+  defp child(state, target) do
+    case state.targets[target] do
+      nil ->
+        nil
+
+      %{outcome: :succeeded} = record ->
+        artifact = artifact(state, target, record)
+        %{id: artifact.id, path: artifact.path}
+
+      %{outcome: outcome} ->
+        %{outcome: outcome}
     end
   end
 
-  def artifacts(%Snapshot{} = snapshot),
-    do: Enum.sort_by(snapshot.artifacts, fn {_, artifact} -> artifact.path end)
+  defp empty_snapshot(state) do
+    %Snapshot{
+      id: state.id,
+      seal_token: state.seal_token,
+      artifacts: %{},
+      targets: %{},
+      edges: %{}
+    }
+  end
+
+  # No file is staged before the seal any more, so no write needs its record to be
+  # refunded, or its path to be refused. The plans still have the tickets and the
+  # paths, and the filesystem owner the files.
+  defp forget_staged(state) do
+    refund =
+      Enum.reduce(state.writes, 0, fn {ticket, {_area, path, _bytes, _written?} = write}, bytes ->
+        {:ok, kept} = Plan.measure([ticket | path], state_limit())
+        bytes + charge(:writes, ticket, write) - file_bytes(path) - kept
+      end)
+
+    %{state | writes: %{}, paths: %{}, metadata_bytes: state.metadata_bytes - refund}
+  end
+
+  defp artifact(state, target), do: artifact(state, target, state.targets[target])
+
+  # The path follows from the ID and the content type.
+  defp artifact(state, target, %{representation_id: representation}) do
+    response = state.responses[representation]
+    interpretation = state.interpretations[target]
+    {:ok, path} = Paths.artifact(interpretation.id, response.content_type)
+
+    %{
+      id: interpretation.id,
+      path: path,
+      url: response.url,
+      content_type: response.content_type,
+      source_handle: response.source_handle,
+      source_revision: response.source_revision,
+      render_mode: interpretation.render_mode,
+      analysis_revision: interpretation.analysis_revision,
+      analysis_handle: interpretation.analysis_handle
+    }
+  end
+
+  @doc "The artifacts that a snapshot is of, without those that only an edge names."
+  def artifacts(%Snapshot{} = snapshot) do
+    snapshot.artifacts
+    |> Map.take(Map.keys(snapshot.edges))
+    |> Enum.sort_by(fn {_, artifact} -> artifact.path end)
+  end
 
   def resolve(%Snapshot{} = snapshot, source, occurrence) do
     with %{analysis_revision: revision, path: path} <- snapshot.artifacts[source],
          true <- occurrence.source_revision === revision,
-         %{target: target, url: url} <- get_in(snapshot.edges, [source, occurrence.id]),
-         true <- target === occurrence.target,
-         {:ok, supplied_url} <- Paths.online(occurrence.url),
-         true <- supplied_url === url do
+         target = occurrence.target,
+         {:ok, url} <- Paths.online(occurrence.url),
+         true <- is_map_key(Map.get(snapshot.edges, source, %{}), {target, url}) do
       case snapshot.artifacts[target] do
         %{path: target_path} ->
           with {:ok, relative} <- Paths.relative(path, target_path), do: {:local, relative}
@@ -425,21 +476,31 @@ defmodule Crawler.Export.Manifest do
 
   def rendered(state, token, target, ticket) do
     with :ok <- finalizing(state, token),
-         %{path: path} <- state.interpretations[target],
-         %{outcome: :succeeded} <- state.targets[target],
-         %{area: :archive, path: ^path, written?: true} <- state.writes[ticket],
-         false <- Map.has_key?(state.rendered, target) do
-      put_record(state, :rendered, target, ticket)
+         %{id: id} <- state.interpretations[target],
+         %{outcome: :succeeded} = record <- state.targets[target],
+         {:ok, path} <-
+           Paths.artifact(id, state.responses[record.representation_id].content_type),
+         {:archive, ^path, _bytes, true} = write <- state.writes[ticket],
+         false <- Map.has_key?(state.rendered, target),
+         {:ok, state} <- put_record(state, :rendered, target, ticket) do
+      {:ok,
+       %{
+         state
+         | writes: Map.delete(state.writes, ticket),
+           paths: drop_path(state.paths, :archive, path),
+           metadata_bytes: state.metadata_bytes - charge(:writes, ticket, write)
+       }}
     else
       true -> {:error, :already_rendered}
       nil -> {:error, :unrendered_artifact}
       %{} -> {:error, :unrendered_artifact}
+      {_area, _path, _bytes, _written?} -> {:error, :unrendered_artifact}
       error -> error
     end
   end
 
   @doc "The charge of the record that `rendered/4` stores."
-  def rendered_bytes(target, ticket), do: charge(target, ticket)
+  def rendered_bytes(target, ticket), do: charge(:rendered, target, ticket)
 
   def validate_commit(state, token, manifest_ticket) do
     with :ok <- finalizing(state, token),
@@ -447,14 +508,12 @@ defmodule Crawler.Export.Manifest do
            Enum.all?(state.targets, fn {target, record} ->
              record.outcome != :succeeded or Map.has_key?(state.rendered, target)
            end) or {:error, :unrendered_artifact},
-         true <-
-           Enum.all?(state.writes, fn {_, write} -> write.written? end) or
-             {:error, :pending_writes},
-         %{area: :archive, path: "manifest.json", written?: true} <- state.writes[manifest_ticket] do
+         true <- written?(state) or {:error, :pending_writes},
+         {:archive, "manifest.json", _bytes, true} <- state.writes[manifest_ticket] do
       :ok
     else
       nil -> {:error, :missing_public_manifest}
-      %{} -> {:error, :missing_public_manifest}
+      {_area, _path, _bytes, _written?} -> {:error, :missing_public_manifest}
       error -> error
     end
   end
@@ -473,33 +532,40 @@ defmodule Crawler.Export.Manifest do
     with :ok <- active(state), do: {:ok, %{state | state: :cancelled}}
   end
 
-  def public_manifest(%Snapshot{} = snapshot) do
-    resources =
-      for {_, artifact} <- artifacts(snapshot),
-          do: Map.take(artifact, [:id, :path, :content_type, :url])
+  def public_manifest(id, resources, references),
+    do: %{format: 1, id: id, resources: resources, references: references}
 
-    references =
-      for {source, artifact} <- artifacts(snapshot),
-          {_occurrence_id, edge} <-
-            Enum.sort_by(Map.get(snapshot.edges, source, %{}), fn {_, edge} -> edge.index end) do
-        target = snapshot.artifacts[edge.target]
+  @doc "The public entry of one artifact."
+  def resource(artifact), do: Map.take(artifact, [:id, :path, :content_type, :url])
 
-        outcome =
-          case snapshot.targets[edge.target] do
-            nil -> :absent
-            record -> record.outcome
-          end
+  @doc "The references of one artifact, in the order of their edges."
+  def references(%Snapshot{} = snapshot, source, artifact) do
+    for {index, target, url} <- indexed(Map.get(snapshot.edges, source, %{})) do
+      child = snapshot.artifacts[target]
 
-        %{
-          from: artifact.id,
-          edge: edge.index,
-          target: if(target, do: target.id),
-          outcome: outcome,
-          url: edge.url
-        }
-      end
+      %{
+        from: artifact.id,
+        edge: index,
+        target: if(child, do: child.id),
+        outcome: if(child, do: :succeeded, else: outcome(snapshot, target)),
+        url: url
+      }
+    end
+  end
 
-    %{format: 1, id: snapshot.id, resources: resources, references: references}
+  defp outcome(snapshot, target) do
+    case snapshot.targets do
+      %{^target => %{outcome: outcome}} -> outcome
+      _ -> :absent
+    end
+  end
+
+  defp indexed(edges) do
+    Enum.sort(
+      for {{target, url}, indexes} <- edges,
+          index <- List.wrap(indexes),
+          do: {index, target, url}
+    )
   end
 
   def status(state),
@@ -514,25 +580,32 @@ defmodule Crawler.Export.Manifest do
       staged_files: state.files
     }
 
-  defp edges(occurrences, revision) do
-    occurrences
-    |> Enum.with_index()
-    |> Enum.reduce_while({:ok, %{}}, fn {occurrence, index}, {:ok, edges} ->
-      with true <-
-             (not is_nil(occurrence.id) and
-                (is_nil(occurrence.target) or handle?(occurrence.target))) or
-               {:error, :invalid_handle},
-           true <- occurrence.source_revision === revision or {:error, :source_revision_mismatch},
-           false <- Map.has_key?(edges, occurrence.id),
-           {:ok, url} <- Paths.online(occurrence.url) do
-        {:cont,
-         {:ok,
-          Map.put(edges, occurrence.id, %{target: occurrence.target, url: url, index: index})}}
-      else
-        true -> {:halt, {:error, :duplicate_occurrence}}
-        error -> {:halt, error}
-      end
-    end)
+  @doc """
+  The edges of an analysis, by what they refer to: `{target, url}` has its index,
+  or the indexes of all occurrences that refer to the same.
+  """
+  def edges(occurrences, revision) do
+    result =
+      occurrences
+      |> Enum.with_index()
+      |> Enum.reduce_while({:ok, %{}, MapSet.new()}, fn {occurrence, index}, {:ok, edges, ids} ->
+        with true <-
+               (not is_nil(occurrence.id) and
+                  (is_nil(occurrence.target) or handle?(occurrence.target))) or
+                 {:error, :invalid_handle},
+             true <-
+               occurrence.source_revision === revision or {:error, :source_revision_mismatch},
+             false <- MapSet.member?(ids, occurrence.id),
+             {:ok, url} <- Paths.online(occurrence.url) do
+          edges = Map.update(edges, {occurrence.target, url}, index, &[index | List.wrap(&1)])
+          {:cont, {:ok, edges, MapSet.put(ids, occurrence.id)}}
+        else
+          true -> {:halt, {:error, :duplicate_occurrence}}
+          error -> {:halt, error}
+        end
+      end)
+
+    with {:ok, edges, _ids} <- result, do: {:ok, edges}
   end
 
   defp eligible(state) do
@@ -550,33 +623,40 @@ defmodule Crawler.Export.Manifest do
 
   defp payload(%{render_mode: :rewrite} = attrs) do
     if Enum.all?(
-         [attrs[:analysis_revision], attrs[:analysis_handle], attrs[:occurrences_handle]],
+         [attrs[:analysis_revision], attrs[:analysis_handle]],
          &handle?/1
        ) do
-      {:ok,
-       Map.take(attrs, [:render_mode, :analysis_revision, :analysis_handle, :occurrences_handle])}
+      {:ok, Map.take(attrs, [:render_mode, :analysis_revision, :analysis_handle])}
     else
       {:error, :invalid_payload_handle}
     end
   end
 
   defp payload(%{render_mode: :copy}) do
-    {:ok,
-     %{render_mode: :copy, analysis_revision: nil, analysis_handle: nil, occurrences_handle: nil}}
+    {:ok, %{render_mode: :copy, analysis_revision: nil, analysis_handle: nil}}
   end
 
   defp payload(_), do: {:error, :invalid_render_mode}
+
+  defp interpretation(payload, id) do
+    %{
+      id: id,
+      render_mode: payload.render_mode,
+      analysis_revision: payload.analysis_revision,
+      analysis_handle: payload.analysis_handle
+    }
+  end
 
   defp put_record(state, field, key, record) do
     entries = Map.fetch!(state, field)
 
     old =
       case Map.fetch(entries, key) do
-        {:ok, value} -> charge(key, value)
+        {:ok, value} -> charge(field, key, value)
         :error -> 0
       end
 
-    bytes = state.metadata_bytes - old + charge(key, record)
+    bytes = state.metadata_bytes - old + charge(field, key, record)
 
     with :ok <- bound(bytes, state.limits.max_manifest_bytes, :max_manifest_bytes) do
       {:ok,
@@ -584,9 +664,40 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  defp charge(key, value) do
-    case Plan.measure({key, value}, state_limit()) do
-      {:ok, bytes} -> 64 + bytes
+  @doc "What the filesystem owner keeps for a staged file."
+  def file_bytes(path), do: @file_bytes + byte_size(path)
+
+  # A target also names its representation in the set of them, and an
+  # interpretation its ID.
+  defp charge(:targets, target, record), do: entry(target, record) + @set_entry
+
+  # The record in `targets` pays for the key of these.
+  defp charge(:interpretations, _target, record),
+    do: entry(nil, record) + @set_entry
+
+  defp charge(:writes, ticket, {_area, path, _bytes, _written?} = record),
+    do: entry(ticket, record) + @set_entry + file_bytes(path)
+
+  # The output keeps its path in the filesystem owner, after the manifest forgets it.
+  defp charge(:rendered, target, ticket) do
+    case Plan.measure({target, ticket}, state_limit()) do
+      {:ok, bytes} -> @set_entry + @file_bytes + bytes
+      {:error, _} -> state_limit()
+    end
+  end
+
+  defp charge(:edges, target, edges) do
+    case Plan.measure({target, edges}, state_limit()) do
+      {:ok, bytes} -> @set_entry + bytes
+      {:error, _} -> state_limit()
+    end
+  end
+
+  defp charge(:responses, _key, record), do: entry(nil, record)
+
+  defp entry(key, record) do
+    case Plan.entry(key, record, state_limit()) do
+      {:ok, bytes} -> bytes
       {:error, _} -> state_limit()
     end
   end

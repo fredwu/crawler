@@ -51,6 +51,10 @@ defmodule Crawler.Export.Client do
   def seal(opts, epoch, token),
     do: Store.with_credit(opts, fn _retry? -> reply(opts, {:seal, epoch, token}) end)
 
+  @doc "The batch of sealed artifacts after `cursor`, like the first one from `seal/3`."
+  def sealed(opts, epoch, seal, cursor),
+    do: Store.with_credit(opts, fn _retry? -> reply(opts, {:sealed, epoch, seal, cursor}) end)
+
   def refresh_batch(opts, epoch, limit \\ 16),
     do: Store.with_credit(opts, fn _retry? -> refresh_batch_once(opts, epoch, limit) end)
 
