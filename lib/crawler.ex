@@ -125,10 +125,13 @@ defmodule Crawler do
     scope = opts[:scope]
     owner = owning_queue(opts)
 
+    # With its queue, so that no worker that this frees begins a job of another scope.
+    queue = if is_pid(owner), do: opts.queue
+
     disposal =
       cond do
-        not is_nil(opts[:generation]) -> Store.dispose_scope(scope, opts.generation)
-        not is_nil(scope) -> Store.dispose_scope(scope)
+        not is_nil(opts[:generation]) -> Store.dispose_scope(scope, opts.generation, queue)
+        not is_nil(scope) -> Store.dispose_scope(scope, :current, queue)
         true -> :ok
       end
 

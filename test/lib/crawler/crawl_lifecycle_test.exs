@@ -249,7 +249,8 @@ defmodule Crawler.CrawlLifecycleTest do
     assert :ok = Crawler.stop(opts)
     assert Process.info(self(), :trap_exit) == flags
     assert Process.alive?(queue)
-    assert {:normal, %{data: {[], []}}, 1} = OPQ.info(queue)
+    # Its worker asks for more when it has ended.
+    wait(fn -> assert {:normal, %{data: {[], []}}, 1} = OPQ.info(queue) end)
     refute Store.find({page, scope})
     assert Store.ops_count(scope) == 0
     assert Store.inflight_count(scope) == 0

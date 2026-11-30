@@ -332,10 +332,9 @@ defmodule Crawler.Store do
   end
 
   @doc false
-  def dispose_scope(scope), do: call({:dispose_scope, scope})
-
-  @doc false
-  def dispose_scope(scope, generation), do: call({:dispose_scope, scope, generation})
+  # Drops a scope, of any generation when it is `:current`, and releases `queue` with it.
+  def dispose_scope(scope, generation \\ :current, queue \\ nil),
+    do: call({:dispose_scope, scope, generation, queue})
 
   @doc false
   # A reader whose copy of cached rules other executions' credit blocks asks

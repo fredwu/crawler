@@ -208,10 +208,12 @@ defmodule Crawler.Store.CreditPatienceTest do
             :ok = Store.release_resource(receipt)
           end
 
+          send(test, :granted)
           send(test, {:grown, Store.reserve_resource(owned, :scratch, 30_000_000)})
         end)
       end)
 
+    assert_receive :granted
     refute_receive {:grown, _}, 1_200
     send(holder, :settle)
     assert_receive {:grown, {:ok, _receipt}}, 3_000

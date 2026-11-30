@@ -11,6 +11,42 @@ defmodule Crawler.SharedScopeQueueTest do
     end
   end
 
+  # The worker that the stop frees is there while the owner of the queue has not ended yet.
+  test "a stop frees no worker for the job of another scope", context do
+    %{site: site, url: url, req_options: req_options} = context
+    parent = self()
+    {:ok, requests} = Agent.start_link(fn -> %{} end)
+
+    for {path, blocked} <- [{"/retire/owner", :owner}, {"/retire/kept", nil}],
+        do:
+          ReqTestSite.stub(
+            site,
+            "GET",
+            path,
+            &route_response(&1, parent, requests, path, blocked)
+          )
+
+    owner = start_crawl(url <> "/retire/owner", unique_scope("stop"), req_options)
+    assert_receive {:blocked, :owner, handler}
+    on_exit(fn -> send(handler, :release) end)
+    scope = unique_scope("stop-other")
+    start_crawl(url <> "/retire/kept", scope, req_options, queue: owner[:queue])
+
+    stopping =
+      Task.async(fn ->
+        true = :erlang.suspend_process(owner[:queue_owner])
+        spawn_link(fn -> Crawler.stop(owner) end)
+        wait(fn -> refute Store.current?(owner[:scope], owner[:generation], owner[:queue]) end)
+        Process.sleep(300)
+        true = :erlang.resume_process(owner[:queue_owner])
+      end)
+
+    monitor = Process.monitor(owner[:queue_owner])
+    assert Task.await(stopping, 10_000)
+    assert_receive {:DOWN, ^monitor, :process, _, _}
+    refute is_map_key(Agent.get(requests, & &1), "/retire/kept")
+  end
+
   test "a registered external queue uses one PID ownership identity", %{
     site: site,
     url: url,

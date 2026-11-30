@@ -56,14 +56,14 @@ defmodule Crawler.CssSettlementTest do
   # was made for makes the group larger than what was reserved for its snapshot.
   test "a group that grows before a sheet joins it is described again" do
     opts = options("css-grows")
-    hook = hold_described(opts, 12)
+    hold_described(opts)
 
     task =
       Task.async(fn ->
         Execution.run(opts, &resolve(&1, "b{background:var(--b,url(late.png))}"))
       end)
 
-    assert_receive {:described, _pid}, 1_000
+    assert_receive {:described, pid}
 
     assert :ok =
              Execution.run(opts, fn owned ->
@@ -73,16 +73,25 @@ defmodule Crawler.CssSettlementTest do
                :ok
              end)
 
+    # The other execution does not settle the group for this one.
+    wait(fn ->
+      executions = Map.values(:sys.get_state(Store).executions)
+      assert [%{worker: ^pid}] = Enum.filter(executions, &(&1.opts.scope == opts.scope))
+    end)
+
+    :sys.replace_state(CssSheets, fn state ->
+      true = :erlang.resume_process(pid)
+      state
+    end)
+
     assert {:ok, context} = Task.await(task)
-    :sys.remove(CssSheets, hook)
     assert [%{value: "late.png"}] = context.css_tokens.root
   end
 
   defp sheet(opts, n), do: %{opts | url: "https://css.test/grow/#{n}.css"}
 
-  # Holds the first execution that asks for a group's description until `count` sheets
-  # have joined the group.
-  defp hold_described(opts, count) do
+  # Holds the first execution that asks for a group's description.
+  defp hold_described(opts) do
     hook = make_ref()
     test = self()
     group = opts.style_group
@@ -91,19 +100,6 @@ defmodule Crawler.CssSettlementTest do
       nil, {:in, {:"$gen_call", {pid, _}, {:describe, _, {_, _, ^group}}}}, _process ->
         true = :erlang.suspend_process(pid)
         send(test, {:described, pid})
-        {pid, count}
-
-      {pid, 1}, {:in, {:crawler_resource_delivery, _, _, _, _, register}}, _process
-      when elem(register, 0) == :register ->
-        {pid, 0}
-
-      {pid, left}, {:in, {:crawler_resource_delivery, _, _, _, _, register}}, _process
-      when elem(register, 0) == :register and left > 1 ->
-        {pid, left - 1}
-
-      {pid, 0}, {:in, {:crawler_resource_delivery, _, _, _, _, commit}}, _process
-      when elem(commit, 0) == :commit ->
-        :erlang.resume_process(pid)
         :done
 
       state, _event, _process ->
@@ -112,7 +108,6 @@ defmodule Crawler.CssSettlementTest do
 
     :ok = :sys.install(CssSheets, {hook, held, nil})
     on_exit(fn -> :sys.remove(CssSheets, hook) end)
-    hook
   end
 
   # The result was committed and its pictures count as emitted, so it is the one to use.

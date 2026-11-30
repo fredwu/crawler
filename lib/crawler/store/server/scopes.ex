@@ -16,14 +16,12 @@ defmodule Crawler.Store.Server.Scopes do
     {:reply, State.generation(state, scope), state}
   end
 
-  def handle({:dispose_scope, scope}, _from, state, _lease) do
-    {:reply, :ok, Jobs.retire_scope(state, scope)}
-  end
-
-  def handle({:dispose_scope, scope, generation}, _from, state, _lease) do
-    if not is_nil(generation) and Map.has_key?(state.scopes, scope) and
-         State.generation(state, scope) === generation do
-      {:reply, :ok, Jobs.retire_scope(state, scope)}
+  def handle({:dispose_scope, scope, generation, queue}, _from, state, _lease) do
+    if generation == :current or
+         (not is_nil(generation) and Map.has_key?(state.scopes, scope) and
+            State.generation(state, scope) === generation) do
+      state = Jobs.retire_scope(state, scope)
+      {:reply, :ok, if(queue, do: Jobs.retire_queue(state, queue), else: state)}
     else
       {:reply, {:error, :stale}, state}
     end
