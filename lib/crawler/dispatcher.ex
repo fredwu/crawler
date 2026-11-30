@@ -35,6 +35,7 @@ defmodule Crawler.Dispatcher do
         :robots_nofollow,
         :before_publish,
         :json_span,
+        :css_revision,
         :analysis,
         :interpretation,
         :prepared_request,

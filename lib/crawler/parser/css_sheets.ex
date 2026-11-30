@@ -208,11 +208,7 @@ defmodule Crawler.Parser.CssSheets do
       value: url,
       url: url,
       element: "href",
-      context:
-        Map.merge(
-          %{html_tag: "link", reference_tag: "link", page_open: false},
-          Map.take(opts, [:css_revision])
-        )
+      context: %{html_tag: "link", reference_tag: "link", page_open: false}
     }
 
     Dispatcher.dispatch(

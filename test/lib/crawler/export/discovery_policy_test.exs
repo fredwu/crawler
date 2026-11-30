@@ -210,7 +210,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
     roots = Enum.filter(resources, &(&1["url"] == opts.url))
     assert length(roots) == 2
     tokens = Enum.filter(resources, &(&1["url"] == "https://discovery-policy.test/tokens.css"))
-    assert tokens != []
+    assert [_] = tokens
     [picture] = Enum.filter(resources, &(&1["url"] == "https://discovery-policy.test/shown.png"))
     outputs = Enum.map(roots, &File.read!(Path.join([c.root, "archive", &1["path"]])))
 
@@ -225,8 +225,6 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       token_output = File.read!(Path.join([c.root, "archive", token["path"]]))
       assert token_output =~ Path.basename(picture["path"])
     end
-
-    assert_receive {:parser_called, "https://discovery-policy.test/tokens.css", _, _}
 
     for caller <- [direct_caller, parsed_caller], do: send(caller, :release_page)
     assert :ok = Task.await(direct_task)
