@@ -1,5 +1,7 @@
 defmodule Crawler.CrawlPageBudgetTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
+
+  import Crawler.PageBudgetHelpers
 
   alias Crawler.Store
 
@@ -95,67 +97,6 @@ defmodule Crawler.CrawlPageBudgetTest do
     assert Store.find_processed({url <> "/budget/live", scope})
     refute Store.find({url <> "/budget/lost", scope})
     refute Crawler.running?(lost)
-    assert_idle_counts(scope)
-  end
-
-  test "resetting page counts wakes parked work while another reservation stays active", %{
-    site: site,
-    url: url,
-    req_options: req_options
-  } do
-    parent = self()
-    scope = unique_scope("reset-page-budget")
-    blocked_route(site, "/budget/blocked-reset", parent, 404)
-
-    ReqTestSite.expect_once(site, "GET", "/budget/kept-reset", fn conn ->
-      conn
-      |> Plug.Conn.put_resp_header("content-type", "text/html")
-      |> Plug.Conn.resp(200, "kept")
-    end)
-
-    ReqTestSite.expect_once(site, "GET", "/budget/resumed-reset", fn conn ->
-      send(parent, :resumed_after_reset)
-
-      conn
-      |> Plug.Conn.put_resp_header("content-type", "text/html")
-      |> Plug.Conn.resp(200, "resumed")
-    end)
-
-    owner = crawl(url <> "/budget/kept-reset", scope, req_options, workers: 2, max_pages: 3)
-    on_exit(fn -> Crawler.stop(owner) end)
-    await_idle(owner)
-    assert Store.ops_count(scope) == 1
-    kept = Store.find_processed({url <> "/budget/kept-reset", scope})
-
-    crawl(url <> "/budget/blocked-reset", scope, req_options,
-      queue: owner[:queue],
-      max_pages: 3
-    )
-
-    assert_receive {:blocked, handler}
-    on_exit(fn -> send(handler, :release) end)
-
-    crawl(url <> "/budget/resumed-reset", scope, req_options,
-      queue: owner[:queue],
-      max_pages: 2
-    )
-
-    await_parked(owner, 2, 1)
-    refute_receive :resumed_after_reset
-    assert :ok = Store.ops_reset()
-    assert_receive :resumed_after_reset
-
-    wait(fn ->
-      assert Store.ops_count(scope) == 1
-      assert Store.pending_count(scope) == 1
-      assert Store.inflight_count(scope) == 1
-      assert Store.find_processed({url <> "/budget/resumed-reset", scope})
-    end)
-
-    assert Store.find_processed({url <> "/budget/kept-reset", scope}) == kept
-    send(handler, :release)
-    await_idle(owner)
-    assert Store.ops_count(scope) == 1
     assert_idle_counts(scope)
   end
 
@@ -298,45 +239,5 @@ defmodule Crawler.CrawlPageBudgetTest do
     conn
     |> Plug.Conn.put_resp_header("content-type", "text/html")
     |> Plug.Conn.resp(200, "retried")
-  end
-
-  defp blocked_route(site, path, parent, status) do
-    ReqTestSite.expect_once(site, "GET", path, fn conn ->
-      send(parent, {:blocked, self()})
-
-      receive do
-        :release -> Plug.Conn.resp(conn, status, "released")
-      end
-    end)
-  end
-
-  defp await_parked(opts, pending, inflight) do
-    wait(fn ->
-      assert Store.pending_count(opts[:scope]) == pending
-      assert Store.inflight_count(opts[:scope]) == inflight
-      assert {:normal, %OPQ.Queue{data: data}, _} = OPQ.info(opts[:queue])
-      assert :queue.is_empty(data)
-    end)
-  end
-
-  defp assert_idle_counts(scope) do
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
-  end
-
-  defp crawl(page, scope, req_options, extra) do
-    opts = [
-      scope: scope,
-      workers: 1,
-      max_depths: 3,
-      retries: 0,
-      max_body: 1_048_576,
-      max_analysis_bytes: 16_000_000,
-      store: Store,
-      req_options: req_options
-    ]
-
-    {:ok, opts} = start_crawl(page, Keyword.merge(opts, extra))
-    opts
   end
 end

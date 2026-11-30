@@ -1,15 +1,12 @@
 defmodule Crawler.Export.ArchiveObservablesTest do
   # Characterizes managed archive lifecycles through public status, Store reads,
   # and archive files, so the export pipeline can change underneath them.
-  # Sync because the retained-credit test calibrates against the global Store
-  # budget.
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
+  import Crawler.ArchiveObservablesHelpers
   import Crawler.ManagedSnapshotHelpers
 
   alias Crawler.Store
-
-  @claims ".crawler-fs-claims"
 
   test "a ready archive names every crawled page and leaves no staging behind", c do
     prefix = serve_site(c.site)
@@ -135,120 +132,5 @@ defmodule Crawler.Export.ArchiveObservablesTest do
       assert_link_opens(export, source, target)
       assert read_resource(export, target) =~ "page #{path}"
     end
-  end
-
-  test "every export ending releases its retained credit", c do
-    prefix = serve_site(c.site)
-    small = "#{prefix}/b"
-
-    # The smallest Store-wide retained ceiling that still publishes this
-    # archive; any credit an ending leaks makes the same archive fail again.
-    ceiling = calibrate(c, small, 0, Crawler.Limits.defaults().max_retained_bytes)
-
-    published = crawl(c, "#{prefix}/", archive_root())
-    ready_export(published)
-    Crawler.stop(published)
-
-    limited = crawl(c, "#{prefix}/", archive_root(), max_manifest_bytes: 24_576)
-    assert {:ok, %{state: :limited}} = terminal_export(limited)
-    await_idle(limited)
-    Crawler.stop(limited)
-
-    taken = archive_root()
-    File.mkdir_p!(taken)
-    refused = crawl(c, small, taken)
-    assert {:ok, %{state: :failed}} = terminal_export(refused)
-    Crawler.stop(refused)
-
-    Enum.each([published, limited, refused], &wait(fn -> assert staging(&1.save_to) == [] end))
-
-    assert archive_state(c, small, ceiling) == :ready
-  end
-
-  defp calibrate(_c, _path, low, high) when high - low <= 16_384, do: high + 4_096
-
-  defp calibrate(c, path, low, high) do
-    middle = div(low + high, 2)
-
-    if archive_state(c, path, middle) == :ready,
-      do: calibrate(c, path, low, middle),
-      else: calibrate(c, path, middle, high)
-  end
-
-  defp archive_state(c, path, ceiling) do
-    root = archive_root()
-
-    state =
-      case start_crawl(c.url <> path, options(c, root, workers: 1, max_retained_bytes: ceiling)) do
-        {:ok, opts} ->
-          {:ok, %{state: state}} = terminal_export(opts)
-          await_idle(opts)
-          Crawler.stop(opts)
-          state
-
-        {:error, reason} ->
-          reason
-      end
-
-    wait(fn -> assert staging(root) == [] end)
-    state
-  end
-
-  defp crawl(c, path, root, extra \\ []) do
-    assert {:ok, opts} = start_crawl(c.url <> path, options(c, root, extra))
-    on_exit(fn -> Crawler.stop(opts) end)
-    opts
-  end
-
-  defp options(c, root, extra \\ []) do
-    Keyword.merge(
-      [
-        scope: unique_scope("archive-observables"),
-        store: Store,
-        save_to: root,
-        req_options: c.req_options
-      ],
-      extra
-    )
-  end
-
-  defp terminal_export(opts) do
-    wait(fn ->
-      assert {:ok, status} = Crawler.export_status(opts)
-      assert status.state in [:ready, :failed, :limited, :cancelled]
-      {:ok, status}
-    end)
-  end
-
-  defp staging(root), do: File.ls!(Path.dirname(root)) -- [@claims, Path.basename(root)]
-
-  defp archive_root do
-    parent = tmp(unique_scope("archive-observables"))
-    on_exit(fn -> File.rm_rf!(parent) end)
-    Path.join(parent, "archive")
-  end
-
-  defp serve_site(site) do
-    prefix = "/archive-#{System.unique_integer([:positive])}"
-
-    serve_page(
-      site,
-      "#{prefix}/",
-      ~s(<a href="#{prefix}/a">a</a><a href="#{prefix}/b">b</a><a href="#{prefix}/missing">m</a>)
-    )
-
-    serve_page(site, "#{prefix}/a", "A")
-    serve_page(site, "#{prefix}/b", "B")
-
-    ReqTestSite.stub(site, "GET", "#{prefix}/missing", &Plug.Conn.resp(&1, 404, "gone"))
-    prefix
-  end
-
-  defp serve_page(site, path, body), do: ReqTestSite.stub(site, "GET", path, &html(&1, body))
-
-  defp html(conn, body) do
-    conn
-    |> Plug.Conn.put_resp_header("content-type", "text/html")
-    |> Plug.Conn.resp(200, body)
   end
 end

@@ -1,5 +1,5 @@
 defmodule Crawler.SharedScopeQueueTest do
-  use Crawler.TestCase, async: false
+  use Crawler.TestCase, async: true
 
   alias Crawler.Store
 
@@ -9,42 +9,6 @@ defmodule Crawler.SharedScopeQueueTest do
     test "#{event} retires only one queue's work in a shared scope", context do
       exercise_retirement(unquote(event), context)
     end
-  end
-
-  test "an unavailable named queue fails initial enqueue and retry without creating a queue", %{
-    url: url,
-    req_options: req_options
-  } do
-    scope = unique_scope("unavailable-named-queue")
-    name = :crawler_test_unavailable_queue
-    page = url <> "/unavailable-queue"
-    generation = Store.generation(scope)
-    children = DynamicSupervisor.which_children(Crawler.QueueSupervisor)
-    opts = [scope: scope, queue: name, req_options: req_options]
-    on_exit(fn -> Store.drop_scope(scope) end)
-    assert Process.whereis(name) == nil
-
-    assert {:error, {:queue_unavailable, ^name}} = Crawler.crawl(page, opts)
-    assert DynamicSupervisor.which_children(Crawler.QueueSupervisor) == children
-    assert {:error, {:queue_unavailable, ^name}} = Crawler.crawl(page, opts)
-    assert DynamicSupervisor.which_children(Crawler.QueueSupervisor) == children
-
-    assert {:error, {:queue_unavailable, ^name}} =
-             Crawler.QueueHandler.enqueue(%{
-               url: page,
-               scope: scope,
-               generation: generation,
-               queue: name
-             })
-
-    assert DynamicSupervisor.which_children(Crawler.QueueSupervisor) == children
-    assert Process.whereis(name) == nil
-    refute Store.find({page, scope})
-    assert StoreInspection.queue_scopes(name) == []
-    assert Store.generation(scope) == generation
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
-    assert Store.ops_count(scope) == 0
   end
 
   test "a registered external queue uses one PID ownership identity", %{
