@@ -34,6 +34,24 @@ defmodule Crawler.CssSettlementTest do
     assert context.css_revision != nil
   end
 
+  # An execution that waited for the rest of its credit with a part already granted to
+  # the cache could not be seen to wait for itself, so it waited until its deadline.
+  for limit <- [80_000, 120_000, 160_000] do
+    test "a group that #{limit} bytes cannot pay reports the limit without waiting" do
+      opts = Map.put(options("css-unfunded"), :max_retained_bytes, unquote(limit))
+      opts = %{opts | max_body: 20_000, attempt_timeout: 1_000}
+
+      assert {:error, {:limit, :max_retained_bytes}} =
+               Execution.run(opts, fn owned ->
+                 resolve(owned, "a{background:var(--x,url(one.png))}")
+               end)
+
+      refute Enum.any?(:sys.get_state(Store).resources.receipts, fn {_ref, receipt} ->
+               receipt.run == {opts.scope, opts.generation}
+             end)
+    end
+  end
+
   # The result was committed and its pictures count as emitted, so it is the one to use.
   test "a result that a newer revision follows at once keeps the pictures that it names" do
     opts = options("css-followed")

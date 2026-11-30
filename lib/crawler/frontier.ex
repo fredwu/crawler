@@ -87,6 +87,27 @@ defmodule Crawler.Frontier do
     state.identities[{key, identity.representation, identity.interpretation, kind}]
   end
 
+  @doc "Charges what the Store keeps for a run until it forgets it."
+  def hold(state, key, bytes) do
+    case state.runs[key] do
+      nil ->
+        state
+
+      run ->
+        run = %{
+          run
+          | metadata_bytes: run.metadata_bytes + bytes,
+            context_bytes: run.context_bytes + bytes
+        }
+
+        %{
+          state
+          | runs: Map.put(state.runs, key, run),
+            metadata_bytes: state.metadata_bytes + bytes
+        }
+    end
+  end
+
   # The options of an interpretation that differ between the jobs of a run, beside its
   # depth, which each job has. The others are one context, which the run's jobs share.
   @own_context [

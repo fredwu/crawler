@@ -15,6 +15,7 @@ defmodule Crawler.Parser.CssSheets do
   alias Crawler.Store.Authority
   alias Crawler.Store.Export
   alias Crawler.Store.Retained
+  alias Crawler.Store.Server.Css
   alias Crawler.URL
 
   defmodule Error do
@@ -27,6 +28,10 @@ defmodule Crawler.Parser.CssSheets do
   @cleanup_batch 64
   @cleanup_interval 100
   @metadata_bytes 16_384
+  @workspace_bytes 98_304
+  # What the cache keeps of one registration, and of one result, beside their terms.
+  @registration_bytes 1_536
+  @result_bytes 512
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, %{}, name: Keyword.get(opts, :name, __MODULE__))
@@ -96,18 +101,8 @@ defmodule Crawler.Parser.CssSheets do
     key = group_key(opts, group)
 
     with {:ok, descriptor} <- call({:describe, authority_options(opts), key}),
-         {:ok, receipt} <-
-           Store.reserve_resource(opts, :css_snapshot, descriptor.bytes, descriptor.cache) do
-      try do
-        settle_with_output(opts, key, group, receipt, descriptor)
-      after
-        Store.release_resource(receipt)
-      end
-    end
-  end
-
-  defp settle_with_output(opts, key, group, receipt, descriptor) do
-    with {:ok, output, capacity} <- reserve_output(opts, descriptor.bytes, descriptor.cache) do
+         {:ok, [receipt, {output, capacity}, workspace]} <-
+           reserve(opts, descriptor.cache, [], descriptor.bytes) do
       try do
         with {:ok, ref} <-
                Store.deliver_resource(
@@ -119,8 +114,39 @@ defmodule Crawler.Parser.CssSheets do
           settlement_reply(ref, opts, key, group)
         end
       after
-        Store.release_resource(output)
+        Store.release_resources(opts, [output, receipt, workspace])
       end
+    end
+  end
+
+  # Reserves all that a resolution needs in one Store turn. The cache holds a grant
+  # from the time that it is reserved, and only this execution can deliver it, so an
+  # execution that waits for credit must not have made one. `facts` are reserved
+  # first, then the snapshot, the output, and the workspace that measures it.
+  #
+  # The resolved output holds the snapshot plus at most 128 bytes per unit of
+  # CSS work. That worst case is reserved up to what the budget can pay now; an
+  # output larger than the reserved share fails with
+  # `{:limit, :max_retained_bytes}` when it is measured, before it is kept.
+  defp reserve(opts, cache, facts, snapshot) do
+    output = snapshot + 128 * opts.max_css_work
+
+    Store.resources(
+      opts,
+      facts ++
+        [
+          {:reserve, :css_snapshot, snapshot, cache},
+          {:reserve, :scratch, @workspace_bytes, self()},
+          {:reserve_up_to, :scratch, output, cache}
+        ]
+    )
+    |> case do
+      {:ok, receipts} ->
+        {facts, [snapshot, workspace, output]} = Enum.split(receipts, length(facts))
+        {:ok, facts ++ [snapshot, output, workspace]}
+
+      error ->
+        error
     end
   end
 
@@ -336,63 +362,70 @@ defmodule Crawler.Parser.CssSheets do
          {:ok, raw_bytes} <- paired_bytes(raw, options_bytes, opts.max_analysis_bytes),
          facts_capacity = 2 * raw_bytes + @metadata_bytes,
          key = group_key(opts, raw.style_group),
-         {:ok, invalidation} <- invalidation_bytes(opts, elem(key, 2)),
+         {:ok, obligation} <- obligation_bytes(opts, elem(key, 2)),
          {:ok, descriptor} <- call({:describe, authority_options(opts), key}),
          snapshot_capacity = descriptor.bytes + 2 * facts_capacity,
-         {:ok, facts} <-
-           Store.reserve_resource(opts, :css_facts, facts_capacity + invalidation, cache),
-         {:ok, snapshot} <- Store.reserve_resource(opts, :css_snapshot, snapshot_capacity, cache) do
-      try do
-        with {:ok, output, output_capacity} <- reserve_output(opts, snapshot_capacity, cache),
-             {:ok, prepared} <- prepare_group(raw, opts),
-             {:ok, size} <-
-               paired_bytes(prepared, options_bytes, facts_capacity - @metadata_bytes),
-             actual = size + @metadata_bytes,
-             :ok <- Store.commit_resource(facts, actual + invalidation),
-             :ok <- Store.retain_resource(facts, Process.whereis(Store), opts),
-             opts = Map.put(opts, :css_obligation_receipt, facts),
-             prepared =
-               Map.merge(prepared, %{
-                 bytes: actual,
-                 capacities: %{snapshot: snapshot_capacity, output: output_capacity}
-               }),
-             {:ok, ref} <-
-               Store.deliver_resource(
-                 facts,
-                 cache,
-                 {:register, opts, prepared, snapshot, output, mode}
-               ) do
-          await_resolution(ref, opts, key)
-        end
-      after
-        Store.release_resource(snapshot)
-      end
+         {:ok, [facts, obligation, snapshot, {output, output_capacity}, workspace]} <-
+           reserve(
+             opts,
+             cache,
+             [
+               {:reserve, :css_facts, facts_capacity, cache},
+               {:reserve, :css_facts, obligation, self()}
+             ],
+             snapshot_capacity
+           ) do
+      result =
+        register_group(opts, raw, mode, key, cache, %{
+          facts: facts,
+          facts_capacity: facts_capacity,
+          obligation: obligation,
+          snapshot: snapshot,
+          output: output,
+          capacities: %{snapshot: snapshot_capacity, output: output_capacity}
+        })
+
+      unused = if match?({:ok, _}, result), do: [], else: [facts, output]
+      Store.release_resources(opts, [obligation, snapshot, workspace | unused])
+      result
     else
       false -> {:error, :css_cache_unavailable}
       error -> error
     end
   end
 
-  # The Store's hold on the facts of a managed group also pays for the export's
-  # record of their revision, which cannot be refused once it is committed.
+  # The message copies the options too, which the snapshot's receipt pays until the
+  # cache has answered. The facts pay for what it keeps.
+  defp register_group(opts, raw, mode, key, cache, credit) do
+    with {:ok, prepared} <- prepare_group(raw, opts),
+         {:ok, size} <- Retained.bytes(prepared, credit.facts_capacity - @registration_bytes),
+         actual = size + @registration_bytes,
+         :ok <- Store.commit_resource(credit.facts, actual),
+         opts = Map.put(opts, :css_obligation_receipt, credit.obligation),
+         prepared = Map.merge(prepared, %{bytes: actual, capacities: credit.capacities}),
+         {:ok, ref} <-
+           Store.deliver_resource(
+             credit.facts,
+             cache,
+             {:register, opts, prepared, credit.snapshot, credit.output, mode}
+           ) do
+      await_resolution(ref, opts, key)
+    end
+  end
+
+  # What the Store keeps of a group's revision, which it cannot refuse once the
+  # cache has it: its record, and the export's. Until then the execution holds it.
+  defp obligation_bytes(opts, group) do
+    with {:ok, record} <- Css.record_bytes(runner_options(opts), opts.max_analysis_bytes),
+         {:ok, export} <- invalidation_bytes(opts, group),
+         do: {:ok, record + export}
+  end
+
   defp invalidation_bytes(opts, group) do
     if Authority.export_managed?(opts[:scope], opts[:generation]),
       do: Export.invalidation_bytes(group, opts.max_analysis_bytes),
       else: {:ok, 0}
   end
-
-  # The resolved output holds the snapshot plus at most 128 bytes per unit of
-  # CSS work. That worst case is reserved up to what the budget can pay now; an
-  # output larger than the reserved share fails with
-  # `{:limit, :max_retained_bytes}` when it is measured, before it is kept.
-  defp reserve_output(opts, snapshot_bytes, cache),
-    do:
-      Store.reserve_resource_up_to(
-        opts,
-        :scratch,
-        snapshot_bytes + 128 * opts.max_css_work,
-        cache
-      )
 
   defp await_resolution(ref, opts, key) do
     case await(ref, opts) do
@@ -423,17 +456,12 @@ defmodule Crawler.Parser.CssSheets do
     end
   end
 
+  # The workspace that the resolution reserved pays for the measure.
   defp funded_committed_context(snapshot, opts) do
-    with {:ok, workspace} <- Store.reserve_resource(opts, :scratch, 98_304) do
-      try do
-        with {:ok, context} <- committed_context(snapshot, opts),
-             {:ok, bytes} <- Retained.bytes(context, snapshot.output_capacity - @metadata_bytes),
-             :ok <- Store.commit_resource(snapshot.output_receipt, bytes + @metadata_bytes),
-             do: {:ok, context}
-      after
-        Store.release_resource(workspace)
-      end
-    end
+    with {:ok, context} <- committed_context(snapshot, opts),
+         {:ok, bytes} <- Retained.bytes(context, snapshot.output_capacity - @metadata_bytes),
+         :ok <- Store.commit_resource(snapshot.output_receipt, bytes + @metadata_bytes),
+         do: {:ok, context}
   end
 
   defp committed_context(snapshot, opts) do
@@ -464,15 +492,18 @@ defmodule Crawler.Parser.CssSheets do
         error
 
       result ->
-        with {:ok, size} <- Retained.bytes(result, snapshot.output_capacity - @metadata_bytes),
-             actual = size + @metadata_bytes,
+        kept = Map.take(result, [:outcome, :urls])
+
+        with {:ok, _size} <- Retained.bytes(result, snapshot.output_capacity - @metadata_bytes),
+             {:ok, size} <- Retained.bytes(kept, snapshot.output_capacity),
+             actual = size + @result_bytes,
              :ok <- Store.commit_resource(snapshot.output_receipt, actual),
              {:ok, ref} <-
                deliver(
                  snapshot.output_receipt,
                  Process.get(:crawler_execution_lease),
                  snapshot.cache,
-                 {:commit, opts, key, snapshot.revision, Map.put(result, :bytes, actual)},
+                 {:commit, opts, key, snapshot.revision, Map.put(kept, :bytes, actual)},
                  self()
                ),
              :ok <- await(ref, opts) do
@@ -588,7 +619,6 @@ defmodule Crawler.Parser.CssSheets do
                %{
                  outcome: outcome,
                  context: context,
-                 metadata: Map.drop(snapshot.group, [:sheets, :outcome]),
                  urls: urls
                }, budget}
             end
@@ -824,7 +854,13 @@ defmodule Crawler.Parser.CssSheets do
           retained: MapSet.put(state.retained, receipt)
       }
 
-      Store.notify_css_revision(runner_options(opts), elem(key, 2), revision, receipt)
+      Store.notify_css_revision(
+        runner_options(opts),
+        elem(key, 2),
+        revision,
+        opts[:css_obligation_receipt]
+      )
+
       state = %{state | jobs: Map.put(state.jobs, key, job)}
       snapshot(state, key, job, request, origin, ref, opts, snapshot, output)
       state

@@ -15,6 +15,7 @@ defmodule Crawler.Store.ExportRun do
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.Retained
+  alias Crawler.Store.Server.Css
 
   @owner_bytes 131_072
   @driver_bytes 16_384
@@ -183,20 +184,20 @@ defmodule Crawler.Store.ExportRun do
 
   @doc """
   Applies a stylesheet revision that its cache has committed, so it cannot be
-  refused. `receipt` is the Store's hold that carries the credit for it; see
+  refused. `credit` is the receipt of its execution that reserved the growth; see
   `Export.invalidation_bytes/2`.
   """
-  def css_revision(state, key, group, revision, receipt) do
+  def css_revision(state, key, group, revision, credit) do
     case state.exports[key] do
       %{helper: %{phase: :admitting}, failure: nil} = record ->
-        invalidate_css(state, key, group, revision, receipt, record)
+        invalidate_css(state, key, group, revision, credit, record)
 
       _ ->
         state
     end
   end
 
-  defp invalidate_css(state, key, group, revision, receipt, record) do
+  defp invalidate_css(state, key, group, revision, credit, record) do
     current = record.helper.groups[group]
 
     if current && current.version.revision === revision do
@@ -206,22 +207,13 @@ defmodule Crawler.Store.ExportRun do
 
       case Export.invalidate(record.helper, group, %{serial: serial, revision: revision}) do
         {:ok, helper} ->
-          prepaid(state, key, %{record | helper: helper, css_epoch: serial}, receipt)
+          record = %{record | helper: helper, css_epoch: serial}
+          growth = max(charge(record) - record.reserved_bytes, 0)
+          state |> Css.spend(credit, growth) |> put(key, record)
 
         {:error, reason} ->
           fail(state, key, reason)
       end
-    end
-  end
-
-  # Moves the record's growth out of the hold that prepaid it.
-  defp prepaid(state, key, record, receipt) do
-    growth = max(charge(record) - record.reserved_bytes, 0)
-    moved = Resources.transfer_hold(state.resources, receipt, self(), growth)
-
-    case ResourceManager.transition(state, moved) do
-      {:ok, state} -> put(state, key, record)
-      {{:error, _}, state} -> fail(state, key, {:limit, :max_retained_bytes})
     end
   end
 

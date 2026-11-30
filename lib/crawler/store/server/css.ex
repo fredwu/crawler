@@ -4,9 +4,15 @@ defmodule Crawler.Store.Server.Css do
   # Stylesheet group settlement: revisions, owners, and bounded runners. Owns
   # `css_*`.
 
+  alias Crawler.Frontier.Copies
+  alias Crawler.Job
   alias Crawler.Store.Authority
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
+  alias Crawler.Store.Retained
+
+  # A group's record and its places in the indexes of the Store.
+  @record_bytes 768
 
   def handle({:schedule_css, opts, group, revision}, {worker, _}, state, _lease) do
     lease = opts[:execution_lease]
@@ -25,8 +31,8 @@ defmodule Crawler.Store.Server.Css do
           {:reply, {:ok, :queued}, put_css_record(state, key, record)}
 
         true ->
-          record =
-            record || css_record(opts, revision)
+          {record, state} =
+            record(state, key, opts, revision, opts[:css_obligation_receipt])
 
           record = %{
             record
@@ -72,79 +78,57 @@ defmodule Crawler.Store.Server.Css do
     end
   end
 
-  def cast({:css_revision, holder, opts, group, revision, receipt}, state) do
+  @doc "What the Store keeps of one group for `opts`, and at most of their common part."
+  def record_bytes(opts, limit) do
+    with {:ok, bytes} <- Retained.bytes(opts, limit), do: {:ok, 2 * bytes + @record_bytes}
+  end
+
+  def cast({:css_revision, _cache, opts, group, revision, receipt}, state) do
     run = {opts[:scope], opts[:generation]}
 
-    valid =
-      case Resources.receipt(state.resources, receipt) do
-        %{run: ^run, holders: holders} ->
-          Map.has_key?(holders, holder) and
-            Authority.export_writable?(opts[:scope], opts[:generation], opts[:queue])
+    if Authority.export_writable?(opts[:scope], opts[:generation], opts[:queue]),
+      do: {:noreply, revise(state, run, group, opts, revision, receipt)},
+      else: {:noreply, state}
+  end
 
-        _ ->
-          false
+  # The execution's receipt pays for what the revision adds. A revision is not
+  # refused when that execution is gone.
+  defp revise(state, run, group, opts, revision, receipt) do
+    key = {run, group}
+    {record, state} = record(state, key, opts, revision, receipt)
+    origin = opts[:execution_lease]
+    owner = record.owner || if(Authority.execution_current?(origin), do: origin)
+    record = %{record | revision: revision, owner: owner}
+
+    pending =
+      if owner || record.settled == revision,
+        do: state.css_pending,
+        else: Crawler.Frontier.Ring.put(state.css_pending, key)
+
+    executions =
+      if owner do
+        Map.update(
+          state.css_executions,
+          owner,
+          Crawler.Frontier.Ring.put(Crawler.Frontier.Ring.new(), key),
+          &Crawler.Frontier.Ring.put(&1, key)
+        )
+      else
+        state.css_executions
       end
 
-    if valid do
-      {_, state} =
-        ResourceManager.transition(state, Resources.adopt(state.resources, receipt, self()))
+    state = put_css_record(state, key, record)
+    state = Crawler.Store.ExportRun.css_revision(state, run, group, revision, {receipt, origin})
 
-      key = {run, group}
-      previous = state.css_jobs[key]
+    state = %{
+      state
+      | css_run_jobs: index_css_run(state, key),
+        css_pending: pending,
+        css_executions: executions
+    }
 
-      state =
-        if previous && previous.receipt && previous.receipt != receipt do
-          elem(
-            ResourceManager.transition(
-              state,
-              Resources.release(state.resources, previous.receipt, self())
-            ),
-            1
-          )
-        else
-          state
-        end
-
-      record =
-        state.css_jobs[key] || css_record(opts, revision)
-
-      origin = opts[:execution_lease]
-      live_origin? = Authority.execution_current?(origin)
-      owner = record.owner || if(live_origin?, do: origin)
-      record = %{record | revision: revision, owner: owner, receipt: receipt}
-
-      pending =
-        if owner || record.settled == revision,
-          do: state.css_pending,
-          else: Crawler.Frontier.Ring.put(state.css_pending, key)
-
-      executions =
-        if owner do
-          Map.update(
-            state.css_executions,
-            owner,
-            Crawler.Frontier.Ring.put(Crawler.Frontier.Ring.new(), key),
-            &Crawler.Frontier.Ring.put(&1, key)
-          )
-        else
-          state.css_executions
-        end
-
-      state = put_css_record(state, key, record)
-      state = Crawler.Store.ExportRun.css_revision(state, run, group, revision, receipt)
-
-      state = %{
-        state
-        | css_run_jobs: index_css_run(state, key),
-          css_pending: pending,
-          css_executions: executions
-      }
-
-      if is_nil(record.owner) and record.settled != revision, do: send(self(), :css_pending)
-      {:noreply, state}
-    else
-      {:noreply, state}
-    end
+    if is_nil(record.owner) and record.settled != revision, do: send(self(), :css_pending)
+    state
   end
 
   def info(:css_pending, state), do: {:noreply, dispatch_css(state, 16)}
@@ -214,10 +198,14 @@ defmodule Crawler.Store.Server.Css do
   def retire_css_group(state, run) do
     case Crawler.Frontier.Ring.take(Map.get(state.css_run_jobs, run, Crawler.Frontier.Ring.new())) do
       :empty ->
-        {false, %{state | css_run_jobs: Map.delete(state.css_run_jobs, run)}}
+        {false,
+         %{
+           state
+           | css_run_jobs: Map.delete(state.css_run_jobs, run),
+             css_options: Map.delete(state.css_options, run)
+         }}
 
       {:ok, key, ring} ->
-        record = state.css_jobs[key]
         state = put_css_record(state, key, nil)
         jobs = state.css_jobs
 
@@ -227,19 +215,6 @@ defmodule Crawler.Store.Server.Css do
             css_pending: Crawler.Frontier.Ring.delete(state.css_pending, key),
             css_run_jobs: Map.put(state.css_run_jobs, run, ring)
         }
-
-        state =
-          if record && record.receipt do
-            elem(
-              ResourceManager.transition(
-                state,
-                Resources.release(state.resources, record.receipt, self())
-              ),
-              1
-            )
-          else
-            state
-          end
 
         {true, state}
     end
@@ -269,10 +244,24 @@ defmodule Crawler.Store.Server.Css do
     %{state | css_jobs: jobs, css_unsettled: counts}
   end
 
+  defp record(state, key, opts, revision, receipt) do
+    case state.css_jobs[key] do
+      nil -> new_record(state, key, opts, revision, receipt)
+      record -> {record, state}
+    end
+  end
+
   # The CSS layer trims `opts` to the options its runner needs; the record
-  # keeps them without the caller's execution authority.
-  defp css_record(opts, revision) do
-    %{
+  # keeps them without the caller's execution authority. Most of them are those of
+  # the run's first record, and the record keeps the rest. The frontier charges them
+  # with the run, which keeps them until it ends.
+  defp new_record(state, {run, _group}, opts, revision, receipt) do
+    lease = opts[:execution_lease]
+    opts = Map.drop(opts, [:execution_lease, :scheduler_kind, :css_obligation_receipt])
+    {base, base_bytes, options} = base(state, run, opts)
+    {shared, bytes, _seen} = Copies.share_options(opts, base, %{})
+
+    record = %{
       owner: nil,
       revision: revision,
       active_revision: nil,
@@ -283,9 +272,43 @@ defmodule Crawler.Store.Server.Css do
       runner: nil,
       refresh_pending?: false,
       active_refresh?: false,
-      receipt: opts[:css_obligation_receipt],
-      opts: Map.drop(opts, [:execution_lease, :scheduler_kind, :css_obligation_receipt])
+      opts: shared
     }
+
+    state = %{state | css_options: options}
+    {record, charge(state, run, base_bytes + bytes + @record_bytes, {receipt, lease})}
+  end
+
+  @doc "Takes `bytes` out of what an execution's receipt reserved, as far as it has them."
+  def spend(state, {receipt, lease}, bytes) do
+    case Resources.receipt(state.resources, receipt) do
+      %{capacity: capacity, actual: nil, lease: ^lease} ->
+        left = max(capacity - bytes, 0)
+
+        {_result, state} =
+          ResourceManager.transition(
+            state,
+            Resources.narrow(state.resources, receipt, lease, left)
+          )
+
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp base(%{css_options: options}, run, opts) do
+    case options do
+      %{^run => base} -> {base, 0, options}
+      _ -> {opts, Copies.bytes(opts), Map.put(options, run, opts)}
+    end
+  end
+
+  defp charge(state, run, bytes, credit) do
+    state = spend(state, credit, bytes)
+    frontier = Crawler.Frontier.hold(state.scheduler.frontier, run, bytes)
+    %{state | scheduler: %{state.scheduler | frontier: frontier}}
   end
 
   defp dispatch_css(state, 0) do
@@ -313,7 +336,7 @@ defmodule Crawler.Store.Server.Css do
   defp dispatch_css_key(state, remaining, _key, _record), do: dispatch_css(state, remaining - 1)
 
   defp runner_slot?(state, {run, _group}, record),
-    do: Map.get(state.css_runs, run, 0) < runner_limit(record.opts)
+    do: Map.get(state.css_runs, run, 0) < runner_limit(Job.Options.all(record.opts))
 
   # A run settles at most as many stylesheet groups at once as it has workers.
   # Each runner's execution funds what it uses as it goes.
@@ -460,7 +483,7 @@ defmodule Crawler.Store.Server.Css do
     {scope, generation} = run
 
     opts =
-      Map.drop(record.opts, [
+      Map.drop(Job.Options.all(record.opts), [
         :execution_lease,
         :crawler_deadline,
         :scheduler_claim,

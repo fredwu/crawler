@@ -70,6 +70,7 @@ defmodule Crawler.Store.State do
             cookie_outcomes: %{},
             cookie_bytes: 0,
             css_jobs: %{},
+            css_options: %{},
             css_unsettled: %{},
             css_runners: %{},
             css_runs: %{},
