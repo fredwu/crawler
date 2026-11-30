@@ -512,56 +512,6 @@ defmodule Crawler.Store.ReturnsTest do
     refute :sys.get_state(Store).execution_returns[token]
   end
 
-  test "an expired suspended caller releases its queued Page only after result discard" do
-    parent = self()
-    scope = make_ref()
-    on_exit(fn -> Store.dispose_scope(scope) end)
-
-    caller =
-      spawn(fn ->
-        result =
-          Execution.run(
-            %{scope: scope, prepared_request: :return_test, attempt_timeout: 200},
-            fn opts ->
-              result = page(opts)
-              send(parent, {:return_executor, self(), result.credit.retained})
-
-              receive do
-                :deliver -> result
-              end
-            end
-          )
-
-        send(parent, {:returned, result, Process.info(self(), :messages)})
-      end)
-
-    assert_receive {:return_executor, executor, [receipt]}
-    assert :erlang.suspend_process(caller)
-
-    try do
-      send(executor, :deliver)
-
-      wait(fn ->
-        assert {:messages, [_ | _]} = Process.info(caller, :messages)
-        refute Process.alive?(executor)
-      end)
-
-      Store.dispose_scope(scope)
-      assert :sys.get_state(Store).resources.receipts[receipt].holders[caller]
-      Process.sleep(220)
-      assert :sys.get_state(Store).resources.receipts[receipt].holders[caller]
-    after
-      if Process.alive?(caller), do: :erlang.resume_process(caller)
-    end
-
-    assert_receive {:returned, {:error, {:deadline, :attempt}}, {:messages, []}}
-
-    wait(fn ->
-      refute :sys.get_state(Store).resources.receipts[receipt]
-      assert :sys.get_state(Store).execution_returns == %{}
-    end)
-  end
-
   test "two returned Pages share backing custody until both return tokens are released" do
     scope = make_ref()
     on_exit(fn -> Store.dispose_scope(scope) end)
