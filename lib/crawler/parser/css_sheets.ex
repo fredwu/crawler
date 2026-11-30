@@ -478,9 +478,10 @@ defmodule Crawler.Parser.CssSheets do
              :ok <- await(ref, opts) do
           context = result.context
 
+          # A newer revision can follow. The cache has this result, and counts its
+          # pictures as emitted.
           case complete(opts, key, snapshot.revision, {:ok, snapshot.revision}) do
-            :ok -> {:ok, context}
-            :superseded -> {:superseded, snapshot.revision}
+            status when status in [:ok, :superseded] -> {:ok, context}
             error -> error
           end
         else
@@ -655,6 +656,13 @@ defmodule Crawler.Parser.CssSheets do
         end)
       end)
 
+    # A settlement of an archive marks pictures as emitted and finds none of them, so the
+    # sheet that has a picture's token finds it at each revision.
+    bytes = Budget.cost(:map_entry, length(request.sheets))
+    budget = projection_take!(Budget.reserve(budget, bytes))
+    held = held + bytes
+    own = MapSet.new(request.sheets, & &1.id)
+
     {extras, urls, _seen, _cache, budget, held} =
       Enum.reduce(pictures, {[], [], MapSet.new(), cache, budget, held}, fn picture,
                                                                             {extras, urls, seen,
@@ -674,7 +682,9 @@ defmodule Crawler.Parser.CssSheets do
           end
 
         {extras, budget, held} =
-          if is_nil(url) or MapSet.member?(covered, url) or MapSet.member?(group.emitted, url) do
+          if is_nil(url) or MapSet.member?(covered, url) or
+               (MapSet.member?(group.emitted, url) and
+                  not MapSet.member?(own, picture.token_sheet)) do
             {extras, budget, held}
           else
             budget = projection_take!(Budget.charge(budget, Budget.cost(:list_cell)))

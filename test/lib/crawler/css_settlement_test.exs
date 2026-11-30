@@ -34,6 +34,57 @@ defmodule Crawler.CssSettlementTest do
     assert context.css_revision != nil
   end
 
+  # The result was committed and its pictures count as emitted, so it is the one to use.
+  test "a result that a newer revision follows at once keeps the pictures that it names" do
+    opts = options("css-followed")
+    set = %{opts | url: "https://css.test/b/set.css"}
+    use = %{opts | url: "https://css.test/a/use.css"}
+
+    assert {:ok, _} = Execution.run(set, &resolve(&1, ":root{--bg:url(shown.png)}"))
+
+    assert {:ok, context} =
+             Execution.run(use, fn owned ->
+               hook = follow(owned)
+               result = resolve(owned, "a{background:var(--bg)}")
+               :sys.remove(CssSheets, hook)
+               result
+             end)
+
+    assert [%{base_url: "https://css.test/a/use.css", token: %{value: "shown.png"}}] =
+             context.css_references.root
+  end
+
+  # Tells the Store of another revision when the cache receives a result.
+  defp follow(opts) do
+    hook = make_ref()
+
+    followed = fn
+      state, {:in, {:crawler_resource_delivery, _, _, _, _, {:commit, _, _, _, _}}}, _process ->
+        owned = Map.drop(opts, [:execution_lease])
+        Store.notify_css_revision(owned, opts.style_group, {make_ref(), 1_000}, nil)
+        :sys.get_state(Store)
+        state
+
+      state, _event, _process ->
+        state
+    end
+
+    :ok = :sys.install(CssSheets, {hook, followed, nil})
+    hook
+  end
+
+  defp resolve(opts, source) do
+    sheet = css_sheet(css_scan(source), :root, opts.url, 0)
+
+    CssSheets.resolve_groups(opts, [
+      %{
+        style_group: opts.style_group,
+        source_revision: :crypto.hash(:sha256, source),
+        sheets: [Map.put(sheet, :imports, [])]
+      }
+    ])
+  end
+
   test "cached CSS context commits actual output without replacing its retained graph", _c do
     opts = options("css-cached-output")
 

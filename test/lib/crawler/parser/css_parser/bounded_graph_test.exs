@@ -242,6 +242,31 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
              CssSheets.compute_result(snapshot, opts, budget(10_000))
   end
 
+  # A settlement of an archive marks pictures that it does not fetch. The sheet that has
+  # the token finds them when it is refreshed, also when they are marked.
+  test "a sheet names the pictures of its own tokens whether or not they were emitted" do
+    set = sheet(":root{--a:url(a.png)}", :set, "https://site.test/b/set.css")
+    use = sheet("a{background:var(--a)}", :use, "https://site.test/a/use.css", 1)
+    url = "https://site.test/a/a.png"
+    base = snapshot([set, use])
+    [set, use] = base.request.sheets
+
+    references = fn sheets, emitted ->
+      snapshot = put_in(base, [:group, :emitted], MapSet.new(emitted))
+      snapshot = %{snapshot | request: %{snapshot.request | sheets: sheets}}
+      opts = Limits.validate!(%{})
+      {:ok, result, _} = CssSheets.compute_result(snapshot, opts, budget(1_000_000))
+      assert result.urls == [url]
+      result.context.css_references |> Map.values() |> List.flatten() |> Enum.map(& &1.base_url)
+    end
+
+    assert references.([set], []) == [use.base]
+    assert references.([set], [url]) == [use.base]
+    assert references.([use], []) == [use.base]
+    assert references.([use], [url]) == []
+    assert references.([], [url]) == []
+  end
+
   test "snapshot funding fails before any whole receipt or sheet list is allocated" do
     snapshot = snapshot([sheet("a{background:var(--missing,url(a.png))}")])
     snapshot = put_in(snapshot, [:group, :receipts], Map.new(1..100, &{&1, 100}))
