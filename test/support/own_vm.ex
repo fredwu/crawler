@@ -4,8 +4,9 @@ defmodule Crawler.OwnVM do
   Store, its supervisor, or the application environment can run beside others.
 
   `use Crawler.OwnVM` replaces `use ExUnit.Case, async: false`, and `case:` names another
-  template than `ExUnit.Case`. The other VM loads the same file and runs its tests there with ExUnit, one after another. Here, each test only
-  asks for its result: its body and its setup run in the other VM.
+  template than `ExUnit.Case`. The other VM loads the same file and runs its tests there
+  with ExUnit, one after another. Here, each test only asks for its result: its body and
+  its setup run in the other VM.
   """
 
   alias Crawler.QuietVM

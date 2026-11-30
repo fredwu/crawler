@@ -19,9 +19,9 @@ defmodule Crawler.Fetcher.Retrier do
     Spec for defining a fetch retrier.
 
     `fetch_url` returns `{:error, %Crawler.Fetcher.Retryable{}}` for a
-    transient failure. A job that gave way for memory runs again: `opts` then has
-    the `:retries` that are left, and the `:retries_made` before. The retrier may return that result; the fetcher unwraps
-    it to `{:error, reason}`.
+    transient failure. The retrier may return that result; the fetcher unwraps
+    it to `{:error, reason}`. When a job that gave way for memory runs again,
+    `opts` has the `:retries` that are left, and the `:retries_made` before.
     """
 
     @type fetch_url :: fun
