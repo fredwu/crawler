@@ -1,5 +1,5 @@
 defmodule Crawler.Sitemap.DocumentTraceTest do
-  # Sync because these cases install VM-wide trace patterns and call counters.
+  # Sync because these cases install VM-wide trace patterns.
   use ExUnit.Case, async: false
   alias Crawler.Analysis.Budget
   alias Crawler.Deadline
@@ -125,7 +125,7 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
 
     :erlang.trace_pattern({Budget, :capacity, 2}, true, [:local])
     :erlang.trace_pattern({Budget, :charge, 3}, true, [:local])
-    :erlang.trace_pattern({Crawler.URL, :resolve_result, 3}, true, [:call_count])
+    :erlang.trace_pattern({Crawler.URL, :resolve_result, 3}, true, [:local])
     :erlang.trace(pid, true, [:call])
 
     try do
@@ -133,13 +133,12 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
       assert_receive {:parsed, ^pid, result}, 120_000
       delivered = :erlang.trace_delivered(pid)
       {checks, charges} = collect_budget_checks(pid, delivered, [], [])
-      {:call_count, calls} = :erlang.trace_info({Crawler.URL, :resolve_result, 3}, :call_count)
-      {result, checks, calls, charges}
+      {result, checks, count_received(pid, {Crawler.URL, :resolve_result}), charges}
     after
       :erlang.trace(pid, false, [:call])
       :erlang.trace_pattern({Budget, :capacity, 2}, false, [:local])
       :erlang.trace_pattern({Budget, :charge, 3}, false, [:local])
-      :erlang.trace_pattern({Crawler.URL, :resolve_result, 3}, false, [:call_count])
+      :erlang.trace_pattern({Crawler.URL, :resolve_result, 3}, false, [:local])
       send(pid, :stop)
 
       receive do
@@ -149,6 +148,14 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
           Process.exit(pid, :kill)
           assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
       end
+    end
+  end
+
+  defp count_received(pid, {module, function} = call) do
+    receive do
+      {:trace, ^pid, :call, {^module, ^function, _args}} -> 1 + count_received(pid, call)
+    after
+      0 -> 0
     end
   end
 
@@ -219,18 +226,18 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
     assert {:error, {:limit, :max_analysis_bytes}} =
              parse(body, %{max_analysis_bytes: stats.peak_analysis_bytes - 1})
 
-    :erlang.trace_pattern({Unicode.IDNA, :to_ascii, 2}, true, [:call_count])
+    :erlang.trace_pattern({Unicode.IDNA, :to_ascii, 2}, true, [:local])
 
     try do
       {result, checks, calls, _charges} = traced_parse(body, %{max_analysis_bytes: 200_000})
       assert result == {:error, {:limit, :max_analysis_bytes}}
       assert calls == 1
-      assert {:call_count, 0} = :erlang.trace_info({Unicode.IDNA, :to_ascii, 2}, :call_count)
+      refute_received {:trace, _pid, :call, {Unicode.IDNA, :to_ascii, _}}
       assert Enum.all?(Enum.drop(checks, -1), fn {out, work, max} -> out + work <= max end)
       {out, work, max} = List.last(checks)
       assert out + work > max
     after
-      :erlang.trace_pattern({Unicode.IDNA, :to_ascii, 2}, false, [:call_count])
+      :erlang.trace_pattern({Unicode.IDNA, :to_ascii, 2}, false, [:local])
     end
   end
 end

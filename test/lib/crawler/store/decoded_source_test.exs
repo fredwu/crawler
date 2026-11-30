@@ -7,6 +7,7 @@ defmodule Crawler.Store.DecodedSourceTest do
   alias Crawler.Fetcher.HeaderPreparer
   alias Crawler.Store.DecodedSource, as: Source
   alias Crawler.Store.Retained
+  alias Crawler.TraceHelpers
 
   test "new quotes before retaining complete context and requires exact metadata/workspace" do
     context = context()
@@ -81,7 +82,7 @@ defmodule Crawler.Store.DecodedSourceTest do
     Code.ensure_loaded!(Crawler.Analysis)
 
     for arity <- [2, 3],
-        do: :erlang.trace_pattern({Crawler.Analysis, :analyze, arity}, true, [:call_count])
+        do: TraceHelpers.count_calls({Crawler.Analysis, :analyze, arity})
 
     try do
       root = root()
@@ -113,14 +114,10 @@ defmodule Crawler.Store.DecodedSourceTest do
       refute Map.has_key?(ready, :url)
 
       for arity <- [2, 3],
-          do:
-            assert(
-              {:call_count, 0} ==
-                :erlang.trace_info({Crawler.Analysis, :analyze, arity}, :call_count)
-            )
+          do: assert(TraceHelpers.counted_calls({Crawler.Analysis, :analyze, arity}) == 0)
     after
       for arity <- [2, 3],
-          do: :erlang.trace_pattern({Crawler.Analysis, :analyze, arity}, false, [:call_count])
+          do: TraceHelpers.stop_counting({Crawler.Analysis, :analyze, arity})
     end
   end
 
@@ -513,7 +510,7 @@ defmodule Crawler.Store.DecodedSourceTest do
 
   test "funding check precedes real Retained calls and function environments are not materialized" do
     root = root()
-    :erlang.trace_pattern({Retained, :bytes, 2}, true, [:call_count])
+    TraceHelpers.count_calls({Retained, :bytes, 2})
 
     try do
       refused_credit(root, acquire(root), credit(0, 201_215), :unfunded_workspace)
@@ -525,9 +522,9 @@ defmodule Crawler.Store.DecodedSourceTest do
         {:limit, :decoded_source_context_term}
       )
 
-      assert {:call_count, 0} = :erlang.trace_info({Retained, :bytes, 2}, :call_count)
+      assert TraceHelpers.counted_calls({Retained, :bytes, 2}) == 0
     after
-      :erlang.trace_pattern({Retained, :bytes, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({Retained, :bytes, 2})
     end
   end
 
@@ -561,16 +558,16 @@ defmodule Crawler.Store.DecodedSourceTest do
       :incompatible_decode_context
     )
 
-    :erlang.trace_pattern({:gb_trees, :lookup, 2}, true, [:call_count])
+    TraceHelpers.count_calls({:gb_trees, :lookup, 2})
 
     try do
       {:ok, vacant, [], %{metadata_delta: 0}} = run(decoding, {:owner_down, elem(token, 2)})
       assert vacant.status == :vacant
       assert vacant.wake_reason == nil
       assert :erts_debug.same(vacant.waiters, decoding.waiters)
-      assert {:call_count, 0} = :erlang.trace_info({:gb_trees, :lookup, 2}, :call_count)
+      assert TraceHelpers.counted_calls({:gb_trees, :lookup, 2}) == 0
     after
-      :erlang.trace_pattern({:gb_trees, :lookup, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({:gb_trees, :lookup, 2})
     end
   end
 
@@ -600,7 +597,7 @@ defmodule Crawler.Store.DecodedSourceTest do
     {entry, _, _} = capsule(decoding)
     function = fn -> root end
     supplied = %{root.decode_context | headers: [{1, %{nested: [function]}}]}
-    :erlang.trace_pattern({Retained, :bytes, 2}, true, [:call_count])
+    TraceHelpers.count_calls({Retained, :bytes, 2})
 
     try do
       trace_zero_lookups(fn ->
@@ -625,9 +622,9 @@ defmodule Crawler.Store.DecodedSourceTest do
         end
       end)
 
-      assert {:call_count, 0} = :erlang.trace_info({Retained, :bytes, 2}, :call_count)
+      assert TraceHelpers.counted_calls({Retained, :bytes, 2}) == 0
     after
-      :erlang.trace_pattern({Retained, :bytes, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({Retained, :bytes, 2})
     end
 
     assert decoding.capsule == nil
@@ -720,7 +717,7 @@ defmodule Crawler.Store.DecodedSourceTest do
     {:ok, complete} = Retained.bytes(supplied, 16_384)
     {:ok, headers_only} = Retained.bytes(headers, 16_384)
     assert complete > headers_only
-    :erlang.trace_pattern({Source, :new, 4}, true, [:call_count])
+    TraceHelpers.count_calls({Source, :new, 4})
 
     try do
       trace_zero_lookups(fn ->
@@ -731,9 +728,9 @@ defmodule Crawler.Store.DecodedSourceTest do
                  Source.context_bytes(supplied, complete - 1, prepaid)
       end)
 
-      assert {:call_count, 0} = :erlang.trace_info({Source, :new, 4}, :call_count)
+      assert TraceHelpers.counted_calls({Source, :new, 4}) == 0
     after
-      :erlang.trace_pattern({Source, :new, 4}, false, [:call_count])
+      TraceHelpers.stop_counting({Source, :new, 4})
     end
 
     assert :erts_debug.same(supplied.headers, headers)
@@ -741,7 +738,7 @@ defmodule Crawler.Store.DecodedSourceTest do
 
   test "standalone context measurement checks workspace before context limit or Retained work" do
     malformed = %{content_type: :invalid, headers: :invalid}
-    :erlang.trace_pattern({Retained, :bytes, 2}, true, [:call_count])
+    TraceHelpers.count_calls({Retained, :bytes, 2})
 
     try do
       trace_zero_lookups(fn ->
@@ -763,9 +760,9 @@ defmodule Crawler.Store.DecodedSourceTest do
                  Source.context_bytes(nil, 1, credit(0, 201_216))
       end)
 
-      assert {:call_count, 0} = :erlang.trace_info({Retained, :bytes, 2}, :call_count)
+      assert TraceHelpers.counted_calls({Retained, :bytes, 2}) == 0
     after
-      :erlang.trace_pattern({Retained, :bytes, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({Retained, :bytes, 2})
     end
   end
 
@@ -773,7 +770,7 @@ defmodule Crawler.Store.DecodedSourceTest do
     captured = ["private", make_ref()]
     function = fn -> captured end
     supplied = context([{1, %{nested: [function]}}])
-    :erlang.trace_pattern({Retained, :bytes, 2}, true, [:call_count])
+    TraceHelpers.count_calls({Retained, :bytes, 2})
 
     try do
       trace_zero_lookups(fn ->
@@ -789,9 +786,9 @@ defmodule Crawler.Store.DecodedSourceTest do
         end
       end)
 
-      assert {:call_count, 0} = :erlang.trace_info({Retained, :bytes, 2}, :call_count)
+      assert TraceHelpers.counted_calls({Retained, :bytes, 2}) == 0
     after
-      :erlang.trace_pattern({Retained, :bytes, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({Retained, :bytes, 2})
     end
   end
 
@@ -800,16 +797,16 @@ defmodule Crawler.Store.DecodedSourceTest do
     supplied = context()
     caps = %{pending: 1, context_bytes: 16_384}
     prepaid = credit(0, Source.context_workspace())
-    :erlang.trace_pattern({Source, :context_bytes, 3}, true, [:call_count])
+    TraceHelpers.count_calls({Source, :context_bytes, 3})
 
     try do
       {:ok, creation} = Source.requirements_new(source, supplied, caps, prepaid)
-      assert {:call_count, 1} = :erlang.trace_info({Source, :context_bytes, 3}, :call_count)
+      assert TraceHelpers.counted_calls({Source, :context_bytes, 3}) == 1
       {:ok, root} = Source.new(source, supplied, caps, creation)
-      assert {:call_count, 2} = :erlang.trace_info({Source, :context_bytes, 3}, :call_count)
+      assert TraceHelpers.counted_calls({Source, :context_bytes, 3}) == 2
       command = acquire(root)
       {:ok, need} = Source.requirements(root, command, bounds(), prepaid)
-      assert {:call_count, 3} = :erlang.trace_info({Source, :context_bytes, 3}, :call_count)
+      assert TraceHelpers.counted_calls({Source, :context_bytes, 3}) == 3
 
       {{:decode, _}, decoding, [], _} =
         Source.transition(
@@ -819,10 +816,10 @@ defmodule Crawler.Store.DecodedSourceTest do
           credit(need.retained_bytes, need.workspace_bytes)
         )
 
-      assert {:call_count, 4} = :erlang.trace_info({Source, :context_bytes, 3}, :call_count)
+      assert TraceHelpers.counted_calls({Source, :context_bytes, 3}) == 4
       assert decoding.decode_context === supplied
     after
-      :erlang.trace_pattern({Source, :context_bytes, 3}, false, [:call_count])
+      TraceHelpers.stop_counting({Source, :context_bytes, 3})
     end
   end
 
@@ -930,13 +927,13 @@ defmodule Crawler.Store.DecodedSourceTest do
   end
 
   defp trace_zero_lookups(fun) do
-    :erlang.trace_pattern({:gb_trees, :lookup, 2}, true, [:call_count])
+    TraceHelpers.count_calls({:gb_trees, :lookup, 2})
 
     try do
       fun.()
-      assert {:call_count, 0} = :erlang.trace_info({:gb_trees, :lookup, 2}, :call_count)
+      assert TraceHelpers.counted_calls({:gb_trees, :lookup, 2}) == 0
     after
-      :erlang.trace_pattern({:gb_trees, :lookup, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({:gb_trees, :lookup, 2})
     end
   end
 end

@@ -199,13 +199,14 @@ defmodule Crawler.Analysis.InstrumentationTest do
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence
   alias Crawler.Parser.JsParser.Scanner
+  alias Crawler.TraceHelpers
 
   test "real scan and rewrite calls stay constant while references increase" do
     for count <- [1, 100, 1_000] do
       source = Enum.map_join(1..count, "\n", &~s|import("./module#{&1}.js");|)
       opts = %{content_type: "text/javascript", url: "https://example.test/app.js"}
-      :erlang.trace_pattern({Scanner, :scan_result, 3}, true, [:call_count])
-      :erlang.trace_pattern({Crawler.HTMLSpans, :rewrite, 2}, true, [:call_count])
+      TraceHelpers.count_calls({Scanner, :scan_result, 3})
+      TraceHelpers.count_calls({Crawler.HTMLSpans, :rewrite, 2})
 
       try do
         assert {:ok, analysis} = Analysis.analyze(source, opts)
@@ -215,13 +216,12 @@ defmodule Crawler.Analysis.InstrumentationTest do
         assert {:ok, _output} =
                  Analysis.render(analysis, bound, fn ref -> {:local, "saved/" <> ref.value} end)
 
-        assert {:call_count, 1} = :erlang.trace_info({Scanner, :scan_result, 3}, :call_count)
+        assert TraceHelpers.counted_calls({Scanner, :scan_result, 3}) == 1
 
-        assert {:call_count, 1} =
-                 :erlang.trace_info({Crawler.HTMLSpans, :rewrite, 2}, :call_count)
+        assert TraceHelpers.counted_calls({Crawler.HTMLSpans, :rewrite, 2}) == 1
       after
-        :erlang.trace_pattern({Scanner, :scan_result, 3}, false, [:call_count])
-        :erlang.trace_pattern({Crawler.HTMLSpans, :rewrite, 2}, false, [:call_count])
+        TraceHelpers.stop_counting({Scanner, :scan_result, 3})
+        TraceHelpers.stop_counting({Crawler.HTMLSpans, :rewrite, 2})
       end
     end
   end
@@ -231,7 +231,7 @@ defmodule Crawler.Analysis.InstrumentationTest do
     source = "//# sourceMappingURL=data:application/json;base64," <> Base.encode64(payload)
     opts = %{content_type: "text/javascript", url: "https://example.test/app.js"}
 
-    :erlang.trace_pattern({Crawler.ImportMap.JSON, :decode_located_result, 3}, true, [:call_count])
+    TraceHelpers.count_calls({Crawler.ImportMap.JSON, :decode_located_result, 3})
 
     try do
       assert {:ok, analysis} = Analysis.analyze(source, opts)
@@ -242,15 +242,9 @@ defmodule Crawler.Analysis.InstrumentationTest do
         assert {:ok, _output} = Analysis.render(analysis, bound, fn _ -> {:local, "saved.js"} end)
       end
 
-      assert {:call_count, 1} =
-               :erlang.trace_info(
-                 {Crawler.ImportMap.JSON, :decode_located_result, 3},
-                 :call_count
-               )
+      assert TraceHelpers.counted_calls({Crawler.ImportMap.JSON, :decode_located_result, 3}) == 1
     after
-      :erlang.trace_pattern({Crawler.ImportMap.JSON, :decode_located_result, 3}, false, [
-        :call_count
-      ])
+      TraceHelpers.stop_counting({Crawler.ImportMap.JSON, :decode_located_result, 3})
     end
   end
 end

@@ -5,6 +5,7 @@ defmodule Crawler.Parser.SharedScanTest do
 
   alias Crawler.Analysis
   alias Crawler.Parser.JsParser.Scanner
+  alias Crawler.TraceHelpers
 
   @opts %{url: "https://example.test/scripts/app.js", content_type: "application/javascript"}
 
@@ -19,14 +20,14 @@ defmodule Crawler.Parser.SharedScanTest do
         Enum.map_join(1..count, "\n", &~s|import("./module#{&1}.js");|) <>
           ~s|\nnew URL("./image.png", import.meta.url);\n//# sourceMappingURL=app.js.map|
 
-      :erlang.trace_pattern({Scanner, :scan_result, 3}, true, [:call_count])
+      TraceHelpers.count_calls({Scanner, :scan_result, 3})
 
       try do
         refs = script_references(source, @opts)
         assert length(refs) == count + 2
-        assert {:call_count, 1} = :erlang.trace_info({Scanner, :scan_result, 3}, :call_count)
+        assert TraceHelpers.counted_calls({Scanner, :scan_result, 3}) == 1
       after
-        :erlang.trace_pattern({Scanner, :scan_result, 3}, false, [:call_count])
+        TraceHelpers.stop_counting({Scanner, :scan_result, 3})
       end
     end
   end

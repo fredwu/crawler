@@ -957,6 +957,7 @@ defmodule Crawler.Analysis.SyntheticPictureAndXHTMLBaseTest do
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Occurrence
+  alias Crawler.TraceHelpers
 
   @opts %{
     url: "https://example.test/dir/page",
@@ -1152,7 +1153,7 @@ defmodule Crawler.Analysis.SyntheticPictureAndXHTMLBaseTest do
       {Budget, :new, 1}
     ]
 
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: TraceHelpers.count_calls(call)
 
     try do
       assert {:ok, analysis} = Analysis.analyze(source, @opts, seed)
@@ -1172,23 +1173,20 @@ defmodule Crawler.Analysis.SyntheticPictureAndXHTMLBaseTest do
       assert analysis.budget.retained >= seed.retained
       assert stats.budget.scratch == 0
 
-      assert {:call_count, 1} =
-               :erlang.trace_info({Crawler.XMLSpans, :analyze_result, 3}, :call_count)
+      assert TraceHelpers.counted_calls({Crawler.XMLSpans, :analyze_result, 3}) == 1
 
-      assert {:call_count, 0} =
-               :erlang.trace_info({Crawler.HTMLSpans, :tags_result, 3}, :call_count)
+      assert TraceHelpers.counted_calls({Crawler.HTMLSpans, :tags_result, 3}) == 0
 
-      assert {:call_count, 1} =
-               :erlang.trace_info({Crawler.XMLSpans, :resolve_bases_result, 3}, :call_count)
+      assert TraceHelpers.counted_calls({Crawler.XMLSpans, :resolve_bases_result, 3}) == 1
 
-      assert {:call_count, 1} = :erlang.trace_info({Budget, :new, 1}, :call_count)
+      assert TraceHelpers.counted_calls({Budget, :new, 1}) == 1
       assert {:ok, full} = Budget.charge(analysis.budget, Budget.available(analysis.budget))
       continuation = %{source_revision: analysis.revision, budget: full}
 
       assert {:error, {:limit, :analysis_bytes}} =
                Analysis.occurrences_result(analysis, @opts, continuation)
     after
-      for call <- calls, do: :erlang.trace_pattern(call, false, [:call_count])
+      for call <- calls, do: TraceHelpers.stop_counting(call)
     end
   end
 end
@@ -1371,6 +1369,7 @@ defmodule Crawler.Analysis.RenderDocumentScopeTraceTest do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Render
+  alias Crawler.TraceHelpers
 
   @opts %{url: "https://example.test/page", content_type: "text/html", respect_robots: false}
 
@@ -1416,13 +1415,13 @@ defmodule Crawler.Analysis.RenderDocumentScopeTraceTest do
   defp inspect_bases(expected, fun) do
     Code.ensure_loaded!(Render)
     call = {Render, :document_base?, 2}
-    assert :erlang.trace_pattern(call, true, [:local, :call_count]) == 1
+    TraceHelpers.count_calls(call)
 
     try do
       fun.()
-      assert {:call_count, ^expected} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == expected
     after
-      :erlang.trace_pattern(call, false, [:local, :call_count])
+      TraceHelpers.stop_counting(call)
     end
   end
 end
@@ -1433,6 +1432,7 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.Render
+  alias Crawler.TraceHelpers
   alias Crawler.URL
 
   @opts %{url: "https://origin.test/page", content_type: "text/html", respect_robots: false}
@@ -1638,17 +1638,17 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
         {{Budget, :new, 1}, 0}
       ]
 
-      for {call, _expected} <- calls, do: :erlang.trace_pattern(call, true, [:local, :call_count])
+      for {call, _expected} <- calls, do: TraceHelpers.count_calls(call)
 
       try do
         assert {:ok, _output} = Analysis.render(analysis, bound, &outer_local/1)
 
         for {call, expected} <- calls do
-          assert {:call_count, ^expected} = :erlang.trace_info(call, :call_count)
+          assert TraceHelpers.counted_calls(call) == expected
         end
       after
         for {call, _expected} <- calls,
-            do: :erlang.trace_pattern(call, false, [:local, :call_count])
+            do: TraceHelpers.stop_counting(call)
       end
     end
   end
@@ -1678,15 +1678,15 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
       {Budget, :new, 1}
     ]
 
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:local, :call_count])
+    for call <- calls, do: TraceHelpers.count_calls(call)
 
     try do
       assert {:error, {:limit, :analysis_bytes}} =
                Analysis.render(analysis, blocked, &outer_local/1)
 
-      for call <- calls, do: assert({:call_count, 0} == :erlang.trace_info(call, :call_count))
+      for call <- calls, do: assert(TraceHelpers.counted_calls(call) == 0)
     after
-      for call <- calls, do: :erlang.trace_pattern(call, false, [:local, :call_count])
+      for call <- calls, do: TraceHelpers.stop_counting(call)
     end
   end
 

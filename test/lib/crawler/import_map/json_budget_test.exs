@@ -264,10 +264,11 @@ defmodule Crawler.ImportMap.JSONBudgetStopTest do
 
   alias Crawler.Analysis.Budget
   alias Crawler.ImportMap.JSON
+  alias Crawler.TraceHelpers
 
   test "the parser constructs no next value after the aggregate fact cap" do
     call = {JSON, :parse_value, 6}
-    :erlang.trace_pattern(call, true, [:local, :call_count])
+    TraceHelpers.count_calls(call)
 
     try do
       budget =
@@ -284,9 +285,9 @@ defmodule Crawler.ImportMap.JSONBudgetStopTest do
       assert {:error, {:limit, :lexical_facts}, %Budget{}} =
                JSON.decode_located_result(source, budget)
 
-      assert {:call_count, 2} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 2
     after
-      :erlang.trace_pattern(call, false, [:local, :call_count])
+      TraceHelpers.stop_counting(call)
     end
   end
 
@@ -327,7 +328,7 @@ defmodule Crawler.ImportMap.JSONBudgetStopTest do
 
   test "a string with escapes is not decoded before its bytes are reserved" do
     call = {JSON, :unescape, 2}
-    :erlang.trace_pattern(call, true, [:local, :call_count])
+    TraceHelpers.count_calls(call)
 
     try do
       budget =
@@ -344,9 +345,9 @@ defmodule Crawler.ImportMap.JSONBudgetStopTest do
       assert {:error, {:limit, :analysis_bytes}, %Budget{}} =
                JSON.decode_located_result(source, budget)
 
-      assert {:call_count, 0} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 0
     after
-      :erlang.trace_pattern(call, false, [:local, :call_count])
+      TraceHelpers.stop_counting(call)
     end
   end
 end

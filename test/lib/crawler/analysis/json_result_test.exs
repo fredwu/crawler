@@ -95,6 +95,7 @@ defmodule Crawler.Analysis.JSONRoleReuseTest do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence
+  alias Crawler.TraceHelpers
 
   @opts %{
     content_type: "application/json",
@@ -109,7 +110,7 @@ defmodule Crawler.Analysis.JSONRoleReuseTest do
     for first <- [:manifest, :speculation_rules, :source_map],
         second <- [:manifest, :speculation_rules, :source_map],
         first != second do
-      :erlang.trace_pattern(call, true, [:call_count])
+      TraceHelpers.count_calls(call)
 
       try do
         opts = Map.put(@opts, :fetch_kind, first)
@@ -146,9 +147,9 @@ defmodule Crawler.Analysis.JSONRoleReuseTest do
           end
         end
 
-        assert {:call_count, 1} = :erlang.trace_info(call, :call_count)
+        assert TraceHelpers.counted_calls(call) == 1
       after
-        :erlang.trace_pattern(call, false, [:call_count])
+        TraceHelpers.stop_counting(call)
       end
     end
   end

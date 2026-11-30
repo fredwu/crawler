@@ -7,6 +7,7 @@ defmodule Crawler.Store.SourceCacheTest do
   alias Crawler.Charset
   alias Crawler.Store.Retained
   alias Crawler.Store.SourceCache, as: Cache
+  alias Crawler.TraceHelpers
 
   test "caps and call credit are explicit and cannot create metadata authority" do
     caps = %{slots: 2, waiters: 2, key_bytes: 16_384}
@@ -454,15 +455,15 @@ defmodule Crawler.Store.SourceCacheTest do
   end
 
   test "quote credit is checked before invoking the real bounded key measurer" do
-    :erlang.trace_pattern({Retained, :bytes, 2}, true, [:call_count])
+    TraceHelpers.count_calls({Retained, :bytes, 2})
 
     try do
       assert {:error, :unfunded_workspace} =
                Cache.requirements(cache(), acquire(key()), bounds(), credit(0, 0))
 
-      assert {:call_count, 0} = :erlang.trace_info({Retained, :bytes, 2}, :call_count)
+      assert TraceHelpers.counted_calls({Retained, :bytes, 2}) == 0
     after
-      :erlang.trace_pattern({Retained, :bytes, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({Retained, :bytes, 2})
     end
   end
 
@@ -471,7 +472,7 @@ defmodule Crawler.Store.SourceCacheTest do
     assert map_size(entry.analysis.limits) == 11
     {:ok, copy} = Retained.copy_bytes(entry, 8_000_000)
     {:ok, current} = Budget.charge(entry.analysis.allocation.seed, copy)
-    :erlang.trace_pattern({Crawler.Analysis.Lexical, :run, 4}, true, [:call_count])
+    TraceHelpers.count_calls({Crawler.Analysis.Lexical, :run, 4})
 
     try do
       assert {:ok, rebound} = Analysis.cached_result(entry.analysis, opts, current)
@@ -482,17 +483,16 @@ defmodule Crawler.Store.SourceCacheTest do
                  Analysis.cached_result(entry.analysis, Map.put(opts, name, value - 1), current)
       end
 
-      assert {:call_count, 0} =
-               :erlang.trace_info({Crawler.Analysis.Lexical, :run, 4}, :call_count)
+      assert TraceHelpers.counted_calls({Crawler.Analysis.Lexical, :run, 4}) == 0
     after
-      :erlang.trace_pattern({Crawler.Analysis.Lexical, :run, 4}, false, [:call_count])
+      TraceHelpers.stop_counting({Crawler.Analysis.Lexical, :run, 4})
     end
   end
 
   test "native index growth including rebalances fits the quoted structural credit" do
     cache = cache(%{slots: 128, waiters: 0, key_bytes: 16_384})
     owner = {make_ref(), make_ref()}
-    :erlang.trace_pattern({:gb_trees, :balance, 2}, true, [:local, :call_count])
+    TraceHelpers.count_calls({:gb_trees, :balance, 2})
 
     try do
       cache =
@@ -512,10 +512,10 @@ defmodule Crawler.Store.SourceCacheTest do
         end)
 
       assert :gb_trees.size(cache.slots) == 128
-      assert {:call_count, rebalances} = :erlang.trace_info({:gb_trees, :balance, 2}, :call_count)
+      rebalances = TraceHelpers.counted_calls({:gb_trees, :balance, 2})
       assert rebalances > 0
     after
-      :erlang.trace_pattern({:gb_trees, :balance, 2}, false, [:local, :call_count])
+      TraceHelpers.stop_counting({:gb_trees, :balance, 2})
     end
   end
 
@@ -590,7 +590,7 @@ defmodule Crawler.Store.SourceCacheTest do
         copy_receipt: make_ref()
     }
 
-    :erlang.trace_pattern({:gb_trees, :lookup, 2}, true, [:call_count])
+    TraceHelpers.count_calls({:gb_trees, :lookup, 2})
 
     try do
       for command <- [acquire(oversized), {:evict, oversized}, {:publish, token, oversized_entry}] do
@@ -609,9 +609,9 @@ defmodule Crawler.Store.SourceCacheTest do
         assert :erts_debug.same(same, cache)
       end
 
-      assert {:call_count, 0} = :erlang.trace_info({:gb_trees, :lookup, 2}, :call_count)
+      assert TraceHelpers.counted_calls({:gb_trees, :lookup, 2}) == 0
     after
-      :erlang.trace_pattern({:gb_trees, :lookup, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({:gb_trees, :lookup, 2})
     end
 
     assert {{:candidate, ^capsule}, _, [], _} = run(cache, acquire(key))
@@ -735,7 +735,7 @@ defmodule Crawler.Store.SourceCacheTest do
       {:html, "text/html", [{:link, "x"} | :not_a_list]}
     ]
 
-    :erlang.trace_pattern({:gb_trees, :lookup, 2}, true, [:call_count])
+    TraceHelpers.count_calls({:gb_trees, :lookup, 2})
 
     try do
       for key <- malformed, command <- [acquire(key), {:evict, key}] do
@@ -763,9 +763,9 @@ defmodule Crawler.Store.SourceCacheTest do
         assert :erts_debug.same(same, cache)
       end
 
-      assert {:call_count, 0} = :erlang.trace_info({:gb_trees, :lookup, 2}, :call_count)
+      assert TraceHelpers.counted_calls({:gb_trees, :lookup, 2}) == 0
     after
-      :erlang.trace_pattern({:gb_trees, :lookup, 2}, false, [:call_count])
+      TraceHelpers.stop_counting({:gb_trees, :lookup, 2})
     end
   end
 
@@ -850,20 +850,20 @@ defmodule Crawler.Store.SourceCacheTest do
       for name <- [:insert, :update, :delete],
           do: {:gb_trees, name, 3 - if(name == :delete, do: 1, else: 0)}
 
-    for call <- calls, do: :erlang.trace_pattern(call, true, [:call_count])
+    for call <- calls, do: TraceHelpers.count_calls(call)
 
     try do
       result = callback.()
 
       mutations =
         Enum.reduce(calls, 0, fn call, total ->
-          {:call_count, count} = :erlang.trace_info(call, :call_count)
+          count = TraceHelpers.counted_calls(call)
           total + count
         end)
 
       {result, mutations}
     after
-      for call <- calls, do: :erlang.trace_pattern(call, false, [:call_count])
+      for call <- calls, do: TraceHelpers.stop_counting(call)
     end
   end
 end

@@ -240,6 +240,7 @@ defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
 
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.DocumentHeaders
+  alias Crawler.TraceHelpers
 
   test "irrelevant speculation header names never call the normalizer" do
     Code.ensure_loaded!(String)
@@ -251,7 +252,7 @@ defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
       assert {:ok, [], _budget} =
                Crawler.Parser.SpeculationRules.header_urls_result(headers, budget(100))
 
-      assert {:call_count, 0} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 0
     end)
   end
 
@@ -264,7 +265,7 @@ defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
       assert {:error, {:limit, :lexical_facts}} =
                DocumentHeaders.elements_result([{"link", source}], budget(8))
 
-      assert {:call_count, 1} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 1
     end)
   end
 
@@ -280,8 +281,8 @@ defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
         assert {:error, {:limit, :lexical_facts}} =
                  DocumentHeaders.elements_result([{"link", source}], budget(6))
 
-        assert {:call_count, 2} = :erlang.trace_info(param_call, :call_count)
-        assert {:call_count, calls} = :erlang.trace_info(token_call, :call_count)
+        assert TraceHelpers.counted_calls(param_call) == 2
+        calls = TraceHelpers.counted_calls(token_call)
         assert calls < byte_size(source) + 20
       end)
     end)
@@ -305,7 +306,7 @@ defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
                  Budget.new(limits)
                )
 
-      assert {:call_count, calls} = :erlang.trace_info(call, :call_count)
+      calls = TraceHelpers.counted_calls(call)
       assert calls > 0
       assert calls < 100
     end)
@@ -322,7 +323,7 @@ defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
                DocumentHeaders.elements_result(headers, budget(100))
 
       assert header_elements(headers) == []
-      assert {:call_count, 0} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 0
     end)
   end
 
@@ -337,12 +338,12 @@ defmodule Crawler.Analysis.DocumentHeadersBudgetStopTest do
   end
 
   defp traced(call, fun) do
-    :erlang.trace_pattern(call, true, [:local, :call_count])
+    TraceHelpers.count_calls(call)
 
     try do
       fun.()
     after
-      :erlang.trace_pattern(call, false, [:local, :call_count])
+      TraceHelpers.stop_counting(call)
     end
   end
 end

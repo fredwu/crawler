@@ -8,6 +8,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
   alias Crawler.Parser.Callbacks
   alias Crawler.Parser.HtmlParser
   alias Crawler.StandaloneRewriteHelpers
+  alias Crawler.TraceHelpers
 
   @opts %{
     url: "https://example.test/dir/page",
@@ -114,13 +115,13 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
       :ok
     end
 
-    :erlang.trace_pattern({Budget, :new, 1}, true, [:call_count])
+    TraceHelpers.count_calls({Budget, :new, 1})
 
     try do
       assert Parser.emit_bound(prepared, handler, observer) === public
-      assert {:call_count, 0} = :erlang.trace_info({Budget, :new, 1}, :call_count)
+      assert TraceHelpers.counted_calls({Budget, :new, 1}) == 0
     after
-      :erlang.trace_pattern({Budget, :new, 1}, false, [:call_count])
+      TraceHelpers.stop_counting({Budget, :new, 1})
     end
 
     events = bridge_events()
@@ -343,16 +344,16 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
 
     for count <- [1, 100, 1_000] do
       source = Enum.map_join(1..count, &~s|<a href="page#{&1}">#{&1}</a>|)
-      :erlang.trace_pattern({HTMLSpans, :tags_result, 3}, true, [:call_count])
-      :erlang.trace_pattern({HTMLSpans, :reduce_tags_result, 5}, true, [:call_count])
-      :erlang.trace_pattern({HTMLSpans, :tags, 2}, true, [:call_count])
+      TraceHelpers.count_calls({HTMLSpans, :tags_result, 3})
+      TraceHelpers.count_calls({HTMLSpans, :reduce_tags_result, 5})
+      TraceHelpers.count_calls({HTMLSpans, :tags, 2})
 
       try do
         assert {:ok, analysis} = Analysis.analyze(source, @opts)
         assert {:ok, prepared} = Parser.prepare(analysis, @opts, %{})
-        :erlang.trace_pattern({Analysis, :occurrences_result, 2}, true, [:call_count])
-        :erlang.trace_pattern({Analysis, :occurrences_result, 3}, true, [:call_count])
-        :erlang.trace_pattern({Crawler.Analysis.Render, :run, 4}, true, [:call_count])
+        TraceHelpers.count_calls({Analysis, :occurrences_result, 2})
+        TraceHelpers.count_calls({Analysis, :occurrences_result, 3})
+        TraceHelpers.count_calls({Crawler.Analysis.Render, :run, 4})
         assert length(Parser.emit(prepared, fn element, _opts -> element end)) == count
         assert length(Parser.emit(prepared, fn element, _opts -> element end)) == count
         assert prepared.occurrences === prepared.collection.occurrences
@@ -370,32 +371,27 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
 
         assert output =~ ~s|href="saved/page1"|
 
-        assert {:call_count, 0} =
-                 :erlang.trace_info({Analysis, :occurrences_result, 2}, :call_count)
+        assert TraceHelpers.counted_calls({Analysis, :occurrences_result, 2}) == 0
 
-        assert {:call_count, 0} =
-                 :erlang.trace_info({Analysis, :occurrences_result, 3}, :call_count)
+        assert TraceHelpers.counted_calls({Analysis, :occurrences_result, 3}) == 0
 
-        assert {:call_count, 1} =
-                 :erlang.trace_info({Crawler.Analysis.Render, :run, 4}, :call_count)
+        assert TraceHelpers.counted_calls({Crawler.Analysis.Render, :run, 4}) == 1
 
-        assert {:call_count, retained_scans} =
-                 :erlang.trace_info({HTMLSpans, :tags_result, 3}, :call_count)
+        retained_scans = TraceHelpers.counted_calls({HTMLSpans, :tags_result, 3})
 
-        assert {:call_count, reduced_scans} =
-                 :erlang.trace_info({HTMLSpans, :reduce_tags_result, 5}, :call_count)
+        reduced_scans = TraceHelpers.counted_calls({HTMLSpans, :reduce_tags_result, 5})
 
         assert retained_scans <= 1
         assert reduced_scans <= 1
         assert max(retained_scans, reduced_scans) == 1
-        assert {:call_count, 0} = :erlang.trace_info({HTMLSpans, :tags, 2}, :call_count)
+        assert TraceHelpers.counted_calls({HTMLSpans, :tags, 2}) == 0
       after
-        :erlang.trace_pattern({Analysis, :occurrences_result, 2}, false, [:call_count])
-        :erlang.trace_pattern({Analysis, :occurrences_result, 3}, false, [:call_count])
-        :erlang.trace_pattern({Crawler.Analysis.Render, :run, 4}, false, [:call_count])
-        :erlang.trace_pattern({HTMLSpans, :tags_result, 3}, false, [:call_count])
-        :erlang.trace_pattern({HTMLSpans, :reduce_tags_result, 5}, false, [:call_count])
-        :erlang.trace_pattern({HTMLSpans, :tags, 2}, false, [:call_count])
+        TraceHelpers.stop_counting({Analysis, :occurrences_result, 2})
+        TraceHelpers.stop_counting({Analysis, :occurrences_result, 3})
+        TraceHelpers.stop_counting({Crawler.Analysis.Render, :run, 4})
+        TraceHelpers.stop_counting({HTMLSpans, :tags_result, 3})
+        TraceHelpers.stop_counting({HTMLSpans, :reduce_tags_result, 5})
+        TraceHelpers.stop_counting({HTMLSpans, :tags, 2})
       end
     end
   end
@@ -586,7 +582,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     ]
 
     for mfa <- traced do
-      :erlang.trace_pattern(mfa, true, [:call_count])
+      TraceHelpers.count_calls(mfa)
     end
 
     try do
@@ -606,11 +602,11 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
       assert length(prepared.occurrences) == 2
 
       for mfa <- traced do
-        assert {:call_count, 0} = :erlang.trace_info(mfa, :call_count)
+        assert TraceHelpers.counted_calls(mfa) == 0
       end
     after
       for mfa <- traced do
-        :erlang.trace_pattern(mfa, false, [:call_count])
+        TraceHelpers.stop_counting(mfa)
       end
     end
 

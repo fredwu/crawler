@@ -219,6 +219,7 @@ defmodule Crawler.RobotsBudgetStopTest do
   alias Crawler.Analysis.Budget
   alias Crawler.Robots
   alias Crawler.Robots.Directives
+  alias Crawler.TraceHelpers
 
   test "fact exhaustion stops before normalizing a later directive" do
     traced({Directives, :directive_piece, 2}, fn call ->
@@ -231,7 +232,7 @@ defmodule Crawler.RobotsBudgetStopTest do
                  budget(6)
                )
 
-      assert {:call_count, 1} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 1
     end)
   end
 
@@ -240,7 +241,7 @@ defmodule Crawler.RobotsBudgetStopTest do
       assert {:error, {:limit, :lexical_facts}} =
                Robots.Directives.nofollow_result([], %{user_agent: "a b c d"}, budget(7))
 
-      assert {:call_count, 1} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 1
     end)
   end
 
@@ -255,7 +256,7 @@ defmodule Crawler.RobotsBudgetStopTest do
                  budget(100)
                )
 
-      assert {:call_count, 0} = :erlang.trace_info(call, :call_count)
+      assert TraceHelpers.counted_calls(call) == 0
     end)
   end
 
@@ -270,12 +271,12 @@ defmodule Crawler.RobotsBudgetStopTest do
   end
 
   defp traced(call, fun) do
-    :erlang.trace_pattern(call, true, [:local, :call_count])
+    TraceHelpers.count_calls(call)
 
     try do
       fun.(call)
     after
-      :erlang.trace_pattern(call, false, [:local, :call_count])
+      TraceHelpers.stop_counting(call)
     end
   end
 end

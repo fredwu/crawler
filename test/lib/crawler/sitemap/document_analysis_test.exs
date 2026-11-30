@@ -5,6 +5,7 @@ defmodule Crawler.Sitemap.DocumentAnalysisTest do
   alias Crawler.Analysis.Budget
   alias Crawler.Deadline
   alias Crawler.Sitemap.Document
+  alias Crawler.TraceHelpers
 
   @base "https://example.test/maps/root.xml"
   @limits %{
@@ -109,18 +110,18 @@ defmodule Crawler.Sitemap.DocumentAnalysisTest do
       {Document, :parse, 3}
     ]
 
-    Enum.each(functions, &:erlang.trace_pattern(&1, true, [:call_count]))
+    Enum.each(functions, &TraceHelpers.count_calls/1)
 
     try do
       assert {:ok, %{entries: [%{url: "https://example.test/blog/post"}]}, _} =
                Document.from_analysis(analysis, collection, opts())
 
       for function <- functions,
-          do: assert({:call_count, 0} == :erlang.trace_info(function, :call_count))
+          do: assert(TraceHelpers.counted_calls(function) == 0)
 
       assert analysis.stats.scans.xml == 1
     after
-      Enum.each(functions, &:erlang.trace_pattern(&1, false, [:call_count]))
+      Enum.each(functions, &TraceHelpers.stop_counting/1)
     end
   end
 

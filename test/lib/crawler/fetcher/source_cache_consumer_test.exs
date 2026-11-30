@@ -4,13 +4,16 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Analysis
-  alias Crawler.Charset
   alias Crawler.Execution
   alias Crawler.Fetcher
   alias Crawler.StandaloneRewriteHelpers
   alias Crawler.Store
   alias Crawler.Store.Page
   alias Crawler.StoreInspection
+  alias Crawler.TraceHelpers
+
+  @decode {Crawler.Charset, :decode_owned_result, 3}
+  @lexical {Crawler.Analysis.Lexical, :run, 4}
 
   setup do
     scope = make_ref()
@@ -455,41 +458,17 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   end
 
   defp trace_source do
-    Code.ensure_loaded!(Charset)
-    Code.ensure_loaded!(Crawler.Analysis.Lexical)
-    :erlang.trace_pattern({Charset, :decode_owned_result, 3}, true, [:local])
-    :erlang.trace_pattern({Crawler.Analysis.Lexical, :run, 4}, true, [:local])
-    :erlang.trace(:all, true, [:call, :set_on_spawn, {:tracer, self()}])
+    Enum.each([@decode, @lexical], &TraceHelpers.count_calls/1)
 
     on_exit(fn ->
-      :erlang.trace(:all, false, [:call, :set_on_spawn])
-      :erlang.trace(:new_processes, false, [:call, :set_on_spawn])
-      :erlang.trace_pattern({Charset, :decode_owned_result, 3}, false, [:local])
-      :erlang.trace_pattern({Crawler.Analysis.Lexical, :run, 4}, false, [:local])
+      for call <- [@decode, @lexical], do: :erlang.trace_pattern(call, false, [:local])
     end)
   end
 
   defp calls do
-    ref = :erlang.trace_delivered(:all)
-
-    receive do
-      {:trace_delivered, :all, ^ref} -> :ok
-    after
-      2_000 -> flunk("trace barrier timed out")
-    end
-
-    collect_calls(%{decode: 0, lexical: 0})
-  end
-
-  defp collect_calls(counts) do
-    receive do
-      {:trace, _pid, :call, {Charset, :decode_owned_result, _}} ->
-        collect_calls(Map.update!(counts, :decode, &(&1 + 1)))
-
-      {:trace, _pid, :call, {Crawler.Analysis.Lexical, :run, _}} ->
-        collect_calls(Map.update!(counts, :lexical, &(&1 + 1)))
-    after
-      0 -> counts
-    end
+    %{
+      decode: TraceHelpers.counted_calls(@decode),
+      lexical: TraceHelpers.counted_calls(@lexical)
+    }
   end
 end
