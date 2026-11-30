@@ -157,10 +157,9 @@ defmodule Crawler.Store.CreditWaits do
   def settle(state, {used, turn}) do
     state = state |> disturb(turn) |> wake(used)
 
-    with domain when not is_nil(domain) <- stalled(state),
+    with domain when not is_nil(domain) <- Enum.find(stalled(state), &decides?(state, &1)),
          check = {domain, level(state, domain), state.credit.version},
-         false <- match?({_ref, ^check}, state.credit.check),
-         true <- quiet?(state, domain) and held_by_waits?(state, domain) do
+         false <- match?({_ref, ^check}, state.credit.check) do
       ref = make_ref()
       send(self(), {:credit_stalled, ref})
       %{state | credit: %{state.credit | check: {ref, check}}}
@@ -173,8 +172,8 @@ defmodule Crawler.Store.CreditWaits do
   def confirm(%{credit: %{check: {ref, {domain, level, version}}} = credit} = state, ref) do
     state = %{state | credit: %{credit | check: nil}}
 
-    if credit.version == version and stalled(state) == domain and level(state, domain) == level and
-         quiet?(state, domain) and held_by_waits?(state, domain),
+    if credit.version == version and domain in stalled(state) and level(state, domain) == level and
+         decides?(state, domain),
        do: step(state, domain, level),
        else: state
   end
@@ -325,18 +324,14 @@ defmodule Crawler.Store.CreditWaits do
   defp outside?(:store, _run), do: false
   defp outside?(domain, run), do: domain !== run
 
-  defp stalled(%{credit: %{waits: waits}}) when map_size(waits) == 0, do: nil
+  defp decides?(state, domain), do: quiet?(state, domain) and held_by_waits?(state, domain)
+
+  # The domains in which everything waits, the runs that their own cap limits first.
+  defp stalled(%{credit: %{waits: waits}}) when map_size(waits) == 0, do: []
 
   defp stalled(state) do
-    capped =
-      if map_size(state.credit.capped) > 0,
-        do: Enum.find(Map.keys(state.credit.capped), &capped?(state, &1))
-
-    cond do
-      capped -> capped
-      waiting?(state.resources.tally) -> :store
-      true -> nil
-    end
+    capped = for {run, _count} <- state.credit.capped, capped?(state, run), do: run
+    if waiting?(state.resources.tally), do: capped ++ [:store], else: capped
   end
 
   # Only room under its own cap helps any wait of `run`.

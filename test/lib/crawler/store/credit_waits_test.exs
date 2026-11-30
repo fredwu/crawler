@@ -156,6 +156,43 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert ask_until_granted(second, 6_000_000) == :ok
   end
 
+  # Every arena waits, and only the Store's limit keeps the child from going on.
+  test "a run that waits for another run does not keep the Store from deciding" do
+    [capped, inner] = for name <- ["capped", "inner"], do: authority(name)
+    limits = Map.put(capped, :max_retained_bytes, 20_000_000)
+    [parent, second] = for _ <- 1..2, do: start(8_000_000, limits)
+    other = start(free_credit() - 10_000_000)
+    test = self()
+
+    start_run(parent, fn _owned ->
+      Crawler.Execution.run(Map.merge(opts(), inner), fn owned ->
+        send(test, {:child, self()})
+        serve(owned, test)
+      end)
+    end)
+
+    assert_receive {:child, child}
+    Process.put({:executor, :child}, child)
+    assert wait_for(:child, 20_000_000) == :credit_busy
+    assert wait_for(second, 6_000_000) == :credit_busy
+    assert wait_for(other, 20_000_000) == :credit_busy
+    wants = %{executor(parent) => {:child, 20_000_000}, second => {second, 6_000_000}}
+    assert drive(Map.put(wants, other, {other, 20_000_000})) == other
+  end
+
+  # Asks for what each wait wants until one of them gets the limit.
+  defp drive(wants) do
+    assert_receive {:credit, from, reply}
+    {pid, bytes} = Map.fetch!(wants, from)
+
+    if reply == :limit do
+      pid
+    else
+      assert wait_for(pid, bytes) == :credit_busy
+      drive(wants)
+    end
+  end
+
   test "an execution whose callback runs another one counts as waiting for it" do
     scope = unique_scope("inner")
     inner = Map.merge(opts(), %{scope: scope, generation: Store.generation(scope)})
