@@ -86,6 +86,7 @@
 - A CSS runner that starts a new revision and then fails is not started again without end, and a stylesheet group has one runner at a time.
 - `Crawler.stop/1` no longer lets a worker that it frees begin a job of another crawl on the queue that it stops.
 - `Crawler.running?/1` no longer answers `false` now and then while a page is in flight, or while a stylesheet can still name pictures.
+- Two stylesheets of a page that are read at the same time no longer make the crawl settle them again and again until `:run_timeout`.
 - A picture that a crawl finds when its stylesheets settle is crawled in the crawl's queue, with its workers, interval and pause. Each such picture started a queue of its own that nothing stopped, until `:max_tracked_queues` refused new crawls.
 - A page that loads one stylesheet address twice, and gets different bytes, no longer refreshes its archive until a limit ends it.
 - An archive needs a page that was stored: neither the settlement of a failed page's styles nor a picture that it embeds is one.

@@ -272,7 +272,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
   end
 
   test "the exact publication acknowledgment survives disposal before its observer resumes", c do
-    opts = rejected_target(Map.merge(c.opts, %{attempt_timeout: @expiry, run_timeout: 10_000}))
+    opts = rejected_target(Map.merge(c.opts, %{attempt_timeout: 4_000, run_timeout: 10_000}))
     assert {:ok, closed} = StoreInspection.close_export(opts)
     parent = self()
 

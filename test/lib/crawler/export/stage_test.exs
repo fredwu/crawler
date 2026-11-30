@@ -906,7 +906,12 @@ defmodule Crawler.Export.StageTest do
       |> Map.merge(%{generation: generation, max_manifest_bytes: 4_000_000})
       |> Crawler.Options.assign_defaults()
 
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    # The execution of the producer that returned last can still end.
+    closed =
+      wait(fn ->
+        assert {:ok, closed} = StoreInspection.close_export(opts)
+        closed
+      end)
 
     assert :ok =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->

@@ -149,6 +149,35 @@ defmodule Crawler.CssSettlementTest do
     hook
   end
 
+  # Two executions announce their revisions before the first of them schedules its own.
+  # A runner settles the later one, again and again if the Store wanted the earlier.
+  for owned? <- [false, true] do
+    test "a revision that is scheduled late does not replace the later (owner: #{owned?})" do
+      opts = options("css-late")
+      cache = make_ref()
+      key = {{opts.scope, opts.generation}, opts.style_group}
+      announce = &Store.notify_css_revision(&1, opts.style_group, {cache, &2}, nil)
+      revision = fn -> :sys.get_state(Store).css_jobs[key].revision end
+
+      Execution.run(opts, fn owned ->
+        announce.(owned, 1)
+        announce.(owned, 2)
+        test = self()
+
+        schedule = fn owned ->
+          send(test, Store.schedule_css(owned, opts.style_group, {cache, 1}))
+        end
+
+        if unquote(owned?), do: Execution.run(opts, schedule), else: schedule.(owned)
+        expected = if unquote(owned?), do: :queued, else: :compute
+        assert_receive {:ok, ^expected}
+        assert revision.() == {cache, 2}
+        announce.(owned, 3)
+        assert revision.() == {cache, 3}
+      end)
+    end
+  end
+
   # The credit that a group reserves first pays for a small part of `:max_css_work`.
   test "a group that needs more work than its first credit pays for resolves" do
     body = Enum.map_join(1..800, &"a#{&1}{background:var(--x#{&1},url(#{&1}.png))}")

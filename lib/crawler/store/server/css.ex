@@ -28,7 +28,7 @@ defmodule Crawler.Store.Server.Css do
           {:reply, {:ok, :settled}, state}
 
         record && record.owner && record.owner != lease ->
-          record = %{record | revision: revision}
+          record = %{record | revision: latest(record.revision, revision)}
           {:reply, {:ok, :queued}, put_css_record(state, key, record)}
 
         true ->
@@ -38,7 +38,7 @@ defmodule Crawler.Store.Server.Css do
           record = %{
             record
             | owner: lease,
-              revision: revision,
+              revision: latest(record.revision, revision),
               active_revision: revision,
               queued?: false
           }
@@ -101,6 +101,7 @@ defmodule Crawler.Store.Server.Css do
     owner = record.owner || if(Authority.execution_current?(origin), do: origin)
     # A runner that fails can have started the revision itself.
     attempts = if opts[:scheduler_kind] == :css_settlement, do: record.attempts, else: 0
+    revision = latest(record.revision, revision)
     record = %{record | revision: revision, owner: owner, attempts: attempts}
 
     pending =
@@ -133,6 +134,11 @@ defmodule Crawler.Store.Server.Css do
     if is_nil(record.owner) and record.settled != revision, do: send(self(), :css_pending)
     state
   end
+
+  # An execution can schedule its revision after a later one has been announced. The
+  # cache has the later one, so a runner would never settle the earlier.
+  defp latest({cache, known}, {cache, revision}) when known > revision, do: {cache, known}
+  defp latest(_known, revision), do: revision
 
   def info(:css_pending, state), do: {:noreply, dispatch_css(state, 16)}
 
