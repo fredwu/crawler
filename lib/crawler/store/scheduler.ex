@@ -223,9 +223,7 @@ defmodule Crawler.Store.Scheduler do
   defp retry_root(scheduler, _key, _identity, _kind, _ingress), do: scheduler
 
   defp retry_root_identity(scheduler, key, identity, kind) do
-    case scheduler.frontier.identities[
-           {key, identity.representation, identity.interpretation, kind}
-         ] do
+    case Frontier.identified(scheduler.frontier, key, identity, kind) do
       nil ->
         retry_root_representation(scheduler, key, identity, kind)
 
