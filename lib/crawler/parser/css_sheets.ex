@@ -162,11 +162,14 @@ defmodule Crawler.Parser.CssSheets do
 
   defp first_work(opts), do: min(opts.max_css_work, @first_work)
 
-  # Reserves the worst case instead, up to what the budget can pay now. The output
-  # was not delivered, so this execution waits for credit with no grant of the cache.
-  defp widen(snapshot, opts) do
+  # Reserves what an analysis can take instead, up to what the budget can pay now.
+  defp widen(snapshot, opts), do: renew(snapshot, opts, opts.max_analysis_bytes + @metadata_bytes)
+
+  # The output was not delivered, so this execution waits for credit with no grant of
+  # the cache. The caller has dropped what the former credit paid for.
+  defp renew(snapshot, opts, bytes) do
     %{output_receipt: output, cache: cache} = snapshot
-    bytes = snapshot.output_capacity + 128 * opts.max_css_work
+    :erlang.garbage_collect()
     Store.release_resources(opts, [{output, cache}, output])
 
     with {:ok, [{receipt, capacity}]} <-
@@ -467,7 +470,7 @@ defmodule Crawler.Parser.CssSheets do
     case Store.schedule_css(runner_options(opts), elem(key, 2), snapshot.revision) do
       {:ok, :compute} ->
         case compute_and_commit(snapshot, opts, key) do
-          {:superseded, _latest} -> committed_context(snapshot, opts)
+          {:superseded, _latest} -> renewed_context(snapshot, opts)
           result -> result
         end
 
@@ -479,50 +482,70 @@ defmodule Crawler.Parser.CssSheets do
     end
   end
 
+  # The cache took the output's credit for a result that it did not keep.
+  defp renewed_context(snapshot, opts) do
+    with {:ok, snapshot} <- renew(snapshot, opts, snapshot.output_capacity),
+         do: funded_committed_context(snapshot, opts)
+  end
+
   # The workspace that the resolution reserved pays for the measure.
   defp funded_committed_context(snapshot, opts) do
-    with {:ok, context} <- committed_context(snapshot, opts),
-         {:ok, snapshot, bytes} <- measured(snapshot, context, opts),
+    with {:ok, snapshot, context, bytes} <- funded(snapshot, opts, &committed_context(&1, opts)),
          :ok <- Store.commit_resource(snapshot.output_receipt, bytes + @metadata_bytes),
          do: {:ok, context}
   end
 
-  defp measured(snapshot, term, opts) do
-    with {:error, _reason} <- output_bytes(snapshot, term),
-         {:ok, snapshot} <- widen(snapshot, opts),
-         {:ok, bytes} <- output_bytes(snapshot, term) do
-      {:ok, snapshot, bytes}
+  # Work that the output's credit cannot pay is not done before it is reserved, and what
+  # is larger than it is dropped before more is.
+  defp funded_result(snapshot, opts) do
+    first = %{opts | max_css_work: first_work(opts)}
+
+    with {:ok, snapshot, result, _bytes} <-
+           funded(snapshot, opts, fn
+             ^snapshot -> compute(snapshot, first)
+             snapshot -> compute(snapshot, opts)
+           end),
+         do: {:ok, snapshot, result}
+  end
+
+  @short [:analysis_bytes, :max_retained_bytes, {:css_graph, :work}]
+
+  defp funded(snapshot, opts, compute) do
+    with {:short, _limit} <- paid(snapshot, compute),
+         {:ok, snapshot} <- widen(snapshot, opts) do
+      case paid(snapshot, compute) do
+        {:short, limit} -> {:error, {:limit, final_limit(snapshot, opts, limit)}}
+        result -> result
+      end
+    end
+  end
+
+  # The result of a computation that stays within the output's credit, as it is kept.
+  defp paid(snapshot, compute) do
+    with {:ok, result} <- compute.(snapshot),
+         {:ok, bytes} <- Retained.bytes(result, snapshot.output_capacity - @metadata_bytes) do
+      {:ok, snapshot, result, bytes}
     else
-      {:ok, bytes} -> {:ok, snapshot, bytes}
+      {:error, {:limit, limit}} when limit in @short -> {:short, limit}
       error -> error
     end
   end
 
-  defp output_bytes(snapshot, term),
-    do: Retained.bytes(term, snapshot.output_capacity - @metadata_bytes)
+  # What ended a computation that had less than it may take is the credit.
+  defp final_limit(_snapshot, _opts, {:css_graph, :work} = limit), do: limit
 
-  # Work that the output's credit cannot pay is not done before it is reserved.
-  defp funded_result(snapshot, opts) do
-    case compute(snapshot, %{opts | max_css_work: first_work(opts)}) do
-      {:error, {:limit, {:css_graph, :work}}} = error ->
-        if opts.max_css_work > @first_work, do: widened_result(snapshot, opts), else: error
-
-      {:error, _reason} = error ->
-        error
-
-      result ->
-        with {:ok, snapshot, _bytes} <- measured(snapshot, result, opts),
-             do: {:ok, snapshot, result}
-    end
+  defp final_limit(snapshot, opts, limit) do
+    if credit(snapshot) < opts.max_analysis_bytes, do: :max_retained_bytes, else: limit
   end
 
-  # An output larger than what was reserved fails with
-  # `{:limit, :max_retained_bytes}` when it is measured, before it is kept.
-  defp widened_result(snapshot, opts) do
-    with {:ok, snapshot} <- widen(snapshot, opts),
-         %{} = result <- compute(snapshot, opts),
-         {:ok, _bytes} <- output_bytes(snapshot, result),
-         do: {:ok, snapshot, result}
+  # What a computation can take: its input, which the snapshot's receipt pays, and the
+  # output's credit.
+  defp credit(snapshot),
+    do: compute_input_bytes(snapshot.group) + snapshot.output_capacity - @metadata_bytes
+
+  defp computation(snapshot, opts) do
+    limits = Limits.analysis(opts)
+    Budget.new(%{limits | max_total_bytes: min(limits.max_total_bytes, credit(snapshot))})
   end
 
   defp committed_context(snapshot, opts) do
@@ -533,7 +556,7 @@ defmodule Crawler.Parser.CssSheets do
       end
 
     revision = snapshot.committed.revision || {:pending, snapshot.revision}
-    budget = Budget.new(Limits.analysis(opts))
+    budget = computation(snapshot, opts)
 
     with {:ok, budget} <- adopt_snapshot_result(snapshot, budget) do
       case project_result(pictures, snapshot.request, snapshot.committed, revision, budget) do
@@ -631,8 +654,8 @@ defmodule Crawler.Parser.CssSheets do
   end
 
   defp compute(snapshot, opts) do
-    case compute_result(snapshot, opts, Budget.new(Limits.analysis(opts))) do
-      {:ok, result, _budget} -> result
+    case compute_result(snapshot, opts, computation(snapshot, opts)) do
+      {:ok, result, _budget} -> {:ok, result}
       error -> error
     end
   end

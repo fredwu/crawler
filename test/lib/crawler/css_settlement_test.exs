@@ -169,6 +169,108 @@ defmodule Crawler.CssSettlementTest do
     assert_no_snapshot_owner(opts)
   end
 
+  # A computation that its credit cannot pay ends, and is done again with more of it.
+  for {name, body, retained} <- [
+        {"that its first credit pays", "a{background:var(--x,url(a.png))}", 64_000_000},
+        {"that needs more than its first credit", :many, 64_000_000},
+        {"that the budget can pay a part of", :many, 8_000_000},
+        {"that the budget cannot pay", :more, 8_000_000}
+      ] do
+    test "a computation #{name} has no more than its grant" do
+      rules = fn count ->
+        Enum.map_join(1..count, &"a#{&1}{background:var(--x#{&1},url(#{&1}.png))}")
+      end
+
+      body =
+        case unquote(body) do
+          :many -> rules.(100)
+          :more -> rules.(1_500)
+          body -> body
+        end
+
+      opts =
+        Map.merge(options("css-granted"), %{
+          max_retained_bytes: unquote(retained),
+          max_analysis_bytes: 41_943_040,
+          max_css_work: 100_000,
+          max_css_pictures: 10_000,
+          max_css_depth: 256
+        })
+
+      {result, computed} = granted(fn -> Execution.run(opts, &resolve(&1, body)) end)
+
+      if unquote(body) == :more,
+        do: assert({:error, {:limit, :max_retained_bytes}} = result),
+        else: assert({:ok, _context} = result)
+
+      assert computed != []
+      for {needed, capacity} <- computed, do: assert(needed <= capacity)
+    end
+  end
+
+  test "the context of the committed result has no more than its grant either" do
+    opts = Map.merge(options("css-recommitted"), %{max_analysis_bytes: 41_943_040})
+    opts = Map.merge(opts, %{max_css_work: 100_000, max_css_pictures: 10_000})
+    body = "a{background:var(--x,url(a.png))}"
+    assert {:ok, context} = Execution.run(opts, &resolve(&1, body))
+    {result, computed} = granted(fn -> Execution.run(opts, &resolve(&1, body)) end)
+    assert result == {:ok, context}
+    assert [{needed, capacity}] = computed
+    assert needed <= capacity
+  end
+
+  # What each computation could take beside its input, and the last grant before it.
+  defp granted(fun) do
+    patterns = [
+      {{Store, :resources, 2}, :returned},
+      {{Variables, :analyze_result, 4}, :called},
+      {{CssSheets, :project_result, 5}, :called}
+    ]
+
+    for {mfa, kind} <- patterns do
+      Code.ensure_loaded!(elem(mfa, 0))
+      match = if kind == :returned, do: [{:_, [], [{:return_trace}]}], else: true
+      :erlang.trace_pattern(mfa, match, [:local])
+    end
+
+    :erlang.trace(self(), true, [:call, :set_on_spawn])
+
+    try do
+      result = fun.()
+      {result, computed([], nil)}
+    after
+      :erlang.trace(self(), false, [:all])
+      for {mfa, _kind} <- patterns, do: :erlang.trace_pattern(mfa, false, [:local])
+    end
+  end
+
+  defp computed(found, capacity) do
+    receive do
+      {:trace, _pid, :return_from, {Store, :resources, 2}, {:ok, receipts}} ->
+        computed(found, Enum.find_value(receipts, capacity, &granted_capacity/1))
+
+      {:trace, _pid, :call, {_module, _function, arguments}} ->
+        case List.last(arguments) do
+          %{limit: limit, retained: retained} when is_integer(limit) ->
+            computed([{limit - retained, capacity} | found], capacity)
+
+          _ ->
+            computed(found, capacity)
+        end
+
+      {:trace, _pid, _event, _} ->
+        computed(found, capacity)
+
+      {:trace, _pid, _event, _, _} ->
+        computed(found, capacity)
+    after
+      100 -> Enum.reverse(found)
+    end
+  end
+
+  defp granted_capacity({_receipt, capacity}), do: capacity
+  defp granted_capacity(_receipt), do: nil
+
   defp resolve(opts, source) do
     sheet = css_sheet(css_scan(source), :root, opts.url, 0)
 
