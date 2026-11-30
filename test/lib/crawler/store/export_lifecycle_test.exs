@@ -777,6 +777,8 @@ defmodule Crawler.Store.ExportLifecycleTest do
     refute File.exists?(Path.join(c.root, "archive"))
   end
 
+  # The Store drops the record of the write when the filesystem has ended, so the
+  # filesystem is held until the record is read.
   for ending <- [:return, :killed] do
     test "a reserved write with no filesystem completion fails visibly on #{ending}", c do
       parent = self()
@@ -785,7 +787,11 @@ defmodule Crawler.Store.ExportLifecycleTest do
       execute = fn ->
         Execution.run_job(c.opts, fn owned ->
           assert {:ok, export} = Crawler.Export.Client.context(owned)
-          assert {:ok, _} = Crawler.Export.Client.filesystem(owned, export.epoch)
+
+          assert {:ok, %{filesystem: filesystem}} =
+                   Crawler.Export.Client.filesystem(owned, export.epoch)
+
+          :ok = :sys.suspend(filesystem)
 
           assert {:ok, plan} =
                    Crawler.Export.StagedIO.plan_source(
@@ -806,7 +812,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
                      write_credit(owned)
                    )
 
-          send(parent, {:reserved_write, owned, export.epoch, operation})
+          send(parent, {:reserved_write, owned, export.epoch, operation, filesystem})
 
           case ending do
             :return ->
@@ -822,7 +828,8 @@ defmodule Crawler.Store.ExportLifecycleTest do
         do: assert(catch_exit(execute.()) == :killed),
         else: assert(execute.() == :ok)
 
-      assert_receive {:reserved_write, owned, epoch, operation}
+      assert_receive {:reserved_write, owned, epoch, operation, filesystem}
+      on_exit(fn -> if Process.alive?(filesystem), do: Process.exit(filesystem, :kill) end)
       opts = Map.drop(owned, [:execution_lease, :scheduler_claim, :crawler_deadline])
 
       wait(fn ->
@@ -839,6 +846,16 @@ defmodule Crawler.Store.ExportLifecycleTest do
       record = :sys.get_state(Store).exports[{opts.scope, opts.generation}]
       assert record.epoch === epoch
       assert record.helper.pending[operation]
+      assert Map.keys(record.custody) == [operation]
+      :ok = :sys.resume(filesystem)
+
+      wait(fn ->
+        ended = :sys.get_state(Store).exports[{opts.scope, opts.generation}]
+        assert ended.filesystem == nil
+        assert ended.helper.pending == %{}
+        assert ended.custody == %{}
+      end)
+
       refute File.exists?(Path.join(c.root, "archive"))
     end
   end
