@@ -34,10 +34,10 @@ defmodule Crawler.TestHelpers do
   def wait(fun), do: wait(15_000, fun)
 
   def wait(timeout, fun) when is_integer(timeout) and timeout >= 0 do
-    wait_until(System.monotonic_time(:millisecond) + timeout, fun)
+    wait_until(System.monotonic_time(:millisecond) + timeout, fun, 1)
   end
 
-  defp wait_until(deadline, fun) do
+  defp wait_until(deadline, fun, pause) do
     fun.()
   rescue
     error in ExUnit.AssertionError ->
@@ -49,7 +49,7 @@ defmodule Crawler.TestHelpers do
 
       receive do
       after
-        min(10, remaining) -> wait_until(deadline, fun)
+        min(pause, remaining) -> wait_until(deadline, fun, min(2 * pause, 10))
       end
   end
 
