@@ -385,8 +385,13 @@ defmodule Crawler.Store.ExportTest do
 
       rounds = Enum.take(rounds, 10)
       assert length(rounds) == allowed
-      # The steps that a version added are not taken for an advance when they are done.
-      assert Enum.all?(rounds, &(&1.left == 10))
+      assert Enum.all?(rounds, &(&1.least == 10))
+
+      # To do the steps that a version added is an advance, but starts no count again.
+      assert last = Export.advanced(List.last(rounds), %{work | left: 20}, versions)
+      refute Export.advanced(last, %{work | left: 20}, versions)
+      newer = %{epoch: 100, commits: last.commits + commits}
+      refute Export.advanced(last, %{work | left: 30}, newer)
     end
   end
 

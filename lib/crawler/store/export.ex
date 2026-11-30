@@ -737,20 +737,23 @@ defmodule Crawler.Store.Export do
 
   @doc """
   What `work` and the CSS `versions` of the run have over the `last` ones, or `nil` if no
-  refresh advanced since. It advances when it leaves fewer steps than any before it, which
-  has an end. Another version starts the steps again, so it counts as an advance only a
-  bounded number of times: once for each row if a result was committed. Only what jobs
-  bring starts the count again.
+  refresh advanced since. It advances when it leaves fewer steps. Another version starts
+  the steps again, so it counts as an advance only a bounded number of times: once for
+  each row if a result was committed. Only what jobs bring, or fewer steps than ever
+  before, starts the count again, so the advances have an end.
   """
   def advanced(last, work, versions) do
-    now = work |> Map.take([:arrivals, :left]) |> Map.merge(versions) |> Map.put(:rounds, 0)
+    now = work |> Map.take([:arrivals, :left]) |> Map.merge(versions)
 
     cond do
-      is_nil(last) or now.arrivals > last.arrivals or now.left < last.left ->
-        now
+      is_nil(last) or now.arrivals > last.arrivals or now.left < last.least ->
+        Map.merge(now, %{least: now.left, rounds: 0})
+
+      now.left < last.left ->
+        Map.merge(now, %{least: last.least, rounds: last.rounds})
 
       now.epoch > last.epoch and last.rounds < rounds(now, last, work) ->
-        %{now | left: last.left, rounds: last.rounds + 1}
+        Map.merge(now, %{least: last.least, rounds: last.rounds + 1})
 
       true ->
         nil
