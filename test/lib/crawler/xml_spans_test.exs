@@ -143,6 +143,18 @@ defmodule Crawler.XMLSpansTest do
     assert HTMLSpans.slice(script.content, cdata.decoded_span) == ~s|import("./b.js");|
   end
 
+  test "a network path replaces the host of the base around it" do
+    svg = ~s|<svg xml:base="http://a.test/b/"><g xml:base="//h.test/q/"><image href="x"/></g></svg>|
+    {:ok, %{tags: tags}} = xml_analyze(svg, content_type: "image/svg+xml")
+
+    tags =
+      tags
+      |> Enum.filter(&(&1.name == "image"))
+      |> xml_resolve_bases("https://example.test/root.svg")
+
+    assert Enum.map(tags, & &1.effective_base) == ["http://h.test/q/"]
+  end
+
   test "xml:base is resolved incrementally and sibling scope is restored" do
     source =
       ~s|<svg xml:base="/assets/"><g xml:base="nested/">| <>

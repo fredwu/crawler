@@ -1016,7 +1016,7 @@ defmodule Crawler.XMLSpans do
     with %URI{} = reference <- URI.parse(value),
          false <- Regex.match?(~r/[\x00-\x20]/, value) do
       if is_binary(base),
-        do: {base |> URI.merge(reference) |> URI.to_string(), true},
+        do: {base |> URI.parse() |> URI.merge(reference) |> URI.to_string(), true},
         else: {value, false}
     else
       _other -> {base, false}
