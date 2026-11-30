@@ -447,7 +447,7 @@ defmodule Crawler.Store.ResourcesTest do
     assert Resources.bytes(state) > 100_000
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :scratch, 0)
     {:ok, state, _} = Resources.close(state, arena)
-    assert Resources.bytes(state) > 12_000
+    assert Resources.bytes(state) > Resources.arena_cost(:run, lease, self(), 0)
     {:ok, state, _} = Resources.release(state, ref, self())
     assert_empty(state)
   end

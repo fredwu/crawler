@@ -30,12 +30,21 @@ defmodule Crawler.Frontier do
             limited: %{},
             stats: %{selected: 0, settled: 0, group_updates: 0, retired: 0}
 
-  # What the Store keeps for a claim beside its job: the records of the claim and of
-  # its worker, with the pages that the worker can have staged. A claim has no limit
-  # of its own, so that a full frontier can still run its jobs.
-  @claim_bytes 2_304
+  # What the Store keeps for a claim beside its job: the records of the claim, of its
+  # worker, and of its execution, with their monitors, and the pages that the worker
+  # can have staged. A claim has no limit of its own, so that a full frontier can
+  # still run its jobs.
+  @claim_bytes 4_096
+
+  # The row of a page that ran, and its entry in the pages of its queue, beside the
+  # URLs that they have. The row stays after the claim, but it is not the frontier's.
+  @page_bytes 640
 
   def claim_bytes, do: @claim_bytes
+
+  @doc "What the Store keeps of a job that ran, beside what the frontier has of it."
+  def page_bytes(%{logical_key: url}) when is_binary(url), do: @page_bytes + 3 * byte_size(url)
+  def page_bytes(_job), do: 0
 
   def new(opts \\ %{}), do: %__MODULE__{limits: Limits.validate!(opts)}
 
@@ -581,12 +590,15 @@ defmodule Crawler.Frontier do
         {run, held, copied} = leave(run, record)
         active = record.charge.metadata + held
         payload = record.charge.payload + copied
+        page = page_bytes(record.job)
+        record = put_in(record.charge.metadata, record.charge.metadata + page)
 
         run = %{
           run
           | claims: Ring.delete(run.claims, claim),
             released: Ring.put(run.released, id),
             payload_bytes: run.payload_bytes - payload,
+            metadata_bytes: run.metadata_bytes + page,
             active_metadata_bytes: run.active_metadata_bytes - active
         }
 
@@ -597,7 +609,7 @@ defmodule Crawler.Frontier do
              jobs: Map.put(state.jobs, id, release_payload(record)),
              runs: Map.put(state.runs, key, run),
              payload_bytes: state.payload_bytes - payload,
-             metadata_bytes: state.metadata_bytes - @claim_bytes,
+             metadata_bytes: state.metadata_bytes + page - @claim_bytes,
              active_metadata_bytes: state.active_metadata_bytes - @claim_bytes - active
          }}
 

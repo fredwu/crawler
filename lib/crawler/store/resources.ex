@@ -54,7 +54,14 @@ defmodule Crawler.Store.Resources do
     :return_copy,
     :control
   ]
-  @unit 4_096
+  # What the ledger, the Store's indexes, and the grant table keep for a record,
+  # beside eight bytes for each byte of the terms that name it. A grant and an arena
+  # pay the monitor of their process and its entries. A grant also pays for the
+  # Store's hold, and for the messages that deliver and end it.
+  @receipt_unit 128
+  @grant_unit 512
+  @arena_unit 384
+  @run_unit 512
   # Open arenas, those that wait, undelivered grants, and those of them that open
   # arenas made to the ledger's owner; kept for the Store and for each run. The
   # owner settles a grant only when its maker asks. Any other process can settle
@@ -103,11 +110,11 @@ defmodule Crawler.Store.Resources do
   end
 
   def arena_cost(run, lease, executor, envelope) do
-    envelope + charge({run, lease, executor}) + charge(run)
+    envelope + arena_charge(run, lease, executor) + run_charge(run)
   end
 
   @doc "The bookkeeping charge of an empty arena for `run`, before it grows."
-  def initial_arena(run), do: charge({run, make_ref(), self()})
+  def initial_arena(run), do: arena_charge(run, make_ref(), self())
 
   @doc "Check metadata admission while preserving room for one starting arena."
   def admission(state, run, metadata, envelope, opts \\ %{})
@@ -118,7 +125,7 @@ defmodule Crawler.Store.Resources do
     run_external = Map.get(opts, :external_run_bytes, 0)
     record = state.runs[run]
     limit = if record, do: min(limit, record.limit), else: limit
-    root = if record, do: 0, else: charge(run)
+    root = if record, do: 0, else: run_charge(run)
     cost = metadata + envelope + root
     run_used = if record, do: record.used, else: 0
 
@@ -142,7 +149,7 @@ defmodule Crawler.Store.Resources do
 
   def acquire(state, run, lease, executor, envelope, opts \\ %{})
       when is_reference(lease) and is_pid(executor) and is_integer(envelope) and envelope >= 0 do
-    metadata = charge({run, lease, executor})
+    metadata = arena_charge(run, lease, executor)
 
     case admission(state, run, metadata, envelope, opts) do
       :ok ->
@@ -159,7 +166,7 @@ defmodule Crawler.Store.Resources do
 
   defp acquire_arena(state, run, lease, executor, envelope, opts, metadata) do
     arena = make_ref()
-    root = if state.runs[run], do: 0, else: charge(run)
+    root = if state.runs[run], do: 0, else: run_charge(run)
 
     record = %{
       run: run,
@@ -643,7 +650,7 @@ defmodule Crawler.Store.Resources do
         holder = holder || record.executor
 
         overhead =
-          charge({kind, make_ref()}) + grant_cost(record.executor, nil) +
+          receipt_charge(kind, make_ref()) + grant_cost(record.executor, nil) +
             if(holder == record.executor, do: 0, else: grant_cost(holder, record.executor))
 
         with {:ok, grown} <- grow_up_to(state, arena, maximum + overhead),
@@ -956,7 +963,7 @@ defmodule Crawler.Store.Resources do
 
   defp reserve_in(state, arena, record, kind, capacity, holder) when is_pid(holder) do
     ref = make_ref()
-    metadata = charge({kind, ref})
+    metadata = receipt_charge(kind, ref)
 
     cost =
       metadata + capacity + grant_cost(record.executor, nil) +
@@ -1277,7 +1284,10 @@ defmodule Crawler.Store.Resources do
   defp holder_down?(state, holder), do: match?(%{down?: true}, state.holders[holder])
   defp set_size(nil), do: 0
   defp set_size(set), do: :gb_sets.size(set)
-  defp grant_cost(holder, origin), do: charge({holder, origin})
-  defp charge(term), do: @unit + 8 * :erlang.external_size(term)
+  defp receipt_charge(kind, ref), do: charge({kind, ref}, @receipt_unit)
+  defp grant_cost(holder, origin), do: charge({holder, origin}, @grant_unit)
+  defp arena_charge(run, lease, executor), do: charge({run, lease, executor}, @arena_unit)
+  defp run_charge(run), do: charge(run, @run_unit)
+  defp charge(term, unit), do: unit + 8 * :erlang.external_size(term)
   defp error(state, reason), do: {{:error, reason}, state, []}
 end

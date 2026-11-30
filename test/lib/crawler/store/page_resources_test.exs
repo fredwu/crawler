@@ -296,7 +296,7 @@ defmodule Crawler.Store.PageResourcesTest do
     assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
     assert Map.has_key?(StoreInspection.scope_receipts(state)[scope].members, receipt)
     assert Map.has_key?(state.resources.receipts[receipt].holders, Process.whereis(Store))
-    assert state.resources.receipts[receipt].metadata >= 4_096
+    assert state.resources.receipts[receipt].metadata > 0
 
     assert {:ok, fixed} =
              Crawler.Store.Retained.bytes({{:completed, make_ref()}, {count, 0}}, 4_096)

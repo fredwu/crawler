@@ -361,8 +361,8 @@ defmodule Crawler.Export.RunnerTest do
     true = :erlang.suspend_process(helper)
     flush_writes()
 
-    # The copy's own reservation of about 9 KB fits, but no custody beside it.
-    queue_room(store, executor, 12_000, fn -> send(store, {ref, :suspended}) end)
+    # The copy's own reservation of about 1.3 KB fits, but no custody beside it.
+    queue_room(store, executor, 1_700, fn -> send(store, {ref, :suspended}) end)
     assert_receive {:write_sent, ^executor, path}, 5000
     assert Path.extname(path) == ".png"
     true = :erlang.resume_process(helper)
