@@ -80,6 +80,10 @@ defmodule Crawler.Frontier do
 
   def admit(state, %Job{}, _identity, _charge), do: {:error, :unprepared_request, state}
 
+  @doc "The job of a run that answers for `identity`, or `nil`."
+  def identified(state, key, %Identity{} = identity, kind),
+    do: state.identities[{key, identity.representation, identity.interpretation, kind}]
+
   # What the caller charges as metadata adds to what the job keeps itself.
   defp admit_shared(state, shared, metadata) do
     %{job: job, identity: identity, run: run, context: context, active: active} = shared
