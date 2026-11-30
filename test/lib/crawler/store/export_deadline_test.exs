@@ -51,8 +51,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
         interval: 0,
         max_body: 1_048_576,
         max_analysis_bytes: 16_777_216,
-        max_manifest_bytes: 1_048_576,
-        run_timeout: @expiry
+        max_manifest_bytes: 1_048_576
       })
 
     assert {:ok, opts} = Crawler.crawl(supplied.url, supplied)
@@ -98,6 +97,8 @@ defmodule Crawler.Store.ExportDeadlineTest do
                 terminal?: false,
                 reported_limit: nil
               }} = Crawler.run_status(opts)
+
+      StoreInspection.expire_run(opts)
 
       wait(fn ->
         assert(

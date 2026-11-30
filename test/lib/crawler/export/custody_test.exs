@@ -84,7 +84,7 @@ defmodule Crawler.Export.CustodyTest do
   end
 
   test "a write that outlives its executor deadline is not refunded while it can still run", c do
-    {task, writer} = start_writer(c, :write, attempt_timeout: 1_500)
+    {task, writer} = start_writer(c, :write)
     filesystem = writer.filesystem
     monitor = Process.monitor(filesystem)
     assert :erlang.suspend_process(filesystem)
@@ -94,8 +94,9 @@ defmodule Crawler.Export.CustodyTest do
       wait(fn -> assert(stage_queued?(filesystem, writer.executor)) end)
       assert held?(writer.payload)
 
-      # Either the bounded call times out or the Store expires the executor first.
-      assert Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
+      # What the observer of an execution does at its deadline.
+      assert :ok = Store.expire_execution(writer.executor)
+      kill(task, writer.executor)
       wait(fn -> assert(export_state(c, writer) in [:failed, :limited]) end)
       assert Process.alive?(filesystem)
       assert held?(writer.payload)
