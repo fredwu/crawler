@@ -90,14 +90,15 @@ defmodule Crawler.Store.ReturnsTest do
 
       assert_receive {:held_errors, ^caller, [65_536, 65_536, 65_536]}, 5_000
 
-      # The grants of the last call settle after it returns.
+      # The grants of the last call settle after it returns. One that its caller took
+      # before its executor ended stays adopted. The caller holds both.
       {state, records} =
         Crawler.TestHelpers.wait(fn ->
           state = :sys.get_state(Store)
           records = for {_token, %{caller: ^caller} = r} <- state.execution_returns, do: r
           assert length(records) == 3
           backings = for %{refs: refs} <- records, ref <- refs, do: state.resources.receipts[ref]
-          assert Enum.all?(backings, &(&1.holders[caller].status == :retained))
+          assert Enum.all?(backings, &(&1.holders[caller].status in [:adopted, :retained]))
           {state, records}
         end)
 
@@ -105,7 +106,6 @@ defmodule Crawler.Store.ReturnsTest do
         assert record.state == :accepted
         assert [backing] = record.refs
         assert state.resources.receipts[backing].actual >= 65_536
-        assert state.resources.receipts[backing].holders[caller].status == :retained
         assert state.resources.receipts[record.copy].kind == :return_copy
         assert state.resources.receipts[record.copy].actual >= 1_024
       end
