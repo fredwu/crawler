@@ -76,6 +76,7 @@
 - Sheets that join one stylesheet group at the same time no longer end the crawl with `{:limit, :css_snapshot}`, and an archive no longer leaves out a picture that two of them name together.
 - A crawl whose pages load stylesheets no longer stalls until its deadline when the credit for a stylesheet group is short, and a group keeps about 9 KB of the retained budget instead of about 100 KB.
 - Two custom properties that name one picture for a stylesheet of another directory no longer fail that stylesheet or keep an archive from ending.
+- Link an archived picture from a custom property whose relative URL is that of a stylesheet of another directory. A property that names different pictures for its uses keeps an online URL, and its reference in the manifest has no target.
 - Read the archive metadata cap from `:max_staged_metadata_bytes` instead of `:max_file_bytes`.
 - An export no longer fails with `{:limit, :max_pending}` when many executions wait for one shared source, and those executions fail at once when the source fails.
 - An archive whose pages share stylesheets no longer fails now and then with `{:snapshot, :eexist}`: two refreshes of one file could write it at the same time.

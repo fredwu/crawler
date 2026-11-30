@@ -133,7 +133,7 @@ A response body is funded as it arrives with a streaming adapter, such as the de
 
 ## Managed archives
 
-Set `:save_to` to save a complete offline copy of the crawl. Links between saved files are rewritten to local paths. A reference to a file that was not saved keeps its online URL, without userinfo.
+Set `:save_to` to save a complete offline copy of the crawl. Links between saved files are rewritten to local paths. A reference to a file that was not saved keeps its online URL, without userinfo. So does a CSS custom property whose relative URL is a different picture for each stylesheet that uses it, since no one path is right for all of them: the pictures are saved, and the property's reference in `manifest.json` has no target.
 
 ```elixir
 {:ok, opts} = Crawler.crawl(url, save_to: "/Users/me/archives/elixir-2026-11-29")

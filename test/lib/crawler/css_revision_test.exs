@@ -194,8 +194,7 @@ defmodule Crawler.CssRevisionTest do
     end
   end
 
-  # A property's relative URL is that of the sheet that uses it. The archive names the
-  # target for the sheet that has the property, and leaves its text.
+  # A property's relative URL is that of the sheet that uses it.
   test "a later sheet of another directory names a picture of the sheet that uses it" do
     scenario = %{
       pages: %{
@@ -213,6 +212,7 @@ defmodule Crawler.CssRevisionTest do
     assert_requested(scenario)
     sheet = resource_for_url(export, @host <> "/b/set.css")
     picture = reference_target(export, sheet, @host <> "/a/shown.png")
+    assert_link_opens(export, sheet, picture)
     assert read_resource(export, picture) == "shown"
   end
 
@@ -235,6 +235,7 @@ defmodule Crawler.CssRevisionTest do
         export = scenario |> run(save_to: archive()) |> ready_export()
         sheet = resource_for_url(export, @host <> "/b/set.css")
         picture = reference_target(export, sheet, @host <> "/a/shown.png")
+        assert_link_opens(export, sheet, picture)
         assert read_resource(export, picture) == "shown"
       else
         opts = run(scenario)

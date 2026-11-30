@@ -35,6 +35,10 @@ defmodule Crawler.Analysis.Occurrence do
       }),
       do: {attr || "href", url}
 
+  # The value is relative to another base than that of the page.
+  def handler_element(%__MODULE__{metadata: %{css_base: _}, url: url, element: attr}),
+    do: {attr || "href", url}
+
   def handler_element(%__MODULE__{value: value, url: url, element: attr}) do
     if value == url, do: {attr || "href", url}, else: {"link", value, attr || "href", url}
   end

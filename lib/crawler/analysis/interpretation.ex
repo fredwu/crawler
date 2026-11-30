@@ -824,7 +824,18 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
-  defp css_token_reference(region, token, opts, state) do
+  # A token of a property can name the picture that another sheet's base gives.
+  defp css_token_reference(region, %{base: base} = token, opts, state) do
+    metadata = %{css_base: if(Map.get(token, :conflict?, false), do: :conflict, else: :use)}
+    opts = Map.put(opts, :referrer_url, base)
+    token = Map.delete(token, :base)
+    css_token_reference(region, token, opts, state, metadata)
+  end
+
+  defp css_token_reference(region, token, opts, state),
+    do: css_token_reference(region, token, opts, state, %{})
+
+  defp css_token_reference(region, token, opts, state, metadata) do
     case resolved(token.value, opts, state.budget) do
       {:skip, budget} ->
         {:cont, {:ok, %{state | budget: budget}}}
@@ -842,6 +853,7 @@ defmodule Crawler.Analysis.Interpretation do
             css_credentials(kind, opts)
           )
           |> carry(:css_revision, opts[:css_revision])
+          |> Map.put(:page_open, false)
 
         context =
           if kind == :import,
@@ -853,11 +865,12 @@ defmodule Crawler.Analysis.Interpretation do
           {token.start, token.length},
           token.value,
           url,
-          Map.put(context, :page_open, false),
+          context,
           {:css, Map.get(token, :quote, ""), Map.get(token, :closed?, true)},
           "href",
           opts,
-          %{state | budget: budget}
+          %{state | budget: budget},
+          %{metadata: metadata}
         )
         |> reduce_result()
 
@@ -1275,6 +1288,7 @@ defmodule Crawler.Analysis.Interpretation do
   defp valid_token?(token, size) when is_map(token) do
     is_binary(token[:value]) and is_integer(token[:start]) and token.start >= 0 and
       is_integer(token[:length]) and token.length >= 0 and token.start + token.length <= size and
+      is_binary(Map.get(token, :base, "")) and
       Map.get(token, :quote, "") in ["", "'", "\""]
   end
 

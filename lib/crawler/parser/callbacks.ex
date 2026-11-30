@@ -13,6 +13,7 @@ defmodule Crawler.Parser.Callbacks do
     do: Budget.sweeping(fn -> project(analysis, opts, collection) end)
 
   defp project(analysis, opts, %{occurrences: occurrences, budget: budget} = collection) do
+    occurrences = Enum.reject(occurrences, &conflict?/1)
     documents = for {_id, %{facts: %{tags: _tags}} = region} <- analysis.regions, do: region
     entry = Budget.cost(:map_entry, 8 + map_size(opts))
     scratch = length(documents) * entry + Regions.read_scratch(analysis, documents)
@@ -31,6 +32,11 @@ defmodule Crawler.Parser.Callbacks do
   catch
     {:callback_budget, error} -> error
   end
+
+  # No text is right for a token that names more than one picture. Each picture has a
+  # reference of its own, and the token's is not fetched.
+  defp conflict?(%{metadata: %{css_base: :conflict}}), do: true
+  defp conflict?(_occurrence), do: false
 
   # An element with its cell, which a reversal copies, and the cell of an id. An
   # entry without an element. A duplicate in the list of its representative, or a

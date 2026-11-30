@@ -176,8 +176,8 @@ defmodule Crawler.Parser.CssParser.ImportRulesTest do
            ]
 
     assert links(tokens, scope, group, tokens_url) == [
-             {"shown.png", "http://example.com/tokens/shown.png"},
-             {"http://example.com/css/plain.png", "http://example.com/css/plain.png"}
+             {"http://example.com/css/plain.png", "http://example.com/css/plain.png"},
+             {"shown.png", "http://example.com/tokens/shown.png"}
            ]
   end
 

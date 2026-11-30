@@ -104,8 +104,8 @@ defmodule Crawler.Analysis.CSS do
                  Budget.cost(:map_entry, length(spans)) +
                    Budget.cost(:list_cell, length(own))
                ) do
-          covered = MapSet.new(spans)
-          extra = Enum.reject(own, &MapSet.member?(covered, &1.token))
+          covered = for token <- spans, not conflict?(token), into: MapSet.new(), do: span(token)
+          extra = Enum.reject(own, &MapSet.member?(covered, span(&1.token)))
 
           {:cont,
            {:ok, Map.put(tokens, sheet.id, spans), Map.put(extras, sheet.id, extra), budget}}
@@ -117,4 +117,7 @@ defmodule Crawler.Analysis.CSS do
         {:halt, error}
     end
   end
+
+  defp conflict?(token), do: Map.get(token, :conflict?, false)
+  defp span(token), do: {token.start, token.length}
 end

@@ -736,11 +736,7 @@ defmodule Crawler.Parser.CssSheets do
       Enum.reduce(request.sheets, {MapSet.new(), %{}, budget, held}, fn sheet, acc ->
         Enum.reduce(Map.get(tokens, sheet.region_id, []), acc, fn token,
                                                                   {covered, cache, budget, held} ->
-          {url, cache, budget, held} =
-            projection_url(token.value, sheet.base, cache, budget, held)
-
-          budget = projection_take!(Budget.reserve(budget, Budget.cost(:map_entry)))
-          {MapSet.put(covered, url), cache, budget, held + Budget.cost(:map_entry)}
+          projection_covered(token, sheet, {covered, cache, budget, held})
         end)
       end)
 
@@ -801,6 +797,17 @@ defmodule Crawler.Parser.CssSheets do
     {:ok, context, urls, projection_take!(Budget.release(budget, held))}
   catch
     {:css_projection_budget, reason} -> {:error, reason}
+  end
+
+  # The pictures of a token that names more than one are references of their own.
+  defp projection_covered(%{conflict?: true}, _sheet, result), do: result
+
+  defp projection_covered(token, sheet, {covered, cache, budget, held}) do
+    {url, cache, budget, held} =
+      projection_url(token.value, Map.get(token, :base, sheet.base), cache, budget, held)
+
+    budget = projection_take!(Budget.reserve(budget, Budget.cost(:map_entry)))
+    {MapSet.put(covered, url), cache, budget, held + Budget.cost(:map_entry)}
   end
 
   defp projection_pictures(pictures, budget, held) do

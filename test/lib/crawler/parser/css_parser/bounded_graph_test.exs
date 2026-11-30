@@ -216,7 +216,60 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
     assert settled.retained == Budget.cost(:list_cell)
     assert settled.scratch == 0
     different = %{picture | base_url: "https://other.test/b.css"}
-    assert {:ok, [], _} = Variables.picture_spans_result([different], :local, budget(300_000))
+
+    assert {:ok, [token], settled} =
+             Variables.picture_spans_result([different], :local, budget(300_000))
+
+    assert token == Map.put(picture.token, :base, "https://other.test/b.css")
+    assert settled.scratch == 0
+  end
+
+  # The same token is used by several sheets, whose pictures come in any order.
+  test "a token names a picture of its own, that of its uses, or none for all of them" do
+    use = fn base ->
+      %{
+        token_sheet: :local,
+        token_base: "https://site.test/b/set.css",
+        base_url: base,
+        base_sheet: base,
+        token: %{start: 0, length: 5, value: "a.png"}
+      }
+    end
+
+    own = use.("https://site.test/b/set.css")
+    beside = use.("https://site.test/b/use.css")
+    one = use.("https://site.test/a/one.css")
+    two = use.("https://site.test/a/two.css")
+    other = use.("https://site.test/c/use.css")
+
+    named = fn pictures ->
+      tokens =
+        for order <- permutations(pictures) do
+          {:ok, [token], settled} =
+            Variables.picture_spans_result(order, :local, budget(1_000_000))
+
+          assert settled.scratch == 0
+          Map.take(token, [:base, :conflict?])
+        end
+
+      assert [token] = Enum.uniq(tokens)
+      token
+    end
+
+    assert named.([own]) == %{}
+    assert named.([own, beside]) == %{}
+    assert named.([beside]) == %{}
+    assert named.([one]) == %{base: one.base_url}
+    assert named.([one, two]) == %{base: one.base_url}
+    assert named.([one, two, other]) == %{base: one.base_url, conflict?: true}
+    assert named.([own, one]) == %{base: one.base_url, conflict?: true}
+    assert named.([own, beside, one, two]) == %{base: one.base_url, conflict?: true}
+    assert named.([beside, other]) == %{base: own.base_url, conflict?: true}
+
+    for value <- ["data:image/png;base64,AA", "blob:x"] do
+      unfetched = put_in(one.token.value, value)
+      assert {:ok, [], _} = Variables.picture_spans_result([unfetched], :local, budget(100_000))
+    end
   end
 
   test "CssSheets pure computation adopts the snapshot and resolves each raw/base once" do
@@ -257,14 +310,30 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
       opts = Limits.validate!(%{})
       {:ok, result, _} = CssSheets.compute_result(snapshot, opts, budget(1_000_000))
       assert result.urls == [url]
-      result.context.css_references |> Map.values() |> List.flatten() |> Enum.map(& &1.base_url)
+      references = result.context.css_references |> Map.values() |> List.flatten()
+      tokens = result.context.css_tokens |> Map.values() |> List.flatten()
+      {Enum.map(references, & &1.base_url), Enum.map(tokens, & &1.base)}
     end
 
-    assert references.([set], []) == [use.base]
-    assert references.([set], [url]) == [use.base]
-    assert references.([use], []) == [use.base]
-    assert references.([use], [url]) == []
-    assert references.([], [url]) == []
+    assert references.([set], []) == {[], [use.base]}
+    assert references.([set], [url]) == {[], [use.base]}
+    assert references.([use], []) == {[use.base], []}
+    assert references.([use], [url]) == {[], []}
+    assert references.([], [url]) == {[], []}
+
+    # The pictures of a token that names several are references of their own.
+    other = sheet("b{background:var(--a)}", :other, "https://site.test/c/use.css", 2)
+    base = snapshot([set, use, other])
+    set = Enum.find(base.request.sheets, &(&1.id == :set))
+    urls = [url, "https://site.test/c/a.png"]
+    snapshot = put_in(base, [:group, :emitted], MapSet.new(urls))
+    snapshot = %{snapshot | request: %{snapshot.request | sheets: [set]}}
+    opts = Limits.validate!(%{})
+    {:ok, result, _} = CssSheets.compute_result(snapshot, opts, budget(1_000_000))
+    assert Enum.sort(result.urls) == urls
+    references = result.context.css_references |> Map.values() |> List.flatten()
+    assert Enum.sort(Enum.map(references, & &1.base_url)) == [use.base, other.base]
+    assert [%{conflict?: true}] = result.context.css_tokens.set
   end
 
   test "snapshot funding fails before any whole receipt or sheet list is allocated" do
@@ -365,6 +434,11 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
 
   defp sheet(css, id \\ :local, base \\ @base, order \\ 0),
     do: css_sheet(css_scan(css), id, base, order)
+
+  defp permutations([]), do: [[]]
+
+  defp permutations(list),
+    do: for(one <- list, rest <- permutations(list -- [one]), do: [one | rest])
 
   defp repeated(depth) do
     ":root{--v0:url(a.png);" <>

@@ -67,13 +67,14 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
     assert calls == []
   end
 
-  test "a real cross-sheet picture keeps its synthetic reference and original source location" do
+  test "a real cross-sheet picture is the reference of its token, with the base of its use" do
     {sheets, _analyses, outcome, budget} =
       graph("picture.png", @root, "https://css.test/nested/child.css")
 
     assert {:ok, context, settled} = project(sheets, outcome, budget)
-    assert context.css_tokens == %{root: [], child: []}
-    assert context.css_references.root == outcome.pictures
+    assert [%{token: token}] = outcome.pictures
+    assert context.css_tokens == %{root: [], child: [Map.put(token, :base, @root)]}
+    assert context.css_references.root == []
     assert settled.scratch == 0
 
     assert [
@@ -115,7 +116,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
 
     assert Enum.map(outcome.pictures, & &1.token.value) == ["first.png", " #mask ", "last.png"]
     assert {:ok, context, _} = project(sheets, outcome, budget)
-    assert Enum.map(context.css_references.root, & &1.token.value) == ["first.png", "last.png"]
+    assert Enum.map(context.css_tokens.child, & &1.value) == ["first.png", "last.png"]
   end
 
   @tag :services
