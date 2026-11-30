@@ -62,6 +62,30 @@ defmodule Crawler.RunStatusTest do
     def parse(other), do: Crawler.Parser.parse(other)
   end
 
+  # The outcome of a finalizer that failed stayed undelivered when nothing else of the
+  # frontier moved, and the run never ended.
+  test "a turn that leaves an outcome to deliver has it delivered", context do
+    html(context, "/status/outcome", "page")
+    opts = crawl(context, "/status/outcome", %{})
+    terminal_status(opts)
+    state = :sys.get_state(Store)
+    none = %{notifications: Crawler.Frontier.Ring.new(), notification_runs: %{}}
+    quiet = %{state | scheduler_scheduled?: false, scheduler: Map.merge(state.scheduler, none)}
+    request = {:ops_count, opts.scope}
+    from = {self(), make_ref()}
+
+    assert {:reply, 1, _state} = Store.Server.handle_call(request, from, quiet)
+    refute_receive :frontier_transition, 0
+
+    ended = Store.Scheduler.requeue_notification(quiet.scheduler, opts.target_handle)
+
+    assert {:reply, 1, next} =
+             Store.Server.handle_call(request, from, %{quiet | scheduler: ended})
+
+    assert next.scheduler_scheduled?
+    assert_receive :frontier_transition
+  end
+
   test "ordinary fanout reports its limit before quiescence and preserves root success",
        context do
     html(context, "/status/root", """

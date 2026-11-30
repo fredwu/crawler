@@ -73,8 +73,20 @@ defmodule Crawler.Store.Server do
   defp publish({:reply, reply, state}, before), do: {:reply, reply, settle(state, before)}
   defp publish({:noreply, state}, before), do: {:noreply, settle(state, before)}
 
-  defp settle(state, before),
-    do: state |> ResourceManager.close_budget() |> Authority.sync() |> CreditWaits.settle(before)
+  defp settle(state, before) do
+    state
+    |> ResourceManager.close_budget()
+    |> deliver_notifications()
+    |> Authority.sync()
+    |> CreditWaits.settle(before)
+  end
+
+  # Whatever ended a job, its outcome is delivered, and until then its run is not quiet.
+  defp deliver_notifications(state) do
+    if Crawler.Frontier.Ring.size(state.scheduler.notifications) > 0,
+      do: Shared.schedule_frontier(state),
+      else: state
+  end
 
   defp route_call({:execution, lease, request}, {worker, _} = from, state) do
     if Authority.execution_current?(lease, worker) do
