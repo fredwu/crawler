@@ -197,11 +197,13 @@ defmodule Crawler.Analysis.Budget do
   def collect(budget), do: budget
 
   # The first collection sizes the heap for the garbage too. A heap that stays too
-  # large has more live data than its charge, and waits until it grew.
+  # large has more live data than its charge, such as data of the caller. The VM makes
+  # it up to 1.62 times as large when little of it is free, and that must not collect
+  # it again, or it is collected at each step.
   defp shrink_process(foreign, limit) do
     :erlang.garbage_collect()
     if heap_words() > limit, do: :erlang.garbage_collect()
-    Process.put(__MODULE__, {foreign, 3 * div(heap_words(), 2), nil})
+    Process.put(__MODULE__, {foreign, div(5 * heap_words(), 3), nil})
   end
 
   defp heap_words do

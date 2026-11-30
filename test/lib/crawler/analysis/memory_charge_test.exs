@@ -517,6 +517,52 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     end
   end
 
+  # A heap that cannot be made smaller, because its process keeps data of its own, is
+  # not collected for each step that it grows.
+  quiet_test "the data of a caller does not make an analysis collect again and again" do
+    options = options(@html)
+    source = String.duplicate("<iframe srcdoc='&lt;a href=x>'></iframe>", 500)
+
+    moved =
+      for cells <- Enum.take_every(40_000..65_000, 2_500) do
+        {{kept, 1}, words} = moved(fn -> keeping(cells, source, options) end)
+        {words / kept, kept}
+      end
+
+    assert {times, _kept} = Enum.max(moved)
+    assert times < 120, inspect(Enum.max(moved))
+  end
+
+  defp keeping(cells, source, options) do
+    data = Enum.to_list(1..cells)
+    :erlang.garbage_collect()
+    {:ok, analysis} = Analysis.analyze(source, options)
+    {2 * length(data), map_size(Map.take(analysis.regions, [analysis.root]))}
+  end
+
+  # The words that the collections of the work move.
+  defp moved(work) do
+    task = Task.async(fn -> receive(do: (:start -> work.())) end)
+    :erlang.trace(task.pid, true, [:garbage_collection])
+    send(task.pid, :start)
+    result = Task.await(task, 60_000)
+    delivered = :erlang.trace_delivered(task.pid)
+    {result, moved_words(task.pid, delivered, 0)}
+  end
+
+  defp moved_words(pid, delivered, words) do
+    receive do
+      {:trace, ^pid, :gc_major_end, info} ->
+        moved_words(pid, delivered, words + info[:heap_size])
+
+      {:trace, ^pid, _event, _info} ->
+        moved_words(pid, delivered, words)
+
+      {:trace_delivered, ^pid, ^delivered} ->
+        words
+    end
+  end
+
   # What the owner gives back must not be on its heap any more.
   quiet_test "a phase that ends leaves no garbage behind" do
     for source <- [String.duplicate("(", 5_000), String.duplicate("f('a');", 5_000)] do
