@@ -154,6 +154,21 @@ defmodule Crawler.CssSettlementTest do
     hook
   end
 
+  # The credit that a group reserves first pays for a small part of `:max_css_work`.
+  test "a group that needs more work than its first credit pays for resolves" do
+    body = Enum.map_join(1..800, &"a#{&1}{background:var(--x#{&1},url(#{&1}.png))}")
+    opts = %{options("css-wide") | max_analysis_bytes: 41_943_040}
+
+    assert {:error, {:limit, {:css_graph, :work}}} =
+             Execution.run(opts, &resolve(%{&1 | max_css_work: 1_024}, body))
+
+    opts = %{options("css-wide") | max_analysis_bytes: 41_943_040, max_css_work: 100_000}
+    opts = Map.merge(opts, %{max_css_pictures: 5_000, max_css_depth: 256})
+    assert {:ok, context} = Execution.run(opts, &resolve(&1, body))
+    assert length(context.css_tokens |> Map.values() |> List.flatten()) == 800
+    assert_no_snapshot_owner(opts)
+  end
+
   defp resolve(opts, source) do
     sheet = css_sheet(css_scan(source), :root, opts.url, 0)
 

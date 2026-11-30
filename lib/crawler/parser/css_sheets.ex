@@ -29,6 +29,7 @@ defmodule Crawler.Parser.CssSheets do
   @cleanup_interval 100
   @metadata_bytes 16_384
   @workspace_bytes 98_304
+  @first_work 1_024
   # What the cache keeps of one registration, and of one result, beside their terms.
   @registration_bytes 1_536
   @result_bytes 512
@@ -136,11 +137,9 @@ defmodule Crawler.Parser.CssSheets do
   # first, then the snapshot, the output, and the workspace that measures it.
   #
   # The resolved output holds the snapshot plus at most 128 bytes per unit of
-  # CSS work. That worst case is reserved up to what the budget can pay now; an
-  # output larger than the reserved share fails with
-  # `{:limit, :max_retained_bytes}` when it is measured, before it is kept.
+  # CSS work. Most groups need little work, so that much is reserved for it first.
   defp reserve(opts, cache, facts, snapshot) do
-    output = snapshot + 128 * opts.max_css_work
+    output = snapshot + 128 * first_work(opts)
 
     Store.resources(
       opts,
@@ -159,6 +158,20 @@ defmodule Crawler.Parser.CssSheets do
       error ->
         error
     end
+  end
+
+  defp first_work(opts), do: min(opts.max_css_work, @first_work)
+
+  # Reserves the worst case instead, up to what the budget can pay now. The output
+  # was not delivered, so this execution waits for credit with no grant of the cache.
+  defp widen(snapshot, opts) do
+    %{output_receipt: output, cache: cache} = snapshot
+    bytes = snapshot.output_capacity + 128 * opts.max_css_work
+    Store.release_resources(opts, [{output, cache}, output])
+
+    with {:ok, [{receipt, capacity}]} <-
+           Store.resources(opts, [{:reserve_up_to, :scratch, bytes, cache}]),
+         do: {:ok, %{snapshot | output_receipt: receipt, output_capacity: capacity}}
   end
 
   defp settlement_reply(ref, opts, key, group) do
@@ -469,9 +482,47 @@ defmodule Crawler.Parser.CssSheets do
   # The workspace that the resolution reserved pays for the measure.
   defp funded_committed_context(snapshot, opts) do
     with {:ok, context} <- committed_context(snapshot, opts),
-         {:ok, bytes} <- Retained.bytes(context, snapshot.output_capacity - @metadata_bytes),
+         {:ok, snapshot, bytes} <- measured(snapshot, context, opts),
          :ok <- Store.commit_resource(snapshot.output_receipt, bytes + @metadata_bytes),
          do: {:ok, context}
+  end
+
+  defp measured(snapshot, term, opts) do
+    with {:error, _reason} <- output_bytes(snapshot, term),
+         {:ok, snapshot} <- widen(snapshot, opts),
+         {:ok, bytes} <- output_bytes(snapshot, term) do
+      {:ok, snapshot, bytes}
+    else
+      {:ok, bytes} -> {:ok, snapshot, bytes}
+      error -> error
+    end
+  end
+
+  defp output_bytes(snapshot, term),
+    do: Retained.bytes(term, snapshot.output_capacity - @metadata_bytes)
+
+  # Work that the output's credit cannot pay is not done before it is reserved.
+  defp funded_result(snapshot, opts) do
+    case compute(snapshot, %{opts | max_css_work: first_work(opts)}) do
+      {:error, {:limit, {:css_graph, :work}}} = error ->
+        if opts.max_css_work > @first_work, do: widened_result(snapshot, opts), else: error
+
+      {:error, _reason} = error ->
+        error
+
+      result ->
+        with {:ok, snapshot, _bytes} <- measured(snapshot, result, opts),
+             do: {:ok, snapshot, result}
+    end
+  end
+
+  # An output larger than what was reserved fails with
+  # `{:limit, :max_retained_bytes}` when it is measured, before it is kept.
+  defp widened_result(snapshot, opts) do
+    with {:ok, snapshot} <- widen(snapshot, opts),
+         %{} = result <- compute(snapshot, opts),
+         {:ok, _bytes} <- output_bytes(snapshot, result),
+         do: {:ok, snapshot, result}
   end
 
   defp committed_context(snapshot, opts) do
@@ -493,19 +544,16 @@ defmodule Crawler.Parser.CssSheets do
   end
 
   defp compute_and_commit(snapshot, opts, key) do
-    result = compute(snapshot, opts)
-
-    case result do
+    case funded_result(snapshot, opts) do
       {:error, _} = error ->
         call({:abort, authority_options(opts), key, snapshot.revision})
         complete(opts, key, snapshot.revision, error)
         error
 
-      result ->
+      {:ok, snapshot, result} ->
         kept = Map.take(result, [:outcome, :urls])
 
-        with {:ok, _size} <- Retained.bytes(result, snapshot.output_capacity - @metadata_bytes),
-             {:ok, size} <- Retained.bytes(kept, snapshot.output_capacity),
+        with {:ok, size} <- Retained.bytes(kept, snapshot.output_capacity),
              actual = size + @result_bytes,
              :ok <- Store.commit_resource(snapshot.output_receipt, actual),
              {:ok, ref} <-
