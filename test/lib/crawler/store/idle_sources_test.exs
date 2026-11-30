@@ -616,6 +616,9 @@ defmodule Crawler.Store.IdleSourcesTest do
       await_idle(crawl)
     end
 
+    # What the last execution held is free when it has ended.
+    if idle?, do: wait(fn -> refute executes?(crawl) end)
+
     crawl
   end
 
@@ -788,6 +791,9 @@ defmodule Crawler.Store.IdleSourcesTest do
     update(&SourceManager.evict_oldest(&1, {:none, :none}, free(&1) + bytes))
     in_memory()
   end
+
+  defp executes?(%{scope: scope}),
+    do: Enum.any?(:sys.get_state(Store).executions, &match?({_, %{opts: %{scope: ^scope}}}, &1))
 
   defp in_memory, do: sources(:sys.get_state(Store))
 

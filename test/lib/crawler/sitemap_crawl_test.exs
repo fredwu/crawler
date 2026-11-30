@@ -1024,7 +1024,7 @@ defmodule Crawler.SitemapCrawlTest do
     token = make_ref()
     remaining = Crawler.Deadline.remaining(attempt)
     Process.send_after(self(), {:parent_attempt_elapsed, token}, remaining + 1)
-    assert_receive {:parent_attempt_elapsed, ^token}, 2_000
+    assert_receive {:parent_attempt_elapsed, ^token}, remaining + 5_000
     assert {:error, {:deadline, :attempt}} = Crawler.Deadline.check(attempt)
     assert :ok = Crawler.Deadline.check(opts.run_deadline)
     refute_receive {:deadline_child_requested, _}, 0
