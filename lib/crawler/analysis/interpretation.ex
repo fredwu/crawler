@@ -19,7 +19,7 @@ defmodule Crawler.Analysis.Interpretation do
   alias Crawler.XMLSpans
 
   @context_keys ~w(html_tag reference_tag javascript_goal credentials page_open fetch_kind
-    document_base document_url import_map worker_base style_group css_revision css_base url referrer_url)a
+    document_base document_url import_map worker_base style_group css_revision url referrer_url)a
 
   def context_key(context) do
     for {key, value} <- context, value != nil and key in @context_keys, into: %{} do
@@ -866,57 +866,80 @@ defmodule Crawler.Analysis.Interpretation do
     end
   end
 
+  # Two tokens, or two bases, can name one picture. It is one reference.
   defp css_extra_references(region, opts, state) do
     references = get_in(opts, [:css_references, region.id]) || []
+    seen = Budget.cost(:map_entry, length(references)) + Budget.cost(:context, length(references))
 
-    Enum.reduce_while(references, {:ok, state}, fn picture, {:ok, state} ->
-      hold = byte_size(picture.token.value) + Budget.cost(:binary)
-
-      with {:ok, budget} <- Budget.reserve(state.budget, hold) do
-        local? = HTMLReferences.local_reference?(picture.token.value)
-
-        with {:ok, budget} <- Budget.release(budget, hold) do
-          if local?,
-            do: {:cont, {:ok, %{state | budget: budget}}},
-            else: css_extra_reference(region, picture, opts, %{state | budget: budget})
-        else
-          error -> {:halt, error}
-        end
-      else
-        error -> {:halt, error}
-      end
-    end)
+    with {:ok, budget} <- Budget.reserve(state.budget, seen),
+         {:ok, {state, _seen}} <-
+           Enum.reduce_while(
+             references,
+             {:ok, {%{state | budget: budget}, MapSet.new()}},
+             &css_extra_reference(region, &1, opts, &2)
+           ),
+         {:ok, budget} <- Budget.release(state.budget, seen),
+         do: {:ok, %{state | budget: budget}}
   end
 
-  defp css_extra_reference(region, picture, opts, state) do
+  defp css_extra_reference(region, picture, opts, {:ok, {state, seen}}) do
+    hold = byte_size(picture.token.value) + Budget.cost(:binary)
+
+    with {:ok, budget} <- Budget.reserve(state.budget, hold),
+         local? = HTMLReferences.local_reference?(picture.token.value),
+         {:ok, budget} <- Budget.release(budget, hold) do
+      state = %{state | budget: budget}
+
+      if local?,
+        do: {:cont, {:ok, {state, seen}}},
+        else: css_picture_reference(region, picture, opts, state, seen)
+    else
+      error -> {:halt, error}
+    end
+  end
+
+  defp css_picture_reference(region, picture, opts, state, seen) do
     current = Map.put(opts, :referrer_url, picture.base_url)
 
     case resolved(picture.token.value, current, state.budget) do
       {:skip, budget} ->
-        {:cont, {:ok, %{state | budget: budget}}}
+        {:cont, {:ok, {%{state | budget: budget}, seen}}}
 
       {:ok, url, budget} ->
-        context =
-          child_context(opts, "link", css_reference_tag(region), nil, nil, :include)
-          |> carry(:css_revision, opts[:css_revision])
-          |> Map.put(:css_base, picture.base_url)
+        state = %{state | budget: budget}
 
-        emit_occurrence(
-          region,
-          nil,
-          picture.token.value,
-          url,
-          context,
-          :plain,
-          "href",
-          current,
-          %{state | budget: budget},
-          %{metadata: %{css_picture: picture}}
-        )
-        |> reduce_result()
+        if MapSet.member?(seen, url),
+          do: {:cont, {:ok, {state, seen}}},
+          else: emit_picture(region, picture, url, current, state, seen)
 
       error ->
         {:halt, error}
+    end
+  end
+
+  # A picture is one target, whichever sheet refers to it.
+  defp emit_picture(region, picture, url, opts, state, seen) do
+    context =
+      child_context(opts, "link", css_reference_tag(region), nil, nil, :include)
+      |> carry(:css_revision, opts[:css_revision])
+      |> Map.put(:page_open, false)
+
+    with {:ok, state} <-
+           emit_occurrence(
+             region,
+             nil,
+             picture.token.value,
+             url,
+             context,
+             :plain,
+             "href",
+             opts,
+             state,
+             %{metadata: %{css_picture: picture}}
+           ) do
+      {:cont, {:ok, {state, MapSet.put(seen, url)}}}
+    else
+      error -> {:halt, error}
     end
   end
 

@@ -759,6 +759,48 @@ defmodule Crawler.Analysis.CSSGroupsTest do
     assert {:error, {:limit, :lexical_facts}} = Analysis.css_groups(analysis, opts)
   end
 
+  # The same occurrence twice fails the sheet that has it.
+  test "pictures of several tokens and bases that are one URL are one occurrence" do
+    opts = Map.put(@opts, :content_type, "text/css")
+    analysis = analyze("/* trigger */", opts)
+
+    pictures =
+      for {value, base} <- [
+            {"x.png", "https://example.test/a/one.css"},
+            {"x.png", "https://example.test/a/one.css"},
+            {"./x.png", "https://example.test/a/one.css"},
+            {"x.png", "https://example.test/a/two.css"},
+            {"../a/x.png", "https://example.test/c/use.css"},
+            {"x.png", "https://example.test/c/use.css"}
+          ] do
+        %{
+          token: %{value: value, start: 1, length: byte_size(value), quote: "", kind: :url},
+          token_sheet: :set,
+          token_base: "https://example.test/b/set.css",
+          base_sheet: :use,
+          base_url: base
+        }
+      end
+
+    managed =
+      Map.merge(opts, %{
+        css_revision: :settled,
+        css_tokens: %{analysis.root => []},
+        css_references: %{analysis.root => pictures}
+      })
+
+    for pictures <- [pictures, Enum.reverse(pictures)] do
+      managed = put_in(managed.css_references[analysis.root], pictures)
+      assert {:ok, refs} = Analysis.occurrences(analysis, managed)
+
+      assert Enum.sort(Enum.map(refs, & &1.url)) ==
+               ["https://example.test/a/x.png", "https://example.test/c/x.png"]
+
+      assert length(Enum.uniq_by(refs, & &1.id)) == 2
+      assert Enum.all?(refs, &(&1.context.page_open == false))
+    end
+  end
+
   test "discovery-only foreign CSS tokens do not use the trigger's source bounds" do
     opts = Map.put(@opts, :content_type, "text/css")
     source = "/* trigger */"

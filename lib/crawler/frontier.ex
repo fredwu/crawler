@@ -113,7 +113,6 @@ defmodule Crawler.Frontier do
   @own_context [
     :style_group,
     :css_revision,
-    :css_base,
     :document_url,
     :document_base,
     :worker_base,

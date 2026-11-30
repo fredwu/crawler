@@ -260,7 +260,6 @@ defmodule Crawler.Frontier.ChargeTest do
     :depth,
     :style_group,
     :css_revision,
-    :css_base,
     :document_url,
     :document_base,
     :worker_base,
