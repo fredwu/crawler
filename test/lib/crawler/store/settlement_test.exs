@@ -1037,7 +1037,9 @@ defmodule Crawler.Store.SettlementTest do
     end)
 
     if retirement != :queue_retirement do
-      assert :sys.get_state(Store).scopes[context.scope].outcome == {:limited, {:deadline, :run}}
+      # The attempt and the Store each have a timer for the run's deadline.
+      limited = {:limited, {:deadline, :run}}
+      wait(fn -> assert :sys.get_state(Store).scopes[context.scope].outcome == limited end)
       assert Store.generation(context.scope) === context.generation
     else
       assert :ok = Store.release_queue(context.queue)

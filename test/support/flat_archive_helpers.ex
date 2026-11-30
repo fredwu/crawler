@@ -85,7 +85,12 @@ defmodule Crawler.FlatArchiveHelpers do
       end)
 
     assert %{state: :limited, reason: ^limit, ready?: false} = status
-    assert {:ok, %{state: :limited, reported_limit: ^limit}} = Crawler.run_status(opts)
+
+    # The executions of the run can end after its export.
+    wait(10_000, fn ->
+      assert {:ok, %{state: :limited, reported_limit: ^limit}} = Crawler.run_status(opts)
+    end)
+
     wait(10_000, fn -> refute Crawler.running?(opts) end)
     refute File.exists?(c.root)
   end
