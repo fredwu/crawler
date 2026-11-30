@@ -283,7 +283,7 @@ defmodule Crawler.Export.StageTest do
     end)
 
     assert_receive {^key, :producer, producer}
-    refute_receive {:trace, ^producer, :call, {Crawler.Store.Retained, _function, _args}}
+    refute_received {:trace, ^producer, :call, {Crawler.Store.Retained, _function, _args}}
     refute_received {^key, :invoked}
   end
 

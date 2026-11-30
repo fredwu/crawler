@@ -85,6 +85,13 @@ defmodule Crawler.StoreInspection do
     for {receipt, %{^kind => count}} <- state.holds.receipts, into: %{}, do: {receipt, count}
   end
 
+  @doc "Delivers the message of the timer that the Store armed for the run's deadline."
+  def expire_run(%{scope: scope, generation: generation}) do
+    timer = state().scopes[scope].run_timer
+    ExUnit.Assertions.assert(is_integer(Process.read_timer(timer)), "the run timer is not armed")
+    send(@store, {:expire_run, scope, generation})
+  end
+
   def start_settlement(ref), do: call({:start_settlement, ref})
 
   def await_direct(target, deadline),

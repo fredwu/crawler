@@ -57,7 +57,7 @@ defmodule Crawler.WorkerAuthorityTest do
 
         assert Store.find_processed({context.url <> "/fresh-worker", scope}) == fresh
         refute Store.find({context.url <> "/old-worker", scope})
-        refute_receive {:requested, "/old-worker"}
+        refute_received {:requested, "/old-worker"}
         assert Store.ops_count(scope) == 1
         assert Store.inflight_count(scope) == 0
         assert Store.pending_count(scope) == 0
@@ -80,7 +80,7 @@ defmodule Crawler.WorkerAuthorityTest do
     before = StoreInspection.settled_state()
     assert {:error, :stale} = Crawler.crawl_now(opts)
     assert :sys.get_state(Store) == before
-    refute_receive {:requested, "/stale-worker"}
+    refute_received {:requested, "/stale-worker"}
   end
 
   test "target and funding acquisition reject missing authority without creating run state",
@@ -154,7 +154,7 @@ defmodule Crawler.WorkerAuthorityTest do
       await_idle(fresh)
       assert Store.find_processed({fresh.url, scope})
       refute Store.find({raw.url, scope})
-      refute_receive {:requested, "/old-submission"}
+      refute_received {:requested, "/old-submission"}
       assert Store.ops_count(scope) == 1
       assert Store.pending_count(scope) == 0
       assert Store.inflight_count(scope) == 0

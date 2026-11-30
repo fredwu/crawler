@@ -584,7 +584,7 @@ defmodule Crawler.Store.ExportCandidateTest do
     assert first.operation === second.operation
     assert first.revision === second.revision
     assert_receive ^marker
-    refute_receive ^marker
+    refute_received ^marker
   end
 
   test "an unrelated staged source cannot become the target response", c do

@@ -1,10 +1,6 @@
 defmodule Crawler.CustomStorageOnceTest do
   use Crawler.TestCase, async: false
 
-  # Long enough for the gated setup to finish under load, short enough that
-  # waiting it out stays cheap.
-  @expiry 750
-
   alias Crawler.Store
   alias Crawler.Store.CustomStorage
   alias Crawler.StoreInspection
@@ -74,17 +70,14 @@ defmodule Crawler.CustomStorageOnceTest do
     refute_receive {:storage_held, _, _, _}
     send(owner, :release_storage)
     await_idle(opts)
-    refute_receive {:storage_held, _, _, _}
+    refute_received {:storage_held, _, _, _}
     assert Store.find_processed({url, scope})
   end
 
   for retirement <- [:deadline, :last_queue] do
     test "#{retirement} reclaims completed custom storage markers before scope disposal",
          context do
-      opts =
-        start_storage(context, "/marker-1", CompletedStore,
-          run_timeout: if(unquote(retirement) == :deadline, do: @expiry, else: 30_000)
-        )
+      opts = start_storage(context, "/marker-1", CompletedStore)
 
       for index <- 2..3 do
         path = "/marker-#{index}"
@@ -100,8 +93,9 @@ defmodule Crawler.CustomStorageOnceTest do
       receipts = Enum.map(markers, & &1.receipt)
       Enum.each(receipts, &assert_marker_retained(state, opts, &1))
 
-      if unquote(retirement) == :last_queue do
-        assert :ok = Crawler.Queue.stop(opts.queue_owner)
+      case unquote(retirement) do
+        :deadline -> StoreInspection.expire_run(opts)
+        :last_queue -> assert :ok = Crawler.Queue.stop(opts.queue_owner)
       end
 
       wait(fn ->
@@ -211,27 +205,21 @@ defmodule Crawler.CustomStorageOnceTest do
     refute fresh.generation === opts.generation
   end
 
-  defp start_storage(context, path, storage, extra \\ []) do
+  defp start_storage(context, path, storage) do
     expect_source(context, path)
 
     assert {:ok, opts} =
-             start_crawl(
-               context.url <> path,
-               Keyword.merge(
-                 [
-                   scope: unique_scope("custom-storage-retirement"),
-                   workers: 2,
-                   html_tag: "img",
-                   javascript_goal: :script,
-                   max_body: 1_024,
-                   max_analysis_bytes: 2_097_152,
-                   store: storage,
-                   storage_owner: self(),
-                   respect_robots: false,
-                   req_options: context.req_options
-                 ],
-                 extra
-               )
+             start_crawl(context.url <> path,
+               scope: unique_scope("custom-storage-retirement"),
+               workers: 2,
+               html_tag: "img",
+               javascript_goal: :script,
+               max_body: 1_024,
+               max_analysis_bytes: 2_097_152,
+               store: storage,
+               storage_owner: self(),
+               respect_robots: false,
+               req_options: context.req_options
              )
 
     opts

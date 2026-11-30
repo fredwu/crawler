@@ -2,6 +2,8 @@ defmodule Crawler.Fetcher.BodyFundingTest do
   # Sync because a test narrows the Store-wide retained budget.
   use ExUnit.Case, async: false
 
+  import Crawler.TestHelpers, only: [wait: 1]
+
   alias Crawler.Execution
   alias Crawler.Fetcher
   alias Crawler.Store
@@ -187,7 +189,8 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     end)
 
     send(executor, :fetch)
-    refute_receive {:adapter, _capacity}, 200
+    wait(fn -> assert waiting?(executor) end)
+    refute_received {:adapter, _capacity}
     :sys.replace_state(Store, &put_in(&1.resources.limit, limit))
     assert_receive {:adapter, capacity}
     assert capacity == @max_body + @overhead
@@ -256,13 +259,8 @@ defmodule Crawler.Fetcher.BodyFundingTest do
 
     Enum.each(executors, &send(&1, :fetch))
     assert_receive {:adapter, first}
-
-    both =
-      receive do
-        {:adapter, second} -> [first, second]
-      after
-        1_000 -> [first]
-      end
+    [other] = executors -- [first]
+    both = overlapping(first, other)
 
     Enum.each(both, &send(&1, :respond))
 
@@ -447,6 +445,21 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     response = Req.Response.new(headers: [{"content-length", "999999999"}])
     assert {:cont, _} = Crawler.HTTP.Body.stream({:data, "chunk"}, {request, response})
     refute_received {:fund, _}
+  end
+
+  # The requests that run before the first one answers. The other one either
+  # reaches its adapter or stays in a wait for credit.
+  defp overlapping(first, other) do
+    receive do
+      {:adapter, ^other} -> [first, other]
+    after
+      50 -> if waiting?(other), do: [first], else: overlapping(first, other)
+    end
+  end
+
+  defp waiting?(executor) do
+    state = :sys.get_state(Store)
+    state.resources.arenas[state.executions[state.execution_workers[executor]].arena].waiting?
   end
 
   defp watch_growth(test) do

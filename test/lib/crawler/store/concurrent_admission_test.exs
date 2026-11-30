@@ -111,9 +111,8 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
   end
 
   # Releases one held request whenever no other starts, until all have run. The
-  # first release waits for an overlap and then 200 ms in which no request that
-  # the Store should refuse may start. Once every request has started, nothing is
-  # left to wait for.
+  # first release waits until the Store refuses every request that does not run.
+  # Once every request has started, nothing is left to wait for.
   defp release_in_turn(left, peak, started \\ 0, held \\ [])
   defp release_in_turn(0, peak, _started, []), do: peak
 
@@ -122,8 +121,7 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
       cond do
         held == [] or peak < 2 -> 5_000
         started == @crawls -> 0
-        left == @crawls -> 200
-        true -> 50
+        true -> 10
       end
 
     receive do
@@ -132,9 +130,20 @@ defmodule Crawler.Store.ConcurrentAdmissionTest do
     after
       timeout ->
         assert [handler | rest] = held
-        send(handler, :release)
-        release_in_turn(left - 1, peak, started, rest)
+
+        if left < @crawls or all_wait?(left - length(held)) do
+          send(handler, :release)
+          release_in_turn(left - 1, peak, started, rest)
+        else
+          release_in_turn(left, peak, started, held)
+        end
     end
+  end
+
+  defp all_wait?(count) do
+    tally = :sys.get_state(Store).resources.tally
+    assert tally.waiting <= count
+    tally.waiting == count
   end
 
   # A local HTTP server that holds each page open until the test releases it.

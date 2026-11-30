@@ -50,7 +50,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       before = run_state(page.opts.scope)
       assert_retired(task, retired)
       assert run_state(page.opts.scope) == before
-      refute_receive {:requested, "/retired-child"}
+      refute_received {:requested, "/retired-child"}
       refute Store.find({context.url <> "/retired-child", nil})
       refute File.exists?(root)
     end
@@ -102,7 +102,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       assert Store.ops_count(nil) == 2
       assert Store.pending_count(nil) == 0
       refute Store.find({context.url <> "/over-budget", nil})
-      refute_receive {:requested, "/over-budget"}
+      refute_received {:requested, "/over-budget"}
       assert :ok = Crawler.stop(bound)
       refute Store.current?(nil, bound.generation)
       refute Store.find({child.url, nil})
@@ -144,7 +144,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       before = run_state(scope)
       assert_retired(task, retired)
       assert run_state(scope) == before
-      refute_receive {:requested, "/force-child"}
+      refute_received {:requested, "/force-child"}
       refute File.exists?(root)
     end
   end

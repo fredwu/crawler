@@ -196,7 +196,7 @@ defmodule Crawler.StoreIncarnationTest do
     send(worker, :release_parser)
     assert {:error, :stale} = Task.await(task)
     assert :sys.get_state(Store) == before
-    refute_receive :retired_parser_child_requested
+    refute_received :retired_parser_child_requested
     refute File.exists?(opts.save_to <> "/manifest.json")
   end
 

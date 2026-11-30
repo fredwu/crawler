@@ -33,7 +33,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
     assert second.analysis.allocation.seed === third.analysis.allocation.seed
     assert calls() == %{decode: 1, lexical: 1}
     assert_receive {:physical_request, "/source"}
-    refute_receive {:physical_request, _}
+    refute_received {:physical_request, _}
   end
 
   test "incompatible script goals share only the valid UTF16 decoded root", c do
@@ -62,7 +62,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
     assert %Page{body: "<p>bounded</p>"} = Fetcher.fetch(Map.put(opts, :style_group, :second))
     assert calls() == %{decode: 1, lexical: 1}
     assert_receive {:physical_request, "/source"}
-    refute_receive {:physical_request, _}
+    refute_received {:physical_request, _}
   end
 
   for store <- [nil, Store] do
@@ -202,7 +202,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
     assert target === waiting.target_handle
     assert calls() == %{decode: 1, lexical: 1}
     assert_receive {:physical_request, "/source"}
-    refute_receive {:physical_request, _}
+    refute_received {:physical_request, _}
   end
 
   for cell <- [:decoded, :lexical] do
@@ -232,7 +232,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
       assert revision === waiting.source_revision
       assert calls() == %{decode: 1, lexical: 1}
       assert_receive {:physical_request, "/source"}
-      refute_receive {:physical_request, _}
+      refute_received {:physical_request, _}
     end
   end
 

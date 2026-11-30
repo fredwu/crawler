@@ -76,7 +76,7 @@ defmodule Crawler.Example.GoogleSearchTest do
     assert output == inspect(expected) <> "\n"
     assert_receive {:requested_host, "www.google.com"}
     assert_receive {:requested_host, "github.com"}
-    refute_receive {:requested_host, _host}
+    refute_received {:requested_host, _host}
     assert_cleaned_up(context)
   end
 

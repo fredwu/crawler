@@ -80,7 +80,7 @@ defmodule Crawler.Export.ProducerTest do
 
     assert_receive {:requested, "/root"}
     assert_receive {:requested, "/child"}
-    refute_receive {:requested, _}
+    refute_received {:requested, _}
 
     for url <- [c.opts.url, "https://producer.test/child"] do
       assert %Page{body: nil, opts: nil, processed: true} = Store.find({url, c.opts.scope})
@@ -129,7 +129,7 @@ defmodule Crawler.Export.ProducerTest do
     assert is_reference(page.credit.return_token)
     assert_receive {:requested, "/root"}
     wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
-    refute_receive {:requested, "/child"}
+    refute_received {:requested, "/child"}
     [resource] = manifest(c)["resources"]
 
     assert File.read!(Path.join([c.root, "archive", resource["path"]])) =~
@@ -153,7 +153,7 @@ defmodule Crawler.Export.ProducerTest do
     assert %Page{} = page = Fetcher.fetch(opts)
     assert_receive {:requested, "/root"}
     wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
-    refute_receive {:requested, _}
+    refute_received {:requested, _}
     [resource] = manifest(c)["resources"]
     output = File.read!(Path.join([c.root, "archive", resource["path"]]))
     assert output =~ "https://producer.test/child.css"
@@ -184,8 +184,11 @@ defmodule Crawler.Export.ProducerTest do
 
         assert {:error, _} = Task.await(task)
 
+        delivered = :erlang.trace_delivered(:all)
+        assert_receive {:trace_delivered, :all, ^delivered}
+
         if mode == :fetch do
-          refute_receive {:trace, _, :call, {CssSheets, :settle, _}}
+          refute_received {:trace, _, :call, {CssSheets, :settle, _}}
         else
           assert_receive {:trace, _, :call, {CssSheets, :settle, [_]}}
         end
@@ -245,7 +248,7 @@ defmodule Crawler.Export.ProducerTest do
       on_exit(fn -> Crawler.stop(owned) end)
       wait(fn -> assert {:ok, %{state: :ready}} = Crawler.export_status(owned) end)
       assert_receive {:requested, "/shown.png"}
-      refute_receive {:requested, "/fallback.png"}
+      refute_received {:requested, "/fallback.png"}
 
       state = :sys.get_state(Store)
       frontier = state.scheduler.frontier
@@ -337,7 +340,7 @@ defmodule Crawler.Export.ProducerTest do
     wait(fn -> assert {:ok, %{state: :ready}} = Crawler.export_status(owned) end)
     assert_receive {:cookie_request, "/child", ["session=A"]}
     assert_receive {:cookie_request, "/shown.png", ["session=B"]}
-    refute_receive {:cookie_request, "/child", _}
+    refute_received {:cookie_request, "/child", _}
 
     state = :sys.get_state(Store)
 

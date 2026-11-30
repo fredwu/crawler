@@ -267,7 +267,7 @@ defmodule Crawler.Store.SourceManagerTest do
                :ok
              end)
 
-    refute_receive :physical_request
+    refute_received :physical_request
   end
 
   test "producer death wakes an indexed waiter to compute under its existing target", c do

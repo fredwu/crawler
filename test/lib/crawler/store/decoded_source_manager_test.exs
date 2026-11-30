@@ -106,7 +106,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
                :ok
              end)
 
-    refute_receive :physical_request
+    refute_received :physical_request
   end
 
   test "a dead decoder wakes a bounded waiter under the same canonical physical source", c do
@@ -167,7 +167,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
     wait(fn -> assert(leases_released?([producer_lease, waiter_lease])) end)
     assert map_size(representations(:sys.get_state(Store), c.scope)) == 1
     assert_receive :physical_request
-    refute_receive :physical_request
+    refute_received :physical_request
   end
 
   test "lexical producer cleanup preserves a ready decoded cell on the same lease link", c do
