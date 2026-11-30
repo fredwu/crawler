@@ -113,7 +113,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
       respect_robots: false,
       parser: PassParser,
       attempt_timeout: 10_000,
-      run_timeout: 2_000,
+      run_timeout: 10_000,
       max_body: 262_144,
       max_analysis_bytes: 1_048_576,
       req_options: [adapter: adapter]
@@ -153,7 +153,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     assert {:ok, replacement} =
              Crawler.crawl(
                "https://deadline-rotation.test/replacement",
-               Map.merge(options, %{queue: queue, run_timeout: 10_000})
+               Map.merge(options, %{queue: queue, run_timeout: 20_000})
              )
 
     assert replacement.generation !== first.generation
@@ -168,6 +168,13 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     assert duplicate.run_deadline === current.run_deadline
     send(Process.whereis(Store), {:expire_run, scope, first.generation})
     assert :sys.get_state(Store).scopes[scope].outcome == :open
+
+    # The timer ends at the deadline of the first run, not at that of the replacement.
+    assert_in_delta Process.read_timer(current.run_timer),
+                    Crawler.Deadline.remaining(first.run_deadline),
+                    1_000
+
+    StoreInspection.expire_run(replacement)
 
     wait(fn ->
       assert %{status: :limited, reason: {:deadline, :run}} =

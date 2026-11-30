@@ -1,6 +1,6 @@
 defmodule Crawler.Store.CreditRestartTest do
-  # In a VM of its own because the tests hold almost all of the Store-wide retained budget.
-  use Crawler.OwnVM, case: Crawler.TestCase
+  # Sync because the tests hold almost all of the Store-wide retained budget.
+  use Crawler.TestCase, async: false
 
   alias Crawler.Store
   alias Crawler.Store.CreditWaits
@@ -33,7 +33,8 @@ defmodule Crawler.Store.CreditRestartTest do
       stop(first)
       assert_receive {:begun, :second, ^second}
       assert MapSet.size(scheduler().yielded) == 0
-      assert grow(second, 20_000_000) == {:ok, :granted}
+      send(second, {:grow, 20_000_000})
+      assert_receive {:grown, :second, {:ok, _receipt}}
       stop(second)
     end
 
@@ -53,7 +54,8 @@ defmodule Crawler.Store.CreditRestartTest do
 
     test "gets the limit when it waits alone", c do
       pid = start_job(:only, c.share)
-      assert grow(pid, 40_000_000) == {:error, {:limit, :max_retained_bytes}}
+      send(pid, {:grow, 40_000_000})
+      assert_receive {:grown, :only, {:error, {:limit, :max_retained_bytes}}}
       stop(pid)
     end
 
@@ -357,7 +359,8 @@ defmodule Crawler.Store.CreditRestartTest do
 
   defp run(pid, callback), do: send(pid, {:run, callback})
 
-  # Answers once the request waits, or with its result.
+  # Answers once the request waits, or with its result. One that will be answered can
+  # also wait for a moment, so only a request that waits for another is asked here.
   defp grow(pid, bytes) do
     waits = waits()
     send(pid, {:grow, bytes})

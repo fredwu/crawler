@@ -227,8 +227,7 @@ defmodule Crawler.RobotsCrawlTest do
         respect_robots: true,
         store: Store,
         max_body: 1_024,
-        max_analysis_bytes: 2_097_152,
-        run_timeout: @expiry
+        max_analysis_bytes: 2_097_152
       )
 
     on_exit(fn -> Store.dispose_scope(opts.scope) end)
@@ -276,6 +275,8 @@ defmodule Crawler.RobotsCrawlTest do
       assert MapSet.member?(StoreInspection.persistent_resources(state), receipt)
       assert Map.has_key?(state.resources.receipts[receipt].holders, store)
     end
+
+    StoreInspection.expire_run(opts)
 
     wait(fn ->
       state = :sys.get_state(Store)

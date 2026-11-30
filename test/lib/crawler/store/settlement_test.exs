@@ -114,10 +114,10 @@ defmodule Crawler.Store.SettlementTest do
 
   test "run expiry retires queued fallbacks while their physical ticket remains charged",
        context do
-    context = Map.put(context, :run_timeout, @expiry)
     rigs = queued_fallbacks(context)
     receipts = Enum.flat_map(rigs, &candidate(&1).resources)
     ticket = assert_queued_ticket(context, rigs)
+    StoreInspection.expire_run(context)
 
     wait(fn ->
       state = :sys.get_state(Store)
@@ -139,7 +139,6 @@ defmodule Crawler.Store.SettlementTest do
 
   test "an issued settlement retains its custody across run expiry until its claim finishes",
        context do
-    context = Map.put(context, :run_timeout, @expiry)
     [rig] = queued_fallbacks(context, 1)
     receipts = candidate(rig).resources
     ticket = assert_queued_ticket(context, [rig])
@@ -162,6 +161,7 @@ defmodule Crawler.Store.SettlementTest do
     assert bytes > 0
     assert candidate(rig).status == {:running, token}
     assert_no_queued_settlements(:sys.get_state(Store), context.scope)
+    StoreInspection.expire_run(context)
 
     wait(fn ->
       assert :sys.get_state(Store).scopes[context.scope].outcome ==
@@ -957,8 +957,7 @@ defmodule Crawler.Store.SettlementTest do
 
   defp exercise_completed_alias_retirement(context, retirement) do
     queue = if retirement == :direct_expiry, do: nil, else: context.queue
-    timeout = if retirement == :queue_retirement, do: 30_000, else: @expiry
-    options = Map.merge(context, %{queue: queue, run_timeout: timeout})
+    options = Map.merge(context, %{queue: queue, run_timeout: 30_000})
     successful = start_completed_alias(options, "accepted", nil)
     finish_completed_alias(successful)
     successful_source = Store.find_processed(successful.source)
@@ -1005,7 +1004,11 @@ defmodule Crawler.Store.SettlementTest do
     assert Store.target_outcome(held.target) == nil
     assert Store.ops_count(context.scope) == 1
     monitor = Process.monitor(held.worker)
-    if retirement == :queue_retirement, do: assert(:ok = Store.release_queue(context.queue))
+
+    if retirement == :queue_retirement,
+      do: assert(:ok = Store.release_queue(context.queue)),
+      else: StoreInspection.expire_run(context)
+
     assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
 
     wait(fn ->

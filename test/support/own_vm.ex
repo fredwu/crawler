@@ -62,6 +62,8 @@ defmodule Crawler.OwnVM do
 
   defmacro test(name, context, do: body) do
     quote line: __CALLER__.line do
+      # The other VM ends a test that takes too long, and only then is it free again.
+      @tag timeout: :infinity
       ExUnit.Case.test unquote(name), own_vm_context do
         Crawler.OwnVM.run(own_vm_context, fn unquote(context) -> unquote(body) end)
       end
@@ -99,6 +101,8 @@ defmodule Crawler.OwnVM do
 
   def prepare(file, environment) do
     :persistent_term.put(@here, true)
+    # An application that is loaded later has its own settings again.
+    for app <- [:ex_unit, :crawler], do: Application.load(app)
     Application.put_all_env(environment)
     {:ok, _started} = Application.ensure_all_started(:crawler)
 

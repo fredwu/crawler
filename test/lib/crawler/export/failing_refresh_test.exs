@@ -1,5 +1,5 @@
 defmodule Crawler.Export.FailingRefreshTest do
-  use Crawler.OwnVM, case: Crawler.TestCase
+  use Crawler.TestCase, async: false
 
   import Crawler.TestHelpers, only: [physical_tmp: 0, wait: 1, wait: 2]
 

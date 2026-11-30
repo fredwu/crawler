@@ -119,9 +119,10 @@ defmodule Crawler.Example.GoogleSearchTest do
   test "a crawl that stays active times out and releases its Agent, queue and worker", context do
     gate_request()
 
-    # Long enough for the request to start before the example gives up.
     task =
       Task.async(fn ->
+        receive(do: (:run -> :ok))
+
         assert_raise RuntimeError, "Google search crawl did not finish within 500 ms", fn ->
           GoogleSearch.run(timeout: 500)
         end
@@ -129,8 +130,13 @@ defmodule Crawler.Example.GoogleSearchTest do
 
     on_exit(fn -> Process.exit(task.pid, :kill) end)
 
+    # The example counts its time from the end of the admission, which the request
+    # does not wait for.
+    hold_at_admission(task.pid)
+    send(task.pid, :run)
     assert_receive {:request_waiting, handler, data, owners}
     on_exit(fn -> send(handler, :release) end)
+    :sys.replace_state(Store, &resume(&1, task.pid))
     [owner] = owners -- context.existing_queues
     monitors = Enum.map([data, owner, handler], &{&1, Process.monitor(&1)})
 
@@ -142,6 +148,26 @@ defmodule Crawler.Example.GoogleSearchTest do
     end)
 
     assert_cleaned_up(context)
+  end
+
+  defp hold_at_admission(pid) do
+    hold = fn
+      :armed, {:in, {:"$gen_call", _from, request}}, _name
+      when elem(request, 0) == :admit_job ->
+        true = :erlang.suspend_process(pid)
+        :done
+
+      state, _event, _name ->
+        state
+    end
+
+    :ok = :sys.install(Store, {hold, :armed})
+  end
+
+  # Only the Store, which suspended the process, can resume it.
+  defp resume(state, pid) do
+    true = :erlang.resume_process(pid)
+    state
   end
 
   defp gate_request do

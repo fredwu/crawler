@@ -281,7 +281,7 @@ defmodule Crawler.RunStatusTest do
 
   for {kind, timeouts} <- [
         attempt: %{attempt_timeout: @expiry, run_timeout: 10_000},
-        run: %{attempt_timeout: 10_000, run_timeout: @expiry}
+        run: %{attempt_timeout: 10_000, run_timeout: 10_000}
       ] do
     test "an expired #{kind} deadline remains readable after work settles", context do
       path = "/status/deadline-#{unquote(kind)}"
@@ -300,6 +300,7 @@ defmodule Crawler.RunStatusTest do
 
       worker = held_parser()
       monitor = Process.monitor(worker)
+      if unquote(kind) == :run, do: Crawler.StoreInspection.expire_run(opts)
       assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}
 
       status =

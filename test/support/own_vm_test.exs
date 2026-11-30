@@ -19,6 +19,11 @@ defmodule Crawler.OwnVMTest do
     assert :sys.get_state(Crawler.Store).resources.runs == %{}
   end
 
+  test "it has the settings of this VM" do
+    assert Application.fetch_env!(:ex_unit, :assert_receive_timeout) == 5_000
+    assert Application.get_all_env(:crawler) != []
+  end
+
   for value <- [1, 2] do
     @tag value: value
     test "a test has its own values and tags (#{value})", %{value: value} do
@@ -48,6 +53,9 @@ defmodule Crawler.OwnVMFailureTest do
 
     @tag :broken
     test("has no setup", do: :ok)
+
+    @tag timeout: 50
+    test("takes too long", do: Process.sleep(:infinity))
   end
   """
 
@@ -64,6 +72,7 @@ defmodule Crawler.OwnVMFailureTest do
     assert error.left == 2 and error.right == 3
     assert catch_exit(run.(:"test ends")) == :ended
     assert_raise RuntimeError, "setup", fn -> run.(:"test has no setup") end
+    assert_raise ExUnit.TimeoutError, fn -> run.(:"test takes too long") end
     assert catch_exit(run.(:"test is not there")) == {:no_result, :"test is not there"}
     assert run.(:"test passes") == :ok
   end
