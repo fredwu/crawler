@@ -132,6 +132,17 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert_received {:authorization, "foreign.test", nil}
   end
 
+  test "the userinfo of a default URL gives no page credentials" do
+    Req.default_options(url: "https://user:secret@elsewhere.test/")
+
+    assert {:ok, prepared} =
+             Requester.prepare(%{url: "https://seed.test/a", site: "https://seed.test/"})
+
+    refute Map.has_key?(prepared.request.headers, "authorization")
+    refute Map.has_key?(prepared.request.options, :auth)
+    assert URI.to_string(prepared.request.url) == "https://seed.test/a"
+  end
+
   test "preparation runs modifiers and auth once and transport sends the frozen headers and URL" do
     owner = self()
 

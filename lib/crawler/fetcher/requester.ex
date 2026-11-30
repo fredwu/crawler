@@ -71,8 +71,13 @@ defmodule Crawler.Fetcher.Requester do
       Keyword.get(opts[:req_options] || [], :url, Keyword.get(modifier_opts, :url, opts[:url]))
 
     with {:ok, url} <- HTTP.resolve_url(url) do
+      uri = URI.parse(url)
+      plugins = Keyword.take(Keyword.merge(modifier_opts, opts[:req_options] || []), [:plugins])
+
+      # Req makes Basic credentials of the userinfo of a URL that it merges, also of
+      # one that its default options have. The page's own replaces that URL.
       request =
-        Req.new(Keyword.take(Keyword.merge(modifier_opts, opts[:req_options] || []), [:plugins]))
+        Req.new([url: %{uri | userinfo: nil}] ++ plugins)
         |> Req.Request.register_options(HTTP.options())
         |> Req.merge(@fetch_opts)
         |> Req.merge(timeout_opts(opts[:timeout]))
@@ -80,8 +85,7 @@ defmodule Crawler.Fetcher.Requester do
         |> Req.merge(headers: modifier.headers(opts))
         |> Req.merge(Keyword.drop(modifier_opts, [:plugins, :url]))
         |> Req.merge(Keyword.drop(opts[:req_options] || [], [:plugins, :url]))
-        # `Req.merge/2` would send the userinfo of a URL as Basic credentials.
-        |> Map.put(:url, URI.parse(url))
+        |> Map.put(:url, uri)
         |> Req.Request.merge_options(
           crawler_scope: opts[:scope],
           crawler_max_body: opts[:max_body],
