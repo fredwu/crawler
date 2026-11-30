@@ -626,14 +626,20 @@ defmodule Crawler.Store.ExportRun do
 
   def job_limit(state, key, _job, reason), do: limit(state, key, reason)
 
+  # The settlement of styles has the options of the page that registered them.
+  defp role(%{kind: :css_settlement}), do: :asset
+
   # A job that ended has no options left; its limit was recorded when it ended.
   defp role(%{opts: opts}) when map_size(opts) == 0, do: :settled
 
   defp role(job),
     do: if(Job.option(job, :html_tag) in @document_tags, do: :document, else: :asset)
 
-  @doc "Records that a document of the run succeeded or failed. A control job has no page."
-  def document(state, _key, %{kind: kind}, _outcome) when kind in [:robots, :sitemap], do: state
+  # Other jobs have no page, whatever options they have.
+  @page_kinds [:fetch, :interpret]
+
+  @doc "Records that a document of the run succeeded or failed."
+  def document(state, _key, %{kind: kind}, _outcome) when kind not in @page_kinds, do: state
 
   def document(state, _key, _job, %{reason: :control_document}), do: state
 

@@ -191,9 +191,12 @@ defmodule Crawler.Store.Server.Css do
   # A runner that was not admitted has no job to report its limit.
   defp report(state, {scope, generation}, {:error, {kind, _} = reason})
        when kind in [:limit, :deadline],
-       do: Shared.stop_at_limit(state, scope, generation, reason)
+       do: Shared.stop_at_job_limit(state, settlement(scope, generation), reason)
 
   defp report(state, _run, _outcome), do: state
+
+  defp settlement(scope, generation),
+    do: %{kind: :css_settlement, authority: {scope, generation, nil}}
 
   @doc "Has a runner refresh what is left of one of `groups`, if the Store knows one."
   def refresh(state, run, groups) do

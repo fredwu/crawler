@@ -83,7 +83,7 @@ defmodule Crawler.Export.FlatArchiveTest do
     state = :sys.get_state(Store)
     reason = {:limit, :lexical_facts}
     open = put_in(state.exports[key].helper.phase, :admitting)
-    judged = &ExportRun.job_limit(open, key, %{opts: &1}, reason).exports[key]
+    judged = &ExportRun.job_limit(open, key, %{kind: :fetch, opts: &1}, reason).exports[key]
 
     assert judged.(%{html_tag: "script"}).document_limit == reason
     assert judged.(%{}) == open.exports[key]
@@ -97,11 +97,43 @@ defmodule Crawler.Export.FlatArchiveTest do
 
     for {status, field} <- [succeeded: :document?, failed: :failed_document?] do
       outcome = Crawler.Job.Outcome.new(status)
-      noted? = &Map.get(ExportRun.document(state, key, %{opts: &1}, outcome).exports[key], field)
 
-      assert noted?.(%{html_tag: "a"})
-      refute noted?.(%{html_tag: "img"})
-      refute noted?.(%{})
+      noted? = fn kind, opts ->
+        job = %{kind: kind, opts: opts}
+        Map.get(ExportRun.document(state, key, job, outcome).exports[key], field)
+      end
+
+      for kind <- [:fetch, :interpret] do
+        assert noted?.(kind, %{html_tag: "a"})
+        refute noted?.(kind, %{html_tag: "img"})
+        refute noted?.(kind, %{})
+      end
+
+      # They can have the options of a page.
+      for kind <- [:robots, :sitemap, :css_settlement, :alias_settlement, :finalize],
+          opts <- [%{html_tag: "a"}, %{html_tag: nil}, %{}] do
+        refute noted?.(kind, opts)
+      end
+    end
+  end
+
+  test "a limit of styles leads to no page, and that of a sitemap does", c do
+    opts = crawl(c, 1)
+    ready_export(opts)
+    key = {opts.scope, opts.generation}
+    state = put_in(:sys.get_state(Store).exports[key].helper.phase, :admitting)
+    reason = {:limit, :analysis_bytes}
+
+    judged = fn kind, opts ->
+      ExportRun.job_limit(state, key, %{kind: kind, opts: opts}, reason).exports[key]
+    end
+
+    for opts <- [%{html_tag: "a"}, %{html_tag: "link"}, %{}] do
+      assert %{limit: nil, document_limit: ^reason} = judged.(:css_settlement, opts)
+    end
+
+    for kind <- [:fetch, :interpret, :robots, :sitemap] do
+      assert %{limit: ^reason, document_limit: nil} = judged.(kind, %{html_tag: nil})
     end
   end
 

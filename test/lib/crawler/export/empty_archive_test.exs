@@ -9,6 +9,21 @@ defmodule Crawler.Export.EmptyArchiveTest do
 
     def init(status), do: status
 
+    def call(%{path_info: ["held.css"]} = conn, {:styled, caller}) do
+      send(caller, {:held, self()})
+
+      receive do
+        :respond -> conn |> put_resp_content_type("text/css") |> send_resp(200, ":root{--x:red}")
+      end
+    end
+
+    def call(conn, {:styled, _caller}) do
+      body =
+        ~s|<style>p{background:var(--x,url(/a.png))}</style><link rel=stylesheet href=/held.css>|
+
+      conn |> put_resp_content_type("text/html") |> send_resp(200, body)
+    end
+
     def call(%{path_info: ["a.png"]} = conn, _status),
       do: conn |> put_resp_content_type("image/png") |> send_resp(200, "png")
 
@@ -70,7 +85,39 @@ defmodule Crawler.Export.EmptyArchiveTest do
     refute File.exists?(c.root)
   end
 
-  defp archive(c, status, options \\ []) do
+  # The runner of a group has the options of the page that registered it.
+  test "the settlement of the styles of a root that failed is no page", c do
+    opts = start(c, {:styled, self()}, assets: ["css"], scraper: ScraperRaises)
+    assert_receive {:held, pid}, 5_000
+    run = {opts.scope, opts.generation}
+    wait(5_000, fn -> assert :sys.get_state(Crawler.Store).exports[run].failed_document? end)
+
+    :sys.replace_state(Crawler.Store, fn state ->
+      groups = for {{^run, group}, _record} <- state.css_jobs, do: group
+      {:ok, state} = Crawler.Store.Server.Css.refresh(state, run, groups)
+      state
+    end)
+
+    settled = fn ->
+      state = :sys.get_state(Crawler.Store)
+
+      for {_id,
+           %{job: %{kind: :css_settlement, authority: {scope, generation, _}}, outcome: outcome}} <-
+            state.scheduler.frontier.jobs,
+          {scope, generation} == run,
+          do: outcome && outcome.status
+    end
+
+    wait(5_000, fn -> assert :succeeded in settled.() end)
+    send(pid, :respond)
+
+    assert {:failed, %{state: :failed, reason: {:snapshot, :no_page}}} = ended(opts)
+    refute File.exists?(c.root)
+  end
+
+  defp archive(c, status, options \\ []), do: c |> start(status, options) |> ended()
+
+  defp start(c, status, options) do
     {:ok, opts} =
       Crawler.crawl(
         "http://empty.test/",
@@ -84,7 +131,10 @@ defmodule Crawler.Export.EmptyArchiveTest do
       )
 
     on_exit(fn -> Crawler.stop(opts) end)
+    opts
+  end
 
+  defp ended(opts) do
     wait(5_000, fn ->
       {:ok, export} = Crawler.export_status(opts)
       {:ok, run} = Crawler.run_status(opts)
