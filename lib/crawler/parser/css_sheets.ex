@@ -38,19 +38,23 @@ defmodule Crawler.Parser.CssSheets do
     GenServer.start_link(__MODULE__, %{}, name: Keyword.get(opts, :name, __MODULE__))
   end
 
-  def resolve_groups(opts, groups) do
+  @doc """
+  The pictures of `groups`, whose sheets join. In the mode `:refresh`, a sheet that a
+  newer one has replaced does not come back.
+  """
+  def resolve_groups(opts, groups, mode \\ :resolve) do
     opts = normalize(opts)
 
     if is_nil(opts[:generation]) do
       local_groups(groups, Limits.validate!(opts))
     else
-      Execution.run(opts, &resolve_managed_groups(&1, groups))
+      Execution.run(opts, &resolve_managed_groups(&1, groups, mode))
     end
   end
 
-  defp resolve_managed_groups(opts, groups) do
+  defp resolve_managed_groups(opts, groups, mode) do
     Enum.reduce_while(groups, {:ok, empty_context()}, fn group, {:ok, context} ->
-      case resolve_group(opts, group, :resolve) do
+      case resolve_group(opts, group, mode) do
         {:ok, resolved} -> {:cont, {:ok, merge_context(context, resolved)}}
         error -> {:halt, error}
       end
@@ -887,11 +891,12 @@ defmodule Crawler.Parser.CssSheets do
   defp register(state, receipt, origin, ref, opts, prepared, snapshot, output, mode) do
     key = group_key(opts, prepared.style_group)
     previous = candidate(state, key)
+    joining = joining(prepared.sheets, previous, mode)
 
     unchanged? =
       not Map.has_key?(state.jobs, key) and
         previous.outcome != nil and
-        Enum.all?(prepared.sheets, &Map.has_key?(previous.sheets, &1.id)) and
+        Enum.all?(joining, &Map.has_key?(previous.sheets, &1.id)) and
         Enum.all?(prepared.failed, &MapSet.member?(previous.failed, &1))
 
     if unchanged? and writable?(opts) do
@@ -911,12 +916,22 @@ defmodule Crawler.Parser.CssSheets do
     end
   end
 
+  # Two responses for one address have one place. Their refreshes would replace each
+  # other's sheet, and so start each other again, without end.
+  defp joining(sheets, group, :refresh),
+    do: Enum.filter(sheets, &(Map.get(group.slots, slot(&1), &1.id) == &1.id))
+
+  defp joining(sheets, _group, _mode), do: sheets
+
+  defp slot(sheet), do: {sheet.base, sheet.region_id}
+
   defp register_changed(state, receipt, origin, ref, opts, prepared, snapshot, output, mode) do
     key = group_key(opts, prepared.style_group)
     previous = candidate(state, key)
     known_failed = get_in(state.scopes, [run_key(opts), :failed]) || MapSet.new()
     previous = %{previous | failed: MapSet.union(previous.failed, known_failed)}
-    group = stage_group(previous, prepared, receipt)
+    joining = joining(prepared.sheets, previous, mode)
+    group = stage_group(previous, %{prepared | sheets: joining}, receipt)
     revision = {state.incarnation, state.next + 1}
     request = %{sheets: prepared.sheets}
 
@@ -974,7 +989,7 @@ defmodule Crawler.Parser.CssSheets do
         if Map.has_key?(group.sheets, sheet.id) do
           group
         else
-          slot = {sheet.base, sheet.region_id}
+          slot = slot(sheet)
           old = group.slots[slot]
           sheet = %{sheet | order: group.next}
 

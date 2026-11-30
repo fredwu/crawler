@@ -270,6 +270,30 @@ defmodule Crawler.Export.FailingRefreshTest do
     end
   end
 
+  # The refreshes of the two would replace each other's sheet in the group.
+  test "a stylesheet that is fetched twice with other bytes ends its refreshes", c do
+    {:ok, fetches} = Agent.start_link(fn -> 0 end)
+
+    sheet = fn ->
+      n = Agent.get_and_update(fetches, &{&1 + 1, &1 + 1})
+      ":root{--p:url(#{n}.png)}b{background:var(--p)}"
+    end
+
+    page =
+      ~s|<link rel="stylesheet" href="/a.css">| <>
+        ~s|<link rel="stylesheet" href="/a.css" crossorigin="anonymous">| <>
+        "<style>i{background:var(--p)}</style>"
+
+    opts = run(c, pages: %{"/" => page, "/a.css" => sheet, "/1.png" => "1", "/2.png" => "2"})
+    ended(opts, {:ready, nil})
+    assert Agent.get(fetches, & &1) == 2
+    manifest = Jason.decode!(File.read!(Path.join(c.root, "manifest.json")))
+    urls = Enum.map(manifest["resources"], &URI.parse(&1["url"]).path)
+    assert Enum.count(urls, &(&1 == "/a.css")) == 2
+    assert export(opts).css_epoch <= 8
+    assert export(opts).css_commits > 0
+  end
+
   test "cancelling a run while a refresh is held leaves nothing", c do
     opts = run(c, held: ["/b.css"])
     pid = settled(opts, "/b.css")

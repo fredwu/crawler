@@ -152,7 +152,7 @@ defmodule Crawler.Export.Producer do
              do: {:ok, groups, groups.budget}
       end,
       fn groups, credit ->
-        with {:ok, css} <- CssSheets.resolve_groups(opts, groups.groups) do
+        with {:ok, css} <- CssSheets.resolve_groups(opts, groups.groups, :refresh) do
           prepare_refresh(opts, replay, groups, css, credit, mode, consume)
         end
       end
