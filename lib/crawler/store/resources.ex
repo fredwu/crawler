@@ -711,26 +711,6 @@ defmodule Crawler.Store.Resources do
     end
   end
 
-  @doc """
-  Moves `bytes` out of `holder`'s charge for its copy of a receipt to a
-  persistent owner that charges them from now on. The hold must have paid them
-  beyond what it holds, so the total charge does not change.
-  """
-  def transfer_hold(state, _ref, _holder, 0), do: {:ok, state, []}
-
-  def transfer_hold(state, ref, holder, bytes) when is_integer(bytes) and bytes > 0 do
-    case state.receipts[ref] do
-      %{holders: %{^holder => %{metadata: paid} = grant} = holders} = record when paid >= bytes ->
-        state = refund(state, grant.arena, bytes)
-        holders = Map.put(holders, holder, %{grant | metadata: paid - bytes})
-        receipts = Map.put(state.receipts, ref, %{record | holders: holders})
-        {:ok, %{state | receipts: receipts}, []}
-
-      _ ->
-        error(state, {:limit, :receipt_capacity})
-    end
-  end
-
   def commit(state, ref, lease, actual) when is_integer(actual) and actual >= 0 do
     case state.receipts[ref] do
       %{lease: ^lease, actual: nil} = record ->

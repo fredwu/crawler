@@ -872,7 +872,9 @@ defmodule Crawler.Store.ExportLifecycleTest do
     assert before.target.status == {:waiting, :finalizer_driver}
 
     for await <- [&StoreInspection.await_direct/2, &Crawler.Store.await_finalizer/2] do
-      assert {:error, ^reason} = await.(target, Crawler.Deadline.after_ms(5000))
+      deadline = Crawler.Deadline.after_ms(30_000)
+      assert {:error, ^reason} = await.(target, deadline)
+      assert Crawler.Deadline.check(deadline) == :ok
       assert finalizer_wait_snapshot(target) === before
       assert Process.alive?(Process.whereis(Store))
     end

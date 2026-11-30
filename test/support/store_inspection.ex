@@ -94,8 +94,12 @@ defmodule Crawler.StoreInspection do
 
   def start_settlement(ref), do: call({:start_settlement, ref})
 
-  def await_direct(target, deadline),
-    do: GenServer.call(@store, {:await_direct, target, deadline}, :infinity)
+  @doc "Asks again while the Store has something left to release, as a direct fetch does."
+  def await_direct(target, deadline) do
+    @store.with_credit(%{crawler_deadline: deadline}, fn _retry? ->
+      GenServer.call(@store, {:await_direct, target, deadline}, :infinity)
+    end)
+  end
 
   def close_export(opts),
     do: call({:close_export, Crawler.Export.Client.options(Map.new(opts))})
