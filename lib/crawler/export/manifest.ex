@@ -16,7 +16,7 @@ defmodule Crawler.Export.Manifest do
   enforces actual writes. Reservations stay charged until `release/2` drops an
   unpublished staged file that no record references, or the export ends.
   A record charges what it takes beside the terms that other records have
-  (`Crawler.Export.Plan.entry/4`). A write also pays its entry in the filesystem
+  (`Plan.entry`). A write also pays its entry in the filesystem
   owner. A rendered output is remembered by its target alone.
   """
 
