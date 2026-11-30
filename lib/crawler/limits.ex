@@ -3,7 +3,7 @@ defmodule Crawler.Limits do
 
   @defaults %{
     max_body: 10_485_760,
-    max_pending: 1_024,
+    max_pending: 5_000,
     max_frontier_bytes: 16_777_216,
     max_representations: 10_000,
     max_interpretations: 20_000,

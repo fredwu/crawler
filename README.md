@@ -86,7 +86,7 @@ Each crawl is bounded. These are per-crawl options too, with the same applicatio
 | `:attempt_timeout` | `30_000` | Deadline in milliseconds for one fetch attempt, including redirects, retry waits, decoding, and analysis. |
 | `:run_timeout` | `600_000` | Deadline in milliseconds for the whole run. Pausing does not extend it. |
 | `:robots_failure_ttl` | `60_000` | Milliseconds that a failed `robots.txt` fetch disallows its origin. |
-| `:max_pending` | `1_024` | Admitted jobs that wait to run. |
+| `:max_pending` | `5_000` | Admitted jobs that wait to run. |
 | `:max_frontier_bytes` | `16_777_216` | Bytes that waiting jobs keep. |
 | `:max_representations` | `10_000` | Distinct effective requests (URL plus credentials and headers). |
 | `:max_interpretations` | `20_000` | Jobs that the run keeps, one for each URL and interpretation context (script goal or stylesheet context). |
