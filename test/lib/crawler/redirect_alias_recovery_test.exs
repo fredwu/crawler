@@ -215,9 +215,11 @@ defmodule Crawler.RedirectAliasRecoveryTest do
       end
     end)
 
+    # One worker, because an idle second one can hold a ticket from before the
+    # queue pauses, and would then take the job that the test checks out.
     assert {:ok, opts} =
              start_crawl(landing,
-               workers: 2,
+               workers: 1,
                retries: 0,
                store: nil,
                scope: scope,
@@ -246,13 +248,7 @@ defmodule Crawler.RedirectAliasRecoveryTest do
 
     task =
       Task.Supervisor.async_nolink(supervisor, fn ->
-        # On a loaded machine, a checkout can find no ready job for a moment.
-        {claim, admitted} =
-          wait(fn ->
-            assert {:ok, claim, :fetch, admitted} = Store.checkout_job(held.queue)
-            {claim, admitted}
-          end)
-
+        assert {:ok, claim, :fetch, admitted} = Store.checkout_job(held.queue)
         send(parent, {:reused_claimed, self()})
 
         receive do
