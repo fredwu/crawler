@@ -707,6 +707,46 @@ defmodule Crawler.Store.Export do
 
   def refresh_batch(_state, _limit, _eligible, _owner), do: {:error, :invalid_batch_limit}
 
+  @doc """
+  What keeps an export that has no write pending from closing: how many steps a refresh
+  has left, the groups that they are of, and the targets that succeeded unstaged.
+  """
+  def unfinished(%{phase: :admitting, pending: pending} = state) when map_size(pending) == 0 do
+    dirty = for {id, %{dirty?: true} = row} <- state.targets, do: {id, row}
+    {unstaged, staged} = Enum.split_with(dirty, fn {_id, row} -> is_nil(row.descriptor) end)
+    groups = for {_id, row} <- staged, {group, _membership} <- row.memberships, do: group
+
+    %{
+      left: length(staged) + state.pending_fanouts,
+      groups: Enum.uniq(groups ++ Map.keys(state.fanouts.members)),
+      unstaged: for({id, _row} <- unstaged, outcome(state, id) == :succeeded, do: id)
+    }
+  end
+
+  def unfinished(_state), do: %{left: 0, groups: [], unstaged: []}
+
+  @doc "Ends the work of an export that failed. Its Manifest has what its status says."
+  def abandon(state) do
+    %{
+      state
+      | targets: %{},
+        groups: %{},
+        staged: %{},
+        pending: %{},
+        prepaid: %{},
+        dirty: Ring.new(),
+        fanouts: Ring.new(),
+        order: :gb_trees.empty(),
+        dirty_count: 0,
+        pending_fanouts: 0,
+        unsettled: 0,
+        unprepared: 0,
+        descriptor_bytes: 0,
+        charged_bytes: 0,
+        base_charge: 0
+    }
+  end
+
   def release_refresh(state, owner, selected) do
     with :ok <- admitting(state), do: release_selected(state, owner, selected, 16)
   end

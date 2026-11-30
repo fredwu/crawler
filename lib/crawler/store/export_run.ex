@@ -512,7 +512,7 @@ defmodule Crawler.Store.ExportRun do
   defp terminal_succeeded(state, key, record) do
     phase = if published?(record), do: :complete, else: :failed
     record = %{record | phase: phase, cleanup_failure: nil}
-    state = put(state, key, record)
+    state = state |> put(key, record) |> abandon(key)
 
     if record.retired? and
          (not published?(record) or disposable_publication?(state, record)),
@@ -547,7 +547,26 @@ defmodule Crawler.Store.ExportRun do
 
         if is_pid(record.filesystem) and Process.alive?(record.filesystem),
           do: stop_filesystem(state, key, record),
-          else: state
+          else: abandon(state, key)
+
+      _ ->
+        state
+    end
+  end
+
+  # Nothing reads the rows of an export that failed and whose files are gone. A finalizer
+  # that a retired one still has does.
+  defp abandon(state, key) do
+    case state.exports[key] do
+      %{failure: failure, retired?: false, helper: %{manifest: %{state: manifest}} = helper} =
+          record
+      when not is_nil(failure) and manifest != :ready ->
+        put(state, key, %{
+          record
+          | helper: Export.abandon(helper),
+            target_contexts: %{},
+            dispatch_base: nil
+        })
 
       _ ->
         state
@@ -2045,6 +2064,48 @@ defmodule Crawler.Store.ExportRun do
     end
   end
 
+  # What a refresh can be refused for now and not later.
+  @passing [
+    :stale,
+    :stale_assignment,
+    :stale_epoch,
+    :stale_export,
+    :stale_group_version,
+    :stale_operation,
+    :stale_refresh,
+    :stale_resource,
+    :stale_source,
+    :stale_write,
+    :superseded,
+    :credit_busy,
+    :source_busy,
+    :operation_pending,
+    :pending_io
+  ]
+
+  @doc """
+  Ends the export with the reason that a refresh failed for. The rows of a refresh that
+  was refused for now wait for another one, which `unfinished/2` provides.
+  """
+  def refresh_failed(state, opts, epoch, reason) do
+    key = {opts[:scope], opts.generation}
+
+    case state.exports[key] do
+      %{epoch: ^epoch, failure: nil, helper: %{phase: :admitting}} = record ->
+        refused(state, key, record, reason)
+
+      _ ->
+        state
+    end
+  end
+
+  # An attempt's time is that of the job that the refresh was in.
+  defp refused(state, key, record, {:deadline, _kind} = reason),
+    do: put(state, key, %{record | refresh_error: reason})
+
+  defp refused(state, _key, _record, reason) when reason in @passing, do: state
+  defp refused(state, key, _record, reason), do: fail(state, key, reason)
+
   def release_refresh(state, opts, epoch, receipt) do
     case state.executions[opts.execution_lease] do
       %{export_refresh: %{epoch: ^epoch, receipt: ^receipt}} ->
@@ -2372,6 +2433,8 @@ defmodule Crawler.Store.ExportRun do
         document_limit: nil,
         document?: false,
         failed_document?: false,
+        refresh_error: nil,
+        unfinished: nil,
         waiters: %{},
         css_epoch: 0,
         settling: %{},
@@ -2572,7 +2635,7 @@ defmodule Crawler.Store.ExportRun do
             {{:launch, key, nonce, options, closed}, put(state, key, record)}
 
           {:busy, state} ->
-            {:skip, state}
+            {:skip, unfinished(state, key)}
 
           # Other work holds the credit that closing needs; ask again shortly,
           # until the run deadline fails the close.
@@ -2587,6 +2650,46 @@ defmodule Crawler.Store.ExportRun do
       _ ->
         {:skip, state}
     end
+  end
+
+  # Rows that a refresh left are another's to finish only while there is other work.
+  # With none left, a CSS runner refreshes them, for as long as that makes progress. A
+  # job of the run that succeeded without its page can have no other.
+  defp unfinished(state, key) do
+    with true <- quiescent?(state, key) do
+      record = state.exports[key]
+      work = Export.unfinished(record.helper)
+
+      cond do
+        Enum.any?(work.unstaged, &queued?(state, &1)) -> fail(state, key, :unstaged_metadata)
+        work.left == 0 -> state
+        true -> refresh_unfinished(state, key, record, work)
+      end
+    else
+      _ -> state
+    end
+  end
+
+  # A direct call brings its own work, so a later one can still stage the target.
+  defp queued?(state, target) do
+    {_scope, _generation, queue} = state.scheduler.frontier.jobs[target].job.authority
+    is_pid(queue)
+  end
+
+  defp refresh_unfinished(state, key, record, work) do
+    progress = {record.css_epoch, -work.left}
+
+    with true <- is_nil(record.unfinished) or progress > record.unfinished,
+         {:ok, state} <- Css.refresh(state, key, work.groups) do
+      put(state, key, %{state.exports[key] | unfinished: progress})
+    else
+      _ -> fail(state, key, unfinished_reason(state, record, work.groups))
+    end
+  end
+
+  defp unfinished_reason(state, record, groups) do
+    record.limit || Css.unsettled(state, record.run, groups) || record.document_limit ||
+      record.refresh_error || :refresh_failed
   end
 
   def driver_started(state, key, nonce, pid, monitor)

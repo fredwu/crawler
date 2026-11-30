@@ -71,6 +71,16 @@ defmodule Crawler.Export.Producer do
   defp discovery_mode(_assignment, _mode), do: {:error, :discovery_context_mismatch}
 
   defp refresh_all(runtime, epoch) do
+    result = named(refresh_batches(runtime, epoch))
+    with {:error, reason} <- result, do: Client.refresh_failed(runtime.opts, epoch, reason)
+    result
+  catch
+    kind, reason ->
+      Client.refresh_failed(runtime.opts, epoch, :refresh_raised)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp refresh_batches(runtime, epoch) do
     with :ok <- Deadline.check(runtime.opts.crawler_deadline) do
       case Client.refresh_batch(runtime.opts, epoch) do
         {:ok, batch, receipt} ->
@@ -91,8 +101,8 @@ defmodule Crawler.Export.Producer do
             end
 
           case {result, released} do
-            {{:ok, visited}, {:ok, _}} when visited > 0 -> refresh_all(runtime, epoch)
-            {:superseded, {:ok, true}} -> refresh_all(runtime, epoch)
+            {{:ok, visited}, {:ok, _}} when visited > 0 -> refresh_batches(runtime, epoch)
+            {:superseded, {:ok, true}} -> refresh_batches(runtime, epoch)
             {:superseded, {:ok, false}} -> :ok
             {_, {:error, _} = error} -> error
             {other, _} -> other

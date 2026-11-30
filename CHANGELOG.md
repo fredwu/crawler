@@ -79,6 +79,7 @@
 - Link an archived picture from a custom property whose relative URL is that of a stylesheet of another directory. A property that names different pictures for its uses keeps an online URL, and its reference in the manifest has no target.
 - Read the archive metadata cap from `:max_staged_metadata_bytes` instead of `:max_file_bytes`.
 - An export no longer fails with `{:limit, :max_pending}` when many executions wait for one shared source, and those executions fail at once when the source fails.
+- An archive that cannot be finished ends with its reason instead of waiting for `:run_timeout`: when the refresh of a file fails, when a stylesheet group is over a limit, when its CSS work keeps failing, or when a `:parser` does not stage a page (`{:snapshot, :unstaged_metadata}`).
 - An archive whose pages share stylesheets no longer fails now and then with `{:snapshot, :eexist}`: two refreshes of one file could write it at the same time.
 - Keep link discovery on link-rich pages, on pages with a large inline `data:` URL, and for long URLs under the default `:max_analysis_bytes`. JavaScript URL extraction is linear in the number of calls.
 - Render a long `srcset`, and analyze a page of many `srcdoc` frames, in linear work. Read the robots tags of a page one at a time, within the reserved memory.

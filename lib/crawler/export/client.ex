@@ -75,6 +75,25 @@ defmodule Crawler.Export.Client do
   def release_refresh(opts, epoch, receipt),
     do: Store.request({:export, options(opts), {:refresh_release, epoch, receipt}})
 
+  @doc """
+  Reports a refresh that failed. Its rows are another job's, so the job that failed
+  is not the one that reports them.
+  """
+  def refresh_failed(opts, epoch, reason),
+    do: Store.request({:export, options(opts), {:refresh_failed, epoch, reason(reason)}})
+
+  # The Store is not sent more than the reason's name.
+  defp reason(reason) when is_atom(reason), do: reason
+
+  defp reason({kind, name} = reason)
+       when kind in [:limit, :deadline, :snapshot] and is_atom(name),
+       do: reason
+
+  defp reason({:limit, {domain, name}} = reason) when is_atom(domain) and is_atom(name),
+    do: reason
+
+  defp reason(_reason), do: :export_failed
+
   def group_versions(opts, epoch, groups) do
     with {:ok, receipt} <-
            Store.reserve_resource(opts, :snapshot, min(opts.max_manifest_bytes, 65_536)) do

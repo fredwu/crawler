@@ -217,6 +217,9 @@ defmodule Crawler.Store.Server.Exports do
   defp export_transition(state, opts, _job, {:refresh_release, epoch, receipt}),
     do: Crawler.Store.ExportRun.release_refresh(state, opts, epoch, receipt)
 
+  defp export_transition(state, opts, _job, {:refresh_failed, epoch, reason}),
+    do: {:ok, Crawler.Store.ExportRun.refresh_failed(state, opts, epoch, reason)}
+
   defp export_transition(state, _opts, _job, _command),
     do: {{:error, :invalid_export_command}, state}
 

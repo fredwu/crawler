@@ -10,6 +10,7 @@ defmodule Crawler.Store.Server.Css do
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.Retained
+  alias Crawler.Store.Server.Shared
 
   # A group's record and its places in the indexes of the Store.
   @record_bytes 768
@@ -98,7 +99,7 @@ defmodule Crawler.Store.Server.Css do
     {record, state} = record(state, key, opts, revision, receipt)
     origin = opts[:execution_lease]
     owner = record.owner || if(Authority.execution_current?(origin), do: origin)
-    record = %{record | revision: revision, owner: owner}
+    record = %{record | revision: revision, owner: owner, crashes: 0}
 
     pending =
       if owner || record.settled == revision,
@@ -148,6 +149,7 @@ defmodule Crawler.Store.Server.Css do
         }
 
         state = put_css_record(state, key, record)
+        state = report(state, elem(key, 0), outcome)
         state = Crawler.Store.ExportRun.progress(state, elem(key, 0))
 
         pending =
@@ -184,6 +186,37 @@ defmodule Crawler.Store.Server.Css do
     else
       _ -> state
     end
+  end
+
+  # A runner that was not admitted has no job to report its limit.
+  defp report(state, {scope, generation}, {:error, {kind, _} = reason})
+       when kind in [:limit, :deadline],
+       do: Shared.stop_at_limit(state, scope, generation, reason)
+
+  defp report(state, _run, _outcome), do: state
+
+  @doc "Has a runner refresh what is left of one of `groups`, if the Store knows one."
+  def refresh(state, run, groups) do
+    case Enum.find(groups, &is_map_key(state.css_jobs, {run, &1})) do
+      nil ->
+        :unknown
+
+      group ->
+        record = %{state.css_jobs[{run, group}] | refresh_pending?: true}
+        pending = Crawler.Frontier.Ring.put(state.css_pending, {run, group})
+        send(self(), :css_pending)
+        {:ok, %{put_css_record(state, {run, group}, record) | css_pending: pending}}
+    end
+  end
+
+  @doc "Why the last revision of one of `groups` was not settled, if it was not."
+  def unsettled(state, run, groups) do
+    Enum.find_value(groups, fn group ->
+      case state.css_jobs[{run, group}] do
+        %{outcome: {:error, reason}} when reason != :stale -> reason
+        _ -> nil
+      end
+    end)
   end
 
   defp index_css_run(state, {run, _group} = key),
@@ -272,6 +305,7 @@ defmodule Crawler.Store.Server.Css do
       runner: nil,
       refresh_pending?: false,
       active_refresh?: false,
+      crashes: 0,
       opts: shared
     }
 
@@ -387,7 +421,7 @@ defmodule Crawler.Store.Server.Css do
         state
 
       {{run, _group} = key, runners} ->
-        state = clear_css_runner(state, key, pid)
+        state = state |> clear_css_runner(key, pid) |> give_up(key, pid, state.css_jobs[key])
         record = state.css_jobs[key]
 
         pending =
@@ -406,6 +440,31 @@ defmodule Crawler.Store.Server.Css do
         unblock_css(%{state | css_runners: runners, css_pending: pending, css_runs: runs}, run)
     end
   end
+
+  # A runner that ends without a result is started again, but not without end.
+  @runner_attempts 3
+
+  defp give_up(state, key, pid, %{runner: pid}) do
+    case state.css_jobs[key] do
+      %{crashes: crashes} = record when crashes + 1 < @runner_attempts ->
+        put_css_record(state, key, %{record | crashes: crashes + 1})
+
+      record ->
+        record = %{
+          record
+          | settled: record.revision,
+            outcome: {:error, :css_runner_failed},
+            refresh_pending?: false,
+            crashes: 0
+        }
+
+        state
+        |> put_css_record(key, record)
+        |> Crawler.Store.ExportRun.progress(elem(key, 0))
+    end
+  end
+
+  defp give_up(state, _key, _pid, _record), do: state
 
   def release_css_owner(state, lease, 0) do
     send(self(), {:release_css_owner, lease})
