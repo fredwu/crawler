@@ -154,7 +154,7 @@ defmodule Crawler.Store.CustomStorage do
         {:waiter, from}
       )
 
-    {:noreply, state}
+    {:noreply, ResourceManager.blocked(state, elem(from, 0), true)}
   end
 
   defp finish_owner(state, lease, owned, success?) do
@@ -211,10 +211,11 @@ defmodule Crawler.Store.CustomStorage do
           associate(state, lease, owned.representation, owned.key, next.receipt, :owner)
 
         GenServer.reply(from, :store)
-        state
+        ResourceManager.blocked(state, worker, false)
 
       error ->
         GenServer.reply(from, error)
+        state = ResourceManager.blocked(state, worker, false)
         state = state |> clear(lease) |> release(next.receipt)
         handoff(state, owned, rest)
     end
@@ -236,7 +237,7 @@ defmodule Crawler.Store.CustomStorage do
           end
 
         GenServer.reply(from, reply)
-        state |> clear(lease) |> release(owned.receipt)
+        state |> ResourceManager.blocked(worker, false) |> clear(lease) |> release(owned.receipt)
 
       _ ->
         state

@@ -62,6 +62,15 @@ defmodule Crawler.CustomStorageOnceTest do
              end)
     end)
 
+    # The waiter holds its credit for as long as the owner works.
+    assert [{_, %{role: {:waiter, _}}}] =
+             for(
+               {_, %{arena: arena, opts: %{scope: ^scope}} = execution} <-
+                 :sys.get_state(Store).executions,
+               :sys.get_state(Store).resources.arenas[arena].waiting?,
+               do: {arena, execution[:custom_storage]}
+             )
+
     refute_receive {:storage_held, _, _, _}
     send(owner, :release_storage)
     await_idle(opts)

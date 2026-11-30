@@ -1041,8 +1041,9 @@ defmodule Crawler.Store do
 
   @doc false
   # A reservation that current credit cannot pay waits, within the caller's
-  # deadline, while other executions hold credit that they will release.
-  # `request.(retry?)` is asked again while it answers `{:error, :credit_busy}`.
+  # deadline, until other work has released enough. `request.(retry?)` is asked
+  # again while it answers `{:error, :credit_busy}`. An execution registers its
+  # wait, and the Store ends it when nothing can help.
   def with_credit(opts, request) do
     deadline =
       case opts[:crawler_deadline] do
@@ -1050,61 +1051,67 @@ defmodule Crawler.Store do
         _ -> Crawler.Deadline.after_ms(@credit_wait, :attempt)
       end
 
-    press = {System.monotonic_time(:millisecond) + @credit_press, credit_lease(opts), false}
-    with_credit(request, deadline, false, @credit_backoff, press)
+    press_at = System.monotonic_time(:millisecond) + @credit_press
+    wait = %{lease: credit_lease(opts), ref: make_ref(), press_at: press_at, registered?: false}
+    with_credit(request, deadline, false, @credit_backoff, wait)
   end
 
-  defp with_credit(request, deadline, retry?, delay, press) do
+  defp with_credit(request, deadline, retry?, delay, wait) do
     case request.(retry?) do
       {:error, :credit_busy} ->
-        Process.sleep(min(delay + :rand.uniform(delay), Crawler.Deadline.remaining(deadline)))
+        wait = register_wait(wait)
 
-        with :ok <- Crawler.Deadline.check(deadline),
-             {:ok, press} <- press(press) do
-          with_credit(request, deadline, true, min(delay * 2, 50), press)
+        with :retry <- await_credit(wait, delay, deadline),
+             :ok <- Crawler.Deadline.check(deadline) do
+          with_credit(request, deadline, true, min(delay * 2, 50), wait)
         else
           _ ->
-            end_press(press)
+            end_wait(wait)
             {:error, {:limit, :max_retained_bytes}}
         end
 
       reply ->
-        end_press(press)
+        end_wait(wait)
         reply
     end
   end
 
-  # The wait is over, whatever its result.
-  defp end_press({at, lease, pressed?}) when is_reference(lease) do
-    if pressed? or System.monotonic_time(:millisecond) >= at,
-      do: GenServer.call(__MODULE__, {:credit_granted, lease})
+  # Small charges that waiting executions hold can keep every large growth refused
+  # while others work, so one that has waited this long may draw into the margin.
+  defp register_wait(%{lease: lease} = wait) when is_reference(lease) do
+    press? = System.monotonic_time(:millisecond) >= wait.press_at
 
-    :ok
-  end
-
-  defp end_press(_press), do: :ok
-
-  # Executions that each hold charges can all wait for growth that only the
-  # others' release would allow. One that has waited this long may draw into the
-  # margin that large growth otherwise leaves, and learns when nothing that it
-  # can wait for will be released.
-  defp press({at, lease, _pressed?} = press) when is_reference(lease) do
-    if System.monotonic_time(:millisecond) >= at do
-      case GenServer.call(__MODULE__, {:press_credit, lease}) do
-        {:error, {:limit, _}} = limited -> limited
-        _ -> {:ok, {at, lease, true}}
-      end
-    else
-      {:ok, press}
+    case GenServer.call(__MODULE__, {:await_credit, lease, wait.ref, press?}) do
+      :ok -> %{wait | registered?: true}
+      {:error, :stale} -> wait
     end
   end
 
-  defp press(press), do: {:ok, press}
+  defp register_wait(wait), do: wait
 
-  @doc false
-  # Tells the Store that the caller's execution waits, or no longer waits, for the
-  # result of other work.
-  def credit_blocked(blocked?), do: GenServer.call(__MODULE__, {:credit_blocked, blocked?})
+  defp await_credit(%{ref: ref}, delay, deadline) do
+    receive do
+      {:crawler_credit, ^ref, reply} -> reply
+    after
+      min(delay + :rand.uniform(delay), Crawler.Deadline.remaining(deadline)) -> :retry
+    end
+  end
+
+  # The wait is over, whatever its result.
+  defp end_wait(%{registered?: false}), do: :ok
+
+  defp end_wait(%{lease: lease, ref: ref}) do
+    GenServer.call(__MODULE__, {:end_credit_wait, lease})
+    flush_credit(ref)
+  end
+
+  defp flush_credit(ref) do
+    receive do
+      {:crawler_credit, ^ref, _reply} -> flush_credit(ref)
+    after
+      0 -> :ok
+    end
+  end
 
   defp credit_lease(opts), do: opts[:execution_lease] || resource_lease()
 

@@ -6,6 +6,7 @@ defmodule Crawler.Store.Server.Grants do
   # `resource_relays`.
 
   alias Crawler.Store.Authority
+  alias Crawler.Store.CreditWaits
   alias Crawler.Store.Funding
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
@@ -93,29 +94,13 @@ defmodule Crawler.Store.Server.Grants do
     end
   end
 
-  def handle({:press_credit, lease}, {worker, _}, state, _execution) do
-    with true <- Shared.resource_execution_current?(state, lease, worker),
-         %{arena: arena} <- state.executions[lease] do
-      state = %{state | resources: Resources.press(state.resources, arena)}
-      {reply, state} = ResourceManager.credit_stall(state, lease)
-      {:reply, reply, state}
-    else
-      _ -> {:reply, {:error, :stale}, state}
-    end
+  def handle({:await_credit, lease, ref, press?}, {worker, _}, state, _execution) do
+    {reply, state} = CreditWaits.register(state, lease, worker, ref, press?)
+    {:reply, reply, state}
   end
 
-  def handle({:credit_blocked, blocked?}, {worker, _}, state, _execution),
-    do: {:reply, :ok, ResourceManager.blocked(state, worker, blocked?)}
-
-  def handle({:credit_granted, lease}, {worker, _}, state, _execution) do
-    case state.executions[lease] do
-      %{worker: ^worker, arena: arena} ->
-        {:reply, :ok, %{state | resources: Resources.granted(state.resources, arena)}}
-
-      _ ->
-        {:reply, {:error, :stale}, state}
-    end
-  end
+  def handle({:end_credit_wait, lease}, {worker, _}, state, _execution),
+    do: {:reply, :ok, CreditWaits.finish(state, lease, worker)}
 
   def handle({:extend_resource, lease, receipt, capacity}, {worker, _}, state, _execution) do
     if Shared.resource_execution_current?(state, lease, worker) do
@@ -230,6 +215,9 @@ defmodule Crawler.Store.Server.Grants do
 
     {:reply, if(reply == :ok, do: {:ok, ref}, else: reply), state}
   end
+
+  def info({:credit_stalled, ref}, state),
+    do: {:noreply, CreditWaits.confirm(state, ref)}
 
   def info({:credit_unblocked, worker}, state),
     do: {:noreply, ResourceManager.blocked(state, worker, false)}

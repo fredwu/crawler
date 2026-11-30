@@ -770,29 +770,7 @@ defmodule Crawler.Fetcher do
     }
   end
 
-  # A wait that lasts is told to the Store, for it to notice when this execution
-  # and the one that it waits for hold each other up.
-  @source_patience 250
-
   defp await_source(opts, kind) do
-    with :ok <- Deadline.check(opts.crawler_deadline) do
-      case receive_source(opts, kind, @source_patience) do
-        :none ->
-          :ok = Store.credit_blocked(true)
-          result = receive_source(opts, kind, Deadline.remaining(opts.crawler_deadline))
-          :ok = Store.credit_blocked(false)
-
-          if result == :none,
-            do: {:error, {:deadline, opts.crawler_deadline.kind}},
-            else: result
-
-        result ->
-          result
-      end
-    end
-  end
-
-  defp receive_source(opts, kind, time) do
     source = opts.source_revision
     target = opts.target_handle
     lease = opts.execution_lease
@@ -804,7 +782,8 @@ defmodule Crawler.Fetcher do
       {^kind, ^source, ^target, ^lease, :retired} ->
         {:error, :source_retired}
     after
-      min(time, Deadline.remaining(opts.crawler_deadline)) -> :none
+      Deadline.remaining(opts.crawler_deadline) ->
+        {:error, {:deadline, opts.crawler_deadline.kind}}
     end
   end
 

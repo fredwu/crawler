@@ -208,15 +208,14 @@ defmodule Crawler.Export.Client do
 
   @doc """
   Waits for the current owner of this representation's source, if any. When that
-  owner already has its bounded set of waiters, or other work holds the credit
-  that the caller's own role needs, the caller backs off and asks
+  owner already has its bounded set of waiters, the caller backs off and asks
   again within its deadline instead of failing the export.
   """
   def source_info(opts, epoch), do: source_info(opts, epoch, @source_backoff)
 
   defp source_info(opts, epoch, delay) do
     case target_reply(opts, {:source_info, epoch}) do
-      {:error, reason} when reason in [:source_busy, :credit_busy] ->
+      {:error, :source_busy} ->
         with :ok <- backoff(opts.crawler_deadline, delay),
              do: source_info(opts, epoch, min(delay * 2, 100))
 
@@ -242,7 +241,10 @@ defmodule Crawler.Export.Client do
   def discovered(opts, epoch, version, groups, bound, edges),
     do: command(opts, {:discovered, epoch, version, groups, bound, edges})
 
-  defp target_reply(opts, command) do
+  defp target_reply(opts, command),
+    do: Store.with_credit(opts, fn _retry? -> target_reply_once(opts, command) end)
+
+  defp target_reply_once(opts, command) do
     with {:ok, workspace} <- Store.reserve_resource(opts, :scratch, 98_304) do
       try do
         with {:ok, receipt} <- Store.reserve_resource(opts, :snapshot, 65_536) do

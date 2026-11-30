@@ -392,6 +392,31 @@ defmodule Crawler.Store.CreditWaitTest do
     assert {:ok, _, _} = Resources.extend(with_budget(ledger), receipt, lease, wanted)
   end
 
+  # An execution reserves a frame for each message that it sends to the Store.
+  test "a younger body leaves an older one its partial credit after a frame is released" do
+    ledger = Resources.new(%{max_retained_bytes: 64_000_000})
+    {{older, older_lease, older_receipt}, ledger} = open_body(ledger, 21_000_000)
+    ledger = commit_body(ledger, older_lease, older_receipt, 20_000_000)
+
+    {{:ok, frame}, ledger, _} =
+      Resources.reserve(with_budget(ledger), older, older_lease, :response, 10_000)
+
+    {_, ledger, _} = Resources.release(ledger, frame, self())
+    {{younger, lease, receipt}, ledger} = open_body(ledger, 42_000_000, 50_000_000)
+    ledger = Resources.press(ledger, younger)
+    grow = &Resources.extend(with_budget(&1), receipt, lease, 38_000_000)
+    assert {{:error, {:limit, :max_retained_bytes}}, _, _} = grow.(ledger)
+
+    # Once it has had that credit it needs no more, unless it waits again.
+    {{:ok, share, _}, ledger, _} =
+      Resources.reserve_up_to(with_budget(ledger), older, older_lease, :analysis, 8_000_000)
+
+    {_, ledger, _} = Resources.release(ledger, share, self())
+    assert {:ok, _, _} = grow.(ledger)
+    waiting = Resources.await(ledger, older)
+    assert {{:error, {:limit, :max_retained_bytes}}, _, _} = grow.(waiting)
+  end
+
   test "a younger body leaves an older one its partial credit until it has had it" do
     ledger = Resources.new(%{max_retained_bytes: 64_000_000})
     {{older, older_lease, older_receipt}, ledger} = open_body(ledger, 21_000_000)
@@ -422,42 +447,50 @@ defmodule Crawler.Store.CreditWaitTest do
     assert {:ok, _, _} = Resources.extend(with_budget(ledger), receipt, lease, 38_000_000)
   end
 
-  test "only one of several small waiters gives way, however their checks interleave" do
+  test "only the youngest of several small waits gives way, whichever finds the stall" do
     ledger = Resources.new(%{max_retained_bytes: 64_000_000})
     {{first, _, _}, ledger} = open_body(ledger, 21_000_000)
     {{second, _, _}, ledger} = open_body(ledger, 21_000_000)
     ledger = ledger |> Resources.press(first) |> Resources.press(second) |> with_budget()
-
-    assert Enum.all?([first, second], &Resources.stalled?(ledger, &1))
-
-    for seen_by <- [first, second] do
-      ledger = Resources.give_way(ledger, seen_by)
-      assert Enum.filter([first, second], &Resources.gives_way?(ledger, &1)) == [second]
-    end
+    for seen_by <- [first, second], do: assert(Resources.yields(ledger, seen_by) == [second])
   end
 
-  # A process that has ended its work can need a moment to release what it holds.
-  test "a stall is only reported once the ledger has stayed the same for a while" do
+  test "a level changes with all that a refusal can depend on, and with nothing else" do
+    run = {make_ref(), make_ref()}
     ledger = Resources.new(%{max_retained_bytes: 64_000_000})
-    {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
-    ledger = ledger |> Resources.press(arena) |> with_budget()
-    external = %{global: 0, run: 0}
+    {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000, 30_000_000, run)
+    {:ok, ledger, _} = Resources.extend(with_budget(ledger), receipt, lease, 2_000_000)
+    levels = &{Resources.level(&1, :store), Resources.level(&1, run)}
+    {store, own} = levels.(with_budget(ledger))
 
-    assert {0, ledger} = Resources.mark(ledger, arena, external, 1_000)
-    assert {400, ledger} = Resources.mark(ledger, arena, external, 1_400)
-    assert {0, _} = Resources.mark(ledger, arena, %{external | global: 1, run: 1}, 1_450)
+    # A wait that begins and ends leaves both.
+    waited =
+      ledger |> Resources.await(arena) |> Resources.press(arena) |> Resources.granted(arena)
 
-    {:ok, changed, _} = Resources.narrow(ledger, receipt, lease, 1_000)
-    assert {0, changed} = Resources.mark(with_budget(changed), arena, external, 1_500)
-    assert {600, changed} = Resources.mark(changed, arena, external, 2_100)
-    assert {0, _} = Resources.mark(Resources.unmark(changed, arena), arena, external, 2_200)
+    assert levels.(with_budget(waited)) == {store, own}
 
-    # Another arena that resumes and waits again leaves the totals as they were.
-    {{other, _, _}, ledger} = open_body(changed, 21_000_000)
-    ledger = ledger |> Resources.press(other) |> with_budget()
-    assert {0, ledger} = Resources.mark(ledger, arena, external, 3_000)
-    ledger = ledger |> Resources.granted(other) |> Resources.press(other)
-    assert {0, _} = Resources.mark(ledger, arena, external, 3_600)
+    # So does a reservation that is released again.
+    {{:ok, scratch}, taken, _} =
+      Resources.reserve(with_budget(ledger), arena, lease, :scratch, 10_000)
+
+    assert {changed_store, changed_own} = levels.(taken)
+    assert changed_store != store and changed_own != own
+    {_, released, _} = Resources.release(taken, scratch, self())
+    assert levels.(with_budget(released)) == {store, own}
+
+    # Another run changes the Store's level only.
+    {_body, other} = open_body(ledger, 21_000_000)
+    assert {other_store, ^own} = levels.(with_budget(other))
+    assert other_store != store
+
+    # What is charged outside the ledger counts too.
+    outside = %{ledger | budget: %{global: 1, run: fn _ -> 1 end}}
+    assert {outside_store, outside_own} = levels.(outside)
+    assert outside_store != store and outside_own != own
+
+    # The same bytes held as another arena's unfinished body refuse other growth.
+    {:ok, committed, _} = Resources.commit(ledger, receipt, lease, 2_000_000)
+    assert elem(levels.(with_budget(committed)), 0) != store
   end
 
   # Five bodies hold 60 of 64 MB. The oldest can still need 9 MB.
@@ -480,14 +513,7 @@ defmodule Crawler.Store.CreditWaitTest do
         {arena, Resources.press(%{ledger | limit: 64_000_000}, arena)}
       end)
 
-    ledger = Resources.give_way(with_budget(ledger), hd(bodies))
-
-    assert Enum.map(bodies, &Resources.gives_way?(ledger, &1)) ==
-             [false, false, false, false, true]
-
-    # One that was granted credit after all goes on.
-    granted = Resources.granted(ledger, List.last(bodies))
-    refute Resources.gives_way?(granted, List.last(bodies))
+    assert Resources.yields(with_budget(ledger), hd(bodies)) == [List.last(bodies)]
   end
 
   # Each holds 23 MB. The older one's next step fits once the younger releases.
@@ -502,9 +528,18 @@ defmodule Crawler.Store.CreditWaitTest do
         {{arena, lease, receipt}, Resources.press(%{ledger | limit: 64_000_000}, arena)}
       end)
 
-    ledger = Resources.give_way(with_budget(ledger), elem(younger, 0))
-    refute Resources.gives_way?(ledger, elem(older, 0))
-    assert Resources.gives_way?(ledger, elem(younger, 0))
+    for seen_by <- [older, younger],
+        do: assert(Resources.yields(with_budget(ledger), elem(seen_by, 0)) == [elem(younger, 0)])
+  end
+
+  # The Store keeps the bodies, so no release helps the oldest, which needs 10 MB.
+  test "only the newest gives way when all together cannot help the oldest" do
+    ledger = %{Resources.new(%{max_retained_bytes: 64_000_000}) | owner: Process.whereis(Store)}
+
+    {bodies, ledger} =
+      Enum.map_reduce(1..4, ledger, fn _, ledger -> shared_body(ledger, 15_000_000) end)
+
+    assert Resources.yields(with_budget(ledger), hd(bodies)) == [List.last(bodies)]
   end
 
   # The oldest has its body, and works in what it can get: 8 of 64 MB, beside the
@@ -536,14 +571,12 @@ defmodule Crawler.Store.CreditWaitTest do
       reserve = &Resources.reserve_up_to(budget.(&1), oldest, lease, :scratch, 20_000_000)
       assert {{:error, {:limit, :max_retained_bytes}}, _, _} = reserve.(ledger)
 
-      marked = Resources.give_way(budget.(ledger), oldest)
-      refute Resources.gives_way?(marked, oldest)
-
-      assert Enum.map(younger, fn {arena, _, _} -> Resources.gives_way?(marked, arena) end) ==
-               unquote(given)
+      yields = Resources.yields(budget.(ledger), oldest)
+      refute oldest in yields
+      assert Enum.map(younger, fn {arena, _, _} -> arena in yields end) == unquote(given)
 
       released =
-        for {arena, _, body} <- younger, Resources.gives_way?(marked, arena), reduce: marked do
+        for {arena, _, body} <- younger, arena in yields, reduce: ledger do
           ledger ->
             {:ok, ledger, _} = Resources.close(ledger, arena)
             {_, ledger, _} = Resources.release(ledger, body, self())
@@ -552,6 +585,25 @@ defmodule Crawler.Store.CreditWaitTest do
 
       assert {{:ok, _, _}, _, _} = reserve.(released)
     end
+  end
+
+  # The oldest can still need 10 MB, and 4 MB are free. The younger bodies release
+  # nothing, because the Store holds them too, but the small waits hold 9 MB.
+  test "the youngest small wait gives way when the large ones release nothing" do
+    ledger = %{Resources.new(%{max_retained_bytes: 64_000_000}) | owner: Process.whereis(Store)}
+
+    {large, ledger} =
+      Enum.map_reduce(1..3, ledger, fn _, ledger -> shared_body(ledger, 17_000_000) end)
+
+    {small, ledger} =
+      Enum.map_reduce(1..10, ledger, fn _, ledger ->
+        {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+        {:ok, ledger, _} = Resources.extend(wide_budget(ledger), receipt, lease, 900_000)
+        {arena, Resources.press(ledger, arena)}
+      end)
+
+    for seen_by <- [hd(large), hd(small)],
+        do: assert(Resources.yields(with_budget(ledger), seen_by) == [List.last(small)])
   end
 
   # The Store has room, but the run has 8 MB. The oldest can still need 26 MB, and
@@ -571,13 +623,12 @@ defmodule Crawler.Store.CreditWaitTest do
       end)
 
     {arena, lease, receipt} = oldest
-    marked = Resources.give_way(with_budget(ledger), arena)
-    given = for {other, _, _} <- younger, Resources.gives_way?(marked, other), do: other
-    refute Resources.gives_way?(marked, arena)
-    assert [_, _] = given
+    yields = Resources.yields(with_budget(ledger), arena)
+    refute arena in yields
+    assert [_, _] = yields
 
     released =
-      for {other, _, body} <- younger, other in given, reduce: marked do
+      for {other, _, body} <- younger, other in yields, reduce: ledger do
         ledger ->
           {:ok, ledger, _} = Resources.close(ledger, other)
           {_, ledger, _} = Resources.release(ledger, body, self())
@@ -587,17 +638,21 @@ defmodule Crawler.Store.CreditWaitTest do
     assert {:ok, _, _} = Resources.extend(with_budget(released), receipt, lease, 40_000_000)
   end
 
-  test "a wait for work does not keep the mark of an earlier wait for credit" do
+  test "a wait for work is never the one to give way" do
     ledger = Resources.new(%{max_retained_bytes: 64_000_000})
     {{arena, _, _}, ledger} = open_body(ledger, 21_000_000)
-    ledger = ledger |> Resources.press(arena) |> with_budget() |> Resources.give_way(arena)
-    assert Resources.gives_way?(ledger, arena)
+    ledger = ledger |> Resources.await(arena) |> with_budget()
+    assert Resources.yields(ledger, arena) == [arena]
 
     ledger = Resources.block(ledger, arena)
-    refute Resources.gives_way?(ledger, arena)
+    assert Resources.yields(ledger, arena) == []
     assert ledger.waiters == %{}
     assert ledger.tally.waiting == 1
-    ledger = Resources.unblock(ledger, arena)
+
+    # The end of work that it no longer waits for does not end a wait for credit.
+    ledger = Resources.await(ledger, arena)
+    assert Resources.unblock(ledger, arena) == ledger
+    ledger = ledger |> Resources.block(arena) |> Resources.unblock(arena)
     assert ledger.tally.waiting == 0
   end
 
@@ -637,8 +692,8 @@ defmodule Crawler.Store.CreditWaitTest do
     ledger = Resources.new(%{max_retained_bytes: 64_000_000})
     {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
     {:ok, ledger, _} = Resources.extend(with_budget(ledger), receipt, lease, 12_000_000)
-    ledger = ledger |> Resources.press(arena) |> with_budget() |> Resources.give_way(arena)
-    assert Resources.gives_way?(ledger, arena)
+    ledger = ledger |> Resources.press(arena) |> with_budget()
+    assert Resources.yields(ledger, arena) == [arena]
   end
 
   # The execution is open and waits, but the process that it gave its grant to
@@ -674,6 +729,16 @@ defmodule Crawler.Store.CreditWaitTest do
     assert_receive {:grown, {:ok, _receipt}}, 3_000
     monitor = Process.monitor(waiting)
     assert_receive {:DOWN, ^monitor, :process, ^waiting, _}
+  end
+
+  # A body that waits for more, and that the Store holds too.
+  defp shared_body(ledger, bytes) do
+    {{arena, lease, receipt}, ledger} = open_body(ledger, 21_000_000)
+    {:ok, ledger, _} = Resources.extend(wide_budget(ledger), receipt, lease, bytes)
+    {:ok, ledger, _} = Resources.commit_response(ledger, receipt, lease, bytes, 64)
+    share = [receipt, arena, lease, self(), ledger.owner, :backing]
+    {:ok, ledger, _} = apply(Resources, :retain_from, [wide_budget(ledger) | share])
+    {arena, Resources.press(ledger, arena)}
   end
 
   defp commit_body(ledger, lease, receipt, bytes) do
@@ -774,9 +839,7 @@ defmodule Crawler.Store.CreditWaitTest do
   end
 
   defp tallies(ledger),
-    do:
-      {Map.delete(ledger.tally, :resumed),
-       Map.new(ledger.runs, fn {run, record} -> {run, Map.delete(record.tally, :resumed)} end)}
+    do: {ledger.tally, Map.new(ledger.runs, fn {run, record} -> {run, record.tally} end)}
 
   defp expected_tallies(ledger) do
     count = fn arenas ->
@@ -866,6 +929,10 @@ defmodule Crawler.Store.CreditWaitTest do
   end
 
   defp with_budget(ledger), do: %{ledger | budget: free_budget()}
+
+  defp wide_budget(ledger),
+    do: %{ledger | budget: %{global: -ledger.limit, run: fn _ -> -ledger.limit end}}
+
   defp free_budget, do: %{global: 0, run: fn _ -> 0 end}
 
   # Growth that has not waited still leaves the margin for small reservations.

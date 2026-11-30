@@ -1,0 +1,371 @@
+defmodule Crawler.Store.CreditWaits do
+  @moduledoc """
+  The executions that wait for credit, and the decision that a wait cannot end.
+
+  An execution whose request the ledger refused registers its wait, and asks
+  again from time to time while other work goes on. The Store decides from its
+  state alone when nothing else can help: every open arena of a domain waits, for
+  credit or for the result of another one, and nothing that the Store knows of
+  can still release credit (`quiet?/2`). A domain is the whole Store, or one run
+  that waits for room under its own cap.
+
+  A domain that stalls goes through these steps. Each follows a pass through the
+  Store's mailbox that changed nothing, so what was sent before it has arrived:
+
+    1. The waits may draw into the margin that large growth otherwise leaves.
+    2. Every wait asks again, until all have been refused at this level. A refusal
+       does not count when another execution changed the level meanwhile; the wait
+       then asks alone.
+    3. The caches that no execution uses are given up.
+    4. The waits that `Crawler.Store.Resources.yields/2` names get the limit.
+
+  Whatever changes the level starts the steps again, so a wait only gets the limit
+  when its request was refused with all that can be released already released.
+  """
+
+  alias Crawler.Frontier.Ring
+  alias Crawler.Store.ResourceManager
+  alias Crawler.Store.Resources
+  alias Crawler.Store.Server.Shared
+  alias Crawler.Store.SourceManager
+
+  # `asked` are the arenas that ask again, with their domain, and `tried` the level
+  # at which an arena did. `disturbed` are those whose refusal did not count.
+  # `version` counts the waits that begin or end, and `check` is what the pass
+  # through the mailbox must leave as it was.
+  defstruct waits: %{},
+            capped: %{},
+            asked: %{},
+            tried: %{},
+            disturbed: MapSet.new(),
+            check: nil,
+            version: 0
+
+  @doc "Registers that the execution of `lease` waits. With `press?`, it has waited long."
+  def register(state, lease, worker, ref, press?) do
+    with true <- Shared.resource_execution_current?(state, lease, worker),
+         %{arena: arena} <- state.executions[lease],
+         %{open?: true, run: run} <- state.resources.arenas[arena] do
+      state = leave(state, arena)
+      ancestors = ancestors(state, state.executions[lease].observer)
+      resources = Enum.reduce(ancestors, state.resources, &Resources.block(&2, &1))
+      resources = Resources.await(resources, arena)
+      resources = if press?, do: Resources.press(resources, arena), else: resources
+      wait = %{worker: worker, ref: ref, run: run, ancestors: ancestors, woken?: false}
+      credit = state.credit
+
+      credit = %{
+        credit
+        | waits: Map.put(credit.waits, arena, wait),
+          capped: cap(credit.capped, state.resources, run, 1),
+          asked: Map.delete(credit.asked, arena),
+          version: credit.version + 1
+      }
+
+      {:ok, %{state | resources: resources, credit: credit}}
+    else
+      _ -> {{:error, :stale}, state}
+    end
+  end
+
+  @doc "Ends the wait of `lease`, whose request was answered or given up."
+  def finish(state, lease, worker) do
+    case state.executions[lease] do
+      %{worker: ^worker, arena: arena} -> drop(state, arena)
+      _ -> state
+    end
+  end
+
+  @doc "Forgets the wait of an arena that closes."
+  def drop(state, arena) do
+    state = state |> leave(arena) |> untry(arena)
+    credit = state.credit
+    disturbed = MapSet.delete(credit.disturbed, arena)
+    %{state | credit: %{credit | asked: Map.delete(credit.asked, arena), disturbed: disturbed}}
+  end
+
+  @doc "Notes that `pid` makes a request, so its execution does not wait now."
+  def active(%{resources: %{tally: %{waiting: 0}}} = state, _pid), do: state
+
+  def active(state, pid) do
+    with lease when not is_nil(lease) <- state.execution_workers[pid],
+         %{arena: arena} <- state.executions[lease] do
+      if is_map_key(state.credit.waits, arena),
+        do: state |> leave(arena) |> untry(arena),
+        else: %{state | resources: Resources.granted(state.resources, arena)}
+    else
+      _ -> state
+    end
+  end
+
+  @doc "What `settle/2` compares a turn's end with."
+  def observe(state, pid \\ nil)
+
+  def observe(%{credit: %{asked: asked}} = state, _pid) when map_size(asked) == 0,
+    do: {state.resources.used, nil}
+
+  def observe(%{credit: %{asked: asked}} = state, pid) do
+    domains = asked |> Map.values() |> Enum.uniq()
+    {state.resources.used, {pid, Map.new(domains, &{&1, level(state, &1)})}}
+  end
+
+  @doc "Wakes the waits that this turn can have helped, and looks for a stall."
+  def settle(%{credit: %{waits: waits, asked: asked}} = state, _before)
+      when map_size(waits) == 0 and map_size(asked) == 0,
+      do: state
+
+  def settle(state, {used, turn}) do
+    state = state |> disturb(turn) |> wake(used)
+
+    with domain when not is_nil(domain) <- stalled(state),
+         check = {domain, level(state, domain), state.credit.version},
+         false <- match?({_ref, ^check}, state.credit.check),
+         true <- quiet?(state, domain) and held_by_waits?(state, domain) do
+      ref = make_ref()
+      send(self(), {:credit_stalled, ref})
+      %{state | credit: %{state.credit | check: {ref, check}}}
+    else
+      _ -> state
+    end
+  end
+
+  @doc "Takes the next step of a stall, unless something changed since `ref` was sent."
+  def confirm(%{credit: %{check: {ref, {domain, level, version}}} = credit} = state, ref) do
+    state = %{state | credit: %{credit | check: nil}}
+
+    if credit.version == version and stalled(state) == domain and level(state, domain) == level and
+         quiet?(state, domain) and held_by_waits?(state, domain),
+       do: step(state, domain, level),
+       else: state
+  end
+
+  def confirm(state, _ref), do: state
+
+  @doc """
+  Whether nothing but open arenas can release credit in `domain`: the Store has
+  no release left to make, no write holds its payload, and no worker is before or
+  after the execution of its claim.
+  """
+  def quiet?(state, domain) do
+    not (state.source_cache_scheduled? or state.source_cache_refund_scheduled? or
+           state.scheduler_scheduled? or state.export_scheduled? or state.retiring_scheduled? or
+           state.disposal_scheduled?) and
+      MapSet.size(state.draining_holders) == 0 and Ring.size(state.retiring_runs) == 0 and
+      Ring.size(state.retiring_queues) == 0 and settled?(state, domain) and
+      Enum.all?(state.exports, fn {run, export} ->
+        outside?(domain, run) or map_size(export.custody) == 0
+      end) and
+      Enum.all?(state.scheduler_workers, &claim_waits?(state, domain, &1))
+  end
+
+  # A worker that waits to begin holds nothing that it could release.
+  defp claim_waits?(state, domain, {claim, %{job: %{authority: {scope, generation, _}}} = record}) do
+    outside?(domain, {scope, generation}) or Map.get(record, :blocked?, false) or
+      open?(state, state.executions[state.execution_claims[claim]])
+  end
+
+  defp open?(state, %{arena: arena}), do: match?(%{open?: true}, state.resources.arenas[arena])
+  defp open?(_state, nil), do: false
+
+  # Grants that a process other than the Store can settle.
+  defp settled?(state, :store), do: settled?(state.resources.tally)
+
+  defp settled?(state, run) do
+    case state.resources.runs[run] do
+      nil -> true
+      record -> settled?(record.tally)
+    end
+  end
+
+  defp settled?(tally), do: tally.pending == tally.open_pending
+
+  # An execution that has died or lost its authority releases what it holds.
+  defp held_by_waits?(state, domain) do
+    Enum.all?(state.executions, fn {lease, %{arena: arena, worker: worker}} ->
+      case state.resources.arenas[arena] do
+        %{open?: true, run: run} ->
+          outside?(domain, run) or
+            Shared.resource_execution_current?(state, lease, worker)
+
+        _ ->
+          true
+      end
+    end)
+  end
+
+  defp outside?(:store, _run), do: false
+  defp outside?(domain, run), do: domain !== run
+
+  defp stalled(%{credit: %{waits: waits}}) when map_size(waits) == 0, do: nil
+
+  defp stalled(state) do
+    capped =
+      if map_size(state.credit.capped) > 0,
+        do: Enum.find(Map.keys(state.credit.capped), &capped?(state, &1))
+
+    cond do
+      capped -> capped
+      waiting?(state.resources.tally) -> :store
+      true -> nil
+    end
+  end
+
+  # Only room under its own cap helps any wait of `run`.
+  defp capped?(state, run) do
+    waiting?(state.resources.runs[run].tally) and
+      (
+        ledger = ResourceManager.ledger(state)
+        Enum.all?(waits(state, run), &Resources.run_bound?(ledger, &1))
+      )
+  end
+
+  defp waiting?(tally), do: tally.waiting == tally.open
+
+  # The waits for credit in `domain`, the oldest arena first.
+  defp waits(state, domain) do
+    arenas = for {arena, %{run: run}} <- state.credit.waits, not outside?(domain, run), do: arena
+    Enum.sort_by(arenas, &state.resources.arenas[&1].order)
+  end
+
+  defp level(state, domain), do: Resources.level(ResourceManager.ledger(state), domain)
+
+  defp step(state, domain, level) do
+    waits = waits(state, domain)
+    untried = Enum.filter(waits, &(state.credit.tried[&1] != level))
+
+    case Enum.reject(waits, &state.resources.arenas[&1].pressed?) do
+      [] when untried != [] -> ask(state, domain, level, untried)
+      [] -> end_stall(state, domain, waits)
+      unpressed -> press(state, unpressed)
+    end
+  end
+
+  defp press(state, arenas) do
+    resources = Enum.reduce(arenas, state.resources, &Resources.press(&2, &1))
+    tried = Map.drop(state.credit.tried, arenas)
+    credit = %{state.credit | tried: tried, version: state.credit.version + 1}
+    %{state | resources: resources, credit: credit}
+  end
+
+  defp ask(state, domain, level, arenas) do
+    case Enum.filter(arenas, &MapSet.member?(state.credit.disturbed, &1)) do
+      [] -> Enum.reduce(arenas, state, &ask_one(&2, domain, level, &1))
+      [arena | _] -> ask_one(state, domain, level, arena)
+    end
+  end
+
+  defp ask_one(state, domain, level, arena) do
+    notify(state.credit.waits[arena], :retry)
+    state = leave(state, arena)
+    credit = state.credit
+
+    credit = %{
+      credit
+      | asked: Map.put(credit.asked, arena, domain),
+        tried: Map.put(credit.tried, arena, level),
+        disturbed: MapSet.delete(credit.disturbed, arena)
+    }
+
+    %{state | credit: credit}
+  end
+
+  defp end_stall(state, domain, waits) do
+    case SourceManager.give_up(state, domain) do
+      {true, state} -> state
+      {false, state} -> yield(state, domain, waits)
+    end
+  end
+
+  defp yield(state, domain, waits) do
+    ledger = ResourceManager.ledger(state)
+    bound? = &(domain == :store and Resources.run_bound?(ledger, &1))
+    arena = Enum.find(waits, hd(waits), &(not bound?.(&1)))
+
+    ledger
+    |> Resources.yields(arena)
+    |> Enum.reduce(state, fn arena, state ->
+      notify(state.credit.waits[arena], :limit)
+      drop(state, arena)
+    end)
+  end
+
+  defp disturb(state, nil), do: state
+
+  defp disturb(state, {pid, before}) do
+    Enum.reduce(state.credit.asked, state, fn {arena, domain}, state ->
+      if undisturbed?(state, arena, domain, pid, before),
+        do: state,
+        else: disturb_one(state, arena)
+    end)
+  end
+
+  defp disturb_one(state, arena) do
+    disturbed = MapSet.put(state.credit.disturbed, arena)
+    untry(%{state | credit: %{state.credit | disturbed: disturbed}}, arena)
+  end
+
+  defp undisturbed?(_state, _arena, _domain, nil, _before), do: true
+
+  # What another execution holds for a moment can be what refuses an arena that
+  # asks. So can, for one that its run's cap limits, the Store's budget.
+  defp undisturbed?(state, arena, domain, pid, before) do
+    if state.resources.arenas[arena].lease == state.execution_workers[pid],
+      do: domain == :store or Resources.run_bound?(ResourceManager.ledger(state), arena),
+      else: level(state, domain) == before[domain]
+  end
+
+  defp untry(state, arena),
+    do: %{state | credit: %{state.credit | tried: Map.delete(state.credit.tried, arena)}}
+
+  # A large release can pay for any wait; small ones are found by asking again.
+  defp wake(state, used) do
+    if used - state.resources.used >= Resources.small(state.resources),
+      do: %{state | credit: %{state.credit | waits: wake_all(state.credit.waits)}},
+      else: state
+  end
+
+  defp wake_all(waits) do
+    Map.new(waits, fn {arena, wait} ->
+      if not wait.woken?, do: notify(wait, :retry)
+      {arena, %{wait | woken?: true}}
+    end)
+  end
+
+  defp notify(%{worker: worker, ref: ref}, reply), do: send(worker, {:crawler_credit, ref, reply})
+
+  defp leave(state, arena) do
+    case Map.pop(state.credit.waits, arena) do
+      {nil, _} ->
+        state
+
+      {wait, waits} ->
+        resources = Resources.granted(state.resources, arena)
+        resources = Enum.reduce(wait.ancestors, resources, &Resources.unblock(&2, &1))
+        capped = cap(state.credit.capped, resources, wait.run, -1)
+        credit = %{state.credit | waits: waits, capped: capped}
+        %{state | resources: resources, credit: %{credit | version: credit.version + 1}}
+    end
+  end
+
+  # How many waits each run has whose cap is below the Store's.
+  defp cap(capped, resources, run, change) do
+    count = Map.get(capped, run, 0) + change
+
+    cond do
+      change > 0 and resources.runs[run].limit >= resources.limit -> capped
+      count > 0 -> Map.put(capped, run, count)
+      true -> Map.delete(capped, run)
+    end
+  end
+
+  @doc """
+  The arenas of the executions whose callbacks run the one that `observer` started.
+  They hold what they have until it ends.
+  """
+  def ancestors(state, observer) do
+    with lease when not is_nil(lease) <- state.execution_workers[observer],
+         %{arena: arena, observer: observer} <- state.executions[lease],
+         do: [arena | ancestors(state, observer)],
+         else: (_ -> [])
+  end
+end

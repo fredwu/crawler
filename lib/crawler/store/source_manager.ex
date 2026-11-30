@@ -22,7 +22,9 @@ defmodule Crawler.Store.SourceManager do
     with {:ok, ref} <- input_receipt(command),
          {:ok, grant} <- incoming_grant(state, opts, worker, ref) do
       {reply, state} = funded_request(state, opts, command, grant)
-      {reply, defer_release(state, ref)}
+      state = defer_release(state, ref)
+      waits? = match?({:waiting, _attempt}, reply)
+      {reply, if(waits?, do: ResourceManager.blocked(state, worker, true), else: state)}
     else
       error -> {error, state}
     end
@@ -492,6 +494,25 @@ defmodule Crawler.Store.SourceManager do
     end
   end
 
+  @doc """
+  Gives up every cache of `domain`, the Store or a run, that no execution uses.
+  Answers whether there was one.
+  """
+  def give_up(state, domain) do
+    idle =
+      for {id, row} <- state.source_caches,
+          idle?(row) and (domain == :store or row.run === domain),
+          do: {id, row}
+
+    state =
+      Enum.reduce(idle, state, fn {id, row}, state ->
+        order = Ring.delete(state.source_cache_order, id)
+        evict(%{state | source_cache_order: order}, id, row)
+      end)
+
+    {idle != [], state}
+  end
+
   defp pressure(state, {scope, generation} = run, record) do
     options = ResourceManager.options(state, %{scope: scope, generation: generation})
     free = Resources.capacity(state.resources, run, options)
@@ -959,21 +980,26 @@ defmodule Crawler.Store.SourceManager do
   end
 
   defp effect({:wake, target, lease, reason}, state, id) do
-    case state.executions[lease] do
-      %{worker: worker} -> send(worker, {:crawler_source_cache, id, target, lease, reason})
-      _ -> :ok
-    end
-
-    maybe_unlink(state, id, lease)
+    state
+    |> wake(lease, {:crawler_source_cache, id, target, lease, reason})
+    |> maybe_unlink(id, lease)
   end
 
   defp effect({:wake, id, target, lease, reason}, state, id) do
-    case state.executions[lease] do
-      %{worker: worker} -> send(worker, {:crawler_decoded_source, id, target, lease, reason})
-      _ -> :ok
-    end
+    state
+    |> wake(lease, {:crawler_decoded_source, id, target, lease, reason})
+    |> maybe_unlink(id, lease)
+  end
 
-    maybe_unlink(state, id, lease)
+  defp wake(state, lease, message) do
+    case state.executions[lease] do
+      %{worker: worker} ->
+        send(worker, message)
+        ResourceManager.blocked(state, worker, false)
+
+      _ ->
+        state
+    end
   end
 
   defp transition_link(state, id, row, _cell, {:acquire, _, _, lease, _}, result)

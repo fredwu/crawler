@@ -147,6 +147,8 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
             2000 -> flunk("decoder death did not wake its waiter")
           end
 
+          refute waiting?(lease)
+
           assert {:decode, token} = Store.acquire_decoded(opts, make_ref())
           assert elem(token, 1) === target
           {body, checkpoint, ownership} = decode(response.body, opts)
@@ -156,6 +158,8 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
       end)
 
     assert_receive {:waiting, target, waiter_lease}
+    assert waiting?(waiter_lease)
+    refute waiting?(producer_lease)
     Process.exit(executor, :kill)
     assert Task.await(producer) == :producer_down
     assert Task.await(waiter) == :ok
@@ -309,6 +313,11 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
       _entry -> []
     end)
     |> then(&Map.take(state.scheduler.representations, &1))
+  end
+
+  defp waiting?(lease) do
+    state = :sys.get_state(Store)
+    state.resources.arenas[state.executions[lease].arena].waiting?
   end
 
   defp leases_released?(leases) do

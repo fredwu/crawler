@@ -6,6 +6,7 @@ defmodule Crawler.Store.Server.Executions do
   # `execution_*`, `pending_executions`, and `waiting_*`.
 
   alias Crawler.Store.Authority
+  alias Crawler.Store.CreditWaits
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.ResourceOps
   alias Crawler.Store.Resources
@@ -14,6 +15,7 @@ defmodule Crawler.Store.Server.Executions do
   alias Crawler.Store.Server.Css
   alias Crawler.Store.Server.Robots
   alias Crawler.Store.Server.Shared
+  alias Crawler.Store.SourceManager
 
   import Crawler.Store.ResourceOps, only: [is_size: 1]
 
@@ -352,11 +354,8 @@ defmodule Crawler.Store.Server.Executions do
         reply_acquired(state, opts, lease, worker)
 
       {{:blocked, _key}, _resources, _effects} ->
-        cond do
-          ResourceManager.releasable?(state) -> {:reply, {:error, :credit_busy}, state}
-          preparation? -> {:reply, {:error, {:limit, :max_retained_bytes}}, state}
-          true -> {:reply, {:error, {:limit, :production_headroom}}, state}
-        end
+        key = if preparation?, do: :max_retained_bytes, else: :production_headroom
+        blocked_reply(state, opts, {:error, {:limit, key}})
 
       {reason, _resources, _effects} ->
         reason =
@@ -421,24 +420,61 @@ defmodule Crawler.Store.Server.Executions do
     end
   end
 
-  defp reply_acquired(state, %{execution_reserve: specs}, lease, worker) do
+  defp reply_acquired(state, %{execution_reserve: specs} = opts, lease, worker) do
     ops = Enum.map(specs, fn {kind, bytes} -> {:reserve, kind, bytes, worker} end)
     {reserved, state} = ResourceOps.run(state, lease, worker, ops, [], true, false)
 
     # A start whose first reservations wait for credit is undone, so the caller
     # starts again once credit frees.
-    case ResourceManager.credit_reply(state, reserved, lease) do
-      {:error, :credit_busy} = busy ->
-        arena = state.executions[lease].arena
-        {_, state} = ResourceManager.transition(state, Resources.close(state.resources, arena))
-        {:reply, busy, release_execution(state, lease)}
-
-      reserved ->
-        {:reply, {:ok, lease, reserved}, state}
+    if reserved == {:error, {:limit, :max_retained_bytes}} do
+      arena = state.executions[lease].arena
+      {_, undone} = ResourceManager.transition(state, Resources.close(state.resources, arena))
+      blocked_reply(release_execution(undone, lease), opts, reserved)
+    else
+      {:reply, {:ok, lease, reserved}, begun(state, opts)}
     end
   end
 
-  defp reply_acquired(state, _opts, lease, _worker), do: {:reply, {:ok, lease}, state}
+  defp reply_acquired(state, opts, lease, _worker),
+    do: {:reply, {:ok, lease}, begun(state, opts)}
+
+  # A worker that waits to begin holds no arena. It waits while credit can still be
+  # released, for which the caches that no execution uses are given up. When its
+  # run's cap is what it exceeds, only credit of that run helps.
+  defp blocked_reply(state, opts, limit) do
+    waits = mark_claim(state, opts, true)
+    held = CreditWaits.ancestors(state, opts[:execution_observer])
+    domain = blocked_domain(state, opts)
+
+    waits =
+      if ResourceManager.releasable?(waits, domain, held),
+        do: waits,
+        else: elem(SourceManager.give_up(waits, domain), 1)
+
+    if ResourceManager.releasable?(waits, domain, held),
+      do: {:reply, {:error, :credit_busy}, waits},
+      else: {:reply, limit, mark_claim(waits, opts, false)}
+  end
+
+  defp blocked_domain(state, opts) do
+    run = {opts[:scope], opts[:generation]}
+    capacity = Resources.capacity(state.resources, run, ResourceManager.options(state, opts))
+    if capacity.run < capacity.global, do: run, else: :store
+  end
+
+  defp begun(state, opts), do: mark_claim(state, opts, false)
+
+  defp mark_claim(state, opts, blocked?) do
+    case state.scheduler_workers[opts[:scheduler_claim]] do
+      nil ->
+        state
+
+      record ->
+        record = Map.put(record, :blocked?, blocked?)
+        workers = Map.put(state.scheduler_workers, opts.scheduler_claim, record)
+        %{state | scheduler_workers: workers}
+    end
+  end
 
   defp execution_acquisition_error(reason) do
     case reason do

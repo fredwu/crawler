@@ -55,12 +55,11 @@ defmodule Crawler.Store.Resources do
     :control
   ]
   @unit 4_096
-  # Open arenas, those that wait for credit, undelivered grants, and those of
-  # them that open arenas made to the ledger's owner; kept for the Store and for
-  # each run. The owner settles a grant only when its maker asks. Any other
-  # process can settle one while its maker waits. `resumed` counts the waits that
-  # ended, so a stall that a later one follows is not taken for the same.
-  @tally %{open: 0, waiting: 0, pending: 0, open_pending: 0, resumed: 0}
+  # Open arenas, those that wait, undelivered grants, and those of them that open
+  # arenas made to the ledger's owner; kept for the Store and for each run. The
+  # owner settles a grant only when its maker asks. Any other process can settle
+  # one while its maker waits.
+  @tally %{open: 0, waiting: 0, pending: 0, open_pending: 0}
   defstruct limit: 67_108_864,
             used: 0,
             open_arenas: 0,
@@ -175,8 +174,6 @@ defmodule Crawler.Store.Resources do
       open?: true,
       pressed?: false,
       waiting?: false,
-      stall: nil,
-      gives_way?: false,
       pending: 0,
       order: state.arena_next,
       body: nil,
@@ -274,7 +271,10 @@ defmodule Crawler.Store.Resources do
 
   defp partial_floor(state, run), do: div(min(state.limit, state.runs[run].limit), 8)
 
-  @doc "Ends the wait that `press/2` started."
+  @doc "Marks an arena that waits for credit."
+  def await(state, arena), do: waiting(state, arena, true)
+
+  @doc "Ends any wait of `arena`."
   def granted(state, arena), do: waiting(state, arena, false)
 
   @doc """
@@ -282,13 +282,17 @@ defmodule Crawler.Store.Resources do
   release credit before that work does, but it is not the one to give way.
   """
   def block(state, arena), do: waiting(state, arena, true, :work)
-  def unblock(state, arena), do: waiting(state, arena, false)
+
+  def unblock(state, arena),
+    do: if(is_map_key(state.waiters, arena), do: state, else: waiting(state, arena, false))
 
   defp waiting(state, arena, waiting?, reason \\ :credit) do
     case state.arenas[arena] do
-      # A wait for work that follows one for credit is not that one.
-      %{open?: true, waiting?: true} when waiting? and reason == :work ->
-        state |> waiting(arena, false) |> wait(arena, true, reason)
+      # A wait of one kind that follows one of the other is not that one.
+      %{open?: true, waiting?: true} when waiting? ->
+        if is_map_key(state.waiters, arena) == (reason == :credit),
+          do: state,
+          else: state |> wait(arena, false, reason) |> wait(arena, true, reason)
 
       %{open?: true, waiting?: before} when before != waiting? ->
         wait(state, arena, waiting?, reason)
@@ -299,7 +303,7 @@ defmodule Crawler.Store.Resources do
   end
 
   defp wait(state, arena, waiting?, reason) do
-    record = %{state.arenas[arena] | waiting?: waiting?, stall: nil, gives_way?: false}
+    record = %{state.arenas[arena] | waiting?: waiting?}
 
     waiters =
       if waiting? and reason == :credit,
@@ -309,36 +313,46 @@ defmodule Crawler.Store.Resources do
     tally(
       %{state | arenas: Map.put(state.arenas, arena, record), waiters: waiters},
       record.run,
-      if(waiting?, do: %{waiting: 1}, else: %{waiting: -1, resumed: 1})
+      %{waiting: if(waiting?, do: 1, else: -1)}
     )
   end
 
   @doc """
-  Whether `arena`, which waits, can only be helped by other waits: every open
-  arena that could release what it needs waits too, and no grant that another
-  process can still settle is left.
+  Everything in the ledger and its budget that a reservation of `domain`, the
+  Store or a run, can be refused for. At the same level, a request that was
+  refused is refused again.
   """
-  def stalled?(state, arena) do
-    run = state.arenas[arena].run
-    tally = if run_bound?(state, arena), do: state.runs[run].tally, else: state.tally
-    tally.waiting == tally.open and tally.pending == tally.open_pending
+  def level(%{budget: budget} = state, :store),
+    do: {state.used, budget.global, needs(state, :store)}
+
+  def level(%{budget: budget} = state, run) do
+    record = state.runs[run]
+    {record.used, budget.run.(run), needs(state, run)}
+  end
+
+  defp needs(state, domain) do
+    needs =
+      for arena <- large_in(state, domain), do: {state.large[arena], need(state, arena, domain)}
+
+    Enum.sort(needs)
   end
 
   @doc """
-  Ends a stall that holds `arena`: marks the waits that have to give way. Large
+  The waits that have to give way for a stall that holds `arena` to end. Large
   ones keep their turn in the order in which they became large: the newest give
-  way until the oldest can get what it may still need, at least one of them.
-  Arenas that hold little give way one at a time, the youngest first, and only
-  when no large one waits: their failure would release little.
+  way until the oldest can get what it may still need. Where they release too
+  little for that, such as a body that the Store holds too, the youngest of the
+  arenas that hold little gives way, if all waits together release enough, and
+  otherwise the newest large one. Without a large wait it is always the youngest.
   """
-  def give_way(state, arena) do
+  def yields(state, arena) do
+    small = waits(state, arena, Map.drop(state.waiters, Map.keys(state.large)))
+
     case waits(state, arena, state.large) do
-      [] -> state |> waits(arena, state.waiters) |> Enum.take(-1) |> mark_waits(state)
-      large -> large |> excess(state) |> mark_waits(state)
+      [] -> Enum.take(small, -1)
+      large -> excess(large, small, state)
     end
   end
-
-  def gives_way?(state, arena), do: state.arenas[arena].gives_way?
 
   # The credit waits among `orders` that the same cap limits, the oldest first.
   defp waits(state, arena, orders) do
@@ -351,12 +365,12 @@ defmodule Crawler.Store.Resources do
         do: other
   end
 
-  # The newest waits whose release pays what the oldest can still need. What the
-  # others want is not known, so they keep their turn.
-  defp excess([_lone] = waits, _state), do: waits
+  # What the waits other than the oldest want is not known, so they keep their turn
+  # when their release is not needed.
+  defp excess([lone], [], _state), do: [lone]
 
-  defp excess([oldest | younger], state) do
-    {given, _state} =
+  defp excess([oldest | younger], small, state) do
+    {given, rest} =
       younger
       |> Enum.reverse()
       |> Enum.reduce_while({[], state}, fn arena, {given, state} ->
@@ -365,7 +379,19 @@ defmodule Crawler.Store.Resources do
           else: {:halt, {given, state}}
       end)
 
-    given
+    cond do
+      given != [] and fits?(rest, oldest) ->
+        given
+
+      small != [] and fits?(Enum.reduce(small, rest, &without(&2, &1)), oldest) ->
+        Enum.take(small, -1)
+
+      given != [] ->
+        Enum.take(given, -1)
+
+      true ->
+        [oldest]
+    end
   end
 
   # Whether the Store and the run would grow `arena` by what it can still need: the
@@ -393,6 +419,7 @@ defmodule Crawler.Store.Resources do
   # that another process holds, stays.
   defp without(state, arena) do
     state = account(state, state.arenas[arena].run, -released(state, arena))
+    state = tally(state, state.arenas[arena].run, %{open: -1})
     %{state | large: Map.delete(state.large, arena), open_arenas: state.open_arenas - 1}
   end
 
@@ -416,44 +443,6 @@ defmodule Crawler.Store.Resources do
     do: receipt.metadata + (receipt.actual || receipt.capacity)
 
   defp sole_bytes(_receipt), do: 0
-
-  defp mark_waits(waits, state) do
-    Enum.reduce(waits, state, fn arena, state ->
-      record = %{state.arenas[arena] | gives_way?: true}
-      %{state | arenas: Map.put(state.arenas, arena, record)}
-    end)
-  end
-
-  @doc """
-  Records what `arena` sees while stalled, and answers for how long it has seen
-  the same, in milliseconds.
-  """
-  def mark(state, arena, external, now) do
-    record = state.arenas[arena]
-    run = state.runs[record.run]
-
-    seen =
-      if run_bound?(state, arena),
-        do: {run.used, external.run, run.tally.resumed},
-        else: {state.used, external.global, state.tally.resumed}
-
-    since =
-      case record.stall do
-        {^seen, since} -> since
-        _ -> now
-      end
-
-    arenas = Map.put(state.arenas, arena, %{record | stall: {seen, since}})
-    {now - since, %{state | arenas: arenas}}
-  end
-
-  @doc "Forgets what `arena` saw, because it is not stalled now."
-  def unmark(state, arena) do
-    case state.arenas[arena] do
-      %{stall: nil} -> state
-      record -> %{state | arenas: Map.put(state.arenas, arena, %{record | stall: nil})}
-    end
-  end
 
   defp tally(state, run, changes) do
     state = %{state | tally: Map.merge(state.tally, changes, fn _key, a, b -> a + b end)}
@@ -511,7 +500,8 @@ defmodule Crawler.Store.Resources do
     end
   end
 
-  defp small(state), do: div(state.limit, 64)
+  @doc "The share of the Store's credit that an arena may hold without being large."
+  def small(state), do: div(state.limit, 64)
 
   @doc """
   Lets an arena that has waited for credit draw into the margin that large
@@ -538,8 +528,8 @@ defmodule Crawler.Store.Resources do
     run = state.arenas[arena].run
     record = state.runs[run]
 
-    record.limit - record.used - budget.run.(run) - owed(state, arena, in_run(state, run)) <
-      state.limit - state.used - budget.global - owed(state, arena, Map.keys(state.large))
+    record.limit - record.used - budget.run.(run) - owed(state, arena, run) <
+      state.limit - state.used - budget.global - owed(state, arena, :store)
   end
 
   defp headroom(%{budget: nil}, _arena, _needed), do: 0
@@ -572,18 +562,26 @@ defmodule Crawler.Store.Resources do
       min(global, run_room) - reserve
     else
       min(
-        global - max(reserve, owed(state, arena, Map.keys(state.large))),
-        run_room - max(reserve, owed(state, arena, in_run(state, run)))
+        global - max(reserve, owed(state, arena, :store)),
+        run_room - max(reserve, owed(state, arena, run))
       )
     end
   end
 
-  defp in_run(state, run),
+  defp large_in(state, :store), do: Map.keys(state.large)
+
+  defp large_in(state, run),
     do: for({arena, _order} <- state.large, state.arenas[arena].run == run, do: arena)
 
-  # What `arena` leaves for the oldest of `large` that can still need credit.
-  defp owed(state, arena, large) do
-    case for(other <- large, need = need(state, other), do: {state.large[other], need}) do
+  # What `arena` leaves for the oldest large arena of `domain`, the Store or a run,
+  # that can still need credit.
+  defp owed(state, arena, domain) do
+    needs =
+      for other <- large_in(state, domain),
+          need = need(state, other, domain),
+          do: {state.large[other], need}
+
+    case needs do
       [] ->
         0
 
@@ -597,20 +595,22 @@ defmodule Crawler.Store.Resources do
   end
 
   # What arenas that are not large may still take without leaving `need`.
-  defp small_room(state) do
-    others = state.open_arenas - map_size(state.large)
+  defp small_room(state, domain) do
+    open = if domain == :store, do: state.open_arenas, else: state.runs[domain].tally.open
+    others = open - length(large_in(state, domain))
     min(small(state) * others, div(state.limit, 8))
   end
 
   # An arena with its body needs the partial credit that it works in, until it
-  # has had it; after that it needs no more.
-  defp need(state, arena) do
+  # has had it; after that it needs no more, unless it waits again.
+  defp need(state, arena, domain) do
     %{body: body, body_cap: cap, partial?: partial?, run: run} = state.arenas[arena]
     margin = partial_floor(state, run)
+    waits? = is_map_key(state.waiters, arena)
 
     case state.receipts[body] do
-      %{actual: nil, capacity: capacity} -> max(cap - capacity, 0) + small_room(state)
-      %{actual: _} when not partial? -> margin + div(margin, 4)
+      %{actual: nil, capacity: capacity} -> max(cap - capacity, 0) + small_room(state, domain)
+      %{actual: _} when not partial? or waits? -> margin + div(margin, 4)
       _ -> nil
     end
   end
@@ -1012,7 +1012,12 @@ defmodule Crawler.Store.Resources do
 
         state = spend(state, arena, cost)
         record = state.arenas[arena]
-        record = if kind == :response, do: %{record | body: ref}, else: record
+
+        # The first response is the body. Later ones are copies of messages.
+        record =
+          if kind == :response and not is_map_key(state.receipts, record.body),
+            do: %{record | body: ref},
+            else: record
 
         state = %{
           state

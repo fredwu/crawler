@@ -3,17 +3,12 @@ defmodule Crawler.Store.ResourceManager do
 
   alias Crawler.Frontier
   alias Crawler.Store.Authority
+  alias Crawler.Store.CreditWaits
   alias Crawler.Store.DB
   alias Crawler.Store.Holds
   alias Crawler.Store.Page
   alias Crawler.Store.Resources
   alias Crawler.Store.State
-
-  # How long a stalled ledger must stay the same, in milliseconds, and how long
-  # when an earlier stall has just ended and left this one.
-  @stall 250
-  @next_stall 100
-  @stall_memory 1_000
 
   @doc """
   The most one execution may hold: its arena's cap. An execution starts with no
@@ -25,13 +20,18 @@ defmodule Crawler.Store.ResourceManager do
   def body_envelope(opts), do: 2 * opts.max_body + 65_536
 
   @doc """
-  Turns a reservation that current credit cannot pay into `{:error, :credit_busy}`
-  while other work holds credit that it will release, so the caller can wait.
+  Turns a reservation that current credit cannot pay into `{:error, :credit_busy}`,
+  so the caller can wait. An execution always waits: the Store ends its wait, with
+  the limit, when nothing can help it (`Crawler.Store.CreditWaits`). Another caller
+  waits while other work can release credit.
   """
   def credit_reply(state, reply, lease \\ nil)
 
-  def credit_reply(state, {:error, {:limit, :max_retained_bytes}} = reply, lease),
-    do: if(credit_waits?(state, lease), do: {:error, :credit_busy}, else: reply)
+  def credit_reply(state, {:error, {:limit, :max_retained_bytes}} = reply, lease) do
+    if is_map_key(state.executions, lease) or credit_waits?(state, nil),
+      do: {:error, :credit_busy},
+      else: reply
+  end
 
   def credit_reply(_state, reply, _lease), do: reply
 
@@ -67,14 +67,9 @@ defmodule Crawler.Store.ResourceManager do
   arena, nothing it can wait for frees that cap.
   """
   def credit_waits?(state, lease \\ nil) do
-    (state.resources.open_arenas > 1 or settling?(state.resources.tally) or
-       MapSet.size(state.draining_holders) > 0 or
-       Crawler.Frontier.Ring.size(state.retiring_runs) > 0) and
+    (state.resources.open_arenas > 1 or not CreditWaits.quiet?(state, :store)) and
       not alone_at_run_cap?(state, lease)
   end
-
-  # Grants that a process other than the Store can settle.
-  defp settling?(tally), do: tally.pending > tally.open_pending
 
   @doc """
   Marks the execution of `worker` while it waits for the result of other work, so
@@ -90,57 +85,6 @@ defmodule Crawler.Store.ResourceManager do
     end
   end
 
-  @doc """
-  Answers an execution that keeps waiting for credit. When nothing that it waits
-  for can progress, it fails with the limit, and its release lets the others go
-  on. It must see the same ledger for a while: a wait can have ended without its
-  arena having grown, and a process that has ended its work can still be about to
-  release what it holds.
-  """
-  def credit_stall(state, lease) do
-    %{arena: arena} = state.executions[lease]
-    ledger = ledger(state)
-
-    cond do
-      Resources.gives_way?(ledger, arena) ->
-        {{:error, {:limit, :max_retained_bytes}}, state}
-
-      Crawler.Frontier.Ring.size(state.retiring_runs) == 0 and Resources.stalled?(ledger, arena) ->
-        mark_stall(state, ledger, arena)
-
-      true ->
-        {:ok, %{state | resources: Resources.unmark(state.resources, arena)}}
-    end
-  end
-
-  defp mark_stall(state, ledger, arena) do
-    external = %{
-      global: ledger.budget.global,
-      run: ledger.budget.run.(ledger.arenas[arena].run)
-    }
-
-    now = System.monotonic_time(:millisecond)
-    {time, ledger} = Resources.mark(ledger, arena, external, now)
-
-    if time >= patience(state, now) do
-      ledger = Resources.give_way(ledger, arena)
-
-      reply =
-        if Resources.gives_way?(ledger, arena),
-          do: {:error, {:limit, :max_retained_bytes}},
-          else: :ok
-
-      {reply, %{state | resources: %{ledger | budget: nil}, stalled_at: now}}
-    else
-      {:ok, %{state | resources: %{ledger | budget: nil}}}
-    end
-  end
-
-  defp patience(%{stalled_at: at}, now) when is_integer(at) and now - at < @stall_memory,
-    do: @next_stall
-
-  defp patience(_state, _now), do: @stall
-
   defp alone_at_run_cap?(state, lease) do
     with %{arena: arena} <- state.executions[lease],
          %{run: run} <- state.resources.arenas[arena],
@@ -151,10 +95,23 @@ defmodule Crawler.Store.ResourceManager do
     end
   end
 
-  def releasable?(state),
-    do:
-      state.resources.open_arenas > 0 or state.resources.pending_grants > 0 or
-        Crawler.Frontier.Ring.size(state.retiring_runs) > 0
+  @doc """
+  Whether an open arena, or anything else that the Store knows of, can release
+  credit in `domain`, the Store or a run. The arenas `held` wait for the caller.
+  """
+  def releasable?(state, domain \\ :store, held \\ []) do
+    held = Enum.count(held, &(domain == :store or state.resources.arenas[&1].run === domain))
+    open_arenas(state.resources, domain) > held or not CreditWaits.quiet?(state, domain)
+  end
+
+  defp open_arenas(resources, :store), do: resources.open_arenas
+
+  defp open_arenas(%{runs: runs}, run) do
+    case runs[run] do
+      nil -> 0
+      record -> record.tally.open
+    end
+  end
 
   def options(state, opts) do
     Map.merge(opts, %{
@@ -332,7 +289,7 @@ defmodule Crawler.Store.ResourceManager do
 
   defp effect({:revoke_arena, arena}, state) do
     Authority.revoke_arena(arena)
-    state
+    CreditWaits.drop(state, arena)
   end
 
   defp effect({:drop_arena, arena}, state) do
@@ -358,6 +315,6 @@ defmodule Crawler.Store.ResourceManager do
     state
   end
 
-  # Executions that wait for credit ask again; freed credit wakes no one.
+  # `Crawler.Store.CreditWaits.settle/2` sees what a turn freed at its end.
   defp effect(:credit, state), do: state
 end

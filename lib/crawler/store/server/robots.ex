@@ -29,7 +29,7 @@ defmodule Crawler.Store.Server.Robots do
           {:reply, :owner, drop_receipt(state, {scope, generation}, origin)}
 
         {{:noreply, :wait}, state} ->
-          {:noreply, ResourceManager.blocked(state, pid, true)}
+          {:noreply, wait_for_owner(state, pid, get_in(state.robots, [scope, origin]))}
       end
     else
       {:reply, {:error, :stale}, state}
@@ -111,6 +111,13 @@ defmodule Crawler.Store.Server.Robots do
       _ ->
         {:noreply, state}
     end
+  end
+
+  # An owner without an execution does not wait for credit that others hold.
+  defp wait_for_owner(state, pid, {:loading, _ref, owner, _queue, _waiters}) do
+    if Map.has_key?(state.execution_workers, owner),
+      do: ResourceManager.blocked(state, pid, true),
+      else: state
   end
 
   defp expire(state, {scope, generation} = run, origin, receipt, entry) do

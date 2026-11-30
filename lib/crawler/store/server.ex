@@ -13,6 +13,7 @@ defmodule Crawler.Store.Server do
   alias Crawler.Robots.Rules
   alias Crawler.Store.Authority
   alias Crawler.Store.Claims
+  alias Crawler.Store.CreditWaits
   alias Crawler.Store.DB
   alias Crawler.Store.Holds
   alias Crawler.Store.PageCandidates
@@ -54,24 +55,30 @@ defmodule Crawler.Store.Server do
   end
 
   @impl true
-  def handle_call(request, from, state),
-    do: request |> route_call(from, state) |> publish()
+  def handle_call({:end_credit_wait, _lease} = request, from, state),
+    do: take_call(request, from, state)
+
+  def handle_call(request, {pid, _} = from, state),
+    do: take_call(request, from, CreditWaits.active(state, pid))
+
+  defp take_call(request, {pid, _} = from, state),
+    do: request |> route_call(from, state) |> publish(CreditWaits.observe(state, pid))
 
   @impl true
   def handle_cast(request, state),
-    do: request |> route_cast(state) |> publish()
+    do: request |> route_cast(state) |> publish(CreditWaits.observe(state))
 
   @impl true
   def handle_info(message, state),
-    do: message |> route_info(state) |> publish()
+    do: message |> route_info(state) |> publish(CreditWaits.observe(state))
 
   # Writes the Authority mirror before the turn ends, so a reply never precedes
   # the mirror of the transition it reports.
-  defp publish({:reply, reply, state}),
-    do: {:reply, reply, state |> ResourceManager.close_budget() |> Authority.sync()}
+  defp publish({:reply, reply, state}, before), do: {:reply, reply, settle(state, before)}
+  defp publish({:noreply, state}, before), do: {:noreply, settle(state, before)}
 
-  defp publish({:noreply, state}),
-    do: {:noreply, state |> ResourceManager.close_budget() |> Authority.sync()}
+  defp settle(state, before),
+    do: state |> ResourceManager.close_budget() |> Authority.sync() |> CreditWaits.settle(before)
 
   defp route_call({:execution, lease, request}, {worker, _} = from, state) do
     if Authority.execution_current?(lease, worker) do
@@ -133,8 +140,9 @@ defmodule Crawler.Store.Server do
 
     state = Css.runner_down(state, ref, pid)
 
+    # Another monitor of the same process can report its end first.
     state =
-      if state.resource_refs[ref] == pid do
+      if Map.has_key?(state.resource_monitors, pid) do
         state |> Crawler.Store.Returns.caller_down(pid) |> ResourceManager.holder_down(pid)
       else
         state
@@ -269,9 +277,8 @@ defmodule Crawler.Store.Server do
     ops_reset: Scopes,
     pending_count: Scopes,
     prepare_control: Jobs,
-    press_credit: Grants,
-    credit_granted: Grants,
-    credit_blocked: Grants,
+    await_credit: Grants,
+    end_credit_wait: Grants,
     prepare_execution_return: Executions,
     processed: Pages,
     publish_source: Jobs,
@@ -311,6 +318,7 @@ defmodule Crawler.Store.Server do
   @infos %{
     activate_export_filesystem: Exports,
     crawler_export_finalized: Exports,
+    credit_stalled: Grants,
     credit_unblocked: Grants,
     crawler_filesystem_acquired: Exports,
     crawler_filesystem_staged: Exports,
