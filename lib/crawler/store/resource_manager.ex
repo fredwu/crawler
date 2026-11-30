@@ -78,8 +78,7 @@ defmodule Crawler.Store.ResourceManager do
   def blocked(state, worker, blocked?) do
     with lease when not is_nil(lease) <- state.execution_workers[worker],
          %{arena: arena} <- state.executions[lease] do
-      change = if blocked?, do: &Resources.block/2, else: &Resources.unblock/2
-      %{state | resources: change.(state.resources, arena)}
+      if blocked?, do: CreditWaits.block(state, arena), else: CreditWaits.unblock(state, arena)
     else
       _ -> state
     end
@@ -111,6 +110,13 @@ defmodule Crawler.Store.ResourceManager do
       nil -> 0
       record -> record.tally.open
     end
+  end
+
+  @doc "What a small reservation for the run that `opts` names may still take."
+  def free(state, opts) do
+    run = {opts[:scope], opts[:generation]}
+    capacity = Resources.capacity(state.resources, run, options(state, opts))
+    min(capacity.global, capacity.run)
   end
 
   def options(state, opts) do
@@ -289,7 +295,7 @@ defmodule Crawler.Store.ResourceManager do
 
   defp effect({:revoke_arena, arena}, state) do
     Authority.revoke_arena(arena)
-    CreditWaits.drop(state, arena)
+    state |> CreditWaits.drop(arena) |> CreditWaits.unblock(arena)
   end
 
   defp effect({:drop_arena, arena}, state) do

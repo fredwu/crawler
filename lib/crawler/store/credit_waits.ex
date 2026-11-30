@@ -24,6 +24,7 @@ defmodule Crawler.Store.CreditWaits do
   """
 
   alias Crawler.Frontier.Ring
+  alias Crawler.Store.ExportSource
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.Server.Shared
@@ -31,13 +32,16 @@ defmodule Crawler.Store.CreditWaits do
 
   # `asked` are the arenas that ask again, with their domain, and `tried` the level
   # at which an arena did. `disturbed` are those whose refusal did not count.
-  # `version` counts the waits that begin or end, and `check` is what the pass
-  # through the mailbox must leave as it was.
+  # `blocked` is what an arena that waits for other work waits for, unless that is
+  # work of its own run whose end the Store sees. `version` counts the waits that
+  # begin or end, and `check` is what the pass through the mailbox must leave as it
+  # was.
   defstruct waits: %{},
             capped: %{},
             asked: %{},
             tried: %{},
             disturbed: MapSet.new(),
+            blocked: %{},
             check: nil,
             version: 0
 
@@ -48,8 +52,8 @@ defmodule Crawler.Store.CreditWaits do
          %{open?: true, run: run} <- state.resources.arenas[arena] do
       state = leave(state, arena)
       ancestors = ancestors(state, state.executions[lease].observer)
-      resources = Enum.reduce(ancestors, state.resources, &Resources.block(&2, &1))
-      resources = Resources.await(resources, arena)
+      state = Enum.reduce(ancestors, state, &block(&2, &1, {:child, run}))
+      resources = Resources.await(state.resources, arena)
       resources = if press?, do: Resources.press(resources, arena), else: resources
       wait = %{worker: worker, ref: ref, run: run, ancestors: ancestors, woken?: false}
       credit = state.credit
@@ -84,19 +88,55 @@ defmodule Crawler.Store.CreditWaits do
     %{state | credit: %{credit | asked: Map.delete(credit.asked, arena), disturbed: disturbed}}
   end
 
-  @doc "Notes that `pid` makes a request, so its execution does not wait now."
-  def active(%{resources: %{tally: %{waiting: 0}}} = state, _pid), do: state
+  @doc """
+  Marks `arena`, which waits for other work. `reason` names what it waits for, when
+  that can go on while the arena's own run waits:
 
-  def active(state, pid) do
+    * `{:child, run}` - an execution of `run` that its callback runs, and that waits
+      for credit;
+    * `{:begin, pid, deadline, run, free}` - a process that was refused to begin an
+      execution of `run` when `free` bytes were free;
+    * `{:target, id}` - the outcome of a job;
+    * `{:source, run, representation, lease}` - an export source whose owner has no
+      room for another waiter.
+  """
+  def block(state, arena, reason \\ nil) do
+    credit = state.credit
+    blocked = if reason, do: Map.put(credit.blocked, arena, reason), else: credit.blocked
+    credit = %{credit | blocked: blocked, version: credit.version + 1}
+    %{state | resources: Resources.block(state.resources, arena), credit: credit}
+  end
+
+  @doc "Ends the mark that `block/3` made."
+  def unblock(state, arena) do
+    credit = state.credit
+    credit = %{credit | blocked: Map.delete(credit.blocked, arena), version: credit.version + 1}
+    %{state | resources: Resources.unblock(state.resources, arena), credit: credit}
+  end
+
+  @doc """
+  Notes that `pid` makes `request`, so its execution does not wait now. One that
+  drops what a refused request held still waits for other work.
+  """
+  def active(%{resources: %{tally: %{waiting: 0}}} = state, _pid, _request), do: state
+
+  def active(state, pid, request) do
     with lease when not is_nil(lease) <- state.execution_workers[pid],
          %{arena: arena} <- state.executions[lease] do
-      if is_map_key(state.credit.waits, arena),
-        do: state |> leave(arena) |> untry(arena),
-        else: %{state | resources: Resources.granted(state.resources, arena)}
+      cond do
+        is_map_key(state.credit.waits, arena) -> state |> leave(arena) |> untry(arena)
+        releases?(request) -> state
+        true -> unblock(state, arena)
+      end
     else
       _ -> state
     end
   end
+
+  defp releases?({:release_resource, _receipt, _lease, _holder}), do: true
+  defp releases?({:resources, _authority, [], _release}), do: true
+  defp releases?({:end_credit_wait, _lease}), do: true
+  defp releases?(_request), do: false
 
   @doc "What `settle/2` compares a turn's end with."
   def observe(state, pid \\ nil)
@@ -160,7 +200,7 @@ defmodule Crawler.Store.CreditWaits do
 
   # A worker that waits to begin holds nothing that it could release.
   defp claim_waits?(state, domain, {claim, %{job: %{authority: {scope, generation, _}}} = record}) do
-    outside?(domain, {scope, generation}) or Map.get(record, :blocked?, false) or
+    outside?(domain, {scope, generation}) or is_map_key(record, :blocked) or
       open?(state, state.executions[state.execution_claims[claim]])
   end
 
@@ -185,13 +225,76 @@ defmodule Crawler.Store.CreditWaits do
       case state.resources.arenas[arena] do
         %{open?: true, run: run} ->
           outside?(domain, run) or
-            Shared.resource_execution_current?(state, lease, worker)
+            (Shared.resource_execution_current?(state, lease, worker) and
+               stuck?(state, domain, state.credit.blocked[arena]))
 
         _ ->
           true
       end
     end)
   end
+
+  @doc "Whether what an arena waits for, as `block/3` names it, waits as well."
+  def stuck?(_state, _domain, nil), do: true
+
+  # What another run's wait needs can come from any run.
+  def stuck?(_state, domain, {:child, run}), do: not outside?(domain, run)
+
+  def stuck?(state, domain, {:begin, pid, deadline, run, free}) do
+    not outside?(domain, {run[:scope], run[:generation]}) and Process.alive?(pid) and
+      Crawler.Deadline.check(deadline) == :ok and not could_begin?(state, {run, free})
+  end
+
+  def stuck?(state, _domain, {:source, run, representation, lease}),
+    do: ExportSource.full?(state, run, representation, lease)
+
+  # A job of another run goes on whatever this run waits for.
+  def stuck?(state, domain, {:target, id}) do
+    case state.scheduler.frontier.jobs[id] do
+      %{outcome: nil, job: job} = record ->
+        not outside?(domain, Crawler.Frontier.run_key(job)) and
+          job_stuck?(state, domain, record)
+
+      _ ->
+        false
+    end
+  end
+
+  defp job_stuck?(state, _domain, %{status: {:running, claim}}),
+    do: worker_stuck?(state, state.scheduler_workers[claim])
+
+  defp job_stuck?(state, domain, %{status: {:waiting, {:representation, id}}, job: job}) do
+    case state.scheduler.representations[id] do
+      %{status: :pending, owner: owner} when owner != job.id ->
+        stuck?(state, domain, {:target, owner})
+
+      _ ->
+        false
+    end
+  end
+
+  # The crawl's own queue runs nothing more than its workers.
+  defp job_stuck?(state, domain, %{status: :pending, job: %{authority: {_, _, queue}} = job})
+       when is_pid(queue) do
+    is_pid(Crawler.Job.option(job, :queue_owner)) and
+      Enum.count(state.scheduler_workers, &works_for?(state, &1, queue, domain)) >=
+        Crawler.Job.option(job, :workers)
+  end
+
+  defp job_stuck?(_state, _domain, _record), do: false
+
+  defp works_for?(state, {_claim, %{job: job} = worker}, queue, domain) do
+    elem(job.authority, 2) == queue and
+      not outside?(domain, Crawler.Frontier.run_key(job)) and worker_stuck?(state, worker)
+  end
+
+  # The execution of a worker that has begun is asked about itself.
+  defp worker_stuck?(_state, nil), do: false
+  defp worker_stuck?(state, %{blocked: refused}), do: not could_begin?(state, refused)
+  defp worker_stuck?(_state, _worker), do: true
+
+  # It was refused when `free` bytes were free.
+  defp could_begin?(state, {run, free}), do: ResourceManager.free(state, run) > free
 
   defp outside?(:store, _run), do: false
   defp outside?(domain, run), do: domain !== run
@@ -340,10 +443,15 @@ defmodule Crawler.Store.CreditWaits do
 
       {wait, waits} ->
         resources = Resources.granted(state.resources, arena)
-        resources = Enum.reduce(wait.ancestors, resources, &Resources.unblock(&2, &1))
         capped = cap(state.credit.capped, resources, wait.run, -1)
         credit = %{state.credit | waits: waits, capped: capped}
-        %{state | resources: resources, credit: %{credit | version: credit.version + 1}}
+        credit = %{credit | version: credit.version + 1}
+
+        Enum.reduce(
+          wait.ancestors,
+          %{state | resources: resources, credit: credit},
+          &unblock(&2, &1)
+        )
     end
   end
 

@@ -4,11 +4,13 @@ defmodule Crawler.Store.ExportSource do
   # One execution stages each representation's source; others wait for it. An
   # owner keeps at most @batch waiters. Excess callers get `:source_busy` and
   # back off within their own deadline, so contention never fails the export.
+  # They count as waiting for that owner until they ask again.
   # Each owner or waiter is charged @metadata until its role clears.
 
   alias Crawler.Deadline
   alias Crawler.Frontier.Ring
   alias Crawler.Store.Authority
+  alias Crawler.Store.CreditWaits
   alias Crawler.Store.Export
   alias Crawler.Store.ExportRun
   alias Crawler.Store.ResourceManager
@@ -16,6 +18,17 @@ defmodule Crawler.Store.ExportSource do
 
   @metadata 4_096
   @batch 16
+
+  @doc "Whether `lease` still owns this source and has all the waiters that it may have."
+  def full?(state, run, representation, lease) do
+    case state.exports[run] do
+      %{source_owners: %{^representation => %{lease: ^lease, waiters: waiters}}} ->
+        Ring.size(waiters) >= @batch
+
+      _ ->
+        false
+    end
+  end
 
   def info(state, opts, job, receipt, epoch, from) do
     key = {opts.scope, opts.generation}
@@ -50,7 +63,9 @@ defmodule Crawler.Store.ExportSource do
         immediate(state, opts, job, receipt, epoch)
 
       Ring.size(owner.waiters) >= @batch ->
-        {:reply, {:error, :source_busy}, state}
+        %{arena: arena} = state.executions[opts.execution_lease]
+        reason = {:source, key, representation, owner.lease}
+        {:reply, {:error, :source_busy}, CreditWaits.block(state, arena, reason)}
 
       true ->
         wait(state, opts, job, receipt, epoch, from, owner)

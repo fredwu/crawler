@@ -124,6 +124,38 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert :sys.get_state(Store).credit.capped == %{{scope, generation} => 1}
   end
 
+  # The parent holds credit of the capped run until its child ends, and the child can
+  # still get what another run holds.
+  test "a run's own cap decides nothing while one of its executions waits for another run" do
+    [capped, inner] = for name <- ["capped", "inner"], do: authority(name)
+    limits = Map.put(capped, :max_retained_bytes, 20_000_000)
+    [parent, second] = for _ <- 1..2, do: start(8_000_000, limits)
+    active = start(free_credit() - 10_000_000)
+    test = self()
+
+    start_run(parent, fn _owned ->
+      Crawler.Execution.run(Map.merge(opts(), inner), fn owned ->
+        send(test, {:child, self()})
+        serve(owned, test)
+      end)
+    end)
+
+    assert_receive {:child, executor}
+    Process.put({:executor, :child}, executor)
+    parent_executor = executor(parent)
+    assert wait_for(:child, 20_000_000) == :credit_busy
+    assert wait_for(second, 6_000_000) == :credit_busy
+    refute_credit([:child, second])
+
+    # The other run's release lets the child go on, and then the parent.
+    stop(active)
+    assert_receive {:credit, ^parent_executor, :retry}
+    assert wait_for(:child, 20_000_000) == :ok
+    send(executor, :stop)
+    stop(parent)
+    assert ask_until_granted(second, 6_000_000) == :ok
+  end
+
   test "an execution whose callback runs another one counts as waiting for it" do
     scope = unique_scope("inner")
     inner = Map.merge(opts(), %{scope: scope, generation: Store.generation(scope)})
@@ -208,23 +240,205 @@ defmodule Crawler.Store.CreditWaitsTest do
       CreditWaits.quiet?(:sys.get_state(Store), :store) |> assert()
 
       # Its caches go first; what it stored is only released when it is cancelled.
-      assert wait_for(worker, 20_000_000) == :credit_busy
-      refute_received {:credit, ^worker, :limit}
+      wanted = if end?, do: 8_000_000, else: 20_000_000
+      assert wait_for(worker, wanted) == :credit_busy
+      refute_credit([worker])
 
       if end? do
         Crawler.stop(crawl)
-        assert_receive {:credit, ^worker, :retry}
-        refute_received {:credit, ^worker, :limit}
+        assert ask_until_granted(worker, wanted) == :ok
+        refute_credit([worker])
       else
-        assert wait_for(other, 20_000_000) == :credit_busy
-        refuse_until_limit([worker, other], 20_000_000)
+        assert wait_for(other, wanted) == :credit_busy
+        refuse_until_limit([worker, other], wanted)
         assert run_bytes(crawl) >= 8_000_000
       end
     end
   end
 
+  # The first waits for an export source, and is asked about by its state alone.
+  test "an execution that an export source has no room for waits for the source's owner" do
+    {first, second} = start_pair()
+    [run, representation, owner] = for _ <- 1..3, do: make_ref()
+    reason = {:source, run, representation, owner}
+
+    %{execution_workers: workers, executions: executions} = :sys.get_state(Store)
+    arena = executions[workers[executor(first)]].arena
+    :sys.replace_state(Store, &CreditWaits.block(&1, arena, reason))
+
+    # The owner has gone, so the first can ask for the source again.
+    assert wait_for(second, 20_000_000) == :credit_busy
+    refute_credit([second])
+
+    waiters = Enum.reduce(1..16, Crawler.Frontier.Ring.new(), &Crawler.Frontier.Ring.put(&2, &1))
+    owners = %{representation => %{lease: owner, waiters: waiters}}
+    export = %{custody: %{}, source_owners: owners}
+    :sys.replace_state(Store, &%{&1 | exports: Map.put(&1.exports, run, export)})
+    on_exit(fn -> :sys.replace_state(Store, &%{&1 | exports: Map.delete(&1.exports, run)}) end)
+    assert wait_for(second, 20_000_000) == :credit_busy
+    assert refuse_until_limit([second], 20_000_000) == second
+  end
+
+  # The target's execution waits for credit that only the caller of the direct fetch
+  # could release.
+  test "an execution whose callback fetches another one's target waits for it", context do
+    ReqTestSite.stub(context.site, "GET", "/target", &Plug.Conn.resp(&1, 200, "x"))
+    test = self()
+    scope = unique_scope("target")
+    generation = Store.generation(scope)
+    on_exit(fn -> Store.dispose_scope(scope) end)
+    share = div(free_credit(), 2) - 4_000_000
+
+    fetch =
+      Map.merge(opts(), %{
+        scope: scope,
+        generation: generation,
+        url: context.url <> "/target",
+        html_tag: "img",
+        respect_robots: false,
+        req_options: context.req_options
+      })
+
+    owner =
+      spawn_link(fn ->
+        Crawler.Execution.run_job(fetch, fn owned ->
+          hold(owned, share)
+          send(test, {:owns, self()})
+
+          receive do
+            :grow -> send(test, {:grown, Store.reserve_resource(owned, :scratch, 20_000_000)})
+          end
+        end)
+      end)
+
+    assert_receive {:owns, executor}
+    outer = start(share)
+    result = start_run(outer, fn _owned -> Crawler.Fetcher.fetch(fetch) end)
+    wait(fn -> assert map_size(:sys.get_state(Store).direct_waiters) == 1 end)
+    state = :sys.get_state(Store)
+    assert [{:target, _id}] = Map.values(state.credit.blocked)
+    assert state.resources.tally.waiting == 1
+
+    # The turn that ends the wait ends the mark.
+    [reference] = Map.keys(state.direct_waiters)
+    ended = Crawler.Store.Server.Jobs.abandon_direct(state, reference)
+    assert {ended.credit.blocked, ended.resources.tally.waiting} == {%{}, 0}
+
+    send(executor, :grow)
+    assert_receive {:grown, {:error, {:limit, :max_retained_bytes}}}
+    assert_receive {^result, _outcome}
+    state = :sys.get_state(Store)
+    assert state.credit.blocked == %{}
+    assert state.resources.tally.waiting == 0
+    monitor = Process.monitor(owner)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, _}
+  end
+
+  test "a wait for a job ends with what the job waits for" do
+    queue = self()
+    own = %{queue_owner: self(), workers: 1}
+    claim = make_ref()
+    run = {:scope, :generation}
+
+    job = fn id, status, opts ->
+      authority = {:scope, :generation, queue}
+      %{job: %{id: id, authority: authority, opts: opts}, status: status, outcome: nil}
+    end
+
+    jobs = %{
+      running: job.(:running, {:running, claim}, own),
+      unclaimed: job.(:unclaimed, {:running, make_ref()}, own),
+      joined: job.(:joined, {:waiting, {:representation, :pending}}, own),
+      ready: job.(:ready, {:waiting, {:representation, :ready}}, own),
+      parked: job.(:parked, {:waiting, :cookie_proof}, own),
+      queued: job.(:queued, :pending, own),
+      startable: job.(:startable, :pending, %{own | workers: 2}),
+      shared: job.(:shared, :pending, %{own | queue_owner: nil}),
+      ended: %{job.(:ended, :settled, own) | outcome: Crawler.Job.Outcome.new(:succeeded)}
+    }
+
+    state = :sys.get_state(Store)
+    frontier = %{state.scheduler.frontier | jobs: jobs}
+
+    representations = %{
+      pending: %{status: :pending, owner: :running},
+      ready: %{status: :ready, owner: :running}
+    }
+
+    scheduler = %{state.scheduler | frontier: frontier, representations: representations}
+    workers = %{claim => %{worker: self(), job: jobs.running.job}}
+    state = %{state | scheduler: scheduler, scheduler_workers: workers}
+
+    for domain <- [:store, run] do
+      stuck = for {id, _} <- jobs, CreditWaits.stuck?(state, domain, {:target, id}), do: id
+      assert Enum.sort(stuck) == [:joined, :queued, :running]
+      refute CreditWaits.stuck?(state, domain, {:target, :unknown})
+    end
+
+    # A worker that was refused to begin goes on when it could begin now.
+    authority = %{scope: :scope, generation: :generation}
+    free = ResourceManager.free(state, authority)
+
+    for {refused, stuck} <- [{free, [:joined, :queued, :running]}, {free - 1, []}] do
+      record = Map.put(workers[claim], :blocked, {authority, refused})
+      state = %{state | scheduler_workers: %{claim => record}}
+      ids = for {id, _} <- jobs, CreditWaits.stuck?(state, :store, {:target, id}), do: id
+      assert Enum.sort(ids) == stuck
+    end
+
+    # Another run goes on whatever this run waits for.
+    for reason <- [{:target, :running}, {:child, run}] do
+      assert CreditWaits.stuck?(state, run, reason)
+      assert CreditWaits.stuck?(state, :store, reason)
+      refute CreditWaits.stuck?(state, {:other, :generation}, reason)
+    end
+  end
+
+  test "a wait for an execution to begin ends when it could, or no longer asks" do
+    state = :sys.get_state(Store)
+    run = %{scope: :scope, generation: :generation, max_retained_bytes: 67_108_864}
+    free = ResourceManager.free(state, run)
+    deadline = Crawler.Deadline.after_ms(@long)
+    stuck? = &CreditWaits.stuck?(state, :store, {:begin, &1, &2, run, &3})
+
+    assert stuck?.(self(), deadline, free)
+    begin = {:begin, self(), deadline, run, free}
+    assert CreditWaits.stuck?(state, {:scope, :generation}, begin)
+    refute CreditWaits.stuck?(state, {:other, :generation}, begin)
+    refute stuck?.(self(), deadline, free - 1)
+    refute stuck?.(self(), Crawler.Deadline.after_ms(0), free)
+    {pid, monitor} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _}
+    refute stuck?.(pid, deadline, free)
+  end
+
+  # Both callers of the inner executions hold what those and each other need.
+  test "executions whose callbacks' executions cannot begin do not hold up a stall" do
+    scope = unique_scope("inner")
+    inner = Map.merge(opts(), %{scope: scope, generation: Store.generation(scope)})
+    on_exit(fn -> Store.dispose_scope(scope) end)
+    waiting = start(8_000_000)
+    outer = start(free_credit() - 600_000)
+    fill(outer)
+    result = start_run(outer, fn _owned -> Crawler.Execution.run(inner, fn _ -> :began end) end)
+    wait(fn -> assert map_size(:sys.get_state(Store).credit.blocked) == 1 end)
+
+    assert wait_for(waiting, 20_000_000) == :credit_busy
+    assert refuse_until_limit([waiting], 20_000_000) == waiting
+    stop(waiting)
+    assert_receive {^result, :began}
+    assert :sys.get_state(Store).credit.blocked == %{}
+  end
+
   test "a worker that waits to begin holds nothing up", context do
-    ReqTestSite.stub(context.site, "GET", "/begin", &Plug.Conn.resp(&1, 200, "<p>"))
+    test = self()
+
+    # Its claim is of a worker that works once it has begun.
+    ReqTestSite.stub(context.site, "GET", "/begin", fn conn ->
+      send(test, {:begun, Map.values(:sys.get_state(Store).scheduler_workers)})
+      Plug.Conn.resp(conn, 200, "<p>")
+    end)
+
     other = start(1_000_000)
     worker = start(free_credit() - 600_000)
     fill(worker)
@@ -232,13 +446,15 @@ defmodule Crawler.Store.CreditWaitsTest do
     {:ok, crawl} = start_crawl(context.url <> "/begin", req)
 
     wait(fn ->
-      assert [%{blocked?: true}] = Map.values(:sys.get_state(Store).scheduler_workers)
+      assert [%{blocked: _refused}] = Map.values(:sys.get_state(Store).scheduler_workers)
     end)
 
     assert CreditWaits.quiet?(:sys.get_state(Store), :store)
     for pid <- [worker, other], do: assert(wait_for(pid, 8_000_000) == :credit_busy)
     refuse_until_limit([worker, other], 8_000_000)
     stop(worker)
+    assert_receive {:begun, [claimed]}
+    refute is_map_key(claimed, :blocked)
     await_idle(crawl)
     assert {:ok, %{state: :succeeded}} = Crawler.run_status(crawl)
   end
@@ -269,7 +485,7 @@ defmodule Crawler.Store.CreditWaitsTest do
       refute CreditWaits.quiet?(Map.merge(state, changes), :store), inspect(changes)
     end
 
-    blocked = %{claim => %{worker: self(), job: job, blocked?: true}}
+    blocked = %{claim => %{worker: self(), job: job, blocked: {%{}, 0}}}
     assert CreditWaits.quiet?(%{state | scheduler_workers: blocked}, :store)
 
     # Another run's work does not release what this run's cap limits.
@@ -327,6 +543,12 @@ defmodule Crawler.Store.CreditWaitsTest do
     Process.put({:executor, pid}, executor)
     on_exit(fn -> Process.exit(executor, :kill) end)
     pid
+  end
+
+  defp authority(name) do
+    scope = unique_scope(name)
+    on_exit(fn -> Store.dispose_scope(scope) end)
+    %{scope: scope, generation: Store.generation(scope)}
   end
 
   defp opts,
@@ -397,19 +619,24 @@ defmodule Crawler.Store.CreditWaitsTest do
     end)
   end
 
-  defp refuse_until_limit(pids, bytes) do
-    receive do
-      {:credit, pid, :retry} ->
-        assert pid in pids
-        assert wait_for(pid, bytes) == :credit_busy
-        refuse_until_limit(pids, bytes)
+  # Every wait has to be asked again, and refused, before one of them gets the limit.
+  defp refuse_until_limit(pids, bytes, refused \\ MapSet.new()) do
+    assert_receive {:credit, pid, reply}
+    assert pid in pids
 
-      {:credit, pid, :limit} ->
-        assert pid in pids
-        pid
-    after
-      5_000 -> flunk("no wait was ended")
+    if reply == :retry do
+      assert wait_for(pid, bytes) == :credit_busy
+      refuse_until_limit(pids, bytes, MapSet.put(refused, pid))
+    else
+      assert {reply, refused} == {:limit, MapSet.new(pids)}
+      pid
     end
+  end
+
+  defp ask_until_granted(pid, bytes) do
+    assert_receive {:credit, ^pid, reply}
+    assert reply == :retry
+    with :credit_busy <- wait_for(pid, bytes), do: ask_until_granted(pid, bytes)
   end
 
   # What the Store sent before this call has reached the test after it.

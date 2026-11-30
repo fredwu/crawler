@@ -356,7 +356,7 @@ defmodule Crawler.Store.Server.Executions do
 
       {{:blocked, _key}, _resources, _effects} ->
         key = if preparation?, do: :max_retained_bytes, else: :production_headroom
-        blocked_reply(state, opts, {:error, {:limit, key}})
+        blocked_reply(state, opts, worker, deadline, {:error, {:limit, key}})
 
       {reason, _resources, _effects} ->
         reason =
@@ -428,9 +428,10 @@ defmodule Crawler.Store.Server.Executions do
     # A start whose first reservations wait for credit is undone, so the caller
     # starts again once credit frees.
     if reserved == {:error, {:limit, :max_retained_bytes}} do
-      arena = state.executions[lease].arena
+      %{arena: arena, deadline: deadline} = state.executions[lease]
       {_, undone} = ResourceManager.transition(state, Resources.close(state.resources, arena))
-      blocked_reply(release_execution(undone, lease), opts, reserved)
+      state = release_execution(undone, lease)
+      blocked_reply(state, opts, worker, deadline, reserved)
     else
       {:reply, {:ok, lease, reserved}, begun(state, opts)}
     end
@@ -442,19 +443,25 @@ defmodule Crawler.Store.Server.Executions do
   # A worker that waits to begin holds no arena. It waits while credit can still be
   # released, for which the caches that no execution uses are given up. When its
   # run's cap is what it exceeds, only credit of that run helps.
-  defp blocked_reply(state, opts, limit) do
-    waits = mark_claim(state, opts, true)
+  defp blocked_reply(state, opts, worker, deadline, limit) do
+    run = Map.take(opts, [:scope, :generation, :max_retained_bytes])
     held = CreditWaits.ancestors(state, opts[:execution_observer])
     domain = blocked_domain(state, opts)
+    refused = mark_claim(state, opts, {run, ResourceManager.free(state, run)})
 
     waits =
-      if ResourceManager.releasable?(waits, domain, held),
-        do: waits,
-        else: elem(SourceManager.give_up(waits, domain), 1)
+      if ResourceManager.releasable?(refused, domain, held),
+        do: refused,
+        else: elem(SourceManager.give_up(refused, domain), 1)
 
-    if ResourceManager.releasable?(waits, domain, held),
-      do: {:reply, {:error, :credit_busy}, waits},
-      else: {:reply, limit, mark_claim(waits, opts, false)}
+    if ResourceManager.releasable?(waits, domain, held) do
+      reason = {:begin, worker, deadline, run, ResourceManager.free(state, run)}
+
+      {:reply, {:error, :credit_busy},
+       Enum.reduce(held, waits, &CreditWaits.block(&2, &1, reason))}
+    else
+      {:reply, limit, begun(waits, opts)}
+    end
   end
 
   defp blocked_domain(state, opts) do
@@ -463,15 +470,21 @@ defmodule Crawler.Store.Server.Executions do
     if capacity.run < capacity.global, do: run, else: :store
   end
 
-  defp begun(state, opts), do: mark_claim(state, opts, false)
+  # The executions that wait for this one no longer wait for it to begin.
+  defp begun(state, opts) do
+    ancestors = CreditWaits.ancestors(state, opts[:execution_observer])
+    Enum.reduce(ancestors, mark_claim(state, opts, nil), &CreditWaits.unblock(&2, &1))
+  end
 
-  defp mark_claim(state, opts, blocked?) do
+  defp mark_claim(state, opts, refused) do
     case state.scheduler_workers[opts[:scheduler_claim]] do
       nil ->
         state
 
       record ->
-        record = Map.put(record, :blocked?, blocked?)
+        record =
+          if refused, do: Map.put(record, :blocked, refused), else: Map.delete(record, :blocked)
+
         workers = Map.put(state.scheduler_workers, opts.scheduler_claim, record)
         %{state | scheduler_workers: workers}
     end

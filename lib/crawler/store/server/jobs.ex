@@ -8,6 +8,7 @@ defmodule Crawler.Store.Server.Jobs do
 
   alias Crawler.Job
   alias Crawler.Store.Authority
+  alias Crawler.Store.CreditWaits
   alias Crawler.Store.DB
   alias Crawler.Store.Holds
   alias Crawler.Store.Page
@@ -160,7 +161,7 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
-  def handle({:admit_direct, opts, prepared, deadline, kind}, from, state, lease)
+  def handle({:admit_direct, opts, prepared, deadline, kind, caller}, from, state, lease)
       when kind in [:fetch, :css_settlement] do
     bytes = 16_384
     options = ResourceManager.options(state, opts)
@@ -181,7 +182,8 @@ defmodule Crawler.Store.Server.Jobs do
 
         case handle({:admit_job, opts, prepared, kind, :reference}, from, candidate, lease) do
           {:reply, {:ok, admitted}, candidate} ->
-            reply_direct_admission(state, candidate, admitted, from, deadline, bytes)
+            waiter = %{from: from, deadline: deadline, bytes: bytes, caller: caller}
+            reply_direct_admission(state, candidate, admitted, waiter)
 
           {:reply, error, _candidate} ->
             {:reply, error, state}
@@ -230,6 +232,7 @@ defmodule Crawler.Store.Server.Jobs do
            status: :returned,
            direct_retry?: true,
            arena: arena,
+           observer: caller,
            deadline: ^deadline,
            opts: %{scheduler_claim: ^claim}
          } <- state.executions[lease],
@@ -244,7 +247,7 @@ defmodule Crawler.Store.Server.Jobs do
       state = Executions.release_execution(state, lease)
       state = Completion.reattempt_representation(%{state | scheduler: scheduler}, job, job.id)
       state = %{state | waiting_bytes: state.waiting_bytes + bytes}
-      state = enroll_direct(state, from, job.id, deadline, true, bytes)
+      state = enroll_direct(state, from, job.id, deadline, true, bytes, caller)
       Process.demonitor(monitor, [:flush])
       state = PageCandidates.release(state, claim)
 
@@ -718,8 +721,11 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
-  def enroll_direct(state, {worker, _} = from, target, deadline, owner?, bytes) do
+  # The executions whose callback runs `caller`'s direct fetch wait for the target.
+  def enroll_direct(state, {worker, _} = from, target, deadline, owner?, bytes, caller \\ nil) do
     reference = make_ref()
+    ancestors = CreditWaits.ancestors(state, caller)
+    state = Enum.reduce(ancestors, state, &CreditWaits.block(&2, &1, {:target, target}))
     monitor = Process.monitor(worker)
     run = Crawler.Frontier.run_key(state.scheduler.frontier.jobs[target].job)
 
@@ -731,7 +737,8 @@ defmodule Crawler.Store.Server.Jobs do
       run: run,
       deadline: deadline,
       bytes: bytes,
-      owner?: owner?
+      owner?: owner?,
+      ancestors: ancestors
     }
 
     targets =
@@ -923,6 +930,7 @@ defmodule Crawler.Store.Server.Jobs do
   defp remove_direct(state, reference) do
     {record, records} = Map.pop(state.direct_waiters, reference)
     Process.demonitor(record.monitor, [:flush])
+    state = Enum.reduce(record.ancestors, state, &CreditWaits.unblock(&2, &1))
     targets = Crawler.Frontier.Ring.delete(state.direct_targets[record.target], reference)
     runs = Crawler.Frontier.Ring.delete(state.direct_runs[record.run], reference)
 
@@ -1310,7 +1318,8 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
-  defp reply_direct_admission(state, candidate, admitted, from, deadline, bytes) do
+  defp reply_direct_admission(state, candidate, admitted, waiter) do
+    %{from: from, deadline: deadline, bytes: bytes, caller: caller} = waiter
     target = admitted.target_handle
     outcome = Crawler.Frontier.outcome(candidate.scheduler.frontier, target)
 
@@ -1319,7 +1328,7 @@ defmodule Crawler.Store.Server.Jobs do
        %{candidate | waiting_bytes: candidate.waiting_bytes - bytes}}
     else
       owner? = not Map.has_key?(state.scheduler.frontier.jobs, target)
-      candidate = enroll_direct(candidate, from, target, deadline, owner?, bytes)
+      candidate = enroll_direct(candidate, from, target, deadline, owner?, bytes, caller)
       {:noreply, Shared.schedule_frontier(candidate)}
     end
   end

@@ -104,6 +104,20 @@ defmodule Crawler.Store.ExportSourceTest do
       end
 
     wait(fn -> assert Ring.size(record(c, first).source_waiters) == 16 end)
+
+    # Those that the owner has no room for count as waiting too, while they back off.
+    wait(fn ->
+      state = :sys.get_state(Store)
+      arenas = for %{lease: lease} <- waiters, do: state.executions[lease].arena
+      assert Enum.all?(arenas, &state.resources.arenas[&1].waiting?)
+      reasons = for arena <- arenas, reason = state.credit.blocked[arena], do: reason
+      assert [{:source, run, representation, owner}] = Enum.uniq(reasons)
+      assert length(reasons) == 4
+      assert owner == first.lease
+      assert Crawler.Store.ExportSource.full?(state, run, representation, owner)
+      refute Crawler.Store.ExportSource.full?(state, run, representation, make_ref())
+    end)
+
     assert :ok = :sys.resume(first.filesystem)
     barrier = c.barrier
 

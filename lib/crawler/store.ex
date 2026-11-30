@@ -462,10 +462,10 @@ defmodule Crawler.Store do
 
   # A direct admission that current credit cannot pay waits, within its
   # deadline, while other executions hold credit that they will release.
-  def admit_direct(opts, prepared, deadline, kind \\ :fetch),
+  def admit_direct(opts, prepared, deadline, kind \\ :fetch, caller \\ nil),
     do:
       with_credit(%{crawler_deadline: deadline}, fn _retry? ->
-        call({:admit_direct, opts, prepared, deadline, kind}, :infinity)
+        call({:admit_direct, opts, prepared, deadline, kind, caller}, :infinity)
       end)
 
   def checkout_job(queue), do: call({:checkout_job, queue})

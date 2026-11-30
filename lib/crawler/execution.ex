@@ -501,12 +501,12 @@ defmodule Crawler.Execution do
   defp target_admission(opts, deadline, :fetch, caller) do
     preparation(opts, deadline, caller, fn ->
       with {:ok, prepared} <- Crawler.Fetcher.Requester.prepare(opts),
-           do: Store.admit_direct(opts, prepared, deadline, :fetch)
+           do: Store.admit_direct(opts, prepared, deadline, :fetch, caller)
     end)
   end
 
-  defp target_admission(opts, deadline, :css_settlement, _caller),
-    do: Store.admit_direct(opts, nil, deadline, :css_settlement)
+  defp target_admission(opts, deadline, :css_settlement, caller),
+    do: Store.admit_direct(opts, nil, deadline, :css_settlement, caller)
 
   defp terminal(%{status: :succeeded}), do: {:warn, :already_completed}
   defp terminal(%{status: :rejected, reason: reason}), do: {:warn, reason}

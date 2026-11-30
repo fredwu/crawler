@@ -55,14 +55,10 @@ defmodule Crawler.Store.Server do
   end
 
   @impl true
-  def handle_call({:end_credit_wait, _lease} = request, from, state),
-    do: take_call(request, from, state)
-
-  def handle_call(request, {pid, _} = from, state),
-    do: take_call(request, from, CreditWaits.active(state, pid))
-
-  defp take_call(request, {pid, _} = from, state),
-    do: request |> route_call(from, state) |> publish(CreditWaits.observe(state, pid))
+  def handle_call(request, {pid, _} = from, state) do
+    state = CreditWaits.active(state, pid, request)
+    request |> route_call(from, state) |> publish(CreditWaits.observe(state, pid))
+  end
 
   @impl true
   def handle_cast(request, state),
