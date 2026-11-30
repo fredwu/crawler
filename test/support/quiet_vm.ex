@@ -88,8 +88,12 @@ defmodule Crawler.QuietVM do
     end
   end
 
-  @doc "The result of the work and its reductions, in the process of the caller."
+  @doc """
+  The result of the work and its reductions, in the process of the caller. What was
+  done before it is collected first, so its collection does not count as this work.
+  """
   def reductions(work) do
+    :erlang.garbage_collect()
     {:reductions, start} = Process.info(self(), :reductions)
     result = work.()
     {:reductions, stop} = Process.info(self(), :reductions)

@@ -181,8 +181,9 @@ defmodule Crawler do
     cond do
       paused?(opts) -> false
       closed?(opts[:scope], opts[:generation], opts[:queue]) -> published_cleanup?(opts)
-      Store.inflight_count(opts[:scope]) > 0 -> true
+      # A job is pending until it ends, and can end between the two counts.
       Store.pending_count(opts[:scope]) > 0 -> true
+      Store.inflight_count(opts[:scope]) > 0 -> true
       true -> false
     end
   end

@@ -85,6 +85,7 @@
 - An archive whose refresh was cut off by its attempt deadline is continued from where it stopped, also when that leaves more files to refresh than before.
 - A CSS runner that starts a new revision and then fails is not started again without end, and a stylesheet group has one runner at a time.
 - `Crawler.stop/1` no longer lets a worker that it frees begin a job of another crawl on the queue that it stops.
+- `Crawler.running?/1` no longer answers `false` now and then while a page is in flight.
 - A page that loads one stylesheet address twice, and gets different bytes, no longer refreshes its archive until a limit ends it.
 - An archive needs a page that was stored: neither the settlement of a failed page's styles nor a picture that it embeds is one.
 - Stylesheet groups compute within what they reserved, and are charged for all that they keep.
