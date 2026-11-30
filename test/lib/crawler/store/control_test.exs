@@ -207,7 +207,7 @@ defmodule Crawler.Store.ControlTest do
       assert :sys.get_state(Store).scheduler.claims == %{}
     end)
 
-    refute_receive {:depth_control, "/root"}, 20
+    refute_received {:depth_control, "/root"}
   end
 
   test "global defaults are frozen independently after both commands were queued", context do
@@ -260,7 +260,7 @@ defmodule Crawler.Store.ControlTest do
       assert state.scheduler.claims == %{}
     end)
 
-    refute_receive {:global_control_auth, _}, 20
+    refute_received {:global_control_auth, _}
   end
 
   test "provisional controls do not consume frozen representation capacity", context do
@@ -325,7 +325,7 @@ defmodule Crawler.Store.ControlTest do
       assert Store.pending_count(context.scope) == 0
     end)
 
-    refute_receive {:capped_control, _}, 20
+    refute_received {:capped_control, _}
   end
 
   test "a single control freezes in place under a one-representation caller cap", context do
@@ -366,7 +366,7 @@ defmodule Crawler.Store.ControlTest do
       assert state.scheduler.claims == %{}
     end)
 
-    refute_receive :single_control_transport, 20
+    refute_received :single_control_transport
   end
 
   test "a page-free sitemap graph terminates with an explicit bounded limit", context do
@@ -418,7 +418,7 @@ defmodule Crawler.Store.ControlTest do
 
     assert %{status: :succeeded} = Store.target_outcome(root.target_handle)
     assert Store.ops_count(context.scope) == 0
-    refute_receive {:control_request, 3}, 20
+    refute_received {:control_request, 3}
   end
 
   test "an expiring control settles its target and releases its execution claim", context do

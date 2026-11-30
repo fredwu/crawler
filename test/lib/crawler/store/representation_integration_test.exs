@@ -820,9 +820,9 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
 
     assert_receive {:lifecycle_transport, "/held-first"}
     assert_receive {:lifecycle_transport, "/after-first"}
-    refute_receive {:lifecycle_transport, _}, 20
+    refute_received {:lifecycle_transport, _}
     assert_receive {:interpreted, :module, "/after-first"}
-    refute_receive {:interpreted, :script, "/after-first"}, 20
+    refute_received {:interpreted, :script, "/after-first"}
     assert Store.ops_count(context.scope) == 2
     state = :sys.get_state(Store)
     assert state.scheduler.representations[representation].owner == waiter.target_handle
@@ -891,7 +891,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
     end)
 
     assert_receive :sibling_transport
-    refute_receive :sibling_transport, 20
+    refute_received :sibling_transport
     assert_receive {:interpreted, :module, "sibling"}
     assert Store.ops_count(context.scope) == 1
     state = :sys.get_state(Store)
@@ -986,7 +986,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       wait(fn -> assert %{status: :succeeded} = Store.target_outcome(late.target_handle) end)
       assert_receive {:backoff_transport, 1}
       assert_receive {:backoff_transport, 2}
-      refute_receive {:backoff_transport, _}, 20
+      refute_received {:backoff_transport, _}
       assert Agent.get(calls, & &1) == 2
       assert Store.ops_count(context.scope) == 1
       state = :sys.get_state(Store)

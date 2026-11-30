@@ -108,7 +108,7 @@ defmodule Crawler.Example.GoogleSearchTest do
       if Process.alive?(output), do: StringIO.close(output)
     end)
 
-    assert_receive {:request_waiting, handler}
+    assert_receive {:request_waiting, handler, _data, _owners}
     StringIO.close(output)
     send(handler, :release)
 
@@ -119,21 +119,19 @@ defmodule Crawler.Example.GoogleSearchTest do
   test "a crawl that stays active times out and releases its Agent, queue and worker", context do
     gate_request()
 
-    # Long enough for this test to see the held request and its owners before
-    # the example gives up on the crawl.
+    # Long enough for the request to start before the example gives up.
     task =
       Task.async(fn ->
-        assert_raise RuntimeError, "Google search crawl did not finish within 1000 ms", fn ->
-          GoogleSearch.run(timeout: 1_000)
+        assert_raise RuntimeError, "Google search crawl did not finish within 500 ms", fn ->
+          GoogleSearch.run(timeout: 500)
         end
       end)
 
     on_exit(fn -> Process.exit(task.pid, :kill) end)
 
-    assert_receive {:request_waiting, handler}
+    assert_receive {:request_waiting, handler, data, owners}
     on_exit(fn -> send(handler, :release) end)
-    data = Process.whereis(Data)
-    [owner] = queue_owners() -- context.existing_queues
+    [owner] = owners -- context.existing_queues
     monitors = Enum.map([data, owner, handler], &{&1, Process.monitor(&1)})
 
     Task.await(task, 12_000)
@@ -151,7 +149,7 @@ defmodule Crawler.Example.GoogleSearchTest do
 
     Application.put_env(:crawler, :req_options,
       adapter: fn request ->
-        send(parent, {:request_waiting, self()})
+        send(parent, {:request_waiting, self(), Process.whereis(Data), queue_owners()})
 
         receive do
           :release -> response(request, "done")

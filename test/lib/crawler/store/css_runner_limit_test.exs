@@ -1,5 +1,5 @@
 defmodule Crawler.Store.CssRunnerLimitTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Crawler.Frontier.Ring
   alias Crawler.Store

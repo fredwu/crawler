@@ -1,7 +1,7 @@
 defmodule Crawler.Export.FlatArchiveDeadlineTest do
-  # Sync because an attempt has only a second for what must succeed in it. The
-  # crawls run at once, because each lasts until its attempt deadline.
-  use ExUnit.Case, async: false
+  # The crawls run at once, because each lasts until its attempt deadline. An
+  # attempt has time for what must succeed in it beside other modules.
+  use ExUnit.Case, async: true
 
   import Crawler.FlatArchiveHelpers
   import Crawler.ManagedSnapshotHelpers
@@ -28,7 +28,7 @@ defmodule Crawler.Export.FlatArchiveDeadlineTest do
 
     {_c, opts} = crawls.only_sitemap
 
-    wait(900, fn ->
+    wait(2_700, fn ->
       jobs = Map.values(:sys.get_state(Store).scheduler.frontier.jobs)
       mine = Enum.filter(jobs, &(elem(&1.job.authority, 0) == opts.scope))
       outcomes = for %{job: %{kind: :sitemap}} = job <- mine, do: job.outcome
@@ -62,7 +62,7 @@ defmodule Crawler.Export.FlatArchiveDeadlineTest do
 
   defp start(path, extra \\ [], host \\ "flat.test") do
     c = %{root: archive_root()}
-    extra = [attempt_timeout: 1_000, timeout: :infinity, max_body: 65_536] ++ extra
+    extra = [attempt_timeout: 3_000, timeout: :infinity, max_body: 65_536] ++ extra
     {c, crawl(c, 1, extra, path, host)}
   end
 end

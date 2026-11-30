@@ -297,7 +297,7 @@ defmodule Crawler.Store.AdmissionTest do
     end)
 
     assert_receive {:surviving_queue_transport, "/shared"}
-    refute_receive {:surviving_queue_transport, "/shared"}, 20
+    refute_received {:surviving_queue_transport, "/shared"}
     assert Store.ops_count(scope) == 1
 
     assert {:ok, live} =

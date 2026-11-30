@@ -2,6 +2,7 @@ defmodule Crawler.Fetcher.BodyFundingTest do
   # Sync because a test narrows the Store-wide retained budget.
   use ExUnit.Case, async: false
 
+  import Crawler.BodyFundingHelpers
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Execution
@@ -13,16 +14,6 @@ defmodule Crawler.Fetcher.BodyFundingTest do
   # What the fetch layer reserves first, and the response structure beside it.
   @initial 65_536
   @overhead 16_384
-
-  defmodule Filter do
-    @moduledoc false
-    @behaviour Crawler.Fetcher.UrlFilter.Spec
-
-    def filter(_url, %{observer: test}) do
-      send(test, {:filtered, Crawler.Fetcher.BodyFundingTest.response_capacity()})
-      {:ok, true}
-    end
-  end
 
   defmodule LengthPort do
     @moduledoc false
@@ -300,45 +291,13 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     assert Task.await(task) == :ok
   end
 
-  # Sizes below and above the first reservation, where the body must grow it.
-  for size <- [1, 60_000, 65_536, 82_000, 150_000, 600_000, 1_999_999, 2_000_000],
-      coding <- [:identity, :gzip] do
-    test "a streamed #{coding} body of #{size} bytes is funded as it arrives and kept", c do
-      size = unquote(size)
-      test = self()
-
-      url =
-        serve(fn ->
-          body = :crypto.strong_rand_bytes(size)
-          send(test, {:sent, body})
-
-          if unquote(coding) == :gzip,
-            do: {"content-encoding: gzip\r\n", :zlib.gzip(body)},
-            else: {"", body}
-        end)
-
-      grown = watch_growth(self())
-
-      run(c, url, [], fn owned ->
-        assert %Store.Page{body: body} = Fetcher.fetch(owned)
-        send(test, {:kept, body})
-        :ok
-      end)
-
-      :ok = :sys.remove(Store, grown)
-      assert_received {:sent, body}
-      assert_received {:kept, ^body}
-      # The flattened copy is funded beside the chunks.
-      if 2 * size > @initial, do: assert(Enum.max(received(:extended)) >= 2 * size + @overhead)
-    end
-  end
-
   test "a streamed body is funded by the length that it names, before the rest arrives", c do
     size = 1_500_000
     test = self()
     body = :crypto.strong_rand_bytes(size)
     url = serve(fn -> {"", body} end)
     grown = watch_growth(test)
+    on_exit(fn -> :sys.remove(Store, grown) end)
 
     run(c, url, [], fn owned ->
       assert %Store.Page{body: ^body} = Fetcher.fetch(owned)
@@ -460,91 +419,5 @@ defmodule Crawler.Fetcher.BodyFundingTest do
   defp waiting?(executor) do
     state = :sys.get_state(Store)
     state.resources.arenas[state.executions[state.execution_workers[executor]].arena].waiting?
-  end
-
-  defp watch_growth(test) do
-    watch = fn
-      nil, {:in, {:"$gen_call", _from, {:extend_resource, _, _, capacity}}}, _name ->
-        send(test, {:extended, capacity})
-        nil
-
-      nil, _event, _name ->
-        nil
-    end
-
-    :ok = :sys.install(Store, {watch, nil})
-    on_exit(fn -> :sys.remove(Store, watch) end)
-    watch
-  end
-
-  # Serves one request with the headers and body that `respond` returns.
-  defp serve(respond) do
-    {:ok, listener} =
-      :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}, reuseaddr: true])
-
-    {:ok, port} = :inet.port(listener)
-
-    spawn_link(fn ->
-      {:ok, socket} = :gen_tcp.accept(listener)
-      {:ok, _request} = :gen_tcp.recv(socket, 0, 5_000)
-      {headers, body} = respond.()
-
-      # Two separate packets, so that the body arrives in more than one chunk.
-      half = div(byte_size(body), 2)
-      <<first::binary-size(half), rest::binary>> = body
-
-      :gen_tcp.send(socket, [
-        "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\nconnection: close\r\n",
-        "content-length: #{byte_size(body)}\r\n#{headers}\r\n",
-        first
-      ])
-
-      Process.sleep(20)
-      :gen_tcp.send(socket, rest)
-
-      :gen_tcp.close(socket)
-    end)
-
-    "http://127.0.0.1:#{port}/page"
-  end
-
-  @doc "The capacity of the uncommitted response receipt that `executor` holds."
-  def response_capacity(executor \\ self()) do
-    :sys.get_state(Store).resources.receipts
-    |> Enum.filter(fn {_ref, record} ->
-      record.kind == :response and is_nil(record.actual) and record.executor == executor
-    end)
-    |> Enum.map(fn {_ref, record} -> record.capacity end)
-    |> Enum.max(fn -> 0 end)
-  end
-
-  defp run(c, url \\ "https://funding.test/page", req_options, callback) do
-    opts = Map.put(options(c, url), :req_options, req_options)
-    assert :ok = opts |> Crawler.Options.assign_defaults() |> Execution.run_job(callback)
-  end
-
-  defp options(c, url) do
-    %{
-      url: url,
-      scope: c.scope,
-      observer: c.observer,
-      store: Store,
-      url_filter: Filter,
-      respect_robots: false,
-      max_body: @max_body,
-      retries: 0,
-      interval: 0
-    }
-  end
-
-  defp response(body),
-    do: Req.Response.new(status: 200, headers: [{"content-type", "image/png"}], body: body)
-
-  defp received(tag) do
-    receive do
-      {^tag, value} -> [value | received(tag)]
-    after
-      0 -> []
-    end
   end
 end

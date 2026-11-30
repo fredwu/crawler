@@ -138,7 +138,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
       assert :ok = Task.await(second_task)
 
       # No work is left, so a call that comes late has come.
-      refute_receive {:requested, _, _}
+      refute_received {:requested, _, _}
       refute_received {:parser_called, _, _, _}
     end
   end
@@ -238,7 +238,7 @@ defmodule Crawler.Export.DiscoveryPolicyTest do
     assert :ok = Task.await(parsed_task)
 
     # No work is left, so a call that comes late has come.
-    refute_receive {:requested, _, _}
+    refute_received {:requested, _, _}
     refute_received {:parser_called, _, _, _}
   end
 
