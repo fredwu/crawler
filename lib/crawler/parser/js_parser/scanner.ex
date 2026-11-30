@@ -32,9 +32,10 @@ defmodule Crawler.Parser.JsParser.Scanner do
   @span_words 6
   @reverse_words 3
   # The most that a token adds to the grammar lists: an open paren or brace, an
-  # interpolation with the grammar that it saves, and any other token.
-  @open_words 48
-  @template_words 80
+  # interpolation with the grammar that it saves, and any other token. What saves
+  # the grammar also pays for the changed tops of its stacks.
+  @open_words 64
+  @template_words 96
   @token_words 24
   @blank String.duplicate(" ", 64)
   @name String.duplicate("_", 64)
@@ -59,7 +60,9 @@ defmodule Crawler.Parser.JsParser.Scanner do
       quote: nil,
       regex_allowed?: true,
       parens: [],
+      paren_count: 0,
       braces: [],
+      brace_count: 0,
       block_allowed?: true,
       body: BodyContext.new(),
       keywords: ContextualKeywords.new(goal),
@@ -75,7 +78,8 @@ defmodule Crawler.Parser.JsParser.Scanner do
       words: 0,
       capacity: 0,
       floor: 0,
-      floors: []
+      floors: [],
+      part_count: 0
     })
   catch
     {:js_budget, error} -> error
@@ -90,29 +94,23 @@ defmodule Crawler.Parser.JsParser.Scanner do
   # hold. `words` bounds it: each token adds the most that it can push, and a
   # count of the lists replaces the bound when it reaches the paid capacity. An
   # open template or parameter list keeps the lists of its start alive, so
-  # `floor` is their count at that time. Text without the list order copies its
-  # lists when a level closes, so it also pays the bound of one copy. A count
-  # doubles what is paid, so the counts of a text take linear work.
+  # `floor` is their count at that time.
   defp reserve_grammar(context, :none), do: context
 
   defp reserve_grammar(%{words: words, capacity: capacity} = context, pushed) do
-    if words + pushed + copied_words(context, words) <= capacity,
+    if words + pushed <= capacity,
       do: %{context | words: words + pushed},
       else: count_grammar(context, pushed)
   end
 
-  defp copied_words(%{keywords: %{ordered?: true}}, _words), do: 0
-  defp copied_words(_context, words), do: words
-
   defp count_grammar(context, pushed) do
     words = counted_words(context)
-    capacity = max(context.capacity, 2 * (words + pushed + copied_words(context, words)))
-    words = words + pushed
+    capacity = max(context.capacity, 2 * (words + pushed))
     bytes = Budget.heap(capacity - context.capacity)
 
     %{
       context
-      | words: words,
+      | words: words + pushed,
         capacity: capacity,
         budget: take(Budget.reserve(context.budget, bytes)),
         scratch: context.scratch + bytes
@@ -128,10 +126,22 @@ defmodule Crawler.Parser.JsParser.Scanner do
     %{context | words: words, floor: words}
   end
 
+  # A part is an open template or an open parameter list.
+  defp open_part(context) do
+    context = %{context | floors: [context.floor | context.floors]}
+    raise_floor(%{context | part_count: context.part_count + 1}, @open_words)
+  end
+
+  defp close_part(context) do
+    [floor | floors] = context.floors
+    %{context | floor: floor, floors: floors, part_count: context.part_count - 1}
+  end
+
   defp held_words(context) do
-    BodyContext.words(context.body) + ContextualKeywords.words(context.keywords) +
-      2 * length(context.floors) + 5 * length(context.parens) + 2 * length(context.braces) +
-      5 * length(context.for_headers) + 64 * length(context.templates)
+    BodyContext.words(context.body) +
+      ContextualKeywords.words(context.keywords, context.paren_count, context.body.depth) +
+      5 * context.paren_count + 2 * context.brace_count + ForHeader.words(context.for_headers) +
+      64 * context.part_count
   end
 
   # The most heap words that the next token can add to the grammar lists.
@@ -170,10 +180,11 @@ defmodule Crawler.Parser.JsParser.Scanner do
            source,
            context.body,
            pending?,
-           ContextualKeywords.field_key?(context.keywords, depth)
+           ContextualKeywords.field_key?(context.keywords)
          ) do
       {_statement?, body} = BodyContext.operator(context.body, ?;)
-      keywords = ContextualKeywords.operator(context.keywords, ?;, depth, length(body.ternaries))
+      conditions = BodyContext.conditions(body)
+      keywords = ContextualKeywords.operator(context.keywords, ?;, depth, conditions)
       %{code_context(context, true, true) | body: body, keywords: keywords}
     else
       context
@@ -254,6 +265,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
         quote: ?`,
         interpolation_depth: 0,
         templates: [%{depth: interpolation_depth, grammar: nil} | templates],
+        part_count: context.part_count + 1,
         string_start: context.size - byte_size(rest)
     })
   end
@@ -321,12 +333,13 @@ defmodule Crawler.Parser.JsParser.Scanner do
 
     context =
       if ContextualKeywords.parameters?(keywords),
-        do: raise_floor(%{context | floors: [context.floor | context.floors]}, @open_words),
+        do: open_part(context),
         else: context
 
     mask(rest, <<acc::binary, "(">>, %{
       code_context(context, true)
       | parens: [kind | parens],
+        paren_count: context.paren_count + 1,
         body: body,
         keywords: keywords,
         for_headers: ForHeader.open(context.for_headers, context.statement_header, body.depth)
@@ -336,12 +349,13 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp scan_token(<<?), rest::binary>>, acc, %{state: :code, parens: [kind | parens]} = context) do
     context =
       if ContextualKeywords.parameters?(context.keywords),
-        do: %{context | floor: hd(context.floors), floors: tl(context.floors)},
+        do: close_part(context),
         else: context
 
     mask(rest, <<acc::binary, ")">>, %{
       code_context(context, kind == :stmt, kind == :stmt)
       | parens: parens,
+        paren_count: context.paren_count - 1,
         body: BodyContext.close_paren(context.body, kind),
         keywords: ContextualKeywords.close_paren(context.keywords, context.body.depth - 1),
         for_headers: ForHeader.close(context.for_headers, context.body.depth)
@@ -366,10 +380,9 @@ defmodule Crawler.Parser.JsParser.Scanner do
         else:
           ContextualKeywords.open_brace(
             context.keywords,
-            kind,
             body.depth,
             cond do
-              match?([{"class", _, _} | _], context.body.headers) -> :class
+              BodyContext.class_header?(context.body) -> :class
               kind == :expr -> :object
               true -> nil
             end
@@ -378,6 +391,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     mask(rest, <<acc::binary, "{">>, %{
       code_context(context, true, kind != :expr)
       | braces: [kind | braces],
+        brace_count: context.brace_count + 1,
         body: body,
         keywords: keywords,
         interpolation_depth: if(interpolation_depth > 0, do: interpolation_depth + 1, else: 0)
@@ -413,6 +427,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     mask(rest, <<acc::binary, "}">>, %{
       code_context(context, statement?, statement?)
       | braces: braces,
+        brace_count: context.brace_count - 1,
         body: body,
         keywords: ContextualKeywords.close_brace(context.keywords, body.depth),
         interpolation_depth: max(interpolation_depth - 1, 0)
@@ -447,7 +462,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
           ContextualKeywords.arrow(
             context.keywords,
             context.body.depth,
-            length(context.body.ternaries)
+            BodyContext.conditions(context.body)
           )
     })
   end
@@ -469,7 +484,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
             context.keywords,
             char,
             context.body.depth,
-            length(body.ternaries)
+            BodyContext.conditions(body)
           ),
         for_headers: ForHeader.operator(context.for_headers, context.body.depth, char)
     })
@@ -493,11 +508,14 @@ defmodule Crawler.Parser.JsParser.Scanner do
         :body,
         :keywords,
         :parens,
+        :paren_count,
         :braces,
+        :brace_count,
         :for_headers,
         :statement_header,
         :floor,
-        :floors
+        :floors,
+        :part_count
       ])
 
     context = raise_floor(context, @template_words)
@@ -524,7 +542,8 @@ defmodule Crawler.Parser.JsParser.Scanner do
       | state: :code,
         quote: nil,
         interpolation_depth: frame.depth,
-        templates: templates
+        templates: templates,
+        part_count: context.part_count - 1
     })
   end
 

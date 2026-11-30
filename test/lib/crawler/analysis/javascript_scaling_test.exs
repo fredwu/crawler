@@ -67,6 +67,65 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
     assert 2 * deep < 3 * shallow
   end
 
+  # Each unit opens levels that no text closes, or that text closes in another
+  # order. Linear work doubles with the text, and quadratic work grows 4 times.
+  test "the work of nested and unbalanced text grows linearly" do
+    for {open, close} <- [
+          {"{a:b,c:{", "}}"},
+          {"class A{m(a){", "a;"},
+          {"class{x=", "?b:c"},
+          {"{async*[", "a;"},
+          {"function(", ")"},
+          {"a?{b:", "a;"},
+          {"function(){]", "a;"},
+          {"[[[a=>function(]]]])", ""},
+          {"`${(a=>{", "})}`"},
+          {"new Worker('a',{type:'module',x:", "})"},
+          {"new Worker(new URL('a',import.meta.url),{", ")"},
+          {"importScripts('a',", ")"}
+        ] do
+      [one, two, four] = for count <- [400, 800, 1_600], do: nested_work(open, close, count)
+      assert two < 3 * one, "#{open} takes #{Float.round(two / one, 1)}x the work for 2x the text"
+
+      assert four < 6 * one,
+             "#{open} takes #{Float.round(four / one, 1)}x the work for 4x the text"
+    end
+  end
+
+  # A state that closes levels comes back at the end of each template, and loses
+  # the same levels again.
+  test "levels that a template restores are not closed one by one again" do
+    for {deep, unit} <- [
+          {"[a=>", "`${]}`"},
+          {"(a?", "`${]}`"},
+          {"(a=>", "function(]);"},
+          {"{class ", "`${]}`"}
+        ] do
+      [shallow, nested] =
+        for depth <- [50, 1_600] do
+          source = String.duplicate(deep, depth)
+          whole = scan_work(source <> String.duplicate(unit, 2_000))
+          whole - scan_work(source)
+        end
+
+      assert nested < 2 * shallow
+    end
+  end
+
+  test "a paren that unbalanced text closes early ends an argument list" do
+    for {source, specs} <- [
+          {"importScripts('a',{)})", ["a"]},
+          {"importScripts('a',(})) ;importScripts('b')", ["a", "b"]},
+          {"importScripts('a' [})])", []}
+        ] do
+      options = %{@opts | max_total_bytes: 2_000_000}
+      options = Map.merge(options, %{javascript_goal: :script, worker_base: @url})
+      assert {:ok, analysis} = Analysis.analyze(source, options)
+      assert {:ok, refs} = Analysis.occurrences(analysis, options)
+      assert Enum.map(refs, & &1.value) == specs, source
+    end
+  end
+
   test "a script without calls needs almost no extraction work" do
     {lexical, extraction} = reductions(~s|callee("@");|, 2_000, 0)
     assert 20 * extraction < lexical
@@ -132,7 +191,19 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
   defp specs(source), do: source |> js_specifier_spans() |> Enum.map(&elem(&1, 3))
 
   defp scan_reductions(text, count) do
-    source = String.duplicate(text, count)
+    text |> String.duplicate(count) |> scan_work()
+  end
+
+  defp nested_work(open, close, count) do
+    source = String.duplicate(open, count) <> String.duplicate(close, count)
+
+    work(fn ->
+      {:ok, scan, budget} = Scanner.scan_result(source, :module, Budget.unlimited())
+      {:ok, _calls, _budget} = Calls.spans_result(source, :module, scan, budget)
+    end)
+  end
+
+  defp scan_work(source) do
     scan = &Scanner.scan_result(source, :module, &1)
     work(fn -> {:ok, _scan, _budget} = scan.(Budget.unlimited()) end)
   end

@@ -35,11 +35,20 @@ defmodule Crawler.Parser.JsParser.Calls do
 
   # The pattern and the state of the search.
   @search_scratch 32_768
-  # A site, its entries in the lists that pair its parens, and their sort.
-  @site_words 40
+  # A site with its first argument, its entries in the lists that pair its parens
+  # and its braces, their sort, and the ends of its groups.
+  @site_words 72
   # A call, its cells, and its span in the set of the spans. A short decoded URL.
   @call_words 24
   @text_words 10
+  # An option key with its level, its place among the keys of that level, and the
+  # cells of the lists that find it.
+  @key_words 32
+
+  @option_keys ["type", "credentials"]
+  @parens {?(, ?(, ?(, ?), ?), ?)}
+  @braces {?{, ?{, ?{, ?}, ?}, ?}}
+  @groups {?(, ?[, ?{, ?), ?], ?}}
 
   def spans_result(source, goal, {masked, strings, _comments}, budget)
       when is_binary(source) and goal in [:script, :module] do
@@ -49,6 +58,9 @@ defmodule Crawler.Parser.JsParser.Calls do
     {sites, {budget, held}} = sites(scan, {budget, scratch})
     decoded = if sites == [], do: 0, else: decoded_bytes(strings)
     state = %{budget: reserve(budget, decoded), held: held + decoded, words: 0, bytes: 0}
+    sites = first_arguments(sites, scan)
+    {options, state} = options(sites, scan, state)
+    scan = Map.merge(scan, %{options: options, groups: groups(sites, masked)})
     {calls, state} = calls(sites, scan, state)
 
     with {:ok, budget} <- Budget.release(state.budget, state.held),
@@ -86,7 +98,7 @@ defmodule Crawler.Parser.JsParser.Calls do
 
     sites = Enum.reverse(sites)
     parens = for {kind, paren} <- sites, kind != :url and paren != nil, do: paren
-    {put_ends(sites, masked |> call_ends(parens, []) |> Enum.sort()), state}
+    {put_ends(sites, pairs(masked, parens, @parens)), state}
   end
 
   defp reserve(budget, bytes), do: take_budget(Budget.reserve(budget, bytes))
@@ -100,12 +112,133 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp put_ends([{kind, paren} | sites], ends), do: [{kind, paren, nil} | put_ends(sites, ends)]
   defp put_ends([], _ends), do: []
 
+  # A site becomes `{kind, paren, close, first}`. An entry call has its first
+  # argument and the start of its options.
+  defp first_arguments(sites, scan) do
+    Enum.map(sites, fn {kind, paren, close} ->
+      first =
+        if kind in @entry_kinds and paren != nil and close != nil,
+          do: entry_argument(kind, paren, close, scan)
+
+      {kind, paren, close, first}
+    end)
+  end
+
+  defp entry_argument(kind, paren, close, scan) do
+    bases = if kind == :worklet, do: @entry_bases, else: allowed_bases(scan.goal)
+
+    with :error <- literal_url(scan, paren), :error <- constructed_url(scan, paren, bases) do
+      nil
+    else
+      {:ok, argument, next} -> {argument, options_start(scan.masked, next, close)}
+    end
+  end
+
+  # The end of the group that each call opens. An argument list skips the groups of
+  # the calls in it.
+  defp groups(sites, masked) do
+    if Enum.any?(sites, &match?({:scripts, paren, _close, _first} when paren != nil, &1)) do
+      parens = for {kind, paren, _close, _first} <- sites, kind != :url, paren != nil, do: paren
+      ends = masked |> pairs(parens, @groups) |> Map.new()
+      Map.new(parens, &{&1, ends[&1]})
+    else
+      %{}
+    end
+  end
+
+  # The keys in the options of a call are those on the level of its brace. They are
+  # found once, so the options of a call are not read again for the calls around it.
+  defp options(sites, %{masked: masked} = scan, state) do
+    starts = for {_kind, _paren, _close, {_argument, start}} <- sites, start != nil, do: start
+
+    case pairs(masked, starts, @braces) do
+      [] ->
+        {%{ends: %{}, levels: %{}, keys: %{}}, state}
+
+      [{first, _stop} | _ends] = ends ->
+        {keys, state} = option_keys(scan, ends, state)
+        marks = Enum.sort(for({start, _stop} <- ends, do: {start, :start}) ++ keys)
+        <<_::binary-size(first), text::binary>> = masked
+        {levels, keys} = levels(text, first, {0, 0, 0}, marks, {%{}, %{}})
+
+        keys =
+          Map.new(keys, fn {level, found} ->
+            {level, found |> Enum.reverse() |> List.to_tuple()}
+          end)
+
+        {%{ends: Map.new(ends), levels: levels, keys: keys}, state}
+    end
+  end
+
+  defp option_keys(scan, [{first, _stop} | _ends] = ends, state),
+    do: option_keys(scan, ends, first, 0, :binary.compile_pattern(@option_keys), [], state)
+
+  # `stop` is the last end of the options that start before `from`.
+  defp option_keys(scan, ends, from, stop, pattern, keys, state) do
+    case :binary.match(scan.source, pattern, scope: {from, byte_size(scan.source) - from}) do
+      {at, size} ->
+        {stop, ends} = reached(ends, at, stop)
+        name = binary_part(scan.source, at, size)
+
+        if at < stop and option_key?(scan.masked, scan.strings, at, size) do
+          state = hold(state, Budget.heap(@key_words))
+          option_keys(scan, ends, at + size, stop, pattern, [{at, key(name)} | keys], state)
+        else
+          option_keys(scan, ends, at + size, stop, pattern, keys, state)
+        end
+
+      :nomatch ->
+        {keys, state}
+    end
+  end
+
+  defp reached([{start, close} | ends], at, stop) when start < at,
+    do: reached(ends, at, max(stop, close))
+
+  defp reached(ends, _at, stop), do: {stop, ends}
+
+  defp key("type"), do: :type
+  defp key("credentials"), do: :credentials
+
+  # The level of brackets after each start, and the keys on each level.
+  defp levels(_text, _index, _level, [], found), do: found
+
+  defp levels(<<char, rest::binary>>, index, level, [{index, :start} | marks], {starts, keys}) do
+    level = level(char, level)
+    levels(rest, index + 1, level, marks, {Map.put(starts, index, level), keys})
+  end
+
+  defp levels(
+         <<char, rest::binary>>,
+         index,
+         level,
+         [{index, _name} = key | marks],
+         {starts, keys}
+       ) do
+    keys = Map.update(keys, level, [key], &[key | &1])
+    levels(rest, index + 1, level(char, level), marks, {starts, keys})
+  end
+
+  defp levels(<<char, rest::binary>>, index, level, marks, found),
+    do: levels(rest, index + 1, level(char, level), marks, found)
+
+  defp level(?{, {braces, parens, brackets}), do: {braces + 1, parens, brackets}
+  defp level(?}, {braces, parens, brackets}), do: {braces - 1, parens, brackets}
+  defp level(?(, {braces, parens, brackets}), do: {braces, parens + 1, brackets}
+  defp level(?), {braces, parens, brackets}), do: {braces, parens - 1, brackets}
+  defp level(?[, {braces, parens, brackets}), do: {braces, parens, brackets + 1}
+  defp level(?], {braces, parens, brackets}), do: {braces, parens, brackets - 1}
+  defp level(_char, level), do: level
+
+  defp hold(state, bytes),
+    do: %{state | budget: reserve(state.budget, bytes), held: state.held + bytes}
+
   # Calls come grouped by kind, and in source order inside a kind. A `new URL`
   # comes after the call that takes it, so that call is already collected.
   defp calls(sites, scan, state) do
     {found, _taken, state} =
-      Enum.reduce(sites, {%{}, MapSet.new(), state}, fn {kind, _paren, _close} = site,
-                                                        {found, taken, state} ->
+      Enum.reduce(sites, {%{}, MapSet.new(), state}, fn site, {found, taken, state} ->
+        kind = elem(site, 0)
         collect(site, scan, found, taken, count(state, site_facts(kind)))
       end)
 
@@ -116,9 +249,10 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp site_facts(kind) when kind in @entry_kinds, do: 2
   defp site_facts(_kind), do: 1
 
-  defp collect({_kind, nil, _close}, _scan, found, taken, state), do: {found, taken, state}
+  defp collect({_kind, nil, _close, _first}, _scan, found, taken, state),
+    do: {found, taken, state}
 
-  defp collect({:scripts, paren, close}, scan, found, taken, state) do
+  defp collect({:scripts, paren, close, _first}, scan, found, taken, state) do
     {calls, state} = script_arguments(scan, paren, close, state)
 
     Enum.reduce(calls, {found, taken, state}, fn call, {found, taken, state} ->
@@ -126,8 +260,8 @@ defmodule Crawler.Parser.JsParser.Calls do
     end)
   end
 
-  defp collect({kind, paren, close}, scan, found, taken, state) do
-    case call(kind, paren, close, scan) do
+  defp collect({kind, _paren, _close, _first} = site, scan, found, taken, state) do
+    case call(site, scan) do
       {:url, at, _len, _text} = call ->
         if MapSet.member?(taken, at),
           do: {found, MapSet.delete(taken, at), state},
@@ -161,7 +295,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp take({_kind, at, _len, _text, _base}, taken), do: MapSet.put(taken, at)
   defp take(_call, taken), do: taken
 
-  defp call(:url, paren, _close, %{source: source, masked: masked, strings: strings}) do
+  defp call({:url, paren, _close, _first}, %{source: source, masked: masked, strings: strings}) do
     with {:ok, {at, len, text}, next} <- first_string(masked, source, strings, paren),
          {:ok, _url_close, :script} <- known_base_end(source, next, [:script]) do
       {:url, at, len, text}
@@ -171,25 +305,20 @@ defmodule Crawler.Parser.JsParser.Calls do
   end
 
   # Other calls need an end.
-  defp call(_kind, _paren, nil, _scan), do: nil
+  defp call({_kind, _paren, nil, _first}, _scan), do: nil
 
-  defp call(:import, paren, _close, scan) do
+  defp call({:import, paren, _close, _first}, scan) do
     case constructed_url(scan, paren, allowed_bases(scan.goal)) do
       {:ok, {at, len, text, base}, _next} -> {:import, at, len, text, base}
       :error -> nil
     end
   end
 
-  defp call(kind, paren, close, %{source: source, masked: masked, strings: strings} = scan) do
-    bases = if kind == :worklet, do: @entry_bases, else: allowed_bases(scan.goal)
+  defp call({_kind, _paren, _close, nil}, _scan), do: nil
 
-    with :error <- literal_url(scan, paren), :error <- constructed_url(scan, paren, bases) do
-      nil
-    else
-      {:ok, {at, len, text, base}, next} ->
-        {goal, credentials} = entry_options(kind, source, strings, masked, next, close)
-        {:worker, at, len, text, goal, base, credentials}
-    end
+  defp call({kind, _paren, close, {{at, len, text, base}, start}}, scan) do
+    {goal, credentials} = entry_options(kind, start, close, scan)
+    {:worker, at, len, text, goal, base, credentials}
   end
 
   # Both return the index after the first argument.
@@ -220,68 +349,57 @@ defmodule Crawler.Parser.JsParser.Calls do
 
   defp script_arguments(_scan, _paren, nil, state), do: {[], state}
 
-  defp script_arguments(scan, paren, close, state) do
-    arguments(scan.masked, scan.source, scan.strings, paren + 1, close, [], state)
-  end
+  defp script_arguments(scan, paren, close, state),
+    do: arguments(scan, paren + 1, close, [], state)
 
-  defp arguments(masked, source, strings, index, stop, acc, state) do
-    index = skip(masked, index, stop)
+  defp arguments(scan, index, stop, acc, state) do
+    index = skip(scan.masked, index, stop)
 
     cond do
       index >= stop ->
         {Enum.reverse(acc), state}
 
-      :binary.at(masked, index) == ?, ->
-        arguments(masked, source, strings, index + 1, stop, acc, state)
+      :binary.at(scan.masked, index) == ?, ->
+        arguments(scan, index + 1, stop, acc, state)
 
-      :binary.at(masked, index) in [?", ?', ?`] ->
-        string_argument(masked, source, strings, index, stop, acc, state)
+      # Unbalanced text can close the call before the paren that ends it.
+      :binary.at(scan.masked, index) == ?) ->
+        {Enum.reverse(acc), state}
+
+      :binary.at(scan.masked, index) in [?", ?', ?`] ->
+        string_argument(scan, index, stop, acc, state)
 
       true ->
-        script_url_argument(masked, source, strings, index, stop, acc, state)
+        script_url_argument(scan, index, stop, acc, state)
     end
   end
 
-  defp string_argument(masked, source, strings, index, stop, acc, state) do
+  defp string_argument(scan, index, stop, acc, state) do
     state = count(state, 1)
 
-    case one_string(masked, source, strings, index, stop) do
+    case one_string(scan.masked, scan.source, scan.strings, index, stop) do
       {:ok, {at, len, text}, next} ->
-        literal_scripts(masked, source, strings, at, len, text, next, stop, acc, state)
+        if literal_argument?(scan.masked, {at, len}),
+          do: arguments(scan, next, stop, [{:scripts, at, len, text} | acc], state),
+          else: arguments(scan, skip_argument(scan, next, stop), stop, acc, state)
 
       {:skip, next} ->
-        arguments(masked, source, strings, next, stop, acc, state)
+        arguments(scan, next, stop, acc, state)
 
       :error ->
         {Enum.reverse(acc), state}
     end
   end
 
-  defp literal_scripts(masked, source, strings, at, len, text, next, stop, acc, state) do
-    if literal_argument?(masked, {at, len}) do
-      arguments(masked, source, strings, next, stop, [{:scripts, at, len, text} | acc], state)
-    else
-      arguments(masked, source, strings, skip_argument(masked, next, stop), stop, acc, state)
-    end
-  end
-
-  defp script_url_argument(masked, source, strings, index, stop, acc, state) do
+  defp script_url_argument(scan, index, stop, acc, state) do
     state = count(state, 1)
 
-    case url_argument(source, masked, strings, index, @entry_bases) do
+    case url_argument(scan.source, scan.masked, scan.strings, index, @entry_bases) do
       {:ok, {at, len, text, base}, next} ->
-        arguments(
-          masked,
-          source,
-          strings,
-          next,
-          stop,
-          [{:scripts, at, len, text, base} | acc],
-          state
-        )
+        arguments(scan, next, stop, [{:scripts, at, len, text, base} | acc], state)
 
       :error ->
-        arguments(masked, source, strings, skip_argument(masked, index, stop), stop, acc, state)
+        arguments(scan, skip_argument(scan, index, stop), stop, acc, state)
     end
   end
 
@@ -355,8 +473,8 @@ defmodule Crawler.Parser.JsParser.Calls do
     index < byte_size(masked) and :binary.at(masked, index) in [?,, ?)]
   end
 
-  defp entry_options(kind, source, strings, masked, next, close) do
-    {parsed, credentials} = worker_goal(source, strings, masked, next, close)
+  defp entry_options(kind, start, close, scan) do
+    {parsed, credentials} = worker_goal(start, close, scan)
     {goal_for(kind, parsed), credentials_for(kind, parsed, credentials)}
   end
 
@@ -368,332 +486,63 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp credentials_for(_kind, :module, credentials), do: credentials
   defp credentials_for(_kind, _parsed, _credentials), do: :same_origin
 
-  defp worker_goal(source, strings, masked, next, close) do
-    case options_brace(masked, next, close) do
-      {start, stop} ->
-        scan_options(source, strings, masked, start + 1, stop, 1, 0, 0, :script, :same_origin)
+  defp worker_goal(start, close, %{options: options} = scan) do
+    case options.ends do
+      %{^start => stop} when stop < close ->
+        keys = Map.get(options.keys, Map.fetch!(options.levels, start), {})
+        from = key_index(keys, start, 0, tuple_size(keys))
+        read_options(keys, from, start + 1, stop, scan, {:script, :same_origin})
 
-      nil ->
+      _ends ->
         {:script, :same_origin}
     end
   end
 
-  defp options_brace(masked, next, close) do
+  # The place of the first key after `start`.
+  defp key_index(_keys, _start, low, high) when low >= high, do: low
+
+  defp key_index(keys, start, low, high) do
+    middle = div(low + high, 2)
+
+    if elem(elem(keys, middle), 0) < start,
+      do: key_index(keys, start, middle + 1, high),
+      else: key_index(keys, start, low, middle)
+  end
+
+  defp read_options(keys, place, _index, _stop, _scan, found) when place >= tuple_size(keys),
+    do: found
+
+  defp read_options(keys, place, index, stop, scan, {goal, credentials} = found) do
+    case elem(keys, place) do
+      {at, _name} when at >= stop ->
+        found
+
+      {at, _name} when at < index ->
+        read_options(keys, place + 1, index, stop, scan, found)
+
+      {at, name} ->
+        case {name, option_value(scan, at + byte_size(Atom.to_string(name)), stop)} do
+          {:type, {:ok, text, next}} ->
+            read_options(keys, place + 1, next, stop, scan, {script_goal(text), credentials})
+
+          {:credentials, {:ok, text, next}} ->
+            read_options(keys, place + 1, next, stop, scan, {goal, worker_credential(text)})
+
+          {_name, :no} ->
+            read_options(keys, place + 1, at + 1, stop, scan, found)
+        end
+    end
+  end
+
+  # The start of the options object after the first argument.
+  defp options_start(masked, next, close) do
     comma = skip(masked, next, close)
-    if comma < close, do: brace_at(masked, comma, close)
-  end
-
-  defp brace_at(masked, comma, close) do
     start = skip(masked, comma + 1, close)
-
-    if start < close and :binary.at(masked, start) == ?{ do
-      brace_span(masked, start, close)
-    else
-      nil
-    end
+    if comma < close and start < close and :binary.at(masked, start) == ?{, do: start
   end
 
-  defp brace_span(masked, start, close) do
-    case brace_end(masked, start + 1, close, 1) do
-      nil -> nil
-      stop -> {start, stop}
-    end
-  end
-
-  defp brace_end(_masked, index, stop, _depth) when index >= stop, do: nil
-
-  defp brace_end(masked, index, stop, depth) do
-    case :binary.at(masked, index) do
-      ?{ -> brace_end(masked, index + 1, stop, depth + 1)
-      ?} when depth == 1 -> index
-      ?} -> brace_end(masked, index + 1, stop, depth - 1)
-      _char -> brace_end(masked, index + 1, stop, depth)
-    end
-  end
-
-  defp scan_options(
-         _source,
-         _strings,
-         _masked,
-         index,
-         stop,
-         _braces,
-         _parens,
-         _brackets,
-         goal,
-         credentials
-       )
-       when index >= stop do
-    {goal, credentials}
-  end
-
-  defp scan_options(
-         source,
-         strings,
-         masked,
-         index,
-         stop,
-         braces,
-         parens,
-         brackets,
-         goal,
-         credentials
-       ) do
-    case :binary.at(masked, index) do
-      ?{ ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces + 1,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-
-      ?} ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces - 1,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-
-      ?( ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces,
-          parens + 1,
-          brackets,
-          goal,
-          credentials
-        )
-
-      ?) ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces,
-          parens - 1,
-          brackets,
-          goal,
-          credentials
-        )
-
-      ?[ ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces,
-          parens,
-          brackets + 1,
-          goal,
-          credentials
-        )
-
-      ?] ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces,
-          parens,
-          brackets - 1,
-          goal,
-          credentials
-        )
-
-      _char ->
-        advance_options(
-          source,
-          strings,
-          masked,
-          index,
-          stop,
-          braces,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-    end
-  end
-
-  defp advance_options(
-         source,
-         strings,
-         masked,
-         index,
-         stop,
-         braces,
-         parens,
-         brackets,
-         goal,
-         credentials
-       ) do
-    cond do
-      option_level?(braces, parens, brackets) and
-          option_key?(source, masked, strings, index, "type") ->
-        apply_type(
-          source,
-          strings,
-          masked,
-          index,
-          stop,
-          braces,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-
-      option_level?(braces, parens, brackets) and
-          option_key?(source, masked, strings, index, "credentials") ->
-        apply_credentials(
-          source,
-          strings,
-          masked,
-          index,
-          stop,
-          braces,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-
-      true ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-    end
-  end
-
-  defp option_level?(braces, parens, brackets) do
-    braces == 1 and parens == 0 and brackets == 0
-  end
-
-  defp apply_type(
-         source,
-         strings,
-         masked,
-         index,
-         stop,
-         braces,
-         parens,
-         brackets,
-         goal,
-         credentials
-       ) do
-    case option_value(source, strings, masked, index + 4, stop) do
-      {:ok, text, next} ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          next,
-          stop,
-          braces,
-          parens,
-          brackets,
-          script_goal(text),
-          credentials
-        )
-
-      :no ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-    end
-  end
-
-  defp apply_credentials(
-         source,
-         strings,
-         masked,
-         index,
-         stop,
-         braces,
-         parens,
-         brackets,
-         goal,
-         credentials
-       ) do
-    case option_value(source, strings, masked, index + 11, stop) do
-      {:ok, text, next} ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          next,
-          stop,
-          braces,
-          parens,
-          brackets,
-          goal,
-          worker_credential(text)
-        )
-
-      :no ->
-        scan_options(
-          source,
-          strings,
-          masked,
-          index + 1,
-          stop,
-          braces,
-          parens,
-          brackets,
-          goal,
-          credentials
-        )
-    end
-  end
-
-  defp option_key?(source, masked, strings, index, name) do
-    size = byte_size(name)
-
-    index + size <= byte_size(source) and binary_part(source, index, size) == name and
-      (masked_key?(masked, index, size) or StringSpans.member?(strings, index, index + size))
+  defp option_key?(masked, strings, index, size) do
+    masked_key?(masked, index, size) or StringSpans.member?(strings, index, index + size)
   end
 
   defp masked_key?(masked, index, size) do
@@ -704,14 +553,14 @@ defmodule Crawler.Parser.JsParser.Calls do
       (next >= byte_size(masked) or :binary.at(masked, next) != ?_)
   end
 
-  defp option_value(source, strings, masked, index, stop) do
+  defp option_value(%{masked: masked} = scan, index, stop) do
     index =
       if index < stop and :binary.at(masked, index) in [?", ?', ?`], do: index + 1, else: index
 
     index = skip(masked, index, stop)
 
     if index < stop and :binary.at(masked, index) == ?: do
-      read_option(source, strings, masked, skip(masked, index + 1, stop), stop)
+      read_option(scan.source, scan.strings, masked, skip(masked, index + 1, stop), stop)
     else
       :no
     end
@@ -776,38 +625,65 @@ defmodule Crawler.Parser.JsParser.Calls do
     %{state | words: words, bytes: state.bytes + Budget.binary_bytes(size)}
   end
 
-  # Pairs each call's opening paren with its closing paren in one pass. Text
-  # between the calls is not read.
-  defp call_ends(_masked, [], ends), do: ends
+  # Pairs each opening bracket of a list with its closing one, in one pass, and
+  # sorts the pairs. Text between the outer pairs is not read.
+  defp pairs(masked, openings, brackets),
+    do: masked |> pairs(openings, brackets, []) |> Enum.sort()
 
-  defp call_ends(masked, [paren | _] = parens, ends) do
-    <<_::binary-size(paren), text::binary>> = masked
-    call_ends(text, paren, 0, [], parens, masked, ends)
+  defp pairs(_masked, [], _brackets, found), do: found
+
+  defp pairs(masked, [first | _] = openings, brackets, found) do
+    <<_::binary-size(first), text::binary>> = masked
+    pairs(text, first, 0, [], openings, brackets, masked, found)
   end
 
-  defp call_ends(<<?(, rest::binary>>, index, depth, open, [index | parens], masked, ends),
-    do: call_ends(rest, index + 1, depth + 1, [{depth, index} | open], parens, masked, ends)
+  defp pairs(
+         <<char, rest::binary>>,
+         at,
+         depth,
+         open,
+         openings,
+         {a, b, c, _, _, _} = all,
+         masked,
+         found
+       )
+       when char == a or char == b or char == c do
+    case openings do
+      [^at | openings] ->
+        pairs(rest, at + 1, depth + 1, [{depth, at} | open], openings, all, masked, found)
 
-  defp call_ends(<<?(, rest::binary>>, index, depth, open, parens, masked, ends),
-    do: call_ends(rest, index + 1, depth + 1, open, parens, masked, ends)
-
-  defp call_ends(<<?), rest::binary>>, index, depth, open, parens, masked, ends) do
-    case open do
-      [{start, paren}] when start == depth - 1 ->
-        call_ends(masked, parens, [{paren, index} | ends])
-
-      [{start, paren} | open] when start == depth - 1 ->
-        call_ends(rest, index + 1, depth - 1, open, parens, masked, [{paren, index} | ends])
-
-      open ->
-        call_ends(rest, index + 1, depth - 1, open, parens, masked, ends)
+      openings ->
+        pairs(rest, at + 1, depth + 1, open, openings, all, masked, found)
     end
   end
 
-  defp call_ends(<<_byte, rest::binary>>, index, depth, open, parens, masked, ends),
-    do: call_ends(rest, index + 1, depth, open, parens, masked, ends)
+  defp pairs(
+         <<char, rest::binary>>,
+         at,
+         depth,
+         open,
+         openings,
+         {_, _, _, a, b, c} = all,
+         masked,
+         found
+       )
+       when char == a or char == b or char == c do
+    case open do
+      [{start, first}] when start == depth - 1 ->
+        pairs(masked, openings, all, [{first, at} | found])
 
-  defp call_ends(<<>>, _index, _depth, _open, _parens, _masked, ends), do: ends
+      [{start, first} | open] when start == depth - 1 ->
+        pairs(rest, at + 1, depth - 1, open, openings, all, masked, [{first, at} | found])
+
+      open ->
+        pairs(rest, at + 1, depth - 1, open, openings, all, masked, found)
+    end
+  end
+
+  defp pairs(<<_char, rest::binary>>, at, depth, open, openings, all, masked, found),
+    do: pairs(rest, at + 1, depth, open, openings, all, masked, found)
+
+  defp pairs(<<>>, _at, _depth, _open, _openings, _all, _masked, found), do: found
 
   defp skip(masked, index, stop) when index < stop do
     if :binary.at(masked, index) in [?\s, ?\t, ?\n, ?\r, ?\f],
@@ -817,26 +693,32 @@ defmodule Crawler.Parser.JsParser.Calls do
 
   defp skip(_masked, index, _stop), do: index
 
-  defp skip_argument(masked, index, stop), do: skip_argument(masked, index, stop, 0)
+  defp skip_argument(scan, index, stop), do: skip_argument(scan, index, stop, 0)
 
-  defp skip_argument(_masked, index, stop, _depth) when index >= stop, do: stop
+  defp skip_argument(_scan, index, stop, _depth) when index >= stop, do: stop
 
-  defp skip_argument(masked, index, stop, depth) do
-    case :binary.at(masked, index) do
+  defp skip_argument(scan, index, stop, depth) do
+    case :binary.at(scan.masked, index) do
       ?, when depth == 0 ->
         index
 
+      ?( when is_map_key(scan.groups, index) ->
+        skip_group(scan, Map.fetch!(scan.groups, index), stop, depth)
+
       open when open in [?(, ?[, ?{] ->
-        skip_argument(masked, index + 1, stop, depth + 1)
+        skip_argument(scan, index + 1, stop, depth + 1)
 
       ?) when depth == 0 ->
         index
 
       close when close in [?), ?], ?}] and depth > 0 ->
-        skip_argument(masked, index + 1, stop, depth - 1)
+        skip_argument(scan, index + 1, stop, depth - 1)
 
       _char ->
-        skip_argument(masked, index + 1, stop, depth)
+        skip_argument(scan, index + 1, stop, depth)
     end
   end
+
+  defp skip_group(_scan, nil, stop, _depth), do: stop
+  defp skip_group(scan, close, stop, depth), do: skip_argument(scan, close + 1, stop, depth)
 end

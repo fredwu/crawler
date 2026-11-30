@@ -1,25 +1,23 @@
 defmodule Crawler.Parser.JsParser.ContextualKeywords do
   @moduledoc false
 
-  alias Crawler.Parser.JsParser.ClassField
+  alias Crawler.Parser.JsParser.BodyContext
+  alias Crawler.Parser.JsParser.DepthStack
+  alias Crawler.Parser.JsParser.Levels
   alias Crawler.Parser.JsParser.MethodHeader
 
   @white_space [0x09, 0x0B, 0x0C, 0x20, 0xA0, 0x1680, 0x202F, 0x205F, 0x3000, 0xFEFF]
 
-  # `ordered?` tells that the deepest entries of each list come first, and that
-  # none is deeper than the current depth. Then a closed level shares the tail of
-  # each list. Only unbalanced text can end the order.
-
   def new(goal \\ :module) when goal in [:script, :module] do
+    root = scope(:root, 0, if(goal == :module, do: ["await"], else: []))
+
     %{
-      ordered?: true,
-      scopes: [scope(:root, 0, if(goal == :module, do: ["await"], else: []))],
+      scopes: DepthStack.push(DepthStack.new(), root, 0),
+      levels: Levels.new(),
+      lingering: 0,
       function: nil,
       method: nil,
-      fields: [],
-      computed: [],
-      members: [],
-      containers: [],
+      computed: DepthStack.new(),
       property_head: nil,
       pending_body: nil,
       parens: [],
@@ -27,8 +25,8 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
     }
   end
 
-  def keyword?(%{scopes: [frame | _]}, word) when word in ["await", "yield"],
-    do: word in frame.forced
+  def keyword?(%{scopes: scopes}, word) when word in ["await", "yield"],
+    do: word in DepthStack.entry(scopes).forced
 
   def keyword?(_context, _word), do: true
 
@@ -43,7 +41,7 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
         depth,
         context.property_head == depth,
         next,
-        class_container?(context, depth)
+        Levels.container(context.levels) == :class
       )
 
     function =
@@ -79,46 +77,40 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
     method = MethodHeader.line_break(context.method, depth)
 
     property_head =
-      if context.method != nil and method == nil and container?(context, depth),
+      if context.method != nil and method == nil and container?(context),
         do: depth,
         else: context.property_head
 
     %{context | method: method, property_head: property_head}
   end
 
-  def open_paren(context, {:function, _kind}, depth, _previous) do
-    forced =
-      cond do
-        MethodHeader.ready?(context.method, depth) -> context.method.forced
-        context.function != nil -> context.function.forced
-        true -> []
-      end
+  def open_paren(context, kind, depth, previous) do
+    context = %{context | levels: Levels.open(context.levels)}
+    ready? = MethodHeader.ready?(context.method, depth)
 
-    enter_function(context, depth, forced)
-  end
+    cond do
+      ready? ->
+        enter_function(context, depth, context.method.forced, ready?)
 
-  def open_paren(context, _kind, depth, previous) do
-    if MethodHeader.ready?(context.method, depth) do
-      enter_function(context, depth, context.method.forced)
-    else
-      candidate = scope(:arrow, depth, if(previous == "async", do: ["await"], else: []))
-      %{context | parens: [candidate | context.parens]}
+      match?({:function, _kind}, kind) ->
+        forced = if context.function, do: context.function.forced, else: []
+        enter_function(context, depth, forced, ready?)
+
+      true ->
+        candidate = scope(:arrow, depth, if(previous == "async", do: ["await"], else: []))
+        %{context | parens: [candidate | context.parens]}
     end
   end
 
-  defp enter_function(context, depth, forced) do
-    member? = MethodHeader.ready?(context.method, depth) and class_container?(context, depth - 1)
+  defp enter_function(context, depth, forced, ready?) do
+    member? = ready? and Levels.outer_container(context.levels) == :class
     frame = Map.put(scope(:function, depth, forced), :member?, member?)
-
-    fields =
-      if member?,
-        do: ClassField.finish(context.fields, depth - 1, context.ordered?),
-        else: context.fields
+    levels = if member?, do: Levels.end_outer_field(context.levels), else: context.levels
 
     %{
       context
-      | scopes: [frame | context.scopes],
-        fields: fields,
+      | scopes: DepthStack.push(context.scopes, frame, depth),
+        levels: levels,
         function: nil,
         method: nil,
         parens: [{:function, frame, context.scopes} | context.parens]
@@ -130,14 +122,14 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
   def parameters?(_context), do: false
 
   def close_paren(%{parens: [{:function, frame, scopes} | parens]} = context, depth) do
-    context = %{
+    %{
       context
       | scopes: scopes,
+        levels: Levels.close_parameters(context.levels),
+        lingering: context.lingering + 1,
         parens: parens,
         pending_body: %{frame | depth: depth + 1}
     }
-
-    %{context | ordered?: context.ordered? and closed?(context, max(depth, 0))}
   end
 
   def close_paren(%{parens: [candidate | parens]} = context, depth) do
@@ -146,94 +138,82 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
 
   def close_paren(context, depth), do: close(context, depth)
 
-  # The parameters of a function close without a change to these lists.
-  defp closed?(context, depth) do
-    shallow?(context.scopes, depth) and shallow?(context.containers, depth) and
-      shallow?(context.computed, depth) and shallow?(context.fields, depth) and
-      shallow?(context.members, depth)
+  def open_brace(context, depth, kind),
+    do: enter_brace(%{context | levels: Levels.open(context.levels)}, depth, kind)
+
+  defp enter_brace(%{pending_body: frame} = context, depth, _kind) when not is_nil(frame) do
+    levels = if frame.member?, do: Levels.put_member(context.levels), else: context.levels
+    scopes = DepthStack.push(context.scopes, %{frame | depth: depth}, depth)
+    %{context | scopes: scopes, levels: levels, pending_body: nil}
   end
 
-  defp shallow?([%{depth: deepest} | _rest], depth), do: deepest <= depth
-  defp shallow?([deepest | _rest], depth), do: deepest <= depth
-  defp shallow?([], _depth), do: true
-
-  def open_brace(%{pending_body: frame} = context, _kind, depth, _container?)
-      when not is_nil(frame),
-      do: %{
-        context
-        | scopes: [%{frame | depth: depth} | context.scopes],
-          pending_body: nil,
-          members: if(frame.member?, do: [depth | context.members], else: context.members)
-      }
-
-  def open_brace(context, _kind, depth, kind) when kind in [:object, :class],
-    do: open_container(context, depth, kind)
-
-  def open_brace(context, _kind, depth, nil) do
-    if class_container?(context, depth - 1) and match?(%{phase: :static}, context.method),
-      do: %{
-        context
-        | members: [depth | context.members],
-          method: nil,
-          fields: ClassField.finish(context.fields, depth - 1, context.ordered?)
-      },
-      else: context
-  end
-
-  defp open_container(context, depth, kind),
-    do: %{
+  defp enter_brace(context, _depth, nil) do
+    if Levels.outer_container(context.levels) == :class and
+         match?(%{phase: :static}, context.method) do
+      levels = context.levels |> Levels.put_member() |> Levels.end_outer_field()
+      %{context | levels: levels, method: nil}
+    else
       context
-      | containers: [%{depth: depth, kind: kind} | context.containers],
-        property_head: depth
-    }
+    end
+  end
 
-  defp container?(context, depth),
-    do: Enum.any?(context.containers, &(&1.depth == depth))
+  defp enter_brace(context, depth, kind),
+    do: %{context | levels: Levels.put_container(context.levels, kind), property_head: depth}
 
-  defp class_container?(context, depth),
-    do: Enum.any?(context.containers, &(&1.depth == depth and &1.kind == :class))
+  defp container?(context), do: Levels.container(context.levels) != nil
 
   def open_bracket(context, depth) do
     context = field_key(context, depth)
     header = MethodHeader.key(context.method, depth, context.property_head == depth)
+    levels = Levels.open(context.levels)
 
     if MethodHeader.ready?(header, depth + 1) do
-      %{context | computed: [header | context.computed], method: nil, property_head: nil}
+      computed = DepthStack.push(context.computed, header, depth)
+      %{context | levels: levels, computed: computed, method: nil, property_head: nil}
     else
-      context
+      %{context | levels: levels}
     end
   end
 
   def close_bracket(context, depth) do
     context = close(context, depth)
 
-    case context.computed do
-      [%{depth: ^depth} = header | computed] -> %{context | method: header, computed: computed}
-      _ -> context
+    if DepthStack.at?(context.computed, depth) do
+      header = DepthStack.entry(context.computed)
+      %{context | method: header, computed: DepthStack.pop(context.computed)}
+    else
+      context
     end
   end
 
   def close_brace(context, depth) do
-    member? = (depth + 1) in context.members
+    member? = Levels.member?(context.levels)
     context = close(context, depth)
     %{context | property_head: if(member?, do: depth, else: nil)}
   end
 
   def arrow(context, depth, conditions) do
     frame = Map.put(context.arrow || scope(:arrow, depth, []), :conditions, conditions)
-    %{context | scopes: [%{frame | depth: depth} | context.scopes], pending_body: nil, arrow: nil}
+    scopes = DepthStack.push(context.scopes, %{frame | depth: depth}, depth)
+    %{context | scopes: scopes, pending_body: nil, arrow: nil}
   end
 
   def arrow_block?(
-        %{pending_body: nil, scopes: [%{kind: :arrow, depth: depth} | _]},
+        %{pending_body: nil} = context,
         %{depth: depth, next: :expression_body}
       ),
-      do: true
+      do: arrow?(context, depth)
 
   def arrow_block?(_context, _body), do: false
 
-  def block_arrow(%{scopes: [frame | scopes]} = context, depth),
-    do: %{context | scopes: [%{frame | depth: depth, kind: :function} | scopes]}
+  defp arrow?(context, depth),
+    do: match?(%{kind: :arrow, depth: ^depth}, DepthStack.entry(context.scopes))
+
+  def block_arrow(context, depth) do
+    frame = %{DepthStack.entry(context.scopes) | depth: depth, kind: :function}
+    scopes = DepthStack.replace(context.scopes, frame, depth)
+    %{context | levels: Levels.open(context.levels), scopes: scopes}
+  end
 
   def operator(context, operator, depth, conditions) do
     context = end_arrow(context, operator, depth, conditions)
@@ -248,77 +228,69 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
     %{
       context
       | function: function,
-        fields: ClassField.operator(context.fields, operator, depth, context.ordered?),
+        levels: field_operator(context.levels, operator),
         method:
           MethodHeader.operator(context.method, operator, depth, context.property_head == depth),
         arrow: nil,
-        property_head:
-          if(operator in [?;, ?,] and container?(context, depth), do: depth, else: nil)
+        property_head: if(operator in [?;, ?,] and container?(context), do: depth, else: nil)
     }
   end
+
+  defp field_operator(levels, ?;), do: Levels.put_field(levels, nil)
+
+  defp field_operator(levels, ?=),
+    do: if(Levels.field(levels), do: Levels.put_field(levels, :value), else: levels)
+
+  defp field_operator(levels, _operator), do: levels
 
   def close(context, depth) do
     depth = max(depth, 0)
 
     %{
       context
-      | scopes: close_entries(context.scopes, depth, context.ordered?),
-        containers: close_entries(context.containers, depth, context.ordered?),
-        computed: close_entries(context.computed, depth, context.ordered?),
-        fields: ClassField.close(context.fields, depth, context.ordered?),
-        members: close_members(context.members, depth, context.ordered?),
+      | scopes: DepthStack.close(context.scopes, depth),
+        levels: Levels.close(context.levels),
+        lingering: 0,
+        computed: DepthStack.close(context.computed, depth),
         method: MethodHeader.close(context.method, depth),
         property_head: nil
     }
   end
 
-  defp close_entries(entries, depth, true), do: Enum.drop_while(entries, &(&1.depth > depth))
-  defp close_entries(entries, depth, false), do: Enum.filter(entries, &(&1.depth <= depth))
-
-  defp close_members(members, depth, true), do: Enum.drop_while(members, &(&1 > depth))
-  defp close_members(members, depth, false), do: Enum.filter(members, &(&1 <= depth))
-
-  @doc "The heap words of the lists. Each entry counts with its cell and its maps."
-  def words(context) do
-    16 * length(context.scopes) + 20 * length(context.parens) +
-      6 * length(context.containers) + 8 * length(context.computed) +
-      6 * length(context.fields) + 2 * length(context.members)
+  @doc "The heap words of the stacks, with `parens` open parens on level `depth`."
+  def words(context, parens, depth) do
+    16 * DepthStack.height(context.scopes) + 14 * DepthStack.height(context.computed) +
+      20 * parens + Levels.words(depth, context.lingering)
   end
 
-  def expression_owned?(context, depth) do
-    match?([%{kind: :arrow, depth: ^depth} | _], context.scopes) or
-      ClassField.active?(context.fields, depth)
-  end
+  def expression_owned?(context, depth),
+    do: arrow?(context, depth) or Levels.field(context.levels) != nil
 
-  def field_key?(context, depth), do: ClassField.key?(context.fields, depth)
+  def field_key?(context), do: Levels.field(context.levels) == :key
 
-  def header_pending?(context, body) do
-    depth = body.depth
-
+  def header_pending?(context, %{depth: depth} = body) do
     context.pending_body != nil or context.function != nil or
       match?(%{depth: ^depth, phase: phase} when phase in [:prefix, :static], context.method) or
-      (Enum.any?(body.headers, fn {_word, _kind, depth} -> depth == body.depth end) and
-         not ClassField.key?(context.fields, body.depth))
+      (BodyContext.header?(body) and not field_key?(context))
   end
 
   defp field_key(context, depth) do
-    if context.property_head == depth and class_container?(context, depth),
-      do: %{context | fields: ClassField.start(context.fields, depth, context.ordered?)},
+    if context.property_head == depth and Levels.container(context.levels) == :class,
+      do: %{context | levels: Levels.put_field(context.levels, :key)},
       else: context
   end
 
-  defp end_arrow(
-         %{scopes: [%{kind: :arrow, depth: depth} = frame | scopes]} = context,
-         op,
-         depth,
-         conditions
-       ) do
-    if op in [?;, ?,] or (op == ?: and frame.conditions > conditions),
-      do: end_arrow(%{context | scopes: scopes}, op, depth, conditions),
-      else: context
+  defp end_arrow(context, operator, depth, conditions) do
+    if arrow?(context, depth) and
+         (operator in [?;, ?,] or
+            (operator == ?: and DepthStack.entry(context.scopes).conditions > conditions)) do
+      context = %{context | scopes: DepthStack.pop(context.scopes)}
+      end_arrow(context, operator, depth, conditions)
+    else
+      context
+    end
   end
 
-  defp end_arrow(context, _operator, _depth, _conditions), do: context
   defp scope(kind, depth, forced), do: %{kind: kind, depth: depth, forced: forced}
 
   defp next_token(<<char::utf8, rest::binary>>)

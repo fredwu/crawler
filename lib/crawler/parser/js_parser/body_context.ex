@@ -1,13 +1,15 @@
 defmodule Crawler.Parser.JsParser.BodyContext do
   @moduledoc false
 
-  # No entry of a list is deeper than the current depth when it is added, and
+  alias Crawler.Parser.JsParser.DepthStack
+
+  # No entry of a stack is deeper than the current depth when it is added, and
   # none stays deeper than it when a level closes. So the deepest entries come
-  # first, and a list without them is its own tail.
+  # first.
 
   def new do
     %{
-      headers: [],
+      headers: DepthStack.new(),
       next: nil,
       prefix?: false,
       property?: false,
@@ -15,8 +17,8 @@ defmodule Crawler.Parser.JsParser.BodyContext do
       line_boundary?: false,
       last_word: nil,
       pending_label?: false,
-      case_labels: [],
-      ternaries: []
+      case_labels: DepthStack.new(),
+      ternaries: DepthStack.new()
     }
   end
 
@@ -59,19 +61,19 @@ defmodule Crawler.Parser.JsParser.BodyContext do
   defp track_header(context, word, declaration?) do
     if word in ["function", "class"] and not context.property? do
       kind = if declaration?, do: :stmt, else: :expression_body
-      [header(word, kind, context.depth) | context.headers]
+      DepthStack.push(context.headers, header(word, kind), context.depth)
     else
       context.headers
     end
   end
 
   # The header does not keep a part of the source.
-  defp header("function", kind, depth), do: {"function", kind, depth}
-  defp header("class", kind, depth), do: {"class", kind, depth}
+  defp header("function", kind), do: {"function", kind}
+  defp header("class", kind), do: {"class", kind}
 
   defp track_case_label(context, word, declaration?) do
     if word in ["case", "default"] and declaration? and not context.property?,
-      do: [context.depth | context.case_labels],
+      do: DepthStack.push(context.case_labels, nil, context.depth),
       else: context.case_labels
   end
 
@@ -82,38 +84,48 @@ defmodule Crawler.Parser.JsParser.BodyContext do
     {statement_start?, context} = statement_boundary(context, operator)
 
     headers =
-      if operator in [?=, ?,, ?:, ?;] do
-        Enum.drop_while(context.headers, fn {_word, _kind, depth} -> depth == context.depth end)
-      else
-        context.headers
-      end
+      if operator in [?=, ?,, ?:, ?;],
+        do: DepthStack.drop(context.headers, context.depth - 1),
+        else: context.headers
 
     {statement_start?, %{reset(context) | headers: headers}}
   end
 
   defp statement_boundary(context, ??),
-    do: {false, %{context | ternaries: [context.depth | context.ternaries]}}
+    do: {false, %{context | ternaries: DepthStack.push(context.ternaries, nil, context.depth)}}
 
-  defp statement_boundary(%{ternaries: [depth | rest], depth: depth} = context, ?:) do
-    {false, %{context | ternaries: rest}}
+  defp statement_boundary(%{depth: depth} = context, ?:) do
+    cond do
+      DepthStack.at?(context.ternaries, depth) ->
+        {false, %{context | ternaries: DepthStack.pop(context.ternaries)}}
+
+      DepthStack.at?(context.case_labels, depth) ->
+        {true, %{context | case_labels: DepthStack.pop(context.case_labels)}}
+
+      true ->
+        {context.pending_label?, context}
+    end
   end
-
-  defp statement_boundary(%{case_labels: [depth | rest], depth: depth} = context, ?:) do
-    {true, %{context | case_labels: rest}}
-  end
-
-  defp statement_boundary(%{pending_label?: true} = context, ?:), do: {true, context}
 
   defp statement_boundary(context, operator), do: {operator == ?;, context}
 
-  def open_paren(
-        %{headers: [{"function", kind, depth} | headers], depth: depth} = context,
-        _fallback
-      ) do
-    {{:function, kind}, %{open(context) | headers: headers}}
-  end
+  @doc "Whether the last open header is the one of a class."
+  def class_header?(context), do: match?({"class", _kind}, DepthStack.entry(context.headers))
 
-  def open_paren(context, fallback), do: {fallback, open(context)}
+  @doc "Whether a header is open on the current level."
+  def header?(context), do: DepthStack.at?(context.headers, context.depth)
+
+  @doc "The number of the open conditions."
+  def conditions(context), do: DepthStack.height(context.ternaries)
+
+  def open_paren(context, fallback) do
+    with true <- header?(context),
+         {"function", kind} <- DepthStack.entry(context.headers) do
+      {{:function, kind}, %{open(context) | headers: DepthStack.pop(context.headers)}}
+    else
+      _other -> {fallback, open(context)}
+    end
+  end
 
   def close_paren(context, {:function, kind}), do: %{close(context) | next: kind}
   def close_paren(context, _kind), do: close(context)
@@ -122,37 +134,35 @@ defmodule Crawler.Parser.JsParser.BodyContext do
     {kind, open(context)}
   end
 
-  def open_brace(
-        %{headers: [{"class", kind, depth} | headers], depth: depth} = context,
-        _fallback
-      ) do
-    {kind, %{open(context) | headers: headers}}
+  def open_brace(context, fallback) do
+    with true <- header?(context),
+         {"class", kind} <- DepthStack.entry(context.headers) do
+      {kind, %{open(context) | headers: DepthStack.pop(context.headers)}}
+    else
+      _other -> {if(context.line_boundary?, do: :stmt, else: fallback), open(context)}
+    end
   end
-
-  def open_brace(%{line_boundary?: true} = context, _fallback), do: {:stmt, open(context)}
-
-  def open_brace(context, fallback), do: {fallback, open(context)}
 
   def open(context), do: %{reset(context) | depth: context.depth + 1}
 
   def close(context) do
     depth = max(context.depth - 1, 0)
 
-    headers =
-      Enum.drop_while(context.headers, fn {_word, _kind, header_depth} -> header_depth > depth end)
-
     %{
       reset(context)
       | depth: depth,
-        headers: headers,
-        case_labels: Enum.drop_while(context.case_labels, &(&1 > depth)),
-        ternaries: Enum.drop_while(context.ternaries, &(&1 > depth))
+        headers: DepthStack.drop(context.headers, depth),
+        case_labels: DepthStack.drop(context.case_labels, depth),
+        ternaries: DepthStack.drop(context.ternaries, depth)
     }
   end
 
-  @doc "The heap words of the lists. Each entry counts with its cell."
+  @doc "The heap words of the stacks. A header counts with its entry."
   def words(context) do
-    6 * length(context.headers) + 2 * length(context.case_labels) +
-      2 * length(context.ternaries)
+    cells =
+      DepthStack.height(context.headers) + DepthStack.height(context.case_labels) +
+        DepthStack.height(context.ternaries)
+
+    DepthStack.cell_words() * cells + 3 * DepthStack.height(context.headers)
   end
 end
