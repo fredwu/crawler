@@ -249,8 +249,68 @@ defmodule Crawler.Frontier.ChargeTest do
 
     held = three.runs[key].contexts
     assert map_size(held) == 2
-    {_key, _representation, {_url, shared}, _kind} = three.jobs[second.id].identity_key
+
+    {_key, _representation, {_url, shared, _depth, _own}, _kind} =
+      three.jobs[second.id].identity_key
+
     assert :erts_debug.same(shared, elem(held[context], 0))
+  end
+
+  @own [
+    :depth,
+    :style_group,
+    :css_revision,
+    :css_base,
+    :document_url,
+    :document_base,
+    :worker_base,
+    :referrer_url,
+    :json_span
+  ]
+
+  test "jobs that differ in an option of their own share a context, and are separate jobs", c do
+    key = {c.scope, c.generation}
+    context = Map.new(1..60, &{&1, "value #{&1}"})
+    representation = make_ref()
+    admit = &admit_to(&1, c, "https://charge.test/one", representation, &2)
+    {:accepted, _job, one} = admit.(Frontier.new(), context)
+
+    {_, state} =
+      for option <- @own, value <- [1, "https://charge.test/two"], reduce: {1, one} do
+        {count, state} ->
+          own = Map.put(context, option, value)
+          assert {:accepted, job, next} = admit.(state, own)
+          assert {:existing, id, ^next} = admit.(next, copy(own))
+          assert id == job.id
+          assert map_size(next.jobs) == count + 1
+          assert Map.keys(next.runs[key].contexts) == [context]
+
+          kept = &(8 * :erts_debug.size_shared(&1))
+          assert bytes_of(next) - bytes_of(state) >= kept.(next) - kept.(state)
+          {count + 1, next}
+      end
+
+    # An option that is not there is not one that is nil.
+    assert {:accepted, _job, _state} = admit.(state, Map.put(context, :depth, nil))
+  end
+
+  test "a job is charged for the options of its own", c do
+    context = Map.new(1..60, &{&1, "value #{&1}"})
+    own = Map.new(@own, &{&1, String.duplicate("long option #{&1} ", 8)})
+    {:accepted, plain, one} = admit_to(Frontier.new(), c, "https://a.test/", make_ref(), context)
+    with_own = Map.merge(context, own)
+    {:accepted, job, two} = admit_to(one, c, "https://b.test/", make_ref(), with_own)
+
+    charge = &two.jobs[&1.id].charge.metadata
+    assert charge.(job) - charge.(plain) >= 8 * :erts_debug.flat_size(own)
+  end
+
+  defp bytes_of(frontier), do: Frontier.bytes(frontier).metadata
+
+  defp admit_to(state, c, url, representation, context) do
+    job = Job.new(:fetch, {c.scope, c.generation, self()}, %{logical_key: url, opts: %{}})
+    identity = %Identity{representation: representation, interpretation: {url, context}}
+    Frontier.admit(state, job, identity, %{metadata: 0, payload: 0})
   end
 
   test "a context stays charged until its run forgets it", c do

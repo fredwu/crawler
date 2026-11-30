@@ -61,6 +61,7 @@ defmodule Crawler.Frontier do
       when is_integer(metadata) and metadata >= 0 and is_integer(payload) and payload >= 0 do
     key = run_key(job)
     run = Map.get(state.runs, key, new_run())
+    identity = split_context(identity)
     existing = state.identities[identity_key(key, identity, job)]
 
     cond do
@@ -81,8 +82,31 @@ defmodule Crawler.Frontier do
   def admit(state, %Job{}, _identity, _charge), do: {:error, :unprepared_request, state}
 
   @doc "The job of a run that answers for `identity`, or `nil`."
-  def identified(state, key, %Identity{} = identity, kind),
-    do: state.identities[{key, identity.representation, identity.interpretation, kind}]
+  def identified(state, key, %Identity{} = identity, kind) do
+    identity = split_context(identity)
+    state.identities[{key, identity.representation, identity.interpretation, kind}]
+  end
+
+  # The options of an interpretation that differ between the jobs of a run, beside its
+  # depth, which each job has. The others are one context, which the run's jobs share.
+  @own_context [
+    :style_group,
+    :css_revision,
+    :css_base,
+    :document_url,
+    :document_base,
+    :worker_base,
+    :referrer_url,
+    :json_span
+  ]
+
+  defp split_context(%Identity{interpretation: {logical, %{} = context}} = identity) do
+    {own, common} = Map.split(context, @own_context)
+    {depth, common} = Map.pop(common, :depth, :none)
+    %{identity | interpretation: {logical, common, depth, own}}
+  end
+
+  defp split_context(identity), do: identity
 
   # What the caller charges as metadata adds to what the job keeps itself.
   defp admit_shared(state, shared, metadata) do
@@ -186,6 +210,7 @@ defmodule Crawler.Frontier do
         payload = payload || record.charge.payload
         job = %{record.job | opts: opts, prepared_request: prepared}
 
+        identity = split_context(identity)
         {run, left, left_payload} = leave(state.runs[key], record)
         shared = share(state, run, job, identity, payload)
         %{job: job, identity: identity, run: run, context: context} = shared
@@ -1424,7 +1449,9 @@ defmodule Crawler.Frontier do
   # The records and index entries that the frontier and the scheduler keep for a
   # job, beside the terms that name it and its payload.
   @record_bytes 1_792
-  @pair_bytes 24
+  @interpretation_bytes 40
+  # The map of a job's own context, beside its entries.
+  @own_bytes 40
   # The structs that hold a job's own request and redirect rule.
   @request_bytes 56
   @rule_bytes 88
@@ -1474,13 +1501,27 @@ defmodule Crawler.Frontier do
     }
   end
 
-  defp share_interpretation({logical, context}, seen) when is_map(context) do
+  defp share_interpretation({logical, context, depth, own}, seen) do
     {logical, bytes, seen} = Copies.keep(logical, seen)
-    {{logical, context}, @pair_bytes + bytes, seen}
+    {own, own_bytes, seen} = share_own(own, seen)
+    bytes = @interpretation_bytes + bytes + Copies.bytes(depth) + own_bytes
+    {{logical, context, depth, own}, bytes, seen}
   end
 
   defp share_interpretation(interpretation, seen),
     do: {interpretation, Copies.bytes(interpretation), seen}
+
+  defp share_own(own, seen) when map_size(own) == 0, do: {%{}, 0, seen}
+
+  defp share_own(own, seen) do
+    {own, bytes, seen} =
+      Enum.reduce(own, {%{}, 0, seen}, fn {key, value}, {own, bytes, seen} ->
+        {value, size, seen} = Copies.keep(value, seen)
+        {Map.put(own, key, value), bytes + size, seen}
+      end)
+
+    {own, bytes + @own_bytes + 2 * 8 * map_size(own), seen}
+  end
 
   # The prepared request names the same request as the representation does.
   defp show_request({request, _proof}, seen), do: show_request(request, seen)
@@ -1546,11 +1587,13 @@ defmodule Crawler.Frontier do
 
   # The jobs of a run that interpret their pages alike hold one context, which
   # the run pays. `contexts` has it, its bytes, and how many active jobs use it.
-  defp share_context(run, %Identity{interpretation: {logical, context}} = identity)
-       when is_map(context) do
+  defp share_context(run, %Identity{interpretation: {logical, context, depth, own}} = identity) do
     case run.contexts do
-      %{^context => {held, _bytes, _jobs}} -> %{identity | interpretation: {logical, held}}
-      _ -> identity
+      %{^context => {held, _bytes, _jobs}} ->
+        %{identity | interpretation: {logical, held, depth, own}}
+
+      _ ->
+        identity
     end
   end
 
@@ -1566,8 +1609,7 @@ defmodule Crawler.Frontier do
   end
 
   # What a job adds to what the run keeps, and to what its active jobs use.
-  defp context_growth(state, run, %Identity{interpretation: {_logical, context}})
-       when is_map(context) do
+  defp context_growth(state, run, %Identity{interpretation: {_logical, context, _depth, _own}}) do
     case run.contexts do
       %{^context => {_held, bytes, 0}} ->
         {0, bytes}
@@ -1583,15 +1625,17 @@ defmodule Crawler.Frontier do
 
   defp context_growth(_state, _run, _identity), do: {0, 0}
 
-  defp hold_context(contexts, %Identity{interpretation: {_logical, context}}, bytes)
-       when is_map(context),
+  defp hold_context(
+         contexts,
+         %Identity{interpretation: {_logical, context, _depth, _own}},
+         bytes
+       ),
        do: Map.update(contexts, context, {context, bytes, 1}, &put_elem(&1, 2, elem(&1, 2) + 1))
 
   defp hold_context(contexts, _identity, _bytes), do: contexts
 
   # Returns the bytes of the context if no other active job uses it.
-  defp leave_context(contexts, %{identity_key: {_run, _representation, {_, context}, _kind}})
-       when is_map(context) do
+  defp leave_context(contexts, %{identity_key: {_run, _rep, {_, context, _, _}, _kind}}) do
     {held, bytes, jobs} = Map.fetch!(contexts, context)
     contexts = Map.put(contexts, context, {held, bytes, jobs - 1})
     {contexts, if(jobs == 1, do: bytes, else: 0)}
