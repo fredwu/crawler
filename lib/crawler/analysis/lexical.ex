@@ -320,7 +320,7 @@ defmodule Crawler.Analysis.Lexical do
            |> Tags.stream(item.source)
            |> Enum.reduce_while(start, &numbered_tag(&1, &2, item, depth)),
          {:ok, budget} <- Budget.release(state.budget, tags.read) do
-      tags = %{tags | read: tags.read + facts}
+      tags = %{tags | read: tags.read + facts, last: state.next - 1}
       facts = %{item.facts | tags: tags}
 
       {:ok, %{item | facts: facts, children: Enum.reverse(children)}, %{state | budget: budget}}
@@ -515,7 +515,7 @@ defmodule Crawler.Analysis.Lexical do
            bytes: state.bytes + size,
            read: state.read + bytes,
            scans: Map.update(state.scans, :attribute, 1, &(&1 + 1)),
-           places: Regions.put_place(state.places, state.next, item.id, number, place)
+           places: Regions.put_place(state.places, state.next, item.id, number, place, size)
        }}
     end
   end

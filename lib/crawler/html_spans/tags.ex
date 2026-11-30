@@ -10,7 +10,7 @@ defmodule Crawler.HTMLSpans.Tags do
 
   alias Crawler.HTMLSpans
 
-  defstruct index: <<>>, headers: [], policy: 0, read: 0
+  defstruct index: <<>>, headers: [], policy: 0, read: 0, last: 0
 
   # The place, the length of the content, and the flags.
   @record 13

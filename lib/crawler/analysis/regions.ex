@@ -3,7 +3,7 @@ defmodule Crawler.Analysis.Regions do
 
   # The regions of an analysis. A plain attribute of a page has no region of its
   # own: `places` has the number of the region with the document, the tag, and the
-  # attribute that it is built from.
+  # attribute that it is built from, and the size of its source.
 
   alias Crawler.Analysis.SourceRegion
   alias Crawler.HTMLRefresh
@@ -11,15 +11,15 @@ defmodule Crawler.Analysis.Regions do
   alias Crawler.HTMLSpans.Tags
   alias Crawler.Parser.Srcset
 
-  @record 16
+  @record 20
 
   @doc "The bytes that a place takes while the places grow, and at their end."
   def place_bytes, do: 3 * @record
 
-  def put_place(places, id, parent, tag, attribute),
-    do: <<places::binary, id::32, parent::32, tag::32, attribute::32>>
+  def put_place(places, id, parent, tag, attribute, size),
+    do: <<places::binary, id::32, parent::32, tag::32, attribute::32, size::32>>
 
-  @doc "The region, or nil."
+  @doc "The region, or nil. To build one reads its tag and all facts of its attribute."
   def fetch(%{regions: regions} = analysis, id) do
     with nil <- regions[id],
          {parent, tag, attribute} <- place(analysis, id) do
@@ -28,20 +28,33 @@ defmodule Crawler.Analysis.Regions do
     end
   end
 
+  @doc "The size of the source of a region, or nil. No tag is read."
+  def size(%{regions: regions} = analysis, id) do
+    case regions[id] do
+      nil -> with {_parent, _tag, _attribute, size} <- record(analysis, id), do: size
+      region -> byte_size(region.source)
+    end
+  end
+
   @doc "The document, the tag, and the attribute of a region that is built, or nil."
-  def place(%{places: places}, id) when is_integer(id) and id >= 0 do
+  def place(analysis, id) do
+    with {parent, tag, attribute, _size} <- record(analysis, id), do: {parent, tag, attribute}
+  end
+
+  defp record(%{places: places}, id) when is_integer(id) and id >= 0 do
     at = first(places, id)
 
     case places do
-      <<_::binary-size(at * @record), ^id::32, parent::32, tag::32, attribute::32, _::binary>> ->
-        {parent, tag, attribute}
+      <<_::binary-size(at * @record), ^id::32, parent::32, tag::32, attribute::32, size::32,
+        _::binary>> ->
+        {parent, tag, attribute, size}
 
       _other ->
         nil
     end
   end
 
-  def place(_analysis, _id), do: nil
+  defp record(_analysis, _id), do: nil
 
   # The number of the first place that is not before `id`.
   defp first(places, id), do: first(places, id, 0, div(byte_size(places), @record))
@@ -105,7 +118,7 @@ defmodule Crawler.Analysis.Regions do
   Both are in source order. `fun` returns `{:cont, acc}` or `{:halt, acc}`.
   """
   def walk(analysis, %SourceRegion{facts: %{tags: %Tags{} = tags}} = document, acc, fun) do
-    places = binary_tail(analysis.places, first(analysis.places, document.id))
+    places = document_places(analysis, document)
     children = Enum.map(document.children, &analysis.regions[&1])
 
     tags
@@ -139,12 +152,15 @@ defmodule Crawler.Analysis.Regions do
     |> elem(0)
   end
 
-  defp binary_tail(places, number),
-    do: binary_part(places, number * @record, byte_size(places) - number * @record)
+  # A document and what is in it have numbers that follow each other, up to `last`.
+  defp document_places(%{places: places}, %{id: id, facts: %{tags: %Tags{last: last}}}) do
+    from = first(places, id)
+    binary_part(places, from * @record, (first(places, last + 1) - from) * @record)
+  end
 
-  # The places of other documents are between those of this one.
+  # The places of the documents in this one are between its own.
   defp take_places(
-         <<id::32, parent::32, tag::32, attribute::32, rest::binary>> = places,
+         <<id::32, parent::32, tag::32, attribute::32, _size::32, rest::binary>> = places,
          %{id: parent} = document,
          found,
          number,
@@ -174,7 +190,12 @@ defmodule Crawler.Analysis.Regions do
 
   @doc "The children of a document that have a region, with their number among all children."
   def numbered_children(analysis, %SourceRegion{} = document) do
-    places = binary_tail(analysis.places, first(analysis.places, document.id))
+    places =
+      case document.facts do
+        %{tags: %Tags{}} -> document_places(analysis, document)
+        _facts -> <<>>
+      end
+
     numbered(document.children, places, document.id, 0, [])
   end
 
@@ -182,10 +203,10 @@ defmodule Crawler.Analysis.Regions do
 
   defp numbered([child | _rest] = children, places, parent, number, found) do
     case places do
-      <<id::32, ^parent::32, _::64, rest::binary>> when id < child ->
+      <<id::32, ^parent::32, _::96, rest::binary>> when id < child ->
         numbered(children, rest, parent, number + 1, found)
 
-      <<id::32, _other::32, _::64, rest::binary>> when id < child ->
+      <<id::32, _other::32, _::96, rest::binary>> when id < child ->
         numbered(children, rest, parent, number, found)
 
       _places ->

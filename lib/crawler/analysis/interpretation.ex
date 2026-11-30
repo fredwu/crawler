@@ -496,11 +496,13 @@ defmodule Crawler.Analysis.Interpretation do
           do: carry(context, :style_group, opts[:style_group]),
           else: context
 
+      extras = %{integrity: integrity(tag, attrs, region.parent)}
+
       with {:ok, budget} <- decoded_value(region, state.budget) do
         region
         |> attribute_facts()
         |> Enum.reduce_while({:ok, %{state | budget: budget}}, fn fact, {:ok, state} ->
-          attribute_fact(region, tag, attrs, name, fact, context, opts, state)
+          attribute_fact(region, name, fact, context, extras, opts, state)
         end)
       end
     else
@@ -522,15 +524,15 @@ defmodule Crawler.Analysis.Interpretation do
   defp attribute_facts(%{facts: :value, source: source}), do: [{0, byte_size(source), source}]
   defp attribute_facts(%{facts: facts}), do: facts
 
-  defp attribute_fact(region, tag, attrs, name, {_at, _len, value} = fact, context, opts, state) do
-    if same_drawing?(tag, name, value) do
+  defp attribute_fact(region, name, {_at, _len, value} = fact, context, extras, opts, state) do
+    if same_drawing?(region.metadata.tag, name, value) do
       {:cont, {:ok, state}}
     else
-      attribute_reference(region, tag, attrs, name, fact, context, opts, state)
+      attribute_reference(region, name, fact, context, extras, opts, state)
     end
   end
 
-  defp attribute_reference(region, tag, attrs, name, {at, len, value}, context, opts, state) do
+  defp attribute_reference(region, name, {at, len, value}, context, extras, opts, state) do
     case resolved(value, opts, state.budget) do
       {:skip, budget} ->
         {:cont, {:ok, %{state | budget: budget}}}
@@ -541,7 +543,7 @@ defmodule Crawler.Analysis.Interpretation do
             do: Map.put(context, :worker_base, url),
             else: context
 
-        span = if tag[:header?], do: nil, else: {at, len}
+        span = if region.metadata.tag[:header?], do: nil, else: {at, len}
 
         emit_occurrence(
           region,
@@ -553,7 +555,7 @@ defmodule Crawler.Analysis.Interpretation do
           name,
           opts,
           %{state | budget: budget},
-          %{integrity: integrity(tag, attrs, region.parent)}
+          extras
         )
         |> reduce_result()
 

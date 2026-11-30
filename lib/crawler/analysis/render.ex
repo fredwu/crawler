@@ -134,18 +134,18 @@ defmodule Crawler.Analysis.Render do
   end
 
   defp valid_region_occurrence?(occurrence, analysis) do
-    case Regions.fetch(analysis, occurrence.region) do
+    case Regions.size(analysis, occurrence.region) do
       nil ->
         false
 
-      region ->
+      size ->
         case occurrence.span do
           nil ->
             true
 
           {at, len} ->
             is_integer(at) and at >= 0 and is_integer(len) and len >= 0 and
-              at + len <= byte_size(region.source)
+              at + len <= size
 
           _other ->
             false
