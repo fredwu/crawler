@@ -9,6 +9,7 @@ defmodule Crawler.Store.ExportSourceTest do
   alias Crawler.Fetcher
   alias Crawler.Frontier.Ring
   alias Crawler.Store
+  alias Crawler.Store.ExportRun
   alias Crawler.Store.Page
   alias Crawler.Store.Resources
   alias Crawler.StoreInspection
@@ -133,6 +134,32 @@ defmodule Crawler.Store.ExportSourceTest do
              Crawler.export_status(%{scope: c.scope, generation: first.generation})
   end
 
+  test "an export that fails refunds what its owner and its waiter were charged once", c do
+    {first, second} = blocked_pair(c)
+    key = {c.scope, first.generation}
+    observer = self()
+
+    try do
+      :sys.replace_state(Store, fn state ->
+        record = state.exports[key]
+        state = put_in(state.exports[key], %{record | filesystem: nil})
+        state = ExportRun.fail(state, key, {:snapshot, :enoent})
+        send(observer, {:held, state.exports[key].helper.descriptor_bytes})
+        put_in(state.exports[key].filesystem, first.filesystem)
+      end)
+
+      assert_receive {:held, 8_192}
+      Process.exit(first.executor, :kill)
+
+      wait(fn ->
+        assert Enum.all?([first, second], &(not Map.has_key?(executions(), &1.lease)))
+        assert record(c, first).helper.descriptor_bytes == 0
+      end)
+    after
+      cleanup_pair(c, first, second)
+    end
+  end
+
   for cause <- [:owner_down, :retirement] do
     test "#{cause} releases the source waiter but retains blocked filesystem custody", c do
       {first, second} = blocked_pair(c)
@@ -223,6 +250,8 @@ defmodule Crawler.Store.ExportSourceTest do
       end
     end
   end
+
+  defp executions, do: :sys.get_state(Store).executions
 
   defp blocked_pair(c) do
     first_call = start_producer(c, :first, %{})

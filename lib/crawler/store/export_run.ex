@@ -10,6 +10,7 @@ defmodule Crawler.Store.ExportRun do
   alias Crawler.Job.Outcome
   alias Crawler.Store.Authority
   alias Crawler.Store.Export
+  alias Crawler.Store.ExportSource
   alias Crawler.Store.Funding
   alias Crawler.Store.Holds
   alias Crawler.Store.ResourceManager
@@ -563,7 +564,7 @@ defmodule Crawler.Store.ExportRun do
       when not is_nil(failure) and manifest != :ready ->
         put(state, key, %{
           record
-          | helper: Export.abandon(helper),
+          | helper: Export.abandon(helper, ExportSource.held(state, key)),
             target_contexts: %{},
             dispatch_base: nil
         })

@@ -805,8 +805,11 @@ defmodule Crawler.Store.Export do
     end
   end
 
-  @doc "Ends the work of an export that failed. Its Manifest has what its status says."
-  def abandon(state) do
+  @doc """
+  Ends the work of an export that failed, down to the `held` bytes that are still to be
+  refunded. Its Manifest has what its status says.
+  """
+  def abandon(state, held) do
     %{
       state
       | targets: %{},
@@ -821,7 +824,7 @@ defmodule Crawler.Store.Export do
         pending_fanouts: 0,
         unsettled: 0,
         unprepared: 0,
-        descriptor_bytes: 0,
+        descriptor_bytes: held,
         charged_bytes: 0,
         base_charge: 0
     }

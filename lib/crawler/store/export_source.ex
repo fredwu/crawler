@@ -30,6 +30,12 @@ defmodule Crawler.Store.ExportSource do
     end
   end
 
+  @doc "What the owners and waiters of `run` are charged."
+  def held(state, run) do
+    roles = for {_lease, %{export_source: %{run: ^run}}} <- state.executions, do: @metadata
+    Enum.sum(roles)
+  end
+
   def info(state, opts, job, receipt, epoch, from) do
     key = {opts.scope, opts.generation}
     execution = state.executions[opts.execution_lease]
