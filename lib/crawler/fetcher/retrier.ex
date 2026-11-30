@@ -19,7 +19,8 @@ defmodule Crawler.Fetcher.Retrier do
     Spec for defining a fetch retrier.
 
     `fetch_url` returns `{:error, %Crawler.Fetcher.Retryable{}}` for a
-    transient failure. The retrier may return that result; the fetcher unwraps
+    transient failure. A job that gave way for memory runs again: `opts` then has
+    the `:retries` that are left, and the `:retries_made` before. The retrier may return that result; the fetcher unwraps
     it to `{:error, reason}`.
     """
 
@@ -40,15 +41,15 @@ defmodule Crawler.Fetcher.Retrier do
   @max_sleep 4_294_967_295
 
   @impl true
-  def perform(fetch_url, opts), do: attempt(fetch_url, opts, 0)
+  def perform(fetch_url, opts), do: attempt(fetch_url, opts, retry_count(opts), made(opts))
 
-  defp attempt(fetch_url, opts, count) do
+  defp attempt(fetch_url, opts, left, made) do
     case fetch_url.() do
       {:error, %Retryable{} = failure} = result ->
-        with true <- count < retry_count(opts),
-             {:ok, delay} <- fitting_delay(failure, opts, count) do
+        with true <- left > 0,
+             {:ok, delay} <- fitting_delay(failure, opts, made) do
           Process.sleep(delay)
-          attempt(fetch_url, opts, count + 1)
+          attempt(fetch_url, opts, left - 1, made + 1)
         else
           _no_retry -> result
         end
@@ -84,4 +85,8 @@ defmodule Crawler.Fetcher.Retrier do
 
   defp retry_count(%{retries: retries}) when is_integer(retries) and retries > 0, do: retries
   defp retry_count(_opts), do: 0
+
+  # The retries that the job had made before it gave way are not among its `:retries`.
+  defp made(%{retries_made: made}), do: made
+  defp made(_opts), do: 0
 end

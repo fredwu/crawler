@@ -38,6 +38,10 @@ defmodule Crawler.Execution do
 
   defp associated_outcome(result, _), do: Crawler.Job.Outcome.from_result(result)
 
+  @doc "Notes that this execution gave way, and whether it did."
+  def give_way, do: Process.put(:crawler_gave_way, true)
+  def gave_way?, do: Process.get(:crawler_gave_way, false)
+
   @doc "The execution lease that Store calls from this process carry."
   def current_lease, do: Process.get(:crawler_execution_lease)
 
@@ -517,9 +521,8 @@ defmodule Crawler.Execution do
   defp execute(opts, deadline, callback, caller) do
     case Store.begin_execution(opts, deadline, caller, return_reservations(opts)) do
       {:ok, lease, reserved} ->
+        clear_execution()
         Process.put(:crawler_execution_lease, lease)
-        Process.delete(:crawler_funded_page)
-        Process.delete(:crawler_request_result)
         opts = Map.merge(opts, %{execution_lease: lease, crawler_deadline: deadline})
 
         try do
@@ -552,6 +555,8 @@ defmodule Crawler.Execution do
     Process.delete(:crawler_execution_lease)
     Process.delete(:crawler_funded_page)
     Process.delete(:crawler_request_result)
+    Process.delete(:crawler_gave_way)
+    Process.delete(:crawler_fetched)
   end
 
   # Returns the result, or `{:ended, result}` when preparing it also ended the
@@ -586,14 +591,6 @@ defmodule Crawler.Execution do
     do: {:ok, Map.merge(opts, %{return_reservation: reservation, return_workspace: workspace})}
 
   defp reserved_return(_opts, error), do: error
-
-  defp prepare_return(
-         {:error, :representation_deferred} = result,
-         %{return_workspace: workspace, return_reservation: reservation} = opts,
-         _caller
-       ) do
-    with :ok <- Store.release_resources(opts, [workspace, reservation]), do: result
-  end
 
   defp prepare_return(%Crawler.Store.Page{credit: %{} = credit} = page, opts, caller) do
     original = Process.get(:crawler_funded_page)

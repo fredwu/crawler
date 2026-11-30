@@ -46,16 +46,26 @@ defmodule Crawler.Store.Server.Completion do
     end
   end
 
-  def claimed_options(job, claim, mode),
-    do:
-      Map.merge(Job.options(job), %{
-        target_handle: job.id,
-        scheduler_claim: claim,
-        prepared_request: job |> Job.prepared_request() |> Requester.attach(),
-        scheduler_mode: mode,
-        scheduler_kind: job.kind,
-        representation_id: job.representation_id
-      })
+  def claimed_options(scheduler, job, claim, mode) do
+    job
+    |> Job.options()
+    |> Map.merge(%{
+      target_handle: job.id,
+      scheduler_claim: claim,
+      prepared_request: job |> Job.prepared_request() |> Requester.attach(),
+      scheduler_mode: mode,
+      scheduler_kind: job.kind,
+      representation_id: job.representation_id
+    })
+    |> resume(scheduler.resumed[job.id])
+  end
+
+  defp resume(opts, nil), do: opts
+
+  defp resume(opts, resumed) do
+    opts = Map.put(opts, :credit_resumed, resumed)
+    if resumed.deadline, do: Map.put(opts, :crawler_deadline, resumed.deadline), else: opts
+  end
 
   # Completes `claim` when `worker` holds it.
   def complete_worker_claim(state, claim, outcome, origin, worker) do

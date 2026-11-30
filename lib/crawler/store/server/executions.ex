@@ -288,17 +288,43 @@ defmodule Crawler.Store.Server.Executions do
         acquire_execution(state, opts, deadline, worker, make_ref(), run, options)
 
       {false, state} ->
-        limit = {:error, {:limit, :production_headroom}}
-        blocked_reply(state, opts, worker, deadline, limit)
+        {_evicted?, state} = SourceManager.relieve_wait(state, run)
+        waits_its_turn(state, opts, worker, deadline)
     end
   end
 
-  # An execution that a callback waits for has its place already.
+  # An execution that a callback waits for has its place already. One whose response
+  # stays until it has ended comes before those that have none.
   defp begins(state, opts, run) do
-    if opts[:scheduler_kind] == :fetch and
-         CreditWaits.ancestors(state, opts[:execution_observer]) == [],
-       do: CreditWaits.begins(state, run),
-       else: {true, state}
+    cond do
+      opts[:scheduler_kind] != :fetch -> {true, state}
+      CreditWaits.ancestors(state, opts[:execution_observer]) != [] -> {true, state}
+      comes_after?(state.scheduler, run, opts) -> {false, state}
+      true -> CreditWaits.begins(state, run)
+    end
+  end
+
+  defp comes_after?(scheduler, run, opts),
+    do:
+      Scheduler.pinned?(scheduler, run) and
+        not Scheduler.pinned_claim?(scheduler, opts[:scheduler_claim])
+
+  # A worker leaves its claim for that of a job that gave way.
+  defp waits_its_turn(state, opts, worker, deadline) do
+    run = Map.take(opts, [:scope, :generation, :max_retained_bytes])
+    free = ResourceManager.free(state, run)
+    state = mark_claim(state, opts, {run, free})
+    behind? = Scheduler.behind?(state.scheduler, opts[:scheduler_claim], opts[:queue])
+
+    if requeues?(state, opts, deadline, behind?),
+      do: requeue(state, opts),
+      else: wait_to_begin(state, opts, {:begin, worker, deadline, run, free})
+  end
+
+  defp wait_to_begin(state, opts, reason) do
+    held = CreditWaits.ancestors(state, opts[:execution_observer])
+    state = Enum.reduce(held, state, &CreditWaits.block(&2, &1, reason))
+    {:reply, {:error, :credit_busy}, state}
   end
 
   defp acquire_execution(
@@ -319,6 +345,7 @@ defmodule Crawler.Store.Server.Executions do
            0,
            Map.merge(options, %{
              arena_cap: ResourceManager.envelope(opts),
+             arena_order: arena_order(state, opts),
              body_cap: ResourceManager.body_envelope(opts)
            })
          ) do
@@ -384,6 +411,9 @@ defmodule Crawler.Store.Server.Executions do
         {:reply, reason, state}
     end
   end
+
+  defp arena_order(_state, %{credit_resumed: %{order: order}}), do: order
+  defp arena_order(state, _opts), do: state.resources.arena_next
 
   defp end_execution(state, lease, worker) do
     case state.executions[lease] do
@@ -479,29 +509,34 @@ defmodule Crawler.Store.Server.Executions do
       found == :none and not ResourceManager.releasable?(waits, domain, held) ->
         {:reply, limit, begun(waits, opts)}
 
-      requeues?(waits, opts, deadline) ->
+      requeues?(waits, opts, deadline, false) ->
         requeue(waits, opts)
 
       true ->
         reason = {:begin, worker, deadline, run, ResourceManager.free(state, run)}
-
-        {:reply, {:error, :credit_busy},
-         Enum.reduce(held, waits, &CreditWaits.block(&2, &1, reason))}
+        wait_to_begin(waits, opts, reason)
     end
   end
 
   # A job whose worker waits to begin does nothing with the time that it has for an
-  # attempt. With half of it gone, it waits in its queue instead.
-  defp requeues?(state, opts, %{kind: :attempt} = deadline) do
+  # attempt. With half of it gone, it waits in its queue instead. One whose request was
+  # under way has only the rest of its attempt.
+  defp requeues?(state, opts, deadline, behind?) do
     opts[:scheduler_kind] == :fetch and is_pid(opts[:queue]) and
-      2 * Crawler.Deadline.remaining(deadline) < opts[:attempt_timeout] and
-      Scheduler.restarts?(state.scheduler, opts[:scheduler_claim], :request)
+      (behind? or half_gone?(deadline, opts)) and
+      Scheduler.restart_source(state.scheduler, opts[:scheduler_claim], :start, false, nil) ==
+        :none
   end
 
-  defp requeues?(_state, _opts, _deadline), do: false
+  defp half_gone?(_deadline, %{credit_resumed: %{deadline: %{}}}), do: false
+
+  defp half_gone?(%{kind: :attempt} = deadline, opts),
+    do: 2 * Crawler.Deadline.remaining(deadline) < opts[:attempt_timeout]
+
+  defp half_gone?(_deadline, _opts), do: false
 
   defp requeue(state, opts) do
-    {:ok, scheduler} = Scheduler.restart(state.scheduler, opts.scheduler_claim, :source)
+    {:ok, scheduler} = Scheduler.restart(state.scheduler, opts.scheduler_claim)
     state = mark_claim(%{state | scheduler: scheduler}, opts, nil)
     {:reply, {:error, :representation_deferred}, Shared.schedule_frontier(state)}
   end

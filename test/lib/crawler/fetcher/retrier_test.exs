@@ -93,6 +93,29 @@ defmodule Crawler.Fetcher.RetrierTest do
     assert second - first >= 50
   end
 
+  test "the delay goes on from the retries that a job made before it gave way" do
+    failure = {:error, Retryable.new("failed", %Req.Response{status: 503})}
+    test = self()
+
+    perform = fn made ->
+      opts = %{retries: 1, retry_base_delay: 10, crawler_deadline: Deadline.after_ms(1_000)}
+
+      Retrier.perform(
+        fn ->
+          send(test, {:attempt, made})
+          failure
+        end,
+        Map.put(opts, :retries_made, made)
+      )
+    end
+
+    for made <- [0, 10], do: assert(perform.(made) == failure)
+    for made <- [0, 0, 10], do: assert_received({:attempt, ^made})
+
+    # That delay is at least 5 seconds.
+    refute_received {:attempt, 10}
+  end
+
   test "a delay that does not fit the attempt or run deadline fails without a retry" do
     for deadline <- [Deadline.after_ms(5_000), Deadline.after_ms(5_000, :run)],
         key <- [:crawler_deadline, :run_deadline] do

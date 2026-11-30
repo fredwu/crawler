@@ -502,19 +502,27 @@ defmodule Crawler.Store.SourceManager do
     limit = state.resources.limit
     free = capacity(state, run)
     run_limit = state.resources.runs[run].limit
-    {domain, short} = shortage(run, free, div(limit, 4), div(run_limit, 4))
-    elem(evict_sources(state, domain, short), 1)
+    {domain, missing} = shortage(run, free, div(limit, 4), div(run_limit, 4))
+
+    case relieve_for(state, domain, missing) do
+      {:more, _short, state} -> state
+      {:done, short, state} -> elem(evict_sources(state, domain, short), 1)
+    end
   end
 
   @doc """
   Makes `bytes` free for `run`, or does a turn's work for that: the oldest caches
   that no execution uses go first, and sources only for what these do not refund.
+  Answers `:more` while a later turn can free more: there are caches that it has not
+  looked at, or refunds that have not been applied.
   """
   def make_room(state, run, bytes) do
-    {domain, short} = shortage(run, capacity(state, run), bytes, bytes)
-    short = short - due(state, domain, short)
-    {short, state} = relieve_for(state, domain, short, @relief)
-    elem(evict_sources(state, domain, short), 1)
+    {domain, missing} = shortage(run, capacity(state, run), bytes, bytes)
+    {found, short, state} = relieve_for(state, domain, missing)
+
+    state = if found == :more, do: state, else: elem(evict_sources(state, domain, short), 1)
+    more? = found == :more or due(state, domain, missing) > 0
+    {if(more?, do: :more, else: :done), state}
   end
 
   @doc """
@@ -547,6 +555,24 @@ defmodule Crawler.Store.SourceManager do
   end
 
   defp in?(run, domain), do: domain == :store or run === domain
+
+  # Caches that one turn looks at. It goes on where the last turn ended.
+  @look 64
+
+  defp relieve_for(state, _domain, missing) when missing <= 0, do: {:done, missing, state}
+
+  defp relieve_for(state, domain, missing) do
+    size = Ring.size(state.source_cache_order)
+    left = min(Map.get(state.source_cache_looks, domain, size), size)
+    looked = min(left, @look)
+    short = missing - due(state, domain, missing)
+    {short, state} = relieve_for(state, domain, short, looked)
+    looks = state.source_cache_looks
+
+    if short > 0 and left > looked,
+      do: {:more, short, %{state | source_cache_looks: Map.put(looks, domain, left - looked)}},
+      else: {:done, short, %{state | source_cache_looks: Map.delete(looks, domain)}}
+  end
 
   defp relieve_for(state, _domain, short, left) when short <= 0 or left == 0, do: {short, state}
 
@@ -602,17 +628,21 @@ defmodule Crawler.Store.SourceManager do
     domain = if free.run - div(own, 2) < free.global - div(limit, 2), do: run, else: :store
 
     if 2 * free.global < limit or 2 * free.run < own do
-      relieve_wait_in(state, run, domain, div(limit, 8))
+      relieve_wait_in(state, domain, div(limit, 8))
     else
       {false, state}
     end
   end
 
-  # What has been given up is refunded before anything else goes.
-  defp relieve_wait_in(state, run, domain, bytes) do
-    case relieve_caches(state, run, domain) do
-      {true, state} -> {true, state}
-      {false, state} -> evict_sources(state, domain, bytes - due(state, domain, bytes))
+  # Sources go when all caches have been looked at, and what they refund does not do.
+  defp relieve_wait_in(state, domain, bytes) do
+    caches = Ring.size(state.source_cache_order)
+    {found, short, state} = relieve_for(state, domain, bytes)
+
+    cond do
+      Ring.size(state.source_cache_order) < caches -> {true, state}
+      found == :more -> {false, state}
+      true -> evict_sources(state, domain, short)
     end
   end
 
@@ -676,12 +706,13 @@ defmodule Crawler.Store.SourceManager do
   # A job that still has a use for it puts it back when it ends. A page that a store
   # keeps holds the body for as long as it stays.
   defp evict_source(state, id, domain) do
-    with %{status: :ready, source: %{receipt: ref} = source} <-
+    with %{status: status, source: %{receipt: ref} = source} <-
            state.scheduler.representations[id],
+         true <- status == :ready or Scheduler.yielded?(state.scheduler, id),
          true <- Scheduler.idle_source?(state.scheduler, id),
          true <- Holds.count(state.holds, ref, :page) == 0,
          %{run: run, actual: bytes} = receipt <- Resources.receipt(state.resources, ref) do
-      staged = staged(state, run, id, source)
+      staged = if status == :ready, do: staged(state, run, id, source)
 
       if (domain == :store or domain === run) and staged != :pending and
            idle_receipt?(state, source, receipt),
@@ -779,7 +810,13 @@ defmodule Crawler.Store.SourceManager do
   from where it was when it is asked again with the same `key`.
   """
   def give_up(state, domain, key) do
-    {caches?, state} = give_up_caches(state, domain)
+    case give_up_caches(state, domain) do
+      {true, state} -> {:freed, %{state | source_scan: nil}}
+      {false, state} -> give_up_sources(state, domain, key)
+    end
+  end
+
+  defp give_up_sources(state, domain, key) do
     size = Ring.size(state.scheduler.sources)
 
     left =
@@ -793,7 +830,7 @@ defmodule Crawler.Store.SourceManager do
     {sources?, state} = evict_sources(state, domain, limit, looked, looked, false)
 
     cond do
-      caches? or sources? -> {:freed, %{state | source_scan: nil}}
+      sources? -> {:freed, %{state | source_scan: nil}}
       left > looked -> {:more, %{state | source_scan: {key, left - looked}}}
       true -> {:none, %{state | source_scan: nil}}
     end
@@ -1511,7 +1548,7 @@ defmodule Crawler.Store.SourceManager do
 
     if map_size(state.source_caches) == 0 do
       bytes = state.source_cache_workspace
-      defer_refund(%{state | source_cache_workspace: 0}, bytes)
+      defer_refund(%{state | source_cache_workspace: 0, source_cache_looks: %{}}, bytes)
     else
       state
     end

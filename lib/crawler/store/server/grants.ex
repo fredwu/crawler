@@ -75,20 +75,8 @@ defmodule Crawler.Store.Server.Grants do
          %{arena: arena} <- state.executions[lease],
          true <-
            Shared.current_work?(state, execution, opts[:scope], opts[:generation], opts[:queue]) do
-      state = ResourceManager.make_room(state, arena, kind, maximum)
-
       {reply, state} =
-        ResourceManager.transition(
-          state,
-          Resources.reserve_up_to(
-            ResourceManager.ledger(state),
-            arena,
-            lease,
-            kind,
-            maximum,
-            holder
-          )
-        )
+        ResourceManager.reserve_up_to(state, arena, lease, kind, maximum, holder)
 
       {:reply, ResourceManager.credit_reply(state, reply, lease), state}
     else

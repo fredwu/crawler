@@ -57,9 +57,25 @@ defmodule Crawler.Fetcher do
     with {:ok, opts} <- Policer.admitted(opts),
          :ok <- permit_robots(opts),
          {:ok, opts} <- Recorder.admitted(opts) do
-      result = Retryable.unwrap(opts.retrier.perform(fn -> fetch_url(opts) end, opts))
+      result = fetch_resumed(opts)
+      Process.put(:crawler_fetched, true)
       with :ok <- dispatch_deferred(opts, result), do: result
     end
+  end
+
+  # A job that gave way has made the retries that it had made before. What a retrier
+  # makes of that it gave way again is not its result.
+  defp fetch_resumed(opts) do
+    {resumed, opts} = Map.pop(opts, :credit_resumed, %{retries: 0})
+    retry = Map.put(opts, :retries_made, resumed.retries)
+
+    retry =
+      if is_integer(retry[:retries]),
+        do: %{retry | retries: max(retry.retries - resumed.retries, 0)},
+        else: retry
+
+    result = Retryable.unwrap(opts.retrier.perform(fn -> fetch_url(opts) end, retry))
+    if Crawler.Execution.gave_way?(), do: {:error, :representation_deferred}, else: result
   end
 
   # The queued depth is the depth before Recorder counts this attempt. A picture
@@ -95,7 +111,7 @@ defmodule Crawler.Fetcher do
   end
 
   defp fetch_url(opts) do
-    with :ok <- Store.note_response(opts, nil) do
+    with :ok <- Store.note_attempt(opts) do
       result = if stale?(opts), do: {:warn, :stale}, else: request(opts)
       outcome = result |> Retryable.unwrap() |> Crawler.Execution.request_outcome()
       Store.note_request_result(opts, outcome)
@@ -156,7 +172,7 @@ defmodule Crawler.Fetcher do
   end
 
   defp make_request(%{scheduler_mode: :interpret} = opts) do
-    opts = restartable(opts)
+    opts = restartable(opts, :start)
 
     case Store.response_source(opts) do
       {:staged, staged} -> StagedSource.read(opts, staged)
@@ -167,7 +183,7 @@ defmodule Crawler.Fetcher do
   defp make_request(%{prepared_request: prepared, scheduler_claim: _} = opts) do
     funded = min(opts.max_body, @initial_body)
 
-    opts = restartable(opts)
+    opts = restartable(opts, :start)
 
     with {:ok, receipt} <-
            Store.reserve_resource(opts, :response, funded + 16_384, Process.whereis(Store)) do
@@ -206,7 +222,7 @@ defmodule Crawler.Fetcher do
           with {:ok, bytes} <- Crawler.Store.Retained.bytes(source, opts.max_body + 16_384),
                {:ok, copy_bytes} <-
                  Crawler.Store.Retained.bytes(%{source | body: nil}, opts.max_body + 16_384),
-               :ok <- fit_receipt(opts, receipt, capacity, bytes),
+               :ok <- fit_receipt(restartable(opts, :transport), receipt, capacity, bytes),
                :ok <-
                  Store.publish_source(
                    opts,
@@ -228,13 +244,17 @@ defmodule Crawler.Fetcher do
     end
   end
 
-  # Until a job has its text, nothing that it did is seen outside, so it can run again.
-  # After that it can with the same response, for which its page is stored once, until
-  # its stylesheets are.
-  defp restartable(opts),
-    do: Map.put(opts, :credit_restart, if(opts[:scheduler_kind] == :fetch, do: :request))
+  # What the execution has done when it waits. A callback that has had its page has
+  # done what the fetch does not know. A page is stored once for its response, so the
+  # job can run again with that one, until its stylesheets are registered.
+  defp restartable(opts, point) do
+    restart? = opts[:scheduler_kind] == :fetch and not Process.get(:crawler_fetched, false)
+    Map.put(opts, :credit_restart, if(restart?, do: point))
+  end
 
-  defp restart_stored(%{scheduler_kind: :fetch, url: url, referrer_url: url}), do: :source
+  defp restart_stored(%{url: url, referrer_url: url} = opts),
+    do: restartable(opts, :source).credit_restart
+
   defp restart_stored(_opts), do: nil
 
   defp waiting(opts, %{restart: restart}), do: Map.put(opts, :credit_restart, restart)
@@ -273,7 +293,7 @@ defmodule Crawler.Fetcher do
     opts =
       Map.put(opts, :body_resource, Req.Response.get_private(response, :crawler_response_receipt))
 
-    opts = restartable(opts)
+    opts = restartable(opts, :response)
 
     with {:ok, bound, workspace} <- key_bound(opts),
          {:ok, opts} <- retain_page_metadata(nil, response, opts, [workspace]),
@@ -344,7 +364,8 @@ defmodule Crawler.Fetcher do
            end),
          commit = {:commit, receipt, groups.budget.retained - seed.retained},
          pipeline = %{pipeline | retained: pipeline.retained ++ [receipt]},
-         {:ok, context, prefix} <- stylesheet_context(groups.groups, opts, commit),
+         {:ok, context, prefix} <-
+           stylesheet_context(groups.groups, waiting(opts, pipeline), commit),
          pipeline = if(prefix == [], do: %{pipeline | restart: nil}, else: pipeline),
          {:ok, receipt, seed, prepared, pipeline} <-
            collect(opts, groups.budget, pipeline, prefix, {bytes, references}, fn budget ->

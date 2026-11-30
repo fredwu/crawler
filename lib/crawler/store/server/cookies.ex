@@ -355,6 +355,12 @@ defmodule Crawler.Store.Server.Cookies do
     end
   end
 
+  # A response that set cookies is not requested again for the sake of credit.
+  defp saved_cookies(state, lease) do
+    execution = Map.put(state.executions[lease], :saved_cookies?, true)
+    %{state | executions: Map.put(state.executions, lease, execution)}
+  end
+
   # A cookie write that other work's credit blocks leaves the jar unchanged,
   # and the client sends it again. Every other failure to fund it is the limit.
   # A write without an execution has no arena of its own once it fails.
@@ -475,6 +481,8 @@ defmodule Crawler.Store.Server.Cookies do
       else
         state
       end
+
+    state = if funded == :ok and not temporary?, do: saved_cookies(state, token), else: state
 
     state =
       if funded == :ok do

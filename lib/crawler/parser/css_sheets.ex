@@ -53,8 +53,13 @@ defmodule Crawler.Parser.CssSheets do
   end
 
   defp resolve_managed_groups(opts, groups, mode) do
+    {restart, opts} = Map.pop(opts, :credit_restart)
+
     Enum.reduce_while(groups, {:ok, empty_context()}, fn group, {:ok, context} ->
-      case resolve_group(opts, group, mode) do
+      # Until the first group is registered, the job can run again.
+      restart = if context.css_revision == [], do: restart
+
+      case resolve_group(opts, group, mode, restart) do
         {:ok, resolved} -> {:cont, {:ok, merge_context(context, resolved)}}
         error -> {:halt, error}
       end
@@ -381,10 +386,10 @@ defmodule Crawler.Parser.CssSheets do
     end
   end
 
-  defp resolve_group(opts, raw, mode),
-    do: described(opts, fn -> resolve_described(opts, raw, mode) end)
+  defp resolve_group(opts, raw, mode, restart \\ nil),
+    do: described(opts, fn -> resolve_described(opts, raw, mode, restart) end)
 
-  defp resolve_described(opts, raw, mode) do
+  defp resolve_described(opts, raw, mode, restart) do
     cache = Process.whereis(__MODULE__)
 
     with true <- is_pid(cache),
@@ -397,7 +402,7 @@ defmodule Crawler.Parser.CssSheets do
          snapshot_capacity = descriptor.bytes + 2 * facts_capacity,
          {:ok, [facts, obligation, snapshot, {output, output_capacity}, workspace]} <-
            reserve(
-             opts,
+             Map.put(opts, :credit_restart, restart),
              cache,
              [
                {:reserve, :css_facts, facts_capacity, cache},

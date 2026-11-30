@@ -183,7 +183,7 @@ defmodule Crawler.Store.Resources do
       last?: false,
       waiting?: false,
       pending: 0,
-      order: state.arena_next,
+      order: Map.get(Map.new(opts), :arena_order, state.arena_next),
       body: nil,
       partial?: false,
       body_cap: Map.get(Map.new(opts), :body_cap, 0)
@@ -370,7 +370,8 @@ defmodule Crawler.Store.Resources do
   The wait whose turn it is in a stall that holds `arena`, and the younger ones that
   give way to it: the newest of those that `yields?` allows, the small ones first,
   until it can go on. What a small one needs is not known, so as much as a small
-  share is freed for it.
+  share is freed for it. A job that gave way keeps its order, so it does not give way
+  to what began after it again and again.
   """
   def turn(state, arena, yields?) do
     small = waits(state, arena, Map.drop(state.waiters, Map.keys(state.large)))
@@ -378,12 +379,14 @@ defmodule Crawler.Store.Resources do
     first = hd(large ++ small)
 
     younger =
-      for other <- Enum.reverse(small) ++ Enum.reverse(large),
+      for other <- newest(small, state) ++ newest(large, state),
           other != first and yields?.(other),
           do: other
 
     {first, give_way(younger, first, state, state.used - small(state))}
   end
+
+  defp newest(arenas, state), do: Enum.sort_by(arenas, &state.arenas[&1].order, :desc)
 
   defp give_way([], _first, _state, _used), do: []
 
@@ -455,6 +458,14 @@ defmodule Crawler.Store.Resources do
         true
     end
   end
+
+  @doc "Whether `holder` holds a receipt whose size is known."
+  def holds?(state, ref, holder),
+    do:
+      match?(
+        %{actual: actual, holders: %{^holder => _}} when is_integer(actual),
+        state.receipts[ref]
+      )
 
   @doc "The receipts of `arena` that its executor holds."
   def held(state, arena) do
@@ -950,6 +961,33 @@ defmodule Crawler.Store.Resources do
         false
     end
   end
+
+  @doc """
+  Closes an arena whose executor has dropped all that it held in it, and goes on.
+  What it gave to others and they have not taken is abandoned.
+  """
+  def drop(state, arena) do
+    %{executor: executor} = state.arenas[arena]
+
+    {state, effects} =
+      for entry <- entries(state, executor),
+          of?(state, entry, executor, arena),
+          reduce: {state, []} do
+        {state, effects} ->
+          {state, effects} = index_delete(state, executor, entry, effects)
+          release_entry(state, executor, entry, effects)
+      end
+
+    {:ok, state, closed} = close(state, arena)
+    {:ok, state, effects(closed ++ effects)}
+  end
+
+  defp of?(state, {:grant, ref}, executor, arena), do: granted_in?(state, ref, executor, arena)
+  defp of?(state, {:probe, ref, to}, _executor, arena), do: granted_in?(state, ref, to, arena)
+  defp of?(_state, _entry, _executor, _arena), do: false
+
+  defp granted_in?(state, ref, holder, arena),
+    do: match?(%{holders: %{^holder => %{arena: ^arena}}}, state.receipts[ref])
 
   @doc "Refund unused arena credit. Live holder references remain charged."
   def close(state, arena) do

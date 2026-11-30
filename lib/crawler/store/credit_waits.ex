@@ -29,6 +29,7 @@ defmodule Crawler.Store.CreditWaits do
   """
 
   alias Crawler.Frontier.Ring
+  alias Crawler.Store.Authority
   alias Crawler.Store.ExportSource
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
@@ -56,8 +57,8 @@ defmodule Crawler.Store.CreditWaits do
 
   @doc """
   Registers that the execution of `lease` waits. With `press?`, it has waited long,
-  and its job can run again from what `restart` names. It does not wait, but asks
-  again, when sources that no job needs gave way.
+  and `restart` is the point from which its job can run again. It does not wait, but
+  asks again, when sources that no job needs gave way.
   """
   def register(state, lease, worker, ref, flags) do
     with true <- Shared.resource_execution_current?(state, lease, worker),
@@ -467,31 +468,77 @@ defmodule Crawler.Store.CreditWaits do
   end
 
   @doc """
-  Lets the job of an execution run again, from its `:request`, or from its `:source`,
-  which then stays. The execution ends with `{:error, :representation_deferred}`. A
-  direct fetch then gives its claim up itself, and waits for its job.
+  Takes the authority of an execution, which then ends with
+  `{:error, :representation_deferred}`, and lets its job run again. A direct fetch gives
+  its claim up itself, and waits for its job.
   """
-  def restart(state, lease, from) do
-    case state.executions[lease] do
-      %{opts: %{queue: nil}} = execution ->
-        execution = Map.put(execution, :direct_retry?, from)
+  def restart(state, lease, point) do
+    %{opts: %{scheduler_claim: claim} = opts} = execution = state.executions[lease]
+    own = own_response(state, execution)
+    source = restart_source(state, execution, point)
+    resumed = resumed(state, execution, point)
+    {own, state} = hold_response(state, source, claim, own)
+    Authority.revoke_execution(lease)
+    scheduler = Scheduler.gave_way(state.scheduler, claim, source, own, resumed)
+    state = %{state | scheduler: scheduler}
+
+    case opts do
+      %{queue: nil} ->
+        execution = Map.put(execution, :direct_retry?, :credit)
         %{state | executions: Map.put(state.executions, lease, execution)}
 
-      %{opts: %{scheduler_claim: claim}} ->
-        {:ok, scheduler} = Scheduler.restart(state.scheduler, claim, from)
+      _ ->
+        {:ok, scheduler} = Scheduler.restart(state.scheduler, claim)
         Shared.schedule_frontier(%{state | scheduler: scheduler})
     end
   end
 
+  defp restart_source(state, %{opts: %{scheduler_claim: claim}} = execution, point) do
+    cookies? = Map.get(execution, :saved_cookies?, false)
+    own = own_response(state, execution)
+    Scheduler.restart_source(state.scheduler, claim, point, cookies?, own)
+  end
+
+  defp own_response(state, execution) do
+    with %{receipt: receipt} = response <- execution[:private_response],
+         true <- Resources.holds?(state.resources, receipt, self()),
+         do: response,
+         else: (_ -> nil)
+  end
+
+  # The Store holds it for the job, as it holds a response that others can use.
+  defp hold_response(state, source, claim, %{receipt: receipt} = own)
+       when source in [:yield, :keep] do
+    if Scheduler.holds_source?(state.scheduler, claim) do
+      {nil, state}
+    else
+      adopted = Resources.adopt(state.resources, receipt, self())
+      {:ok, state} = ResourceManager.transition(state, adopted)
+      {own, ResourceManager.hold(state, receipt, :source)}
+    end
+  end
+
+  defp hold_response(state, _source, _claim, _own), do: {nil, state}
+
+  # A job whose request was under way has the rest of its attempt, and of its retries.
+  defp resumed(state, execution, point) do
+    %{job: job} = state.scheduler.claims[execution.opts.scheduler_claim]
+    before = Map.get(state.scheduler.resumed, job, %{deadline: nil, retries: 0})
+    retries = before.retries + max(Map.get(execution, :attempts, 0) - 1, 0)
+    begun? = point != :start or retries > 0
+    deadline = if begun?, do: execution.deadline, else: before.deadline
+    %{deadline: deadline, retries: retries, order: state.resources.arenas[execution.arena].order}
+  end
+
   # One that a callback waits for would begin again at once.
-  defp restartable?(_state, %{restart: from, ancestors: ancestors})
-       when from == nil or ancestors != [],
+  defp restartable?(_state, %{restart: point, ancestors: ancestors})
+       when point == nil or ancestors != [],
        do: false
 
-  defp restartable?(state, %{restart: from, worker: worker}) do
+  defp restartable?(state, %{restart: point, worker: worker}) do
     with lease when not is_nil(lease) <- state.execution_workers[worker],
-         %{opts: %{scheduler_claim: claim}} <- state.executions[lease],
-         do: Scheduler.restarts?(state.scheduler, claim, from),
+         %{opts: %{scheduler_claim: _}} = execution <- state.executions[lease],
+         do: restart_source(state, execution, point) != nil,
          else: (_ -> false)
   end
 

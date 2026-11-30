@@ -50,6 +50,18 @@ defmodule Crawler.HTTP.Execution do
     {Req.Request.merge_options(request, [{:crawler_deadline, deadline} | options]), live}
   end
 
+  @doc "Notes that a hop is sent, so a wait for credit is no longer at the start."
+  def sent(request) do
+    case context(request) do
+      %{credit_restart: :start} = context ->
+        context = %{context | credit_restart: :transport}
+        Req.Request.put_private(request, :crawler_execution_context, context)
+
+      _ ->
+        request
+    end
+  end
+
   def context(request), do: Req.Request.get_private(request, :crawler_execution_context, %{})
 
   def check_deadline(request) do

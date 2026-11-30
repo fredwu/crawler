@@ -304,6 +304,41 @@ defmodule Crawler.Store.CreditLedgerTest do
     assert turn == {hd(small), newest}
   end
 
+  # It would otherwise give way to what began after it again and again.
+  test "a job that gave way before is as old as it was, and the last one to give way" do
+    {[first, large | small], ledger} = stalled(10_000_000)
+    [oldest | _] = Enum.reverse(small)
+    ledger = put_in(ledger.arenas[oldest].order, -1)
+    {^first, younger} = Resources.turn(ledger, first, fn _ -> true end)
+    assert List.last(younger) == large
+    assert Enum.at(younger, -2) == oldest
+
+    run = {make_ref(), make_ref()}
+    opts = %{arena_order: 3}
+    {{:ok, arena}, ledger, _} = Resources.acquire(ledger, run, make_ref(), self(), 0, opts)
+    assert ledger.arenas[arena].order == 3
+  end
+
+  test "an arena that is dropped leaves nothing, and its executor goes on" do
+    ledger = %{Resources.new() | owner: Process.whereis(Store)}
+    {{arena, lease, _}, ledger} = open_body(ledger, 1_000_000)
+    {{_, _, kept}, other} = open_body(ledger, 1_000_000)
+    other = with_budget(other)
+    {{:ok, _}, other, _} = Resources.reserve(other, arena, lease, :analysis, 9, ledger.owner)
+    assert other.pending_grants == 1
+    assert {:ok, other, effects} = Resources.drop(other, arena)
+    assert [{:abandon, owner, _, ^lease}] = Enum.filter(effects, &(elem_0(&1) == :abandon))
+    assert owner == ledger.owner
+    assert Resources.holds?(other, kept, self()) == false
+    assert Map.has_key?(other.receipts, kept)
+    assert other.open_arenas == 1
+    run = {make_ref(), make_ref()}
+    assert {{:ok, _}, _, _} = Resources.acquire(other, run, make_ref(), self(), 0, %{})
+  end
+
+  defp elem_0(effect) when is_tuple(effect), do: elem(effect, 0)
+  defp elem_0(effect), do: effect
+
   test "an arena for which nothing more can give way draws all that is left" do
     {[first | _], ledger} = stalled(1_000_000)
     assert {:error, {:limit, _}} = Resources.grow(ledger, first, 10_500_000)

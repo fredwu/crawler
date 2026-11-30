@@ -239,15 +239,15 @@ defmodule Crawler.Store.Server.Jobs do
          } <- state.executions[lease],
          %{job: target} <- state.scheduler.claims[claim],
          true <- target === job.id,
-         {:ok, bytes} <- direct_waiter_capacity(state, Job.options(job), deadline),
          {scope, generation, nil} <- job.authority,
          true <- Shared.current_work?(state, execution, scope, generation, nil),
          scheduler = Crawler.Store.Scheduler.park(state.scheduler, claim, :direct_retry),
-         %{status: {:waiting, :direct_retry}} <- scheduler.frontier.jobs[job.id] do
-      state = drop_held(state, arena, worker, reason)
-      {_, state} = ResourceManager.transition(state, Resources.close(state.resources, arena))
-      state = Executions.release_execution(state, lease)
-      state = retry_representation(%{state | scheduler: scheduler}, job, reason)
+         %{status: {:waiting, :direct_retry}} <- scheduler.frontier.jobs[job.id],
+         dropped = drop_execution(state, lease, arena),
+         # It had its place among those that wait, and is not one more.
+         place = Map.put(Job.options(job), :max_pending, :infinity),
+         {:ok, bytes} <- direct_waiter_capacity(dropped, place, deadline) do
+      state = retry_representation(%{dropped | scheduler: scheduler}, job, reason)
       state = %{state | waiting_bytes: state.waiting_bytes + bytes}
       state = enroll_direct(state, from, job.id, deadline, true, bytes, caller)
       Process.demonitor(monitor, [:flush])
@@ -287,7 +287,7 @@ defmodule Crawler.Store.Server.Jobs do
               })
         }
 
-        opts = Completion.claimed_options(job, claim, mode)
+        opts = Completion.claimed_options(scheduler, job, claim, mode)
 
         {:reply, {:ok, claim, job.kind, opts}, Shared.schedule_frontier(state)}
 
@@ -354,12 +354,16 @@ defmodule Crawler.Store.Server.Jobs do
           _ -> nil
         end
 
-      case Crawler.Store.Scheduler.publish(state.scheduler, opts.scheduler_claim, %{
-             value: source,
-             receipt: receipt,
-             reuse: reuse
-           }) do
+      response = %{
+        value: source,
+        receipt: receipt,
+        reuse: reuse,
+        cookies?: Map.get(state.executions[lease], :saved_cookies?, false)
+      }
+
+      case Crawler.Store.Scheduler.publish(state.scheduler, opts.scheduler_claim, response) do
         {:ok, scheduler} ->
+          state = remember_private(state, lease, response)
           state = retire_replaced_source(%{state | scheduler: scheduler}, previous, receipt)
 
           operation =
@@ -405,9 +409,15 @@ defmodule Crawler.Store.Server.Jobs do
   def handle({:response_source, opts}, {worker, _}, state, _lease) do
     with true <- Authority.execution_current?(opts[:execution_lease], worker),
          %{arena: arena} <- state.executions[opts.execution_lease],
-         {:ok, source} <-
-           Crawler.Store.Scheduler.response(state.scheduler, opts.representation_id) do
-      {reusable?, state} = Shared.reusable_source(state, source.reuse, opts)
+         {use, source} when use in [:ok, :own] <-
+           Crawler.Store.Scheduler.response(
+             state.scheduler,
+             opts.scheduler_claim,
+             opts.representation_id
+           ) do
+      # The response that the job itself requested is right for it whatever changed since.
+      {reusable?, state} =
+        if use == :own, do: {true, state}, else: Shared.reusable_source(state, source.reuse, opts)
 
       cond do
         not reusable? -> defer_representation(state, opts)
@@ -531,6 +541,11 @@ defmodule Crawler.Store.Server.Jobs do
     else
       {:reply, {:error, :stale}, state}
     end
+  end
+
+  def handle({:note_response, opts, :attempt}, from, state, lease) do
+    state = note_attempt(state, opts[:execution_lease])
+    handle({:note_response, opts, nil}, from, state, lease)
   end
 
   def handle({:note_response, opts, reuse}, {worker, _}, state, _lease) do
@@ -793,7 +808,7 @@ defmodule Crawler.Store.Server.Jobs do
 
     GenServer.reply(
       record.from,
-      {:ok, claim, job.kind, Completion.claimed_options(job, claim, mode)}
+      {:ok, claim, job.kind, Completion.claimed_options(state.scheduler, job, claim, mode)}
     )
 
     state
@@ -1111,37 +1126,50 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
+  # The job runs again with it when it gives way.
+  defp remember_private(state, lease, %{reuse: %{disposition: :private}} = response) do
+    execution = Map.put(state.executions[lease], :private_response, response)
+    %{state | executions: Map.put(state.executions, lease, execution)}
+  end
+
+  defp remember_private(state, _lease, _response), do: state
+
+  # What an earlier attempt did is not done again.
+  defp note_attempt(state, lease) do
+    case state.executions[lease] do
+      nil ->
+        state
+
+      execution ->
+        attempts = Map.get(execution, :attempts, 0) + 1
+        execution = Map.merge(execution, %{attempts: attempts, saved_cookies?: false})
+        %{state | executions: Map.put(state.executions, lease, execution)}
+    end
+  end
+
   # The source gave way before the execution began, so the job requests it again.
   defp reacquire(state, opts) do
-    claim = opts.scheduler_claim
-
-    if Crawler.Store.Scheduler.lost_source?(state.scheduler, claim) and
-         Crawler.Store.Scheduler.restarts?(state.scheduler, claim, :request) do
-      state = CreditWaits.restart(state, opts.execution_lease, :request)
+    if Crawler.Store.Scheduler.lost_source?(state.scheduler, opts.scheduler_claim) do
+      state = CreditWaits.restart(state, opts.execution_lease, :start)
       {:reply, {:error, :representation_deferred}, state}
     else
       {:reply, {:error, :stale}, state}
     end
   end
 
-  # The process of a direct fetch runs its job again, and has dropped what it held.
-  defp drop_held(state, _arena, _worker, :representation), do: state
-
-  defp drop_held(state, arena, worker, _credit) do
-    Enum.reduce(Resources.held(state.resources, arena), state, fn receipt, state ->
-      released = Resources.release(state.resources, receipt, worker)
-      elem(ResourceManager.transition(state, released), 1)
-    end)
+  # The process of a direct fetch runs its job again, and has dropped what it held. That
+  # pays for its place among those that wait.
+  defp drop_execution(state, lease, arena) do
+    {:ok, state} = ResourceManager.transition(state, Resources.drop(state.resources, arena))
+    Executions.release_execution(state, lease)
   end
 
   # A job that gave way for credit keeps its representation.
   defp retry_representation(state, job, :representation),
     do: Completion.reattempt_representation(state, job, job.id)
 
-  defp retry_representation(state, job, from) do
-    {:ok, frontier} = Crawler.Frontier.resume(state.scheduler.frontier, job.id)
-    scheduler = %{state.scheduler | frontier: frontier}
-    scheduler = Crawler.Store.Scheduler.yielded(scheduler, job.id, job.representation_id, from)
+  defp retry_representation(state, job, :credit) do
+    {:ok, scheduler} = Crawler.Store.Scheduler.resume(state.scheduler, job.id)
     %{state | scheduler: scheduler}
   end
 

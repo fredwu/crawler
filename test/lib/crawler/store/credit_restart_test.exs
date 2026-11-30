@@ -28,11 +28,11 @@ defmodule Crawler.Store.CreditRestartTest do
       assert_receive {:grown, :first, {:ok, _receipt}}
       assert_receive {:grown, :second, {:error, :representation_deferred}}
       refute_begun(:second)
-      assert MapSet.size(scheduler().yielded) == 1
+      assert map_size(scheduler().resumed) == 1
 
       stop(first)
       assert_receive {:begun, :second, ^second}
-      assert MapSet.size(scheduler().yielded) == 0
+      assert map_size(scheduler().resumed) == 1
       send(second, {:grow, 20_000_000})
       assert_receive {:grown, :second, {:ok, _receipt}}
       stop(second)
@@ -63,7 +63,7 @@ defmodule Crawler.Store.CreditRestartTest do
     test "does not give way when the callback of another one waits for it", c do
       test = self()
       other = start_job(:other, c.share, nil)
-      inner = fn -> run_job(:inner, c.share, :request, test) end
+      inner = fn -> run_job(:inner, c.share, :start, test) end
       outer = start_job(:outer, 1_000_000, nil, inner)
       assert_receive {:begun, :inner, inner}
       assert grow(inner, 20_000_000) == :waits
@@ -188,9 +188,16 @@ defmodule Crawler.Store.CreditRestartTest do
       filler = start_job(:filler, 1_000_000)
       put_turn(%{arena: make_ref(), window: 1, full: 4, moved: now() + 60_000})
       :persistent_term.put(__MODULE__, &image(&1, 1_000))
-      opts = [attempt_timeout: 600, retries: 0, workers: 1] ++ crawl_options()
+      opts = [attempt_timeout: 6_000, retries: 0, workers: 1] ++ crawl_options()
       {:ok, crawl} = start_crawl("http://localhost/a.png", opts)
-      Process.sleep(1_200)
+      wait(fn -> assert [_] = claims(crawl) end)
+      [first] = claims(crawl)
+
+      wait(fn ->
+        assert [claim] = claims(crawl)
+        assert claim != first
+      end)
+
       stop(filler)
       await_idle(crawl)
       assert {:ok, %{state: :succeeded}} = Crawler.run_status(crawl)
@@ -210,6 +217,25 @@ defmodule Crawler.Store.CreditRestartTest do
       page = :binary.copy("some words ", 460_000)
       crawl = crawl_files(30, 30, "html", &html(&1, page))
       assert {:ok, %{state: :succeeded, reason: nil}} = Crawler.run_status(crawl)
+    end
+
+    # Their responses are not requested again, so they stay in memory.
+    test "of pages that set cookies and that its workers cannot all hold uses each once" do
+      page = :binary.copy("some words ", 460_000)
+      counts = :counters.new(1, [])
+
+      crawl =
+        crawl_files(30, 30, "html", fn conn ->
+          :counters.add(counts, 1, 1)
+          cookie = "id=#{System.unique_integer([:positive])}; Max-Age=600"
+          conn |> Plug.Conn.put_resp_header("set-cookie", cookie) |> html(page)
+        end)
+
+      assert {:ok, %{state: :succeeded, reason: nil}} = Crawler.run_status(crawl)
+      assert :counters.get(counts, 1) == 30
+      scheduler = scheduler()
+      assert {scheduler.pinned, scheduler.first, scheduler.resumed} == {%{}, %{}, %{}}
+      assert MapSet.size(scheduler.kept) == 0
     end
 
     # Each needs more than the share that an analysis is content with, and all of them
@@ -310,7 +336,7 @@ defmodule Crawler.Store.CreditRestartTest do
 
   # Runs a direct job that holds `bytes` and does what the test asks of it. Answers
   # with the process of its execution, which also runs it again.
-  defp start_job(name, bytes, restart \\ :request, callback \\ nil) do
+  defp start_job(name, bytes, restart \\ :start, callback \\ nil) do
     test = self()
 
     spawn_link(fn -> send(test, {:ended, name, run_job(name, bytes, restart, test, callback)}) end)
@@ -406,6 +432,13 @@ defmodule Crawler.Store.CreditRestartTest do
   defp turn, do: :sys.get_state(Store).credit.turns[:store]
   defp begins?(run), do: elem(CreditWaits.begins(:sys.get_state(Store), run), 0)
   defp now, do: System.monotonic_time(:millisecond)
+
+  defp claims(crawl) do
+    for {claim, %{run: run}} <- scheduler().claims,
+        run == {crawl.scope, crawl.generation},
+        do: claim
+  end
+
   defp scheduler, do: :sys.get_state(Store).scheduler
   defp used, do: :sys.get_state(Store).resources.used
 

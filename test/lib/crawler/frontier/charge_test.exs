@@ -216,7 +216,7 @@ defmodule Crawler.Frontier.ChargeTest do
         for {key, value} <- opts, do: assert(Job.option(job, key) === value)
         assert Job.option(job, :missing, :default) == :default
 
-        claimed = Completion.claimed_options(job, make_ref(), :fetch).prepared_request
+        claimed = Completion.claimed_options(state, job, make_ref(), :fetch).prepared_request
         assert claimed == prepared
       end
     end

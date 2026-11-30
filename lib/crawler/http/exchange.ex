@@ -53,6 +53,7 @@ defmodule Crawler.HTTP.Exchange do
     with :ok <- Execution.check(request),
          :ok <- Body.reserve(request) |> funded(),
          :ok <- Control.start(request) do
+      request = Execution.sent(request)
       {returned, response} = transport(request)
 
       returned =

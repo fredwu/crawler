@@ -114,21 +114,35 @@ defmodule Crawler.Store.ResourceManager do
   end
 
   @doc """
-  Makes room for an up-to reservation, so that an analysis takes less than it asks
-  for only when what no job needs has given way. Another kind asks for all that it
-  could ever take, and is content with what keeps it from waiting.
+  Reserves up to `maximum`. An analysis takes less than it asks for only when what no
+  job needs has given way, or when it has waited long. Another kind asks for all that
+  it could ever take, and is content with what keeps it from waiting.
   """
-  def make_room(state, arena, kind, bytes) do
+  def reserve_up_to(state, arena, lease, kind, maximum, holder) do
+    {room, wanted, state} = make_room(state, arena, kind, maximum)
+    reserved = Resources.reserve_up_to(ledger(state), arena, lease, kind, maximum, holder)
+
+    case reserved do
+      {{:ok, _receipt, capacity}, _ledger, _effects} when room == :more and capacity < wanted ->
+        {{:error, {:limit, :max_retained_bytes}}, state}
+
+      _ ->
+        transition(state, reserved)
+    end
+  end
+
+  defp make_room(state, arena, kind, bytes) do
     case state.resources.arenas[arena] do
-      %{open?: true, run: run} = record ->
+      %{open?: true, run: run, pressed?: pressed?} = record ->
         share = div(state.resources.limit, 8)
         wanted = min(bytes, record.cap - record.granted + record.free) - record.free
         wanted = if kind == :analysis, do: wanted, else: min(wanted, share)
-        wanted = if wanted > share, do: wanted + share, else: wanted
-        SourceManager.make_room(state, run, wanted)
+        room = if wanted > share, do: wanted + share, else: wanted
+        {found, state} = SourceManager.make_room(state, run, room)
+        {if(pressed?, do: :done, else: found), wanted, state}
 
       _ ->
-        state
+        {:done, 0, state}
     end
   end
 

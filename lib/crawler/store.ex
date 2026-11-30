@@ -287,7 +287,8 @@ defmodule Crawler.Store do
       :retrier,
       :return_reservation,
       :return_workspace,
-      :before_publish
+      :before_publish,
+      :credit_resumed
     ])
   end
 
@@ -763,7 +764,11 @@ defmodule Crawler.Store do
 
   def response_source(opts) do
     authority = claim_authority(opts)
-    with_credit(opts, fn _retry? -> call_as(authority, {:response_source, authority}) end)
+
+    case with_credit(opts, fn _retry? -> call_as(authority, {:response_source, authority}) end) do
+      {:error, :representation_deferred} -> give_way()
+      reply -> reply
+    end
   end
 
   def retry_direct(claim, deadline),
@@ -771,6 +776,10 @@ defmodule Crawler.Store do
       with_credit(%{crawler_deadline: deadline}, fn _retry? ->
         call({:retry_direct, claim, deadline}, :infinity)
       end)
+
+  @doc false
+  # Notes that an attempt to fetch begins.
+  def note_attempt(opts), do: note_response(opts, :attempt)
 
   def note_response(opts, reuse, release \\ []) do
     authority = claim_authority(opts)
@@ -1045,9 +1054,11 @@ defmodule Crawler.Store do
   # deadline, until other work has released enough. `request.(retry?)` is asked
   # again while it answers `{:error, :credit_busy}`. An execution registers its
   # wait, and the Store ends it when nothing can help. With `:credit_restart` in
-  # `opts` it can instead end with `{:error, :representation_deferred}`: the job runs
-  # again, from its `:request` or from its `:source`, and the caller must leave nothing
-  # behind that this would repeat.
+  # `opts` it can instead end with `{:error, :representation_deferred}`: the execution
+  # has lost its authority, and its job runs again. The restart point tells what the
+  # execution has done: nothing yet (`:start`), it waits with a request under way
+  # (`:transport`) or with its response (`:response`), or it has stored its page
+  # (`:source`).
   def with_credit(opts, request) do
     deadline =
       case opts[:crawler_deadline] do
@@ -1078,13 +1089,14 @@ defmodule Crawler.Store do
           with_credit(request, deadline, true, min(delay * 2, 50), wait)
         else
           reason ->
-            end_wait(wait)
-            {:error, if(reason == :restart, do: :representation_deferred, else: @credit_limit)}
+            if end_wait(wait) == :restart or reason == :restart,
+              do: give_way(),
+              else: {:error, @credit_limit}
         end
 
+      # The Store can have decided while this was asked. It granted nothing then.
       reply ->
-        end_wait(wait)
-        reply
+        if end_wait(wait) == :restart, do: give_way(), else: reply
     end
   end
 
@@ -1112,20 +1124,27 @@ defmodule Crawler.Store do
     end
   end
 
-  # The wait is over, whatever its result.
+  # The wait is over, whatever its result. Answers `:restart` when the Store decided
+  # that meanwhile.
   defp end_wait(%{registered?: false}), do: :ok
 
   defp end_wait(%{lease: lease, ref: ref}) do
     GenServer.call(__MODULE__, {:end_credit_wait, lease})
-    flush_credit(ref)
+    flush_credit(ref, :ok)
   end
 
-  defp flush_credit(ref) do
+  defp flush_credit(ref, result) do
     receive do
-      {:crawler_credit, ^ref, _reply} -> flush_credit(ref)
+      {:crawler_credit, ^ref, :restart} -> flush_credit(ref, :restart)
+      {:crawler_credit, ^ref, _reply} -> flush_credit(ref, result)
     after
-      0 -> :ok
+      0 -> result
     end
+  end
+
+  defp give_way do
+    Crawler.Execution.give_way()
+    {:error, :representation_deferred}
   end
 
   defp credit_lease(opts), do: opts[:execution_lease] || resource_lease()

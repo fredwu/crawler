@@ -22,6 +22,7 @@ defmodule Crawler.Store.State do
             source_caches: %{},
             source_cache_bytes: 0,
             source_cache_due: %{},
+            source_cache_looks: %{},
             source_scan: nil,
             source_cache_run_bytes: %{},
             source_cache_run_refunds: %{},

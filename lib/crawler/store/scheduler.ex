@@ -25,6 +25,10 @@ defmodule Crawler.Store.Scheduler do
             notification_runs: %{},
             unused: Ring.new(),
             yielded: MapSet.new(),
+            kept: MapSet.new(),
+            pinned: %{},
+            resumed: %{},
+            first: %{},
             sources: Ring.new()
 
   def new, do: %__MODULE__{frontier: Frontier.new()}
@@ -479,7 +483,26 @@ defmodule Crawler.Store.Scheduler do
     {:ok, source, scheduler}
   end
 
+  @doc "Claims a job of `queue`, those that gave way before others."
   def checkout(scheduler, queue) do
+    case Enum.find([{queue, true}, {queue, false}], &is_map_key(scheduler.first, &1)) do
+      nil -> checkout_next(scheduler, queue)
+      place -> checkout_first(scheduler, queue, place)
+    end
+  end
+
+  # One that cannot be claimed now keeps its place in the queue.
+  defp checkout_first(scheduler, queue, place) do
+    {:ok, id, ring} = Ring.take(scheduler.first[place])
+    scheduler = put_ring(scheduler, place, ring)
+
+    case Frontier.claim_target(scheduler.frontier, id) do
+      {:ok, claim, job, frontier} -> claimed(scheduler, claim, job, frontier)
+      result -> checkout(%{scheduler | frontier: elem(result, tuple_size(result) - 1)}, queue)
+    end
+  end
+
+  defp checkout_next(scheduler, queue) do
     case Frontier.checkout(scheduler.frontier, queue) do
       {:ok, claim, job, frontier} -> claimed(scheduler, claim, job, frontier)
       {:maintenance, frontier} -> {:maintenance, %{scheduler | frontier: frontier}}
@@ -537,7 +560,7 @@ defmodule Crawler.Store.Scheduler do
       case scheduler.representations[job.representation_id] do
         %{status: :ready} -> :interpret
         %{status: {:terminal, _}} -> :terminal
-        _ -> :fetch
+        value -> if kept?(scheduler, value, job.id), do: :interpret, else: :fetch
       end
 
     value = %{job: job.id, representation: job.representation_id, run: Frontier.run_key(job)}
@@ -547,6 +570,8 @@ defmodule Crawler.Store.Scheduler do
       | frontier: frontier,
         claims: Map.put(scheduler.claims, claim, value)
     }
+
+    scheduler = drop_first(scheduler, job.id)
 
     {:ok, claim, mode, job, schedule(scheduler, value.run)}
   end
@@ -632,65 +657,201 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
-  @doc "Whether the job of a claim can run again, `from` its `:request` or its `:source`."
-  def restarts?(scheduler, claim, :request) do
-    is_map_key(scheduler.claims, claim) and
-      match?(%{status: :running}, scheduler.frontier.claims[claim])
+  @doc """
+  What becomes of the source of a job that gives way at `point`, or `nil` when the job
+  cannot run again from there. `own` is the private response that its execution holds.
+
+    * `:none` - it has none, and sends its request, or sends it again;
+    * `:yield` - it stays until something else needs the room, as it can be requested
+      again without another effect;
+    * `:keep` - it stays until the job has ended.
+  """
+  def restart_source(scheduler, claim, point, saved_cookies?, own) do
+    with %{representation: representation, job: id} <- scheduler.claims[claim],
+         %{status: :running} <- scheduler.frontier.claims[claim] do
+      case point do
+        :start ->
+          :none
+
+        :transport ->
+          if saved_cookies?, do: nil, else: :none
+
+        _ ->
+          value = scheduler.representations[representation]
+          kept = if kept?(scheduler, value, id), do: value.source
+          ready = if value.status == :ready, do: value.source
+          source_after(kept || ready || own, point)
+      end
+    else
+      _ -> nil
+    end
   end
 
-  def restarts?(scheduler, claim, :source) do
-    with true <- restarts?(scheduler, claim, :request),
-         %{representation: representation} = scheduler.claims[claim],
-         %{status: :ready} <- scheduler.representations[representation],
-         do: in_memory?(scheduler, representation),
-         else: (_ -> false)
-  end
+  defp source_after(%{receipt: _, cookies?: cookies?}, point),
+    do: if(point == :response and not cookies?, do: :yield, else: :keep)
+
+  defp source_after(_source, _point), do: nil
 
   @doc """
-  Gives the claim of a job up and lets the job run again. Its source can give way
-  when it runs again from its `:request`.
+  Notes that a job gives way. It runs again with the `resumed` deadline, retries and
+  order, and from its own response when it has one, which `own` is when no other job
+  can use it.
   """
-  def restart(scheduler, claim, from) do
-    with %{job: id, run: run, representation: representation} <- scheduler.claims[claim],
+  def gave_way(scheduler, claim, source, own, resumed) do
+    %{representation: representation, job: id} = scheduler.claims[claim]
+    value = scheduler.representations[representation]
+    scheduler = %{scheduler | resumed: Map.put(scheduler.resumed, id, resumed)}
+
+    case {source, value} do
+      {:none, _value} ->
+        scheduler
+
+      {_, %{owner: ^id, status: :private, source: nil}} ->
+        value = %{value | source: own}
+        representations = Map.put(scheduler.representations, representation, value)
+        keep(%{scheduler | representations: representations}, id, representation, source)
+
+      {_, %{owner: ^id}} ->
+        keep(scheduler, id, representation, source)
+
+      _ ->
+        yielded(scheduler, id, representation, source)
+    end
+  end
+
+  defp keep(scheduler, id, representation, source) do
+    scheduler = %{scheduler | kept: MapSet.put(scheduler.kept, id)}
+    yielded(scheduler, id, representation, source)
+  end
+
+  defp yielded(scheduler, id, representation, :yield) do
+    scheduler = used(scheduler, representation)
+    %{scheduler | yielded: MapSet.put(scheduler.yielded, id)}
+  end
+
+  defp yielded(scheduler, id, _representation, :keep), do: pin(scheduler, id)
+
+  # Its response stays until it has ended, so it is to begin again before others do.
+  defp pin(scheduler, id) do
+    key = Frontier.run_key(scheduler.frontier.jobs[id].job)
+    pinned = scheduler.pinned |> Map.get(key, MapSet.new()) |> MapSet.put(id)
+    %{scheduler | pinned: Map.put(scheduler.pinned, key, pinned)}
+  end
+
+  defp unpin(%{pinned: pinned} = scheduler, _id) when map_size(pinned) == 0, do: scheduler
+
+  defp unpin(scheduler, id) do
+    key = Frontier.run_key(scheduler.frontier.jobs[id].job)
+    pinned = scheduler.pinned |> Map.get(key, MapSet.new()) |> MapSet.delete(id)
+
+    if MapSet.size(pinned) == 0,
+      do: %{scheduler | pinned: Map.delete(scheduler.pinned, key)},
+      else: %{scheduler | pinned: Map.put(scheduler.pinned, key, pinned)}
+  end
+
+  @doc "Whether the representation of `claim` has its source."
+  def holds_source?(scheduler, claim) do
+    %{representation: representation} = scheduler.claims[claim]
+    in_memory?(scheduler, representation)
+  end
+
+  # Whether the source is the response of the job, which gave way after it had it.
+  defp kept?(%{kept: kept}, %{owner: id, source: %{}}, id), do: MapSet.member?(kept, id)
+  defp kept?(_scheduler, _value, _id), do: false
+
+  @doc "Gives the claim of a job up, and lets the job run again."
+  def restart(scheduler, claim) do
+    with %{job: id, run: run} <- scheduler.claims[claim],
          {:ok, frontier} <- Frontier.park_claim(scheduler.frontier, claim, :credit),
-         {:ok, frontier} <- Frontier.resume(frontier, id) do
-      scheduler = forget(%{scheduler | frontier: frontier}, claim)
-      {:ok, scheduler |> yielded(id, representation, from) |> schedule(run)}
+         {:ok, scheduler} <- resume(forget(%{scheduler | frontier: frontier}, claim), id) do
+      {:ok, schedule(scheduler, run)}
     else
       _ -> :error
+    end
+  end
+
+  @doc "Lets a job that gave up its claim run again, before others when it gave way."
+  def resume(scheduler, id) do
+    with {:ok, frontier} <- Frontier.resume(scheduler.frontier, id) do
+      scheduler = %{scheduler | frontier: frontier}
+      {:ok, if(is_map_key(scheduler.resumed, id), do: put_first(scheduler, id), else: scheduler)}
+    end
+  end
+
+  defp put_first(scheduler, id) do
+    place = place(scheduler, id)
+    ring = scheduler.first |> Map.get(place, Ring.new()) |> Ring.put(id)
+    %{scheduler | first: Map.put(scheduler.first, place, ring)}
+  end
+
+  # It can have been claimed on its own.
+  defp drop_first(%{first: first} = scheduler, _id) when map_size(first) == 0, do: scheduler
+
+  defp drop_first(scheduler, id) do
+    queue = elem(scheduler.frontier.jobs[id].job.authority, 2)
+
+    for place <- [{queue, true}, {queue, false}], reduce: scheduler do
+      scheduler ->
+        ring = scheduler.first |> Map.get(place, Ring.new()) |> Ring.delete(id)
+        put_ring(scheduler, place, ring)
+    end
+  end
+
+  defp put_ring(scheduler, place, ring) do
+    if Ring.size(ring) == 0,
+      do: %{scheduler | first: Map.delete(scheduler.first, place)},
+      else: %{scheduler | first: Map.put(scheduler.first, place, ring)}
+  end
+
+  # Those whose response stays come before the others.
+  defp place(scheduler, id) do
+    job = scheduler.frontier.jobs[id].job
+    {elem(job.authority, 2), id in Map.get(scheduler.pinned, Frontier.run_key(job), [])}
+  end
+
+  @doc "Whether the job of a claim comes after one of its queue that is to be claimed."
+  def behind?(scheduler, claim, queue),
+    do: is_map_key(scheduler.first, {queue, true}) and not pinned_claim?(scheduler, claim)
+
+  @doc "Whether jobs of `run` that gave way hold their responses until they begin again."
+  def pinned?(scheduler, run), do: is_map_key(scheduler.pinned, run)
+
+  @doc "Whether the job of a claim is one of them."
+  def pinned_claim?(scheduler, claim) do
+    case scheduler.claims[claim] do
+      %{job: id, run: run} -> id in Map.get(scheduler.pinned, run, [])
+      nil -> false
     end
   end
 
   @doc "Notes that the execution of `claim` has begun."
   def begun(%{yielded: yielded} = scheduler, claim) do
     case scheduler.claims[claim] do
-      %{job: id} -> %{scheduler | yielded: MapSet.delete(yielded, id)}
+      %{job: id} -> unpin(%{scheduler | yielded: MapSet.delete(yielded, id)}, id)
       nil -> scheduler
     end
   end
 
   @doc "Whether the source of a job that gave way did so too, after the job was claimed."
   def lost_source?(scheduler, claim) do
-    with %{job: id, representation: representation} <- scheduler.claims[claim],
-         do: match?(%{status: :pending, owner: ^id}, scheduler.representations[representation])
+    with %{job: id, representation: representation} <- scheduler.claims[claim] do
+      case scheduler.representations[representation] do
+        %{status: :pending, owner: ^id} -> true
+        %{status: :private, owner: ^id, source: nil} -> true
+        _ -> false
+      end
+    end
   end
 
-  @doc "Notes that a job gave way. Until it begins again, its source can as well."
-  def yielded(scheduler, _id, _representation, :source), do: scheduler
+  @doc "The response for the job of `claim`. `:own` when no one else may use it."
+  def response(scheduler, claim, representation) do
+    value = scheduler.representations[representation]
+    job = scheduler.claims[claim][:job]
 
-  def yielded(scheduler, id, representation, :request) do
-    scheduler =
-      if in_memory?(scheduler, representation),
-        do: used(scheduler, representation),
-        else: scheduler
-
-    %{scheduler | yielded: MapSet.put(scheduler.yielded, id)}
-  end
-
-  def response(scheduler, representation) do
-    case scheduler.representations[representation] do
-      %{status: :ready, source: source} -> {:ok, source}
-      _ -> {:error, :response_unavailable}
+    cond do
+      value && kept?(scheduler, value, job) -> {:own, value.source}
+      match?(%{status: :ready}, value) -> {:ok, value.source}
+      true -> {:error, :response_unavailable}
     end
   end
 
@@ -765,7 +926,7 @@ defmodule Crawler.Store.Scheduler do
         }
 
         scheduler = if notify?, do: requeue_notification(scheduler, id), else: scheduler
-        scheduler = %{scheduler | yielded: MapSet.delete(scheduler.yielded, id)}
+        scheduler = forget_resumed(scheduler, id)
         scheduler = note_ended(scheduler, job.representation_id, outcome)
 
         case scheduler.representations[job.representation_id] do
@@ -827,6 +988,19 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
+  defp forget_resumed(%{resumed: resumed} = scheduler, id) when is_map_key(resumed, id) do
+    scheduler = scheduler |> drop_first(id) |> unpin(id)
+
+    %{
+      scheduler
+      | yielded: MapSet.delete(scheduler.yielded, id),
+        kept: MapSet.delete(scheduler.kept, id),
+        resumed: Map.delete(resumed, id)
+    }
+  end
+
+  defp forget_resumed(scheduler, _id), do: scheduler
+
   defp note_ended(scheduler, id, outcome) do
     scheduler = if in_memory?(scheduler, id), do: used(scheduler, id), else: scheduler
     if outcome.status == :succeeded, do: scheduler, else: note_unused(scheduler, id)
@@ -875,7 +1049,8 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
-  defp unused?(scheduler, id, %{status: :private, source: %{}}), do: not claimed?(scheduler, id)
+  defp unused?(scheduler, id, %{status: :private, source: %{}} = value),
+    do: not kept?(scheduler, value, value.owner) and not claimed?(scheduler, id)
 
   defp unused?(scheduler, id, %{status: :ready, source: %{receipt: _}}),
     do: ended?(scheduler, id, [:limited, :cancelled])
@@ -896,9 +1071,12 @@ defmodule Crawler.Store.Scheduler do
   for one that gave way and can send its request again.
   """
   def idle_source?(scheduler, id) do
-    match?([_], yielders(scheduler, id)) or
+    yielded?(scheduler, id) or
       ended?(scheduler, id, [:succeeded, :failed, :rejected, :limited, :cancelled])
   end
+
+  @doc "Whether only one job can use the source, and that gave way."
+  def yielded?(scheduler, id), do: match?([_], yielders(scheduler, id))
 
   # The unfinished jobs of a representation, when all of them gave way, and none has
   # begun again.
@@ -924,7 +1102,8 @@ defmodule Crawler.Store.Scheduler do
     {source,
      %{
        scheduler
-       | representations: Map.put(scheduler.representations, id, value),
+       | kept: MapSet.delete(scheduler.kept, value.owner),
+         representations: Map.put(scheduler.representations, id, value),
          sources: Ring.delete(scheduler.sources, id)
      }}
   end

@@ -126,7 +126,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
 
     assert_receive {:store_call_held, ^worker,
                     {:execution, lease,
-                     {:note_response, %{scope: ^scope, generation: ^generation}, nil}}}
+                     {:note_response, %{scope: ^scope, generation: ^generation}, :attempt}}}
 
     assert is_reference(lease)
     fresh_generation = Store.drop_scope(scope)
@@ -208,7 +208,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     StoreGate.hold(
       worker,
       &match?(
-        {:execution, _, {:note_response, %{scope: ^scope, generation: ^generation}, nil}},
+        {:execution, _, {:note_response, %{scope: ^scope, generation: ^generation}, :attempt}},
         &1
       )
     )

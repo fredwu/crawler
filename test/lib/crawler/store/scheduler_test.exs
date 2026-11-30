@@ -6,6 +6,7 @@ defmodule Crawler.Store.SchedulerTest do
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.Job.Outcome
   alias Crawler.Store.Scheduler
+  alias Crawler.Store.Server.Completion
 
   test "replacing the final pending intent does not retain obsolete representation records" do
     {opts, prepared} = request()
@@ -213,7 +214,7 @@ defmodule Crawler.Store.SchedulerTest do
              checkout(state, opts.queue)
 
     assert representation == job.representation_id
-    assert Scheduler.response(state, representation) == {:ok, source}
+    assert Scheduler.response(state, nil, representation) == {:ok, source}
     assert Frontier.outcome(state.frontier, target) == outcome
     assert state.frontier.representation_count == 1
   end
@@ -635,8 +636,8 @@ defmodule Crawler.Store.SchedulerTest do
 
     test "can as well, and is requested again by that job", c do
       refute Scheduler.idle_source?(c.state, c.id)
-      assert Scheduler.restarts?(c.state, c.claim, :request)
-      {:ok, state} = Scheduler.restart(c.state, c.claim, :request)
+      assert restart_source(c.state, c.claim, :response) == :yield
+      {:ok, state} = restart(c.state, c.claim, :yield)
       assert Scheduler.idle_source?(state, c.id)
       assert {:ok, id, state} = Scheduler.take_oldest_source(state)
       assert id == c.id
@@ -654,7 +655,7 @@ defmodule Crawler.Store.SchedulerTest do
     end
 
     test "can until the job begins again", c do
-      {:ok, state} = Scheduler.restart(c.state, c.claim, :request)
+      {:ok, state} = restart(c.state, c.claim, :yield)
       {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
       assert Scheduler.idle_source?(state, c.id)
       refute Scheduler.idle_source?(Scheduler.begun(state, claim), c.id)
@@ -662,14 +663,14 @@ defmodule Crawler.Store.SchedulerTest do
       {_source, state} = Scheduler.evict_source(state, c.id)
       assert Scheduler.lost_source?(state, claim)
       refute Scheduler.lost_source?(c.state, c.claim)
-      {:ok, state} = Scheduler.restart(state, claim, :request)
+      {:ok, state} = restart(state, claim, :yield)
       owner = c.owner
       assert {:ok, _claim, :fetch, %{id: ^owner}, _} = checkout(drain(state), c.opts.queue)
     end
 
     test "stays when the job runs again from it", c do
-      assert Scheduler.restarts?(c.state, c.claim, :source)
-      {:ok, state} = Scheduler.restart(c.state, c.claim, :source)
+      assert restart_source(c.state, c.claim, :source) == :keep
+      {:ok, state} = restart(c.state, c.claim, :keep)
       refute Scheduler.idle_source?(state, c.id)
       assert {:ok, _claim, :interpret, _job, _state} = checkout(drain(state), c.opts.queue)
     end
@@ -677,7 +678,7 @@ defmodule Crawler.Store.SchedulerTest do
     test "stays when another job has it", c do
       other = %{c.opts | javascript_goal: :module}
       {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared)
-      {:ok, state} = Scheduler.restart(state, c.claim, :request)
+      {:ok, state} = restart(state, c.claim, :yield)
       refute Scheduler.idle_source?(state, c.id)
     end
 
@@ -685,24 +686,132 @@ defmodule Crawler.Store.SchedulerTest do
       other = %{c.opts | javascript_goal: :module}
       {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared)
       {:ok, second, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
-      {:ok, state} = Scheduler.restart(state, second, :request)
-      {:ok, state} = Scheduler.restart(state, c.claim, :request)
+      {:ok, state} = restart(state, second, :yield)
+      {:ok, state} = restart(state, c.claim, :yield)
       refute Scheduler.idle_source?(state, c.id)
     end
 
     test "a job cannot run again from what it has not got, or when it has ended", c do
-      refute Scheduler.restarts?(Scheduler.invalidate(c.state, c.id), c.claim, :source)
+      private = Scheduler.invalidate(c.state, c.id)
+      for point <- [:response, :source], do: refute(restart_source(private, c.claim, point))
       {:ok, state} = Scheduler.complete(c.state, c.claim, limit())
-      refute Scheduler.restarts?(state, c.claim, :request)
-      refute Scheduler.restarts?(state, make_ref(), :request)
-      assert MapSet.size(state.yielded) == 0
+      for point <- [:start, :response], do: refute(restart_source(state, c.claim, point))
+      refute restart_source(c.state, make_ref(), :start)
+    end
+
+    test "a request is not sent again when its response set cookies", c do
+      assert restart_source(c.state, c.claim, :start, true) == :none
+      assert restart_source(c.state, c.claim, :transport, false) == :none
+      refute restart_source(c.state, c.claim, :transport, true)
+
+      state = put_in(c.state, [Access.key(:representations), c.id, :source, :cookies?], true)
+      assert restart_source(state, c.claim, :response) == :keep
+      {:ok, state} = restart(state, c.claim, :keep)
+      refute Scheduler.idle_source?(state, c.id)
+    end
+
+    test "a response that no other job can use stays for the one that requested it", c do
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), c.opts, c.prepared)
+      {:ok, claim, :fetch, _job, state} = checkout(state, c.opts.queue)
+      own = put_in(source().reuse.disposition, :private)
+      {:ok, state} = Scheduler.publish(state, claim, own)
+      refute restart_source(state, claim, :response)
+      assert restart_source(state, claim, :response, false, own) == :yield
+      assert restart_source(state, claim, :source, false, own) == :keep
+      {:ok, state} = restart(state, claim, :keep, own)
+      assert {nil, state} = unused(state)
+      assert {:ok, claim, :interpret, %{id: ^owner}, state} = checkout(drain(state), c.opts.queue)
+      assert {:own, ^own} = Scheduler.response(state, claim, state.claims[claim].representation)
+
+      # It goes with the job.
+      state = finish(state, claim, Outcome.new(:succeeded))
+      assert {%{receipt: :body}, state} = unused(state)
+      assert {state.kept, state.resumed, state.first} == {MapSet.new(), %{}, %{}}
+    end
+
+    test "a response of its own that gave way is requested again", c do
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), c.opts, c.prepared)
+      {:ok, claim, :fetch, job, state} = checkout(state, c.opts.queue)
+      own = put_in(source().reuse.disposition, :private)
+      {:ok, state} = Scheduler.publish(state, claim, own)
+      {:ok, state} = restart(state, claim, :yield, own)
+      assert Scheduler.yielded?(state, job.representation_id)
+      {:ok, begun, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
+      {^own, state} = Scheduler.evict_source(state, job.representation_id)
+      assert MapSet.size(state.kept) == 0
+      assert Scheduler.lost_source?(state, begun)
+      assert Scheduler.response(state, begun, job.representation_id) |> elem(0) == :error
+      {:ok, state} = restart(state, begun, :none)
+      assert {:ok, _claim, :fetch, %{id: ^owner}, _} = checkout(drain(state), c.opts.queue)
+    end
+
+    test "a job that is claimed on its own is not claimed again", c do
+      {:ok, state} = restart(c.state, c.claim, :keep)
+      {:ok, _claim, :interpret, _job, state} = Scheduler.claim_target(state, c.owner)
+      assert state.first == %{}
+    end
+
+    test "a job whose response stays comes before those that gave way without one", c do
+      {:accepted, second, state} = admit_other(c, c.state, :other)
+      {:ok, claim, :fetch, _job, state} = checkout(state, c.opts.queue)
+      run = {c.opts.scope, c.opts.generation}
+      {:ok, state} = restart(state, claim, :none)
+      refute Scheduler.pinned?(state, run)
+      {:ok, state} = restart(state, c.claim, :keep)
+      assert Scheduler.pinned?(state, run)
+
+      owner = c.owner
+      {:ok, first, :interpret, %{id: ^owner}, state} = checkout(state, c.opts.queue)
+      assert Scheduler.pinned_claim?(state, first)
+      {:ok, next, :fetch, %{id: ^second}, state} = checkout(state, c.opts.queue)
+      refute Scheduler.pinned_claim?(state, next)
+      refute Scheduler.behind?(state, next, c.opts.queue)
+      refute Scheduler.pinned?(Scheduler.begun(state, first), run)
+    end
+
+    test "a claim comes after a job whose response stays, until that is claimed", c do
+      {:accepted, _second, state} = admit_other(c, c.state, :other)
+      {:ok, claim, :fetch, _job, state} = checkout(state, c.opts.queue)
+      {:ok, state} = restart(state, c.claim, :keep)
+      assert Scheduler.behind?(state, claim, c.opts.queue)
+      refute Scheduler.behind?(state, claim, make_ref())
+      {:ok, first, _mode, _job, state} = checkout(state, c.opts.queue)
+      refute Scheduler.behind?(state, claim, c.opts.queue)
+      state = finish(state, first, limit())
+      refute Scheduler.pinned?(state, {c.opts.scope, c.opts.generation})
+    end
+
+    test "a job that gave way comes before others, with what it has left", c do
+      {:accepted, second, state} = admit_other(c, c.state, :other)
+      {:ok, state} = restart(state, c.claim, :yield)
+      owner = c.owner
+      assert {:ok, _claim, _mode, %{id: ^owner} = job, state} = checkout(state, c.opts.queue)
+      opts = Completion.claimed_options(state, job, make_ref(), :interpret)
+      assert %{credit_resumed: %{retries: 2, order: 7}, crawler_deadline: :rest} = opts
+      assert {:ok, _claim, :fetch, %{id: ^second} = job, state} = checkout(state, c.opts.queue)
+      opts = Completion.claimed_options(state, job, make_ref(), :fetch)
+      refute Map.has_key?(opts, :credit_resumed)
+      assert state.first == %{}
     end
 
     test "nothing is left of a job that gave way and has ended", c do
-      {:ok, state} = Scheduler.restart(c.state, c.claim, :request)
+      {:ok, state} = restart(c.state, c.claim, :yield)
       {:ok, claim, _mode, _job, state} = checkout(drain(state), c.opts.queue)
       assert MapSet.size(finish(state, claim, limit()).yielded) == 0
     end
+  end
+
+  defp admit_other(c, state, name) do
+    opts = %{c.opts | url: "https://scheduler.test/#{name}"}
+    Scheduler.admit(state, opts, %{c.prepared | equivalence: name})
+  end
+
+  defp restart_source(state, claim, point, cookies? \\ false, own \\ nil),
+    do: Scheduler.restart_source(state, claim, point, cookies?, own)
+
+  defp restart(state, claim, source, own \\ nil) do
+    resumed = %{deadline: :rest, retries: 2, order: 7}
+    state |> Scheduler.gave_way(claim, source, own, resumed) |> Scheduler.restart(claim)
   end
 
   defp limit, do: Outcome.new(:limited, {:limit, :max_retained_bytes})
@@ -711,6 +820,7 @@ defmodule Crawler.Store.SchedulerTest do
     do: %{
       value: :response,
       receipt: :body,
+      cookies?: false,
       reuse: %{disposition: :candidate, dependency: :initial}
     }
 
