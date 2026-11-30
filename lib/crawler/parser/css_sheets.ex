@@ -97,7 +97,18 @@ defmodule Crawler.Parser.CssSheets do
     end
   end
 
-  def run_settlement(opts, group, _revision) do
+  def run_settlement(opts, group, _revision),
+    do: described(opts, fn -> settle_described(opts, group) end)
+
+  # A sheet that joined the group after it was described made its snapshot larger than
+  # the credit for it. Nothing was registered, and the credit has been released.
+  defp described(opts, resolve) do
+    with {:error, :css_group_grew} <- resolve.(),
+         :ok <- Deadline.check(opts.crawler_deadline),
+         do: described(opts, resolve)
+  end
+
+  defp settle_described(opts, group) do
     key = group_key(opts, group)
 
     with {:ok, descriptor} <- call({:describe, authority_options(opts), key}),
@@ -354,7 +365,10 @@ defmodule Crawler.Parser.CssSheets do
     end
   end
 
-  defp resolve_group(opts, raw, mode) do
+  defp resolve_group(opts, raw, mode),
+    do: described(opts, fn -> resolve_described(opts, raw, mode) end)
+
+  defp resolve_described(opts, raw, mode) do
     cache = Process.whereis(__MODULE__)
 
     with true <- is_pid(cache),
@@ -868,7 +882,7 @@ defmodule Crawler.Parser.CssSheets do
       release(receipt)
       release(snapshot)
       release(output)
-      reason = if writable?(opts), do: {:limit, :css_snapshot}, else: :stale
+      reason = if writable?(opts), do: :css_group_grew, else: :stale
       send(origin, {ref, {:error, reason}})
       state
     end
@@ -975,7 +989,7 @@ defmodule Crawler.Parser.CssSheets do
     else
       release(receipt)
       release(output)
-      reason = if writable?(opts), do: {:limit, :css_snapshot}, else: :stale
+      reason = if writable?(opts), do: :css_group_grew, else: :stale
       send(origin, {ref, {:error, reason}})
     end
   end

@@ -52,6 +52,69 @@ defmodule Crawler.CssSettlementTest do
     end
   end
 
+  # A sheet that comes between the description of a group and the registration that it
+  # was made for makes the group larger than what was reserved for its snapshot.
+  test "a group that grows before a sheet joins it is described again" do
+    opts = options("css-grows")
+    hook = hold_described(opts, 12)
+
+    task =
+      Task.async(fn ->
+        Execution.run(opts, &resolve(&1, "b{background:var(--b,url(late.png))}"))
+      end)
+
+    assert_receive {:described, _pid}, 1_000
+
+    assert :ok =
+             Execution.run(opts, fn owned ->
+               for n <- 1..12,
+                   do: {:ok, _} = resolve(sheet(owned, n), "a{background:url(#{n}.png)}")
+
+               :ok
+             end)
+
+    assert {:ok, context} = Task.await(task)
+    :sys.remove(CssSheets, hook)
+    assert [%{value: "late.png"}] = context.css_tokens.root
+  end
+
+  defp sheet(opts, n), do: %{opts | url: "https://css.test/grow/#{n}.css"}
+
+  # Holds the first execution that asks for a group's description until `count` sheets
+  # have joined the group.
+  defp hold_described(opts, count) do
+    hook = make_ref()
+    test = self()
+    group = opts.style_group
+
+    held = fn
+      nil, {:in, {:"$gen_call", {pid, _}, {:describe, _, {_, _, ^group}}}}, _process ->
+        true = :erlang.suspend_process(pid)
+        send(test, {:described, pid})
+        {pid, count}
+
+      {pid, 1}, {:in, {:crawler_resource_delivery, _, _, _, _, register}}, _process
+      when elem(register, 0) == :register ->
+        {pid, 0}
+
+      {pid, left}, {:in, {:crawler_resource_delivery, _, _, _, _, register}}, _process
+      when elem(register, 0) == :register and left > 1 ->
+        {pid, left - 1}
+
+      {pid, 0}, {:in, {:crawler_resource_delivery, _, _, _, _, commit}}, _process
+      when elem(commit, 0) == :commit ->
+        :erlang.resume_process(pid)
+        :done
+
+      state, _event, _process ->
+        state
+    end
+
+    :ok = :sys.install(CssSheets, {hook, held, nil})
+    on_exit(fn -> :sys.remove(CssSheets, hook) end)
+    hook
+  end
+
   # The result was committed and its pictures count as emitted, so it is the one to use.
   test "a result that a newer revision follows at once keeps the pictures that it names" do
     opts = options("css-followed")
