@@ -28,7 +28,7 @@ defmodule Crawler.Limits do
     max_css_pictures: 10_000,
     max_css_depth: 256,
     max_manifest_bytes: 16_777_216,
-    max_staged_bytes: 268_435_456,
+    max_staged_bytes: 1_073_741_824,
     max_staged_metadata_bytes: 134_217_728,
     max_file_bytes: 33_554_432,
     max_files: 20_000,

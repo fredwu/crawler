@@ -113,7 +113,7 @@ Each crawl is bounded. These are per-crawl options too, with the same applicatio
 | `:max_manifest_bytes` | `16_777_216` | Archive manifest bookkeeping, about 3 KB for a small page. |
 | `:max_artifacts` | `10_000` | Files in an archive. |
 | `:max_edges` | `100_000` | References between archive files. |
-| `:max_staged_bytes` | `268_435_456` | Disk bytes that an archive stages. |
+| `:max_staged_bytes` | `1_073_741_824` | Disk bytes that an archive stages. A page counts twice: its source and its output. |
 | `:max_staged_metadata_bytes` | `134_217_728` | Disk bytes of staged archive metadata. |
 | `:max_file_bytes` | `33_554_432` | Bytes of one staged archive file. |
 | `:max_files` | `20_000` | Staged archive files. A page has three: its source, its analysis, and its output. |
