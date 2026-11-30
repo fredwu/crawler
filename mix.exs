@@ -37,7 +37,7 @@ defmodule Crawler.Mixfile do
 
   defp deps do
     [
-      {:req, "~> 0.7"},
+      {:req, "~> 0.7.5"},
       {:floki, "~> 0.38"},
       {:unicode_idna, "~> 0.2.0"},
       {:opq, "~> 4.0 and >= 4.0.5"},
