@@ -84,8 +84,11 @@ defmodule Crawler.Export.ArchiveObservablesTest do
 
     assert :ok = Crawler.stop(opts)
 
-    assert {:ok, %{state: :cancelled, running?: false, ready?: false}} =
-             Crawler.export_status(opts)
+    # Stale when its staging has been removed already.
+    case Crawler.export_status(opts) do
+      {:ok, status} -> assert %{state: :cancelled, running?: false, ready?: false} = status
+      status -> assert status == {:error, :stale}
+    end
 
     send(handler, :release)
 

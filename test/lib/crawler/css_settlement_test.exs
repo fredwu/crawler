@@ -159,6 +159,7 @@ defmodule Crawler.CssSettlementTest do
 
     # As if it had announced its revision while a third one had the group.
     key = {{opts.scope, opts.generation}, opts.style_group}
+    wait(fn -> assert is_map_key(:sys.get_state(Store).css_jobs, key) end)
     :sys.replace_state(Store, fn state -> put_in(state.css_jobs[key].owner, nil) end)
 
     assert {:ok, context} =
