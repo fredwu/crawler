@@ -80,6 +80,12 @@ defmodule Crawler.TestHelpers do
     Path.join(tmp_path, filename)
   end
 
+  @doc "Removes what a crawl saved. One that was stopped can still be writing there."
+  def remove(directory) do
+    wait(fn -> assert {:ok, _removed} = File.rm_rf(directory) end)
+    :ok
+  end
+
   def await_idle(opts) do
     wait(fn -> refute Crawler.running?(opts) end)
   end

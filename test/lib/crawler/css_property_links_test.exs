@@ -281,7 +281,7 @@ defmodule Crawler.CssPropertyLinksTest do
     parent = Path.join(physical_tmp(), "property-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
     File.mkdir!(parent)
     File.chmod!(parent, 0o700)
-    on_exit(fn -> File.rm_rf!(parent) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(parent) end)
     pages |> run(path, held, save_to: Path.join(parent, "archive")) |> ready_export()
   end
 

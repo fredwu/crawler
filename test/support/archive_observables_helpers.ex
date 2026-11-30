@@ -40,7 +40,7 @@ defmodule Crawler.ArchiveObservablesHelpers do
 
   def archive_root do
     parent = tmp(unique_scope("archive-observables"))
-    on_exit(fn -> File.rm_rf!(parent) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(parent) end)
     Path.join(parent, "archive")
   end
 

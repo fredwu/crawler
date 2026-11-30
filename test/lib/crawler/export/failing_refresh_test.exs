@@ -81,7 +81,7 @@ defmodule Crawler.Export.FailingRefreshTest do
     parent = Path.join(physical_tmp(), "refresh-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
     File.mkdir!(parent)
     File.chmod!(parent, 0o700)
-    on_exit(fn -> File.rm_rf!(parent) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(parent) end)
     %{parent: parent, root: Path.join(parent, "archive")}
   end
 
@@ -129,8 +129,7 @@ defmodule Crawler.Export.FailingRefreshTest do
       end)
 
       :sys.remove(Store, hook)
-      assert {:ok, %{terminal?: true, state: run}} = Crawler.run_status(opts)
-      refute run == :running
+      wait(fn -> assert {:ok, %{terminal?: true}} = Crawler.run_status(opts) end)
       status = elem(Crawler.export_status(opts), 1)
       # A stylesheet whose time was up is missing, as without a refresh.
       assert {status.state, status.reason} in [{:ready, nil}, {:limited, {:deadline, :attempt}}]

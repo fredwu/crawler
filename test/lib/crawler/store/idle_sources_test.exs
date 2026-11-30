@@ -677,7 +677,7 @@ defmodule Crawler.Store.IdleSourcesTest do
     parent = Path.join(physical_tmp(), name)
     File.mkdir!(parent)
     File.chmod!(parent, 0o700)
-    on_exit(fn -> File.rm_rf!(parent) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(parent) end)
     {:ok, parent}
   end
 
