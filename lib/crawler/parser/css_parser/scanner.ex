@@ -2,9 +2,11 @@ defmodule Crawler.Parser.CssParser.Scanner do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Parser.CssParser.Facts
   alias Crawler.Parser.CssParser.Identifier
   alias Crawler.Parser.CssParser.ImportRule
   alias Crawler.Parser.CssParser.Value
+  alias Crawler.Parser.Spans
 
   require Identifier
 
@@ -18,15 +20,13 @@ defmodule Crawler.Parser.CssParser.Scanner do
     marker marker-start marker-mid marker-end
   ))
 
-  # The state and the garbage of one token.
-  @scan_scratch 8_192
+  # The state, the garbage of one token, and the first blocks of the packed facts.
+  @scan_scratch 10_240
   # The map of the facts. The notes and the URLs of the source maps replace values.
   @facts_words 20
+  @packed [:resources, :comments, :bindings, :uses, :registrations]
   # A block that is open, or a function that is open with its fallback.
   @frame_words 12
-  # A record with its cells, its lists, and the fallback of a variable.
-  @record_words %{token: 0, binding: 14, registration: 18, use: 14}
-  @reverse_words 2
 
   def analyze_result(body, opts, budget) when is_binary(body) do
     budget = take!(Budget.reserve(budget, @scan_scratch))
@@ -36,20 +36,22 @@ defmodule Crawler.Parser.CssParser.Scanner do
     budget = take!(Budget.grow(state.budget, @facts_words))
 
     facts = %{
-      resources: Enum.reverse(state.resources),
+      resources: state.resources,
       comments: state.comments,
-      bindings: Enum.reverse(state.bindings),
-      uses: Enum.reverse(state.uses),
-      registrations: Enum.reverse(state.registrations),
+      bindings: state.bindings,
+      uses: state.uses,
+      registrations: state.registrations,
       source_map_notes: [],
       source_map_urls: []
     }
+
+    {facts, budget} = Enum.reduce(@packed, {facts, budget}, &trim/2)
 
     budget =
       take!(
         Budget.release(
           budget,
-          @scan_scratch + state.stack_bytes + state.rule_bytes + state.reverse_bytes
+          @scan_scratch + state.stack_bytes + state.rule_bytes + state.live_bytes
         )
       )
 
@@ -58,16 +60,23 @@ defmodule Crawler.Parser.CssParser.Scanner do
     {:css_budget, reason} -> {:error, reason}
   end
 
+  defp trim(field, {facts, budget}) do
+    case Spans.trim(Map.fetch!(facts, field), budget) do
+      {:ok, packed, budget} -> {%{facts | field => packed}, budget}
+      {:error, reason} -> throw({:css_budget, reason})
+    end
+  end
+
   defp initial(mode, budget) do
     %{
       budget: budget,
       stack_bytes: 0,
       rule_bytes: 0,
-      reverse_bytes: 0,
+      live_bytes: 0,
       mode: mode,
       stack: [],
-      resources: [],
-      comments: [],
+      resources: <<>>,
+      comments: <<>>,
       depth: 0,
       font_depth: nil,
       font_src?: false,
@@ -82,12 +91,12 @@ defmodule Crawler.Parser.CssParser.Scanner do
       decl_bytes: 0,
       value?: false,
       binding: nil,
-      bindings: [],
-      uses: [],
+      bindings: <<>>,
+      uses: <<>>,
       property: nil,
       property_name: nil,
       property_bytes: 0,
-      registrations: [],
+      registrations: <<>>,
       rule_id: 0,
       next_rule: 0,
       rule_ids: []
@@ -289,8 +298,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
         put_var_url(state, token)
 
       :resource ->
-        state = record_token(state, token)
-        %{state | resources: [typed(token, resource_kind(state)) | state.resources]}
+        pack(state, :resources, :token, typed(token, resource_kind(state)))
     end
   end
 
@@ -307,7 +315,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp put_binding_url(state, token) do
-    state = record_token(state, token)
+    state = keep_bytes(state, token)
     urls = [typed(token, :url) | state.binding.urls]
     %{state | binding: %{state.binding | urls: urls}}
   end
@@ -318,7 +326,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp put_var_url(state, token) do
-    state = record_token(state, token)
+    state = keep_bytes(state, token)
     state = reserve_stack_copy(state)
     token = typed(token, :url)
     state = %{state | stack: add_fallback_url(state.stack, token)}
@@ -388,15 +396,14 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp finish_import(state) do
     case ImportRule.finish(state.import_rule) do
       {:emit, token} ->
-        state = record_token(state, token)
         prelude = if state.prelude == :closed, do: :closed, else: :imports
 
-        %{
-          state
-          | import_rule: nil,
-            prelude: prelude,
-            resources: [typed(token, :import) | state.resources]
-        }
+        pack(
+          %{state | import_rule: nil, prelude: prelude},
+          :resources,
+          :token,
+          typed(token, :import)
+        )
 
       :drop ->
         %{state | import_rule: nil}
@@ -419,7 +426,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
         decl_name: nil
     }
 
-    commit_value(state)
+    state |> commit_value() |> release_live()
   end
 
   defp prelude_block(%{import_rule: rule} = state) when is_map(rule) do
@@ -453,7 +460,14 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp opened_font_depth(state, _depth), do: state.font_depth
 
   defp close_block(state) do
-    state = state |> drop_decl() |> commit_value() |> close_property() |> close_rule()
+    state =
+      state
+      |> drop_decl()
+      |> commit_value()
+      |> close_property()
+      |> close_rule()
+      |> release_live()
+
     closed_font? = state.font_depth == state.depth
     depth = max(state.depth - 1, 0)
 
@@ -471,14 +485,14 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp close_property(%{property: %{depth: depth} = property, depth: depth} = state) do
-    state = fact(state, :registration)
+    state = %{state | budget: take!(Budget.count(state.budget, :facts))}
 
-    %{
-      state
-      | property: nil,
-        property_name: nil,
-        registrations: [registration(property) | state.registrations]
-    }
+    pack(
+      %{state | property: nil, property_name: nil},
+      :registrations,
+      :registration,
+      registration(property)
+    )
   end
 
   defp close_property(state), do: state
@@ -533,6 +547,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
       |> finish_import()
       |> commit_value()
       |> close_statement()
+      |> release_live()
 
     %{
       state
@@ -564,7 +579,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
         aliases: Enum.reverse(state.binding.aliases)
     }
 
-    %{state | binding: nil, bindings: [binding | state.bindings]}
+    pack(%{state | binding: nil}, :bindings, :binding, binding)
   end
 
   defp mark_src(state) do
@@ -674,7 +689,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp close_top(%{stack: [{:var, _stage, name, fallback} | tail]} = state) do
     state = commit_var(%{state | stack: tail}, name, fallback)
-    state |> pop_frame_budget() |> close_import_paren()
+    state |> pop_frame_budget() |> release_live() |> close_import_paren()
   end
 
   defp close_top(%{stack: []} = state), do: close_import_paren(state)
@@ -700,7 +715,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
       use?(state) ->
         state = fact(state, :use)
         use = %{name: name, fallback: fallback, rule_id: state.rule_id}
-        %{state | uses: [use | state.uses]}
+        pack(state, :uses, :use, use)
 
       true ->
         state
@@ -708,7 +723,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp attach_fallback_alias(state, name, fallback) do
-    state = state |> fact(:use) |> reserve_stack_copy()
+    state = state |> fact(:alias) |> reserve_stack_copy()
     state = %{state | stack: put_fallback_alias(state.stack, name, fallback)}
     release_stack_copy(state)
   end
@@ -733,7 +748,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp empty_fallback, do: %{urls: [], aliases: []}
 
   defp add_alias(state, name, fallback) do
-    state = fact(state, :use)
+    state = fact(state, :alias)
     entry = %{name: name, fallback: fallback}
     binding = %{state.binding | aliases: [entry | state.binding.aliases]}
     %{state | binding: binding}
@@ -885,22 +900,36 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp fact(state, kind), do: record(state, kind, 1)
 
+  # What a fact takes as a term, until it is packed.
   defp record(state, kind, facts \\ 0) do
-    state = %{
-      state
-      | budget: take!(Budget.grow(state.budget, Map.fetch!(@record_words, kind), 0, facts: facts))
-    }
-
-    bytes = Budget.heap(@reverse_words)
-
-    %{
-      state
-      | budget: take!(Budget.reserve(state.budget, bytes)),
-        reverse_bytes: state.reverse_bytes + bytes
-    }
+    budget = take!(Budget.count(state.budget, :facts, facts))
+    live(%{state | budget: budget}, Budget.heap(Facts.words(kind)))
   end
 
-  defp record_token(state, token), do: state |> keep_bytes(token) |> record(:token)
+  defp live(state, bytes) do
+    budget = take!(Budget.reserve(state.budget, bytes))
+    %{state | budget: budget, live_bytes: state.live_bytes + bytes}
+  end
+
+  defp pack(state, field, kind, fact) do
+    budget = take!(Budget.grow(state.budget, 0, Facts.packed_bytes(kind, fact)))
+    %{state | field => Facts.put(Map.fetch!(state, field), kind, fact), budget: budget}
+  end
+
+  # The terms of the facts are packed once nothing is open that holds one.
+  defp release_live(
+         %{
+           live_bytes: bytes,
+           stack: [],
+           binding: nil,
+           import_rule: nil,
+           property: nil
+         } = state
+       )
+       when bytes > 0,
+       do: %{state | budget: take!(Budget.release(state.budget, bytes)), live_bytes: 0}
+
+  defp release_live(state), do: state
 
   defp keep_bytes(state, %{value: value}), do: keep(state, Value.token_words(), value)
 
@@ -966,7 +995,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp keep(state, words, value) do
     size = byte_size(value)
     words = words + Budget.binary_words(size)
-    %{state | budget: take!(Budget.grow(state.budget, words, Budget.binary_bytes(size)))}
+    live(state, Budget.heap(words) + Budget.binary_bytes(size))
   end
 
   defp token_test(state, value, fun) do

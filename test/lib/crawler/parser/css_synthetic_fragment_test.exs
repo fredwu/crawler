@@ -1,6 +1,8 @@
 defmodule Crawler.Parser.CssSyntheticFragmentTest do
   use ExUnit.Case, async: false
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis.Budget
   alias Crawler.Dispatcher
   alias Crawler.Execution
@@ -33,7 +35,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
 
       child = Enum.at(analyses, 1)
       assert child.source == ~s|:root{--a:image-set("#{raw}" 1x)}|
-      assert [%{urls: [%{value: ^decoded}]}] = child.facts.bindings
+      assert [%{urls: [%{value: ^decoded}]}] = css_list(child.facts, :bindings)
       assert binary_part(child.source, token.start, token.length) == ~s|"#{raw}"|
       original = outcome
       {:ok, budget} = Budget.reserve(budget, 333)
@@ -241,7 +243,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
 
     {Map.merge(sheet, %{
        region_id: id,
-       imports: Enum.filter(analysis.resources, &(Map.get(&1, :kind) == :import))
+       imports: Enum.filter(css_list(analysis, :resources), &(Map.get(&1, :kind) == :import))
      }), analysis, budget}
   end
 

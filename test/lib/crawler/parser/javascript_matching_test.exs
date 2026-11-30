@@ -4,7 +4,7 @@ defmodule Crawler.Parser.JavascriptMatchingTest do
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser.CallSites
   alias Crawler.Parser.JsParser.Specifiers
-  alias Crawler.Parser.JsParser.StringSpans
+  alias Crawler.Parser.Spans
 
   # The byte matchers implement these patterns without a regex pass per form.
   # The patterns stay here as the reference for the generated texts below.
@@ -131,19 +131,19 @@ defmodule Crawler.Parser.JavascriptMatchingTest do
   end
 
   test "string spans answer membership and containment at their bounds" do
-    spans = StringSpans.new([{1, 1}, {4, 6}, {9, 12}])
+    spans =
+      Enum.reduce([{1, 1}, {4, 6}, {9, 12}], <<>>, fn {at, stop}, spans ->
+        Spans.put(spans, at, stop)
+      end)
 
     for at <- 0..13 do
-      assert StringSpans.inside?(spans, at) == (at in 4..5 or at in 9..11)
+      assert Spans.inside?(spans, at) == (at in 4..5 or at in 9..11)
 
       for stop <- 0..13,
-          do:
-            assert(
-              StringSpans.member?(spans, at, stop) == {at, stop} in [{1, 1}, {4, 6}, {9, 12}]
-            )
+          do: assert(Spans.member?(spans, at, stop) == {at, stop} in [{1, 1}, {4, 6}, {9, 12}])
     end
 
-    refute StringSpans.inside?(StringSpans.new([]), 0)
+    refute Spans.inside?(<<>>, 0)
   end
 
   defp expected_sites(text) do

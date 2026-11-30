@@ -10,6 +10,7 @@ defmodule Crawler.Parser.SourceMap do
   alias Crawler.Analysis.DocumentHeaders
   alias Crawler.ImportMap.JSON
   alias Crawler.MediaType
+  alias Crawler.Parser.Spans
   alias Crawler.URL
 
   @mapping ~r/\A[@#]\s*sourceMappingURL=(\S*?)\s*\z/
@@ -460,31 +461,38 @@ defmodule Crawler.Parser.SourceMap do
     }
   end
 
-  def lexical_notes_result(source, {_masked, _strings, comments}, budget),
-    do: notes_result(comments, source, budget)
+  def lexical_notes_result(source, {_masked, _strings, comments}, budget) do
+    with {:ok, notes, budget} <- notes_result(comments, source, budget),
+         do: {:ok, Enum.reverse(notes), budget}
+  end
 
+  # The notes of a stylesheet are in order from its end.
   def lexical_notes_result(source, %{comments: comments}, budget),
     do: notes_result(comments, source, budget)
 
   defp notes_result(comments, source, budget) do
-    with {:ok, notes, budget} <-
-           each(comments, budget, [], fn {_at, len} = span, acc, budget ->
-             scratch = len + Budget.cost(:token)
+    each_span(comments, budget, [], fn {_at, len} = span, acc, budget ->
+      scratch = len + Budget.cost(:token)
 
-             with {:ok, budget} <- Budget.reserve(budget, scratch) do
-               case annotation(source, span) do
-                 [] ->
-                   with {:ok, budget} <- Budget.release(budget, scratch), do: {:ok, acc, budget}
+      with {:ok, budget} <- Budget.reserve(budget, scratch) do
+        case annotation(source, span) do
+          [] ->
+            with {:ok, budget} <- Budget.release(budget, scratch), do: {:ok, acc, budget}
 
-                 [note] ->
-                   with {:ok, budget} <-
-                          Budget.grow(budget, @note_words, 0, facts: 1),
-                        {:ok, budget} <- Budget.release(budget, scratch),
-                        do: {:ok, [note | acc], budget}
-               end
-             end
-           end),
-         do: {:ok, Enum.reverse(notes), budget}
+          [note] ->
+            with {:ok, budget} <- Budget.grow(budget, @note_words, 0, facts: 1),
+                 {:ok, budget} <- Budget.release(budget, scratch),
+                 do: {:ok, [note | acc], budget}
+        end
+      end
+    end)
+  end
+
+  defp each_span(<<>>, budget, acc, _fun), do: {:ok, acc, budget}
+
+  defp each_span(spans, budget, acc, fun) do
+    {span, rest} = Spans.next(spans)
+    with {:ok, acc, budget} <- fun.(span, acc, budget), do: each_span(rest, budget, acc, fun)
   end
 
   def annotation_ref_result(note, source, budget) do

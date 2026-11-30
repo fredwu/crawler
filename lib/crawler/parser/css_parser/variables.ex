@@ -2,6 +2,7 @@ defmodule Crawler.Parser.CssParser.Variables do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Parser.CssParser.Facts
   alias Crawler.Parser.CssParser.VariableGraph
   alias Crawler.URL
 
@@ -16,9 +17,9 @@ defmodule Crawler.Parser.CssParser.Variables do
 
   def sheet_result(analysis, id, base, order, budget) do
     budget = take!(Budget.charge(budget, Budget.cost(:context)))
-    {bindings, budget} = tag(analysis.bindings, id, base, budget)
-    {registrations, budget} = tag(analysis.registrations, id, base, budget)
-    {uses, budget} = tag(analysis.uses, id, base, budget)
+    {bindings, budget} = tag(analysis.bindings, :binding, id, base, budget)
+    {registrations, budget} = tag(analysis.registrations, :registration, id, base, budget)
+    {uses, budget} = tag(analysis.uses, :use, id, base, budget)
 
     {:ok,
      %{
@@ -146,27 +147,28 @@ defmodule Crawler.Parser.CssParser.Variables do
     end
   end
 
-  defp tag(items, id, base, budget) do
-    {tagged, budget, scratch} =
-      Enum.reduce(items, {[], budget, 0}, fn item, {acc, budget, scratch} ->
-        budget =
-          take!(
-            Budget.charge(
-              budget,
-              Budget.cost(:context) + Budget.cost(:map_entry, 2) + Budget.cost(:list_cell),
-              facts: 1
-            )
-          )
+  # The fields of its sheet in a fact.
+  @tag_words 2
 
-        budget = take!(Budget.reserve(budget, Budget.cost(:list_cell)))
+  defp tag(facts, kind, id, base, budget, tagged \\ [])
+  defp tag(<<>>, _kind, _id, _base, budget, tagged), do: {Enum.reverse(tagged), budget}
 
-        {[Map.merge(item, %{sheet_id: id, base: base}) | acc], budget,
-         scratch + Budget.cost(:list_cell)}
-      end)
-
-    tagged = Enum.reverse(tagged)
-    {tagged, take!(Budget.release(budget, scratch))}
+  defp tag(facts, kind, id, base, budget, tagged) do
+    {words, bytes} = Facts.cost(facts)
+    budget = take!(Budget.grow(budget, words + @tag_words, bytes, facts: 1))
+    {item, facts} = Facts.next(facts, kind)
+    tag(facts, kind, id, base, budget, [tagged(item, id, base) | tagged])
   end
+
+  # The maps of one shape share their keys.
+  defp tagged(%{name: name, urls: urls, aliases: aliases, rule_id: rule}, id, base),
+    do: %{name: name, urls: urls, aliases: aliases, rule_id: rule, sheet_id: id, base: base}
+
+  defp tagged(%{name: name, fallback: fallback, rule_id: rule}, id, base),
+    do: %{name: name, fallback: fallback, rule_id: rule, sheet_id: id, base: base}
+
+  defp tagged(%{name: name, syntax_url?: syntax_url?, initial: initial}, id, base),
+    do: %{name: name, syntax_url?: syntax_url?, initial: initial, sheet_id: id, base: base}
 
   defp take!({:ok, budget}), do: budget
   defp take!({:error, reason}), do: throw({:css_budget, reason})

@@ -4,6 +4,7 @@ defmodule Crawler.Parser.CssParser.Value do
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.CssParser.Buffer
   alias Crawler.Parser.CssParser.Identifier
+  alias Crawler.Parser.Spans
 
   @entity_quote ~r/^&(?:quot|apos|#0*(?:34|39)|#x0*(?:22|27));/i
   @double_quote ~r/^&(?:quot|#0*34|#x0*22);$/i
@@ -55,7 +56,7 @@ defmodule Crawler.Parser.CssParser.Value do
     {token(offset, consumed, value, ""), tail, offset + consumed, budget}
   end
 
-  def url(body, offset, budget, comments \\ []) do
+  def url(body, offset, budget, comments \\ <<>>) do
     {body, offset} = whitespace(body, offset)
     quoted? = quote_info(body) != nil
 
@@ -102,16 +103,13 @@ defmodule Crawler.Parser.CssParser.Value do
     {nil, rest, finish + byte_size(tail) - byte_size(rest), comments, budget}
   end
 
-  # The span of a comment with its cell.
-  @comment_words 8
-
-  def trivia(body, offset, budget, comments \\ [])
+  def trivia(body, offset, budget, comments \\ <<>>)
 
   def trivia(<<"/*", rest::binary>>, offset, budget, comments) do
-    budget = take!(Budget.grow(budget, @comment_words, 0, facts: 1))
+    budget = take!(Budget.grow(budget, 0, Spans.record_bytes(), facts: 1))
 
     length = comment_length(rest) + 2
-    trivia(drop(rest, length - 2), offset + length, budget, [{offset, length} | comments])
+    trivia(drop(rest, length - 2), offset + length, budget, Spans.put(comments, offset, length))
   end
 
   def trivia(<<byte, rest::binary>>, offset, budget, comments)

@@ -332,7 +332,7 @@ defmodule Crawler.Analysis.FoundationTest do
     opts = Map.put(@opts, :content_type, "text/css")
     {:ok, analysis} = Analysis.analyze(source, opts)
     %{0 => facts} = Analysis.css_facts(analysis)
-    assert length(facts.bindings) == 1
+    assert length(css_list(facts, :bindings)) == 1
     sheet = css_sheet(facts, :local, @url, 0)
     result = Crawler.Parser.CssParser.Variables.analyze([sheet], true, graph_revision: 42)
     assert result.status == :ok

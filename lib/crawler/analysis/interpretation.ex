@@ -10,6 +10,7 @@ defmodule Crawler.Analysis.Interpretation do
   alias Crawler.HTMLReferences
   alias Crawler.HTMLSpans
   alias Crawler.ImportMap
+  alias Crawler.Parser.CssParser.Facts
   alias Crawler.Parser.ScriptReferences
   alias Crawler.Parser.SourceMap
   alias Crawler.Parser.SpeculationRules
@@ -781,21 +782,27 @@ defmodule Crawler.Analysis.Interpretation do
   defp css_reserved(region, opts, state) do
     if css_region_enabled?(region, opts) do
       own = region.facts.resources
+      {count, words, bytes} = Facts.values(own)
       extra = List.wrap(get_in(opts, [:css_tokens, region.id]))
 
       with :ok <-
              Limits.check(
-               length(own) + length(extra),
+               count + length(extra),
                state.analysis.limits.max_facts,
                :css_tokens
              ),
+           {:ok, budget} <- Budget.grow(state.budget, words, bytes),
            {:ok, budget} <-
              Budget.charge(
-               state.budget,
-               Budget.cost(:map_entry, length(own) + length(extra)) +
-                 Budget.cost(:list_cell, 3 * length(own) + 2 * length(extra))
+               budget,
+               Budget.cost(:map_entry, count + length(extra)) +
+                 Budget.cost(:list_cell, 3 * count + 2 * length(extra))
              ) do
-        tokens = Enum.uniq_by(own ++ extra, &{&1.start, &1.length})
+        tokens =
+          own
+          |> Facts.stream(:token)
+          |> Stream.concat(extra)
+          |> Stream.uniq_by(&{&1.start, &1.length})
 
         result =
           Enum.reduce_while(tokens, {:ok, %{state | budget: budget}}, fn token, {:ok, state} ->

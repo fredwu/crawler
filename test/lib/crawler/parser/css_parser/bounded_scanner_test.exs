@@ -236,7 +236,7 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
              Scanner.analyze_result(source, [], budget(max_total_bytes: measured.peak - 1))
   end
 
-  test "sheet projection reuses existing facts through one charged tag reducer" do
+  test "sheet projection reads the packed facts through one charged tag reducer" do
     source =
       "@property --a{syntax: \"<url>\";initial-value:url(a)}.x{--b:var(--a);background:var(--b,url(b))}"
 
@@ -249,7 +249,10 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
     assert next.scratch == 0
 
     assert next.counts.facts ==
-             length(analysis.bindings) + length(analysis.registrations) + length(analysis.uses)
+             Enum.sum(
+               for field <- [:bindings, :registrations, :uses],
+                   do: length(css_list(analysis, field))
+             )
 
     assert {:error, {:limit, :lexical_facts}} =
              Variables.sheet_result(

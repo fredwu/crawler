@@ -7,6 +7,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
   alias Crawler.Parser.JsParser.ExpressionBoundary
   alias Crawler.Parser.JsParser.ForHeader
   alias Crawler.Parser.JsParser.Identifier
+  alias Crawler.Parser.Spans
 
   @regex_prefix_keywords ~w(
     await case delete do else export extends in instanceof new return throw typeof void yield
@@ -24,13 +25,10 @@ defmodule Crawler.Parser.JsParser.Scanner do
   # identify specifiers. Unicode line terminators become an LF and two spaces
   # to keep original byte indexes. ECMAScript whitespace becomes equal-byte-length spaces.
 
-  # The state, the garbage of one token, and the first block of the mask.
-  @state_scratch 12_288
+  # The state, the garbage of one token, and the first blocks of the mask and the spans.
+  @state_scratch 13_312
   # The result with the maps that hold it, and a short mask.
   @scan_words 40
-  # A span of a string or a comment, and the cell that the final reversal adds.
-  @span_words 6
-  @reverse_words 3
   # The most that a token adds to the grammar lists: an open paren or brace, an
   # interpolation with the grammar that it saves, and any other token. What saves
   # the grammar also pays for the changed tops of its stacks.
@@ -72,8 +70,8 @@ defmodule Crawler.Parser.JsParser.Scanner do
       for_headers: [],
       size: byte_size(source),
       string_start: nil,
-      strings: [],
-      comments: [],
+      strings: <<>>,
+      comments: <<>>,
       no_regex: nil,
       words: 0,
       capacity: 0,
@@ -160,9 +158,12 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp code_words(_source), do: @token_words
 
   defp reserve_fact(context) do
-    budget = take(Budget.grow(context.budget, @span_words, 0, facts: 1))
-    bytes = Budget.heap(@reverse_words)
-    %{context | budget: take(Budget.reserve(budget, bytes)), scratch: context.scratch + bytes}
+    budget = take(Budget.grow(context.budget, 0, Spans.record_bytes(), facts: 1))
+    %{context | budget: budget}
+  end
+
+  defp trim(spans, budget) do
+    with {:error, _reason} = error <- Spans.trim(spans, budget), do: throw({:js_budget, error})
   end
 
   defp take({:ok, budget}), do: budget
@@ -201,10 +202,10 @@ defmodule Crawler.Parser.JsParser.Scanner do
   end
 
   defp scan_token(<<>>, acc, context) do
-    scan =
-      {:binary.copy(acc), Enum.reverse(context.strings), Enum.reverse(context.comments)}
-
-    {:ok, budget} = Budget.release(context.budget, context.scratch)
+    {:ok, strings, budget} = trim(context.strings, context.budget)
+    {:ok, comments, budget} = trim(context.comments, budget)
+    scan = {:binary.copy(acc), strings, comments}
+    {:ok, budget} = Budget.release(budget, context.scratch)
     {:ok, scan, budget}
   end
 
@@ -227,7 +228,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     context = reserve_fact(context)
     {line, rest_after} = split_line(rest)
     at = context.size - byte_size(rest) - 2
-    context = add_comment(context, {at, 2 + line_text_size(line)})
+    context = add_comment(context, at, 2 + line_text_size(line))
     mask(rest_after, blank(line, <<acc::binary, "  ">>), comment_context(context, line))
   end
 
@@ -235,7 +236,7 @@ defmodule Crawler.Parser.JsParser.Scanner do
     context = reserve_fact(context)
     {block, rest_after} = split_block(rest)
     at = context.size - byte_size(rest) - 2
-    context = add_comment(context, {at, 2 + byte_size(block)})
+    context = add_comment(context, at, 2 + byte_size(block))
     mask(rest_after, blank(block, <<acc::binary, "  ">>), comment_context(context, block))
   end
 
@@ -665,7 +666,8 @@ defmodule Crawler.Parser.JsParser.Scanner do
     }
   end
 
-  defp add_comment(context, span), do: %{context | comments: [span | context.comments]}
+  defp add_comment(context, at, size),
+    do: %{context | comments: Spans.put(context.comments, at, size)}
 
   defp line_text_size(line) do
     case :binary.match(line, @line_terminators) do
@@ -782,7 +784,8 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp close_string(context, stop) do
     if context.string_start do
       context = reserve_fact(context)
-      %{context | strings: [{context.string_start, stop} | context.strings], string_start: nil}
+      strings = Spans.put(context.strings, context.string_start, stop)
+      %{context | strings: strings, string_start: nil}
     else
       context
     end

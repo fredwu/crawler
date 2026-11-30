@@ -31,8 +31,7 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
 
   # A page of styles only has far more tokens than the share of a page allows.
   test "a page that outgrows its share is analyzed again with a larger one", c do
-    rule = ".a b:hover{color:red;background:url(/img/a.png) no-repeat}"
-    html = "<style>#{String.duplicate(rule, 1_000)}</style>"
+    html = String.duplicate("<p style='color:red'>x</p>", 1_500)
     assert {_occurrences, [_decode, share, larger | _]} = fetch(c, html, "text/html")
     assert share == Budget.estimate(20_000_000, byte_size(html), :page)
     assert larger == 4 * share

@@ -385,7 +385,7 @@ defmodule Crawler.Analysis.Budget do
     do: min(available, @estimate_base + share(kind, bytes))
 
   defp share({:collection, :page, retained}, bytes), do: min(40 * retained, 128 * bytes)
-  defp share({:collection, :style, retained}, _bytes), do: 12 * retained
+  defp share({:collection, :style, retained}, _bytes), do: 48 * retained
   defp share({:collection, :script, _retained}, bytes), do: 32 * bytes
   defp share({:collection, kind, _retained}, bytes), do: share(kind, bytes)
   defp share(:text, bytes), do: @charset_workspace + @estimate_rates.text * bytes

@@ -78,6 +78,6 @@ defmodule Crawler.Parser.CssParser.IdentifierTest do
     assert {"name" <> <<0xFF>>, "(tail)"} == css_identifier(invalid <> "(tail)")
 
     source = invalid <> ~s|;.b{background:url("real.png") }|
-    assert Enum.map(css_scan(source).resources, & &1.value) == ["real.png"]
+    assert Enum.map(css_list(css_scan(source), :resources), & &1.value) == ["real.png"]
   end
 end

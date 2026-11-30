@@ -4,7 +4,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser.CallSites
   alias Crawler.Parser.JsParser.StringLiteral
-  alias Crawler.Parser.JsParser.StringSpans
+  alias Crawler.Parser.Spans
 
   # `self.location.href` and `location.href` name the same base.
   @known_bases [
@@ -52,10 +52,9 @@ defmodule Crawler.Parser.JsParser.Calls do
 
   def spans_result(source, goal, {masked, strings, _comments}, budget)
       when is_binary(source) and goal in [:script, :module] do
-    scratch = @search_scratch + Budget.heap(length(strings) + 1)
-    budget = reserve(budget, scratch)
-    scan = %{source: source, masked: masked, strings: StringSpans.new(strings), goal: goal}
-    {sites, {budget, held}} = sites(scan, {budget, scratch})
+    budget = reserve(budget, @search_scratch)
+    scan = %{source: source, masked: masked, strings: strings, goal: goal}
+    {sites, {budget, held}} = sites(scan, {budget, @search_scratch})
     decoded = if sites == [], do: 0, else: decoded_bytes(strings)
     state = %{budget: reserve(budget, decoded), held: held + decoded, words: 0, bytes: 0}
     sites = first_arguments(sites, scan)
@@ -73,7 +72,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   # A literal is decoded at most once as a call and once as a `new URL`, beside
   # the block in which the decoded text of one literal grows.
   defp decoded_bytes(strings) do
-    bytes = Enum.reduce(strings, 0, fn {at, stop}, bytes -> bytes + stop - at end)
+    bytes = Spans.reduce(strings, 0, fn {at, stop}, bytes -> bytes + stop - at end)
     bytes + StringLiteral.scratch(bytes)
   end
 
@@ -424,7 +423,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   defp decoded_string(source, strings, at, len) do
     next = at + len + 1
 
-    if StringSpans.member?(strings, at, at + len) do
+    if Spans.member?(strings, at, at + len) do
       decode_text(source, at, len, next)
     else
       {:skip, next}
@@ -542,7 +541,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   end
 
   defp option_key?(masked, strings, index, size) do
-    masked_key?(masked, index, size) or StringSpans.member?(strings, index, index + size)
+    masked_key?(masked, index, size) or Spans.member?(strings, index, index + size)
   end
 
   defp masked_key?(masked, index, size) do
@@ -580,7 +579,7 @@ defmodule Crawler.Parser.JsParser.Calls do
 
     with true <- at < stop,
          {len, _} <- :binary.match(binary_part(masked, at, stop - at), <<mark>>),
-         true <- StringSpans.member?(strings, at, at + len),
+         true <- Spans.member?(strings, at, at + len),
          {:ok, text} <- StringLiteral.decode(binary_part(source, at, len)),
          true <- type_literal?(masked, at + len + 1, stop) do
       {:ok, text, at + len + 1}
@@ -605,7 +604,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   end
 
   defp call?(masked, strings, start, paren) do
-    :binary.at(masked, paren) == ?( and not StringSpans.inside?(strings, start) and
+    :binary.at(masked, paren) == ?( and not Spans.inside?(strings, start) and
       identifier_boundary?(masked, start)
   end
 

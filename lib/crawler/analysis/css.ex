@@ -2,6 +2,7 @@ defmodule Crawler.Analysis.CSS do
   @moduledoc false
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.CssParser.DocumentStyles
+  alias Crawler.Parser.CssParser.Facts
   alias Crawler.Parser.CssParser.Variables
 
   @doc "The sheets of the regions, each with its number among the children of a document."
@@ -11,14 +12,16 @@ defmodule Crawler.Analysis.CSS do
       region = analysis.regions[id]
 
       if region.kind == :css and eligible.(region) do
+        {count, _words, _bytes} = Facts.values(region.facts.resources)
+
         with {:ok, sheet, budget} <-
                Variables.sheet_result(region.facts, id, Map.get(bases, id), order, budget),
              {:ok, budget} <-
                Budget.charge(
                  budget,
-                 Budget.cost(:list_cell, length(region.facts.resources)) + Budget.cost(:map_entry)
-               ) do
-          imports = Enum.filter(region.facts.resources, &(Map.get(&1, :kind) == :import))
+                 Budget.cost(:list_cell, count) + Budget.cost(:map_entry)
+               ),
+             {:ok, imports, budget} <- imports(region.facts.resources, [], budget) do
           {:cont, {:ok, [Map.put(sheet, :imports, imports) | sheets], budget}}
         else
           error -> {:halt, error}
@@ -30,6 +33,21 @@ defmodule Crawler.Analysis.CSS do
     |> case do
       {:ok, sheets, budget} -> {:ok, Enum.reverse(sheets), budget}
       error -> error
+    end
+  end
+
+  defp imports(<<>>, imports, budget), do: {:ok, Enum.reverse(imports), budget}
+
+  defp imports(facts, imports, budget) do
+    {words, bytes} = Facts.cost(facts)
+
+    case Facts.next(facts, :token) do
+      {%{kind: :import} = token, facts} ->
+        with {:ok, budget} <- Budget.grow(budget, words, bytes),
+             do: imports(facts, [token | imports], budget)
+
+      {_token, facts} ->
+        imports(facts, imports, budget)
     end
   end
 

@@ -23,7 +23,14 @@ defmodule Crawler.ParseHelpers do
     facts
   end
 
-  def css_comment_spans(body), do: css_scan(body).comments
+  @css_kinds %{resources: :token, bindings: :binding, uses: :use, registrations: :registration}
+
+  def css_list(facts, field),
+    do: Enum.to_list(CssParser.Facts.stream(facts[field], @css_kinds[field]))
+
+  def css_comment_spans(body), do: spans(css_scan(body).comments)
+
+  defp spans(spans), do: for(<<at::32, size::32 <- spans>>, do: {at, size})
 
   def css_sheet(analysis, id, base, order) do
     {:ok, sheet, _budget} =
@@ -40,7 +47,10 @@ defmodule Crawler.ParseHelpers do
     sheet =
       analysis
       |> css_sheet(:stylesheet, opts[:referrer_url] || opts[:url], 0)
-      |> Map.put(:imports, Enum.filter(analysis.resources, &(Map.get(&1, :kind) == :import)))
+      |> Map.put(
+        :imports,
+        Enum.filter(css_list(analysis, :resources), &(Map.get(&1, :kind) == :import))
+      )
 
     group = %{
       style_group: opts[:style_group] || opts[:document_url] || opts[:url],
@@ -59,7 +69,7 @@ defmodule Crawler.ParseHelpers do
 
   def css_trivia(body, offset) do
     {tail, finish, comments, _budget} = CssParser.Value.trivia(body, offset, Budget.unlimited())
-    {tail, finish, comments}
+    {tail, finish, spans(comments)}
   end
 
   def document_styles(sheets, limits \\ []) do

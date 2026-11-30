@@ -83,7 +83,7 @@ defmodule Crawler.Parser.JavascriptScopeOwnersTest do
       assert js_specs(source) == []
       {masked, strings, _comments} = js_scan(source)
       assert masked == String.duplicate(" ", byte_size(source))
-      assert strings == []
+      assert strings == <<>>
     end
   end
 

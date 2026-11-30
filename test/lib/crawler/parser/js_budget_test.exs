@@ -27,7 +27,7 @@ defmodule Crawler.Parser.JsBudgetTest do
     assert {:error, {:limit, :lexical_facts}} =
              Scanner.scan_result(~S|"one";/*two*/"three"|, :module, budget(max_facts: 2))
 
-    assert {:ok, {_mask, [_], [_]}, b} =
+    assert {:ok, {_mask, <<1::32, 4::32>>, <<6::32, 7::32>>}, b} =
              Scanner.scan_result(~S|"one";/*two*/|, :module, budget(max_facts: 2))
 
     assert b.counts.facts == 2
@@ -41,7 +41,7 @@ defmodule Crawler.Parser.JsBudgetTest do
     assert {:error, {:limit, :analysis_bytes}} =
              Scanner.scan_result(source, :module, budget(max_total_bytes: 4096))
 
-    assert {:ok, {^source, [], []}, b} = Scanner.scan_result(source, :module, budget())
+    assert {:ok, {^source, <<>>, <<>>}, b} = Scanner.scan_result(source, :module, budget())
     assert b.retained == 3 * 4096 + Budget.heap(40)
     assert b.peak > b.retained
     assert b.scratch == 0
@@ -145,7 +145,7 @@ defmodule Crawler.Parser.JsBudgetTest do
 
   test "supplied scan identity remains authoritative" do
     source = ~S|import("./real.js"); new Worker("./worker.js");|
-    empty_scan = {String.duplicate(" ", byte_size(source)), [], []}
+    empty_scan = {String.duplicate(" ", byte_size(source)), <<>>, <<>>}
     assert {:ok, [], _} = JsParser.specifier_spans_result(source, :module, empty_scan, budget())
     assert {:ok, [], _} = Calls.spans_result(source, :module, empty_scan, budget())
   end
@@ -202,7 +202,7 @@ defmodule Crawler.Parser.JsBudgetTraceTest do
 
   test "scanner stops before inserting the first comment beyond the cap" do
     {result, count} =
-      calls_to(Scanner, :add_comment, 2, fn ->
+      calls_to(Scanner, :add_comment, 3, fn ->
         Scanner.scan_result(String.duplicate("/**/", 128), :module, budget(2))
       end)
 

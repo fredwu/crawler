@@ -61,7 +61,7 @@ defmodule Crawler.Parser.CssParser.UrlCommentsTest do
 
       assert Enum.map(css_comment_spans(source), fn {start, length} ->
                binary_part(source, start, length)
-             end) == ["/* second */", "/* first */"]
+             end) == ["/* first */", "/* second */"]
 
       assert render_css(source, "image.png", "saved.png") ==
                "url( \t#{quote}saved.png#{quote}/* first */ \n/* second */)"

@@ -598,6 +598,8 @@ end
 defmodule Crawler.Analysis.CSSGroupsTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.Analysis
   alias Crawler.Analysis.Occurrence
 
@@ -631,7 +633,9 @@ defmodule Crawler.Analysis.CSSGroupsTest do
 
     for sheet <- group.sheets do
       assert sheet.imports ==
-               Enum.filter(analysis.regions[sheet.id].facts.resources, &(&1.kind == :import))
+               analysis.regions[sheet.id].facts
+               |> css_list(:resources)
+               |> Enum.filter(&(&1.kind == :import))
 
       assert Enum.all?(
                sheet.bindings ++ sheet.uses ++ sheet.registrations,
@@ -1337,7 +1341,7 @@ defmodule Crawler.Analysis.CSSAttributeQuoteTest do
     assert {"style", style} = List.keyfind(attrs, "style", 0)
 
     assert [%{value: value}] =
-             css_scan(style, mode: :declarations).resources
+             css_list(css_scan(style, mode: :declarations), :resources)
 
     assert value == ~s|x"');color:red;/*|
     [ref] = bound.occurrences

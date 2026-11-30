@@ -9,7 +9,7 @@ defmodule Crawler.Parser.JsParser do
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser.Specifiers
   alias Crawler.Parser.JsParser.StringLiteral
-  alias Crawler.Parser.JsParser.StringSpans
+  alias Crawler.Parser.Spans
 
   # A decoded specifier and its cells, and the pattern and state of the search.
   @span_words 10
@@ -18,21 +18,17 @@ defmodule Crawler.Parser.JsParser do
   # Scanner masks literal contents. Only its completed string tokens can be specifiers.
   def specifier_spans_result(body, _goal, {masked, strings, _comments}, budget)
       when is_binary(body) do
-    scratch = @search_scratch + Budget.heap(length(strings) + 1)
-
-    with {:ok, budget} <- Budget.reserve(budget, scratch),
+    with {:ok, budget} <- Budget.reserve(budget, @search_scratch),
          {:ok, found, budget, held} <- Specifiers.find_result(masked, budget) do
-      strings = StringSpans.new(strings)
-
       result =
         Enum.reduce_while(found, {:ok, [], budget}, fn {kind, at, len}, {:ok, acc, budget} ->
-          if StringSpans.member?(strings, at, at + len),
+          if Spans.member?(strings, at, at + len),
             do: decode_span(body, kind, at, len, acc, budget),
             else: {:cont, {:ok, acc, budget}}
         end)
 
       with {:ok, spans, budget} <- result,
-           {:ok, budget} <- Budget.release(budget, scratch + held) do
+           {:ok, budget} <- Budget.release(budget, @search_scratch + held) do
         {:ok, Enum.reverse(spans), budget}
       end
     end

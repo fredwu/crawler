@@ -137,7 +137,7 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
     source = String.duplicate("new Worker(", 2_000)
     limits = %{max_total_bytes: 100_000_000, max_facts: 1, max_regions: 10}
     budget = Budget.new(Map.merge(limits, %{max_occurrences: 10, max_edits: 10}))
-    scan = {mask(source), [], []}
+    scan = {mask(source), <<>>, <<>>}
     spans = &Calls.spans_result(source, :module, scan, &1)
     limited = work(fn -> {:error, {:limit, :lexical_facts}} = spans.(budget) end)
     whole = work(fn -> {:ok, _calls, _budget} = spans.(Budget.unlimited()) end)
@@ -227,7 +227,7 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
 
   defp call_reductions(open, close, count) do
     source = String.duplicate(open, count) <> String.duplicate(close, count)
-    scan = {mask(source), [], []}
+    scan = {mask(source), <<>>, <<>>}
     spans = &Calls.spans_result(source, :module, scan, &1)
     work(fn -> {:ok, _calls, _budget} = spans.(Budget.unlimited()) end)
   end

@@ -56,6 +56,7 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     {"unbalanced lists", "a=>function(]],", [300, 2_000]},
     {"unbalanced parameters", "[[[a=>function(]]]])`${[]", [200]},
     {"strings", "'';", [300, 10_000]},
+    {"strings of one letter", "a('b');", [20_000]},
     {"strings in code", "foo.bar(a,b)+'x';z=x?y:1;\n", [300, 7_692, 20_000]},
     {"comments", "a/**/", [161, 2_000, 18_967]},
     {"notes", "//# sourceMappingURL=a\n", [100, 2_000]},
@@ -92,6 +93,13 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     {"variable uses", "a{background:var(--a)}", [300, 1_739]},
     {"variables with uses", "a{--a:1;background:var(--a,url(~.png))}", [300, 1_381]},
     {"fallbacks", "a{background:var(--a,", [39, 500]},
+    {"nested fallbacks", "a{background:var(--a,var(--b,var(--c~,url(~.png))))}", [300, 1_500]},
+    {"aliases", "a{--c~:var(--d,url(~.png)) var(--e)}", [63, 1_088]},
+    {"short URLs", ".a{b:url(c)}", [63, 800, 8_000]},
+    {"short variables", "a{--b:c}", [63, 800, 10_000]},
+    {"long names",
+     "a{--nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn~:url(x~)}",
+     [63, 800]},
     {"registrations", "@property --a{syntax:'<url>';initial-value:url(q)}", [300, 1_381]},
     {"notes", "/*# sourceMappingURL=a*/", [100, 2_000]}
   ]
@@ -140,6 +148,10 @@ defmodule Crawler.Analysis.MemoryChargeTest do
     {"escaped string", {"'", "\\61 ", 60_000, "'"}},
     {"URL", {"a{background:url(", "x", 10_000, ")}"}},
     {"image set", {"a{background:image-set(", "a.b,", 1_088, ")}"}},
+    {"URLs of one variable", {"a{--a:", "url(b~) ", 2_000, "}"}},
+    {"aliases of one variable", {"a{--a:", "var(--b~) ", 2_000, "}"}},
+    {"uses of one value", {"a{background:", "var(--b~) ", 2_000, "}"}},
+    {"name of a variable", {"a{--", "a", 100_000, ":url(b)}"}},
     {"fallback list", {"a{background:", "var(--a,", 200, "url(x)"}},
     {"variable chain", {"a{", "--v~:var(--v~);", 1_000, "}"}}
   ]
