@@ -133,6 +133,7 @@ defmodule Crawler.Export.Producer do
           :scope,
           :generation,
           :queue,
+          :crawl_queue,
           :execution_lease,
           :scheduler_claim,
           :crawler_deadline,

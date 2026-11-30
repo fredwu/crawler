@@ -438,6 +438,11 @@ defmodule Crawler.Store do
 
   def pending_count(scope), do: call({:pending_count, scope})
 
+  @doc false
+  # Whether the run of a scope has jobs, stylesheets that a runner still settles, which
+  # can find more pictures, or an archive that is not published yet.
+  def working?(scope), do: call({:working?, scope})
+
   def attach_owner(feeder, owner, scope) when is_pid(feeder) and is_pid(owner) do
     call({:attach_owner, feeder, owner, scope})
   end

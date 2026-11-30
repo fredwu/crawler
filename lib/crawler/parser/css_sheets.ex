@@ -1379,6 +1379,7 @@ defmodule Crawler.Parser.CssSheets do
     :site,
     :generation,
     :queue_owner,
+    :crawl_queue,
     :referrer_url,
     :style_group,
     :style_sheet_url,

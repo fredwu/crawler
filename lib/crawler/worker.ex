@@ -99,11 +99,16 @@ defmodule Crawler.Worker do
 
   @doc false
   # Settles one stylesheet group revision in its own funded execution, for the
-  # Store's CSS runners.
+  # Store's CSS runners. Such a direct execution has no queue, and what it finds is for
+  # the crawl's.
   def settle_css(opts, group, revision) do
+    queue = opts[:crawl_queue] || Map.take(opts, [:queue, :queue_owner, :queue_name])
+
     opts
     |> Crawler.Options.assign_defaults()
-    |> Crawler.Execution.run_css(&settle_css_group(&1, group, revision))
+    |> Crawler.Execution.run_css(fn owned ->
+      owned |> Map.put(:crawl_queue, queue) |> settle_css_group(group, revision)
+    end)
   end
 
   defp settle_css_group(opts, group, revision) do

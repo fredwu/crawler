@@ -258,6 +258,44 @@ defmodule Crawler.CssPropertyLinksTest do
     end
   end
 
+  # A runner settles the group in about one of three of these crawls, after the jobs of
+  # its sheets have ended.
+  for {name, count, saves?} <- [{"without", 30, false}, {"with", 15, true}] do
+    test "a picture that a runner finds is crawled in the queue of a crawl #{name} archive" do
+      pages = %{
+        "/" => @sheet <> @use_a,
+        "/b/set.css" => ":root{--p:url(x.png)}",
+        "/a/use.css" => "i{background:var(--p)}",
+        "/a/x.png" => "picture"
+      }
+
+      for _ <- 1..unquote(count) do
+        opts = run(pages, "/", [], if(unquote(saves?), do: [save_to: directory()], else: []))
+        wait(fn -> refute Crawler.running?(opts) end)
+        assert Enum.sort(requested()) == Enum.sort(Map.keys(pages))
+        %{owners: owners} = :sys.get_state(Store)
+
+        assert for({queue, %{scope: scope}} <- owners, scope == opts.scope, do: queue) == [
+                 opts.queue
+               ]
+
+        assert :ok = Crawler.stop(opts)
+      end
+    end
+  end
+
+  test "a crawl whose stylesheets have not settled is running" do
+    opts = run(%{"/" => ""}, "/")
+    wait(fn -> refute Crawler.running?(opts) end)
+    update = &:sys.replace_state(Store, &1)
+
+    update.(fn state -> update_in(state.css_unsettled, &Map.put(&1, run_key(opts), 1)) end)
+    assert Crawler.running?(opts)
+    assert {:ok, %{running?: true, terminal?: false}} = Crawler.run_status(opts)
+    update.(fn state -> update_in(state.css_unsettled, &Map.delete(&1, run_key(opts))) end)
+    refute Crawler.running?(opts)
+  end
+
   # Only the text's own reference has no target. Those of the pictures are archived.
   defp assert_conflict(export, [first, _second] = pictures) do
     sheet = resource_for_url(export, @host <> "/b/set.css")
@@ -277,12 +315,15 @@ defmodule Crawler.CssPropertyLinksTest do
     end
   end
 
-  defp archive(pages, path \\ "/", held \\ []) do
+  defp archive(pages, path \\ "/", held \\ []),
+    do: pages |> run(path, held, save_to: directory()) |> ready_export()
+
+  defp directory do
     parent = Path.join(physical_tmp(), "property-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
     File.mkdir!(parent)
     File.chmod!(parent, 0o700)
     on_exit(fn -> Crawler.TestHelpers.remove(parent) end)
-    pages |> run(path, held, save_to: Path.join(parent, "archive")) |> ready_export()
+    Path.join(parent, "archive")
   end
 
   defp run(pages, path, held \\ [], extra \\ []) do
@@ -321,6 +362,8 @@ defmodule Crawler.CssPropertyLinksTest do
 
     send(pid, {:respond, path})
   end
+
+  defp run_key(opts), do: {opts.scope, opts.generation}
 
   defp requested(paths \\ []) do
     receive do

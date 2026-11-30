@@ -33,7 +33,11 @@ defmodule Crawler.QueueHandler do
     enqueue_job(opts, :sitemap, :reference)
   end
 
+  # An execution without a queue has the queue of its crawl in `:crawl_queue`.
   defp enqueue_job(opts, kind, ingress) do
+    {queue, opts} = Map.pop(opts, :crawl_queue, %{})
+    opts = if opts[:queue], do: opts, else: Map.merge(opts, queue)
+
     opts =
       Map.drop(opts, [
         :execution_lease,

@@ -94,15 +94,15 @@ defmodule Crawler.Store.Server.Scopes do
     {:reply, Shared.frontier_count(state, scope, :inflight), state}
   end
 
-  def handle({:pending_count, scope}, _from, state, _lease) do
-    pending = State.pending(state, scope) + Shared.frontier_count(state, scope, :pending)
+  def handle({:pending_count, scope}, _from, state, _lease),
+    do: {:reply, pending(state, scope), state}
 
-    pending =
-      if pending == 0 and Crawler.Store.ExportRun.automatic_pending?(state, scope),
-        do: 1,
-        else: pending
+  def handle({:working?, scope}, _from, state, _lease) do
+    working? =
+      pending(state, scope) > 0 or Shared.frontier_count(state, scope, :inflight) > 0 or
+        unsettled?(state, scope)
 
-    {:reply, pending, state}
+    {:reply, working?, state}
   end
 
   def handle({:note_enqueued, scope, generation, queue}, _from, state, _lease) do
@@ -152,5 +152,24 @@ defmodule Crawler.Store.Server.Scopes do
 
   def handle({:release_queue, queue}, _from, state, _lease) do
     {:reply, :ok, Jobs.retire_queue(state, queue)}
+  end
+
+  defp pending(state, scope) do
+    pending = State.pending(state, scope) + Shared.frontier_count(state, scope, :pending)
+
+    if pending == 0 and Crawler.Store.ExportRun.automatic_pending?(state, scope),
+      do: 1,
+      else: pending
+  end
+
+  # A run that has ended settles no more.
+  defp unsettled?(state, scope) do
+    case state.scopes[scope] do
+      %{outcome: :open} ->
+        Map.get(state.css_unsettled, {scope, State.generation(state, scope)}, 0) > 0
+
+      _ ->
+        false
+    end
   end
 end
