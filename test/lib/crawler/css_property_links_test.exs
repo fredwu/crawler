@@ -48,7 +48,7 @@ defmodule Crawler.CssPropertyLinksTest do
   # An unregistered property is a stream of tokens, which `var()` puts into the
   # declaration that uses it. A relative URL in it resolves against that declaration's
   # sheet, and one of a registered `<url>` property against its own (CSS Properties and
-  # Values API, 2.4). Chromium 158 and Firefox 161 request exactly these for this page.
+  # Values API, 2.4). Chromium and Firefox request exactly these for this page.
   test "pictures are those that browsers fetch for relative URLs in properties" do
     pages = %{
       "/p/index.html" =>
