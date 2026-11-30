@@ -63,6 +63,7 @@ defmodule Crawler.Store.CssRunnerLimitTest do
            runner: nil,
            refresh_pending?: false,
            active_refresh?: false,
+           attempts: 0,
            receipt: nil,
            opts: %{scope: elem(run, 0), generation: elem(run, 1), queue: nil, workers: workers}
          }}

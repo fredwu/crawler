@@ -3,6 +3,7 @@ defmodule Crawler.Export.FailingRefreshTest do
 
   import Crawler.TestHelpers, only: [physical_tmp: 0, wait: 1, wait: 2]
 
+  alias Crawler.Export.Client
   alias Crawler.Export.Plan
   alias Crawler.Store
   alias Crawler.Store.Export
@@ -34,8 +35,14 @@ defmodule Crawler.Export.FailingRefreshTest do
         end
 
       case pages[path] do
-        nil -> send_resp(conn, 404, "")
-        body -> conn |> put_resp_content_type(type) |> send_resp(200, body)
+        nil ->
+          send_resp(conn, 404, "")
+
+        body when is_function(body) ->
+          conn |> put_resp_content_type(type) |> send_resp(200, body.())
+
+        body ->
+          conn |> put_resp_content_type(type) |> send_resp(200, body)
       end
     end
   end
@@ -198,6 +205,71 @@ defmodule Crawler.Export.FailingRefreshTest do
     end
   end
 
+  describe "a refresh that a CSS runner could not finish" do
+    setup do
+      settle = :sys.get_state(Store).ports.css_settlement
+      on_exit(fn -> port(settle) end)
+      %{settle: settle}
+    end
+
+    # Each visit of a member makes it dirty, so the rows that are left become more.
+    test "goes on from the members that it has visited", c do
+      links = for n <- 1..4, do: ~s(<link rel="stylesheet" href="/#{n}.css">)
+      sheets = Map.new(1..4, &{"/#{&1}.css", "i#{&1}{background:url(#{&1}.png)}"})
+      pages = Map.merge(@pages, Map.put(sheets, "/", [links, ~s(<img src="/l.png">)]))
+      opts = run(c, held: ["/l.png"], pages: pages)
+      pid = settled(opts, "/l.png")
+      run_port(c.settle, [:nothing, :batch, :batch])
+      dirty(opts)
+      Process.exit(pid, :kill)
+      ended(opts, {:ready, nil})
+      assert runners() == [:nothing, :batch, :batch, :settle]
+    end
+
+    test "ends when it finds no more to do", c do
+      opts = run(c, held: ["/b.css"])
+      pid = settled(opts, "/b.css")
+      run_port(c.settle, List.duplicate(:nothing, 20))
+      started = System.monotonic_time(:millisecond)
+      dirty(opts)
+      Process.exit(pid, :kill)
+      assert_ended(c, opts, {:deadline, :attempt}, started)
+      assert runners() == [:nothing, :nothing]
+    end
+
+    # Without a result, a version only starts the same steps again.
+    for ending <- [:fails, :exits] do
+      test "ends when each runner starts another version and #{ending}", c do
+        opts = run(c, held: ["/b.css"])
+        pid = settled(opts, "/b.css")
+        run_port(c.settle, List.duplicate({:revise, unquote(ending)}, 200))
+        started = System.monotonic_time(:millisecond)
+        dirty(opts)
+        Process.exit(pid, :kill)
+        assert ended(opts).state in [:failed, :limited]
+        assert System.monotonic_time(:millisecond) - started < 6_000
+        assert length(runners()) <= 12
+      end
+    end
+
+    test "a runner that ended well starts the count of the others again", c do
+      opts = run(c, held: ["/b.css"])
+      pid = settled(opts, "/b.css")
+      run_port(c.settle, [:exit, :exit, :settle, :exit, :exit, :settle])
+
+      for _ <- 1..2 do
+        refresh_css(opts)
+        for step <- [:exit, :exit, :settle], do: assert_receive({:runner, ^step}, 2_000)
+        wait(fn -> assert Map.get(:sys.get_state(Store).css_unsettled, key(opts), 0) == 0 end)
+        state = :sys.get_state(Store)
+
+        assert match?([{:ok, _}], outcomes(state, opts))
+      end
+
+      send(pid, {:respond, "/b.css"})
+    end
+  end
+
   test "cancelling a run while a refresh is held leaves nothing", c do
     opts = run(c, held: ["/b.css"])
     pid = settled(opts, "/b.css")
@@ -212,6 +284,72 @@ defmodule Crawler.Export.FailingRefreshTest do
       refute is_map_key(:sys.get_state(Store).exports, key(opts))
       assert File.ls!(c.parent) -- [".crawler-fs-claims"] == []
     end)
+  end
+
+  # Runners that do what `steps` say, one each, and after them what they are for.
+  defp run_port(settle, steps) do
+    test = self()
+    {:ok, steps} = Agent.start_link(fn -> steps end)
+
+    port(fn opts, group, revision ->
+      step = Agent.get_and_update(steps, &{List.first(&1) || :settle, Enum.drop(&1, 1)})
+      send(test, {:runner, step})
+      runner(step, opts, group, revision, settle)
+    end)
+  end
+
+  defp runner(:settle, opts, group, revision, settle), do: settle.(opts, group, revision)
+  defp runner(:nothing, _opts, _group, _revision, _settle), do: {:error, {:deadline, :attempt}}
+  defp runner(:exit, _opts, _group, _revision, _settle), do: exit(:runner)
+
+  defp runner(:batch, opts, _group, _revision, _settle) do
+    in_runner(opts, fn owned, epoch ->
+      {:ok, {:batch, [], 2}, receipt} = Client.refresh_batch(owned, epoch, 2)
+      Store.release_resource(receipt)
+    end)
+  end
+
+  defp runner({:revise, ending}, opts, group, _revision, _settle) do
+    in_runner(opts, fn owned, _epoch ->
+      Store.notify_css_revision(owned, group, {make_ref(), 1}, nil)
+      :sys.get_state(Store)
+    end)
+    |> then(&if(ending == :exits, do: exit(:runner), else: &1))
+  end
+
+  # Like an attempt whose time is up after `work`.
+  defp in_runner(opts, work) do
+    opts
+    |> Crawler.Options.assign_defaults()
+    |> Crawler.Execution.run_css(fn owned ->
+      {:ok, export} = Client.context(owned)
+      work.(owned, export.epoch)
+      {:error, {:deadline, :attempt}}
+    end)
+  end
+
+  defp runners do
+    receive do
+      {:runner, step} -> [step | runners()]
+    after
+      0 -> []
+    end
+  end
+
+  defp outcomes(state, opts),
+    do: for({{run, _}, record} <- state.css_jobs, run == key(opts), do: record.outcome)
+
+  defp ended(opts) do
+    wait(10_000, fn ->
+      {:ok, status} = Crawler.export_status(opts)
+      assert status.state in [:ready, :limited, :failed, :cancelled]
+      status
+    end)
+  end
+
+  defp ended(opts, expected) do
+    status = ended(opts)
+    assert {status.state, status.reason} == expected
   end
 
   defp port(settle), do: :sys.replace_state(Store, &put_in(&1.ports.css_settlement, settle))
@@ -358,8 +496,11 @@ defmodule Crawler.Export.FailingRefreshTest do
     refute status.ready?
 
     case reason do
-      {:limit, _} -> assert {:limited, ^reason} = {status.state, status.reason}
-      {:snapshot, _} -> assert {:failed, ^reason} = {status.state, status.reason}
+      {kind, _} when kind in [:limit, :deadline] ->
+        assert {:limited, ^reason} = {status.state, status.reason}
+
+      {:snapshot, _} ->
+        assert {:failed, ^reason} = {status.state, status.reason}
     end
 
     wait(fn ->

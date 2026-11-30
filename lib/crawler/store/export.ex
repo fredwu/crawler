@@ -79,6 +79,7 @@ defmodule Crawler.Store.Export do
     pending_fanouts: 0,
     unsettled: 0,
     unprepared: 0,
+    arrivals: 0,
     mutation_version: 0,
     charged_bytes: 0,
     base_charge: 0
@@ -130,6 +131,7 @@ defmodule Crawler.Store.Export do
              %{
                next
                | targets: Map.put(next.targets, job.id, row),
+                 arrivals: next.arrivals + 1,
                  order: :gb_trees.insert(row.sequence, job.id, next.order),
                  dirty: Ring.put(next.dirty, job.id)
              }}
@@ -504,6 +506,7 @@ defmodule Crawler.Store.Export do
              next
              | groups: groups,
                targets: Map.put(next.targets, target, next_row),
+               arrivals: next.arrivals + if(is_nil(owner), do: 1, else: 0),
                dirty:
                  if(is_nil(owner),
                    do: Ring.put(next.dirty, target),
@@ -709,7 +712,9 @@ defmodule Crawler.Store.Export do
 
   @doc """
   What keeps an export that has no write pending from closing: how many steps a refresh
-  has left, the groups that they are of, and the targets that succeeded unstaged.
+  has left, the groups that they are of, and the targets that succeeded unstaged. Each
+  thing that a refresh can do leaves fewer steps, unless a group gets another version.
+  `arrivals` counts what jobs brought of their own.
   """
   def unfinished(%{phase: :admitting, pending: pending} = state) when map_size(pending) == 0 do
     dirty = for {id, %{dirty?: true} = row} <- state.targets, do: {id, row}
@@ -717,13 +722,85 @@ defmodule Crawler.Store.Export do
     groups = for {_id, row} <- staged, {group, _membership} <- row.memberships, do: group
 
     %{
-      left: length(staged) + state.pending_fanouts,
+      left: steps(staged, state),
+      rows: length(staged),
+      arrivals: state.arrivals,
       groups: Enum.uniq(groups ++ Map.keys(state.fanouts.members)),
       unstaged: for({id, _row} <- unstaged, outcome(state, id) == :succeeded, do: id)
     }
   end
 
   def unfinished(_state), do: %{left: 0, groups: [], unstaged: []}
+
+  # How often a refresh can leave no fewer steps because its group got another version.
+  @version_rounds 2
+
+  @doc """
+  What `work` and the CSS `versions` of the run have over the `last` ones, or `nil` if no
+  refresh advanced since. It advances when it leaves fewer steps than any before it, which
+  has an end. Another version starts the steps again, so it counts as an advance only a
+  bounded number of times: once for each row if a result was committed. Only what jobs
+  bring starts the count again.
+  """
+  def advanced(last, work, versions) do
+    now = work |> Map.take([:arrivals, :left]) |> Map.merge(versions) |> Map.put(:rounds, 0)
+
+    cond do
+      is_nil(last) or now.arrivals > last.arrivals or now.left < last.left ->
+        now
+
+      now.epoch > last.epoch and last.rounds < rounds(now, last, work) ->
+        %{now | left: last.left, rounds: last.rounds + 1}
+
+      true ->
+        nil
+    end
+  end
+
+  defp rounds(%{commits: same}, %{commits: same}, _work), do: @version_rounds
+  defp rounds(_now, _last, work), do: max(work.rows, @version_rounds)
+
+  # A visit can make a clean row dirty, which adds two steps.
+  @visit_steps 3
+
+  defp steps(rows, state) do
+    groups =
+      for {_id, %{cursor: cursor} = group} when not is_nil(cursor) <- state.groups, do: group
+
+    Enum.sum(Enum.map(rows, fn {_id, row} -> row_steps(row, state.groups) end)) +
+      Enum.sum(Enum.map(groups, &fanout_steps/1))
+  end
+
+  # A refresh first records the versions that it has, and then what it found with them.
+  defp row_steps(%{bound: nil} = row, groups) do
+    current? =
+      Enum.all?(row.memberships, fn {id, %{version: version}} ->
+        groups[id].version === version
+      end)
+
+    if current?, do: 1, else: 2
+  end
+
+  defp row_steps(_row, _groups), do: 2
+
+  # A version that came during a visit of all members starts another one.
+  defp fanout_steps(%{cursor: cursor} = group) do
+    left = members_left(:gb_trees.iterator_from(cursor.after + 1, group.members), cursor)
+    again = if cursor.version === group.version, do: 0, else: 1 + visits(group.members)
+    1 + @visit_steps * left + again
+  end
+
+  defp visits(members), do: @visit_steps * :gb_trees.size(members)
+
+  defp members_left(iterator, cursor) do
+    case :gb_trees.next(iterator) do
+      {sequence, _id, iterator} when sequence <= cursor.high_water ->
+        1 + members_left(iterator, cursor)
+
+      _ ->
+        0
+    end
+  end
 
   @doc "Ends the work of an export that failed. Its Manifest has what its status says."
   def abandon(state) do

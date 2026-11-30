@@ -99,7 +99,9 @@ defmodule Crawler.Store.Server.Css do
     {record, state} = record(state, key, opts, revision, receipt)
     origin = opts[:execution_lease]
     owner = record.owner || if(Authority.execution_current?(origin), do: origin)
-    record = %{record | revision: revision, owner: owner, crashes: 0}
+    # A runner that fails can have started the revision itself.
+    attempts = if opts[:scheduler_kind] == :css_settlement, do: record.attempts, else: 0
+    record = %{record | revision: revision, owner: owner, attempts: attempts}
 
     pending =
       if owner || record.settled == revision,
@@ -148,6 +150,7 @@ defmodule Crawler.Store.Server.Css do
             runner: nil
         }
 
+        record = if current?, do: %{record | attempts: 0}, else: attempted(record, outcome)
         state = put_css_record(state, key, record)
         state = report(state, elem(key, 0), outcome)
         state = Crawler.Store.ExportRun.progress(state, elem(key, 0))
@@ -308,7 +311,7 @@ defmodule Crawler.Store.Server.Css do
       runner: nil,
       refresh_pending?: false,
       active_refresh?: false,
-      crashes: 0,
+      attempts: 0,
       opts: shared
     }
 
@@ -363,7 +366,13 @@ defmodule Crawler.Store.Server.Css do
     end
   end
 
-  defp dispatch_css_key(state, remaining, key, %{owner: nil, queued?: false} = record)
+  # A group has one runner. Its end asks for another one if there is more to do.
+  defp dispatch_css_key(
+         state,
+         remaining,
+         key,
+         %{owner: nil, queued?: false, runner: nil} = record
+       )
        when record.revision != record.settled or record.refresh_pending? do
     if runner_slot?(state, key, record),
       do: dispatch_css_record(state, remaining, key, record, record.revision),
@@ -444,30 +453,35 @@ defmodule Crawler.Store.Server.Css do
     end
   end
 
-  # A runner that ends without a result is started again, but not without end.
-  @runner_attempts 3
-
   defp give_up(state, key, pid, %{runner: pid}) do
-    case state.css_jobs[key] do
-      %{crashes: crashes} = record when crashes + 1 < @runner_attempts ->
-        put_css_record(state, key, %{record | crashes: crashes + 1})
+    record = attempted(state.css_jobs[key], {:error, :css_runner_failed})
+    state = put_css_record(state, key, record)
 
-      record ->
-        record = %{
-          record
-          | settled: record.revision,
-            outcome: {:error, :css_runner_failed},
-            refresh_pending?: false,
-            crashes: 0
-        }
-
-        state
-        |> put_css_record(key, record)
-        |> Crawler.Store.ExportRun.progress(elem(key, 0))
-    end
+    if record.attempts == 0,
+      do: Crawler.Store.ExportRun.progress(state, elem(key, 0)),
+      else: state
   end
 
   defp give_up(state, _key, _pid, _record), do: state
+
+  # A runner that leaves the last revision without a result is started again, but not
+  # without end.
+  @runner_attempts 3
+
+  defp attempted(%{attempts: attempts} = record, {:error, _})
+       when attempts + 1 < @runner_attempts,
+       do: %{record | attempts: attempts + 1}
+
+  defp attempted(record, {:error, _} = outcome),
+    do: %{
+      record
+      | settled: record.revision,
+        outcome: outcome,
+        refresh_pending?: false,
+        attempts: 0
+    }
+
+  defp attempted(record, _outcome), do: record
 
   def release_css_owner(state, lease, 0) do
     send(self(), {:release_css_owner, lease})
@@ -526,6 +540,11 @@ defmodule Crawler.Store.Server.Css do
           else: Crawler.Frontier.Ring.put(state.css_pending, key)
 
       state = put_css_record(state, key, record)
+
+      state =
+        if match?({:ok, _}, outcome),
+          do: Crawler.Store.ExportRun.css_committed(state, elem(key, 0)),
+          else: state
 
       state = %{
         state

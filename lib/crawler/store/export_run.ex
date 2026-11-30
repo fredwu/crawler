@@ -2456,6 +2456,7 @@ defmodule Crawler.Store.ExportRun do
         unfinished: nil,
         waiters: %{},
         css_epoch: 0,
+        css_commits: 0,
         settling: %{},
         settling_bytes: 0,
         custody: %{},
@@ -2696,13 +2697,24 @@ defmodule Crawler.Store.ExportRun do
   end
 
   defp refresh_unfinished(state, key, record, work) do
-    progress = {record.css_epoch, -work.left}
+    versions = %{epoch: record.css_epoch, commits: record.css_commits}
 
-    with true <- is_nil(record.unfinished) or progress > record.unfinished,
+    with %{} = unfinished <- Export.advanced(record.unfinished, work, versions),
          {:ok, state} <- Css.refresh(state, key, work.groups) do
-      put(state, key, %{state.exports[key] | unfinished: progress})
+      put(state, key, %{state.exports[key] | unfinished: unfinished})
     else
       _ -> fail(state, key, unfinished_reason(state, record, work.groups))
+    end
+  end
+
+  @doc "Counts a result of a stylesheet group that its cache has kept."
+  def css_committed(state, key) do
+    case state.exports[key] do
+      %{helper: %{phase: :admitting}} = record ->
+        put(state, key, %{record | css_commits: record.css_commits + 1})
+
+      _ ->
+        state
     end
   end
 

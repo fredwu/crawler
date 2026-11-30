@@ -318,6 +318,87 @@ defmodule Crawler.Store.ExportTest do
     refute Map.has_key?(state.groups[group], :iterator)
   end
 
+  test "each thing that a refresh can do leaves fewer steps, and none at the end", c do
+    group = make_ref()
+    {state, targets} = clean_copies(c, 5, %{group => group_version(1)})
+    assert %{left: 0, rows: 0, arrivals: arrivals} = Export.unfinished(state)
+    {:ok, state} = Export.invalidate(state, group, group_version(2))
+    {:ok, [], 2, state} = Export.refresh_batch(state, 2)
+
+    # The visit of all members starts again when it has ended.
+    newest = group_version(3)
+    {:ok, state} = Export.invalidate(state, group, newest)
+    state = visit_all(state, Export.unfinished(state).left)
+    assert %{left: 10, rows: 5} = Export.unfinished(state)
+
+    state =
+      for target <- targets, reduce: state do
+        state ->
+          %{left: left} = Export.unfinished(state)
+          %{descriptor: descriptor, bound: bound, version: version} = state.targets[target]
+          memberships = %{group => newest}
+          owner = {make_ref(), make_ref()}
+
+          {:ok, next, state} =
+            Export.candidate(state, target, version, descriptor, memberships, owner)
+
+          assert Export.unfinished(state).left == left - 1
+
+          {:ok, state, _released} =
+            Export.discovered(state, target, next, memberships, bound, %{})
+
+          assert Export.unfinished(state).left == left - 2
+          state
+      end
+
+    assert %{left: 0, rows: 0, groups: [], arrivals: ^arrivals} = Export.unfinished(state)
+  end
+
+  test "what a job brings counts as an arrival, and what a refresh does does not", c do
+    {state, target, descriptor, _bound, _ack} = copy_target(c, c.state, 1)
+    assert %{arrivals: 2} = Export.unfinished(state)
+    owner = {make_ref(), make_ref()}
+    memberships = %{make_ref() => group_version(1)}
+    {:ok, 2, refreshed} = Export.candidate(state, target, 1, descriptor, memberships, owner)
+    assert %{arrivals: 2} = Export.unfinished(refreshed)
+    {:ok, 2, staged} = Export.candidate(state, target, 1, descriptor, memberships)
+    assert %{arrivals: 3} = Export.unfinished(staged)
+  end
+
+  test "a refresh advances by fewer steps, by rows of jobs, or by a bounded count of versions" do
+    work = %{arrivals: 3, left: 10, rows: 4}
+    versions = %{epoch: 7, commits: 5}
+    first = Export.advanced(nil, work, versions)
+    assert first
+    refute Export.advanced(first, work, versions)
+    refute Export.advanced(first, %{work | left: 11, rows: 5}, versions)
+    assert %{left: 9} = Export.advanced(first, %{work | left: 9}, versions)
+    assert %{left: 20} = Export.advanced(first, %{work | left: 20, arrivals: 4}, versions)
+
+    for {commits, allowed} <- [{0, 2}, {1, 4}] do
+      rounds =
+        Stream.unfold({first, versions}, fn {last, versions} ->
+          versions = %{epoch: versions.epoch + 1, commits: versions.commits + commits}
+          next = Export.advanced(last, %{work | left: 30}, versions)
+          next && {next, {next, versions}}
+        end)
+
+      rounds = Enum.take(rounds, 10)
+      assert length(rounds) == allowed
+      # The steps that a version added are not taken for an advance when they are done.
+      assert Enum.all?(rounds, &(&1.left == 10))
+    end
+  end
+
+  # Takes one step of the fanout at a time, until only rows are left.
+  defp visit_all(state, left) do
+    {:ok, ids, 1, next} = Export.refresh_batch(state, 1)
+    assert ids == []
+    %{left: after_visit} = Export.unfinished(next)
+    assert after_visit < left
+    if next.pending_fanouts == 0, do: next, else: visit_all(next, after_visit)
+  end
+
   test "membership removal does not leave stale indexed targets", c do
     group = make_ref()
     version = group_version(1)
