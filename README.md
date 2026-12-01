@@ -25,6 +25,62 @@ A high performance web crawler / scraper in Elixir, with worker pooling and rate
 
 See [Hex documentation](https://hexdocs.pm/crawler/).
 
+## Architecture
+
+```mermaid
+flowchart TD
+    app(["Your application"])
+    handler["<b>Crawler.QueueHandler</b><br/>admits URLs"]
+    modifier{{"Modifier"}}
+    store[("<b>Crawler.Store</b><br/>frontier, limits, status")]
+    queue["<b>Crawler.Queue</b> (OPQ)<br/>worker pool, rate limit"]
+    worker["<b>Crawler.Worker</b><br/>checks out one job"]
+    fetcher["<b>Crawler.Fetcher</b><br/>robots.txt, decoding"]
+    filter{{"URL filter"}}
+    retrier{{"Retrier"}}
+    http["<b>Crawler.HTTP</b> (Req)<br/>redirects, cookies"]
+    web(["Web"])
+    pages[("<b>Crawler.Store.DB</b><br/>page table")]
+    custom{{":store module"}}
+    parser{{"Parser<br/>finds links with Crawler.Analysis"}}
+    scraper{{"Scraper"}}
+    export["<b>Crawler.Export</b><br/>rewrites links"]
+    archive(["Offline archive"])
+
+    app -->|"Crawler.crawl/2"| handler
+    handler --- modifier
+    handler -->|"prepared request"| store
+    store -->|"ticket"| queue
+    queue --> worker
+    worker --> fetcher
+    fetcher --- filter
+    fetcher --- retrier
+    fetcher --> http
+    http <--> web
+    fetcher -->|"page"| parser
+    fetcher -->|"page"| pages
+    fetcher -.-> custom
+    parser --> scraper
+    parser -.->|"linked URLs"| handler
+    parser -.->|":save_to"| export
+    export --> archive
+
+    classDef hook fill:#fff3d6,stroke:#b7791f,color:#3d2a00
+    classDef core fill:#e3edfb,stroke:#3b6fb6,color:#10233f
+    classDef io fill:#e4f4e8,stroke:#3a8a52,color:#12331d
+    class modifier,filter,retrier,parser,scraper,custom hook
+    class handler,store,queue,worker,fetcher,http,pages,export core
+    class app,web,archive io
+```
+
+Yellow hexagons are modules that you can replace: see [Custom modules](#custom-modules), and `:store` under [Options](#options). Dotted lines are steps that not every page has.
+
+- `Crawler.QueueHandler` admits each crawl into `Crawler.Store`, which holds the bounded frontier, run authority, retained-memory accounting, the page table (`Crawler.Store.DB`, an ETS table), and export status.
+- `Crawler.Queue` owns the OPQ queue that a crawl starts, with its workers and rate limiter. Each `Crawler.Worker` checks out a job from the Store, then fetches and parses it.
+- `Crawler.Fetcher` applies the URL filter, robots rules, and retries. `Crawler.HTTP` prepares each request once and checks each redirect before Req follows it.
+- `Crawler.Parser` discovers links through `Crawler.Analysis`, which holds the source facts and reference occurrences that discovery and rewriting share. It then calls the scraper.
+- With `:save_to`, the parser stages each page for the export. When the crawl settles, the export renders local links and publishes the archive atomically through `Crawler.Export.Filesystem`. `Crawler.Snapper` publishes standalone files through the same boundary.
+
 ## Usage
 
 ```elixir
@@ -353,29 +409,6 @@ You can run the example by cloning the repo and run the command:
 ```shell
 mix run -e "Crawler.Example.GoogleSearch.run()"
 ```
-
-## Architecture
-
-```text
-Crawler.crawl/2 ─▶ QueueHandler ─▶ Store (admission, frontier, run status)
-                                     │
-                     OPQ queue ◀─────┘ tickets
-                         │
-                         ▼
-                 Dispatcher.Worker ─▶ Worker ─▶ Fetcher ─▶ HTTP (Req)
-                                          │
-                                          ▼
-                                   Parser + Analysis ─▶ scraper, linked URLs
-                                          │
-                                          ▼ (with :save_to)
-                                   Export ─▶ Export.Filesystem ─▶ archive
-```
-
-- `Crawler.QueueHandler` admits each crawl into `Crawler.Store`, which holds the bounded frontier, run authority, retained-memory accounting, the page table (`Crawler.Store.DB`, an ETS table), and export status.
-- `Crawler.Queue` owns the OPQ queue that a crawl starts, with its workers and rate limiter. Each `Crawler.Worker` checks out a job from the Store, then fetches and parses it.
-- `Crawler.Fetcher` applies the URL filter, robots rules, and retries. `Crawler.HTTP` prepares each request once and checks each redirect before Req follows it.
-- `Crawler.Parser` discovers links through `Crawler.Analysis`, which holds the source facts and reference occurrences that discovery and rewriting share. It then calls the scraper.
-- With `:save_to`, the parser stages each page for the export. When the crawl settles, the export renders local links and publishes the archive atomically through `Crawler.Export.Filesystem`. `Crawler.Snapper` publishes standalone files through the same boundary.
 
 ## API reference
 

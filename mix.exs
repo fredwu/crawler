@@ -69,7 +69,37 @@ defmodule Crawler.Mixfile do
       main: "readme",
       source_url: @source_url,
       source_ref: "v#{@version}",
-      formatters: ["html"]
+      formatters: ["html"],
+      before_closing_body_tag: &before_closing_body_tag/1
     ]
   end
+
+  # HexDocs does not draw Mermaid diagrams by itself.
+  defp before_closing_body_tag(:html) do
+    """
+    <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js" integrity="sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2" crossorigin="anonymous"></script>
+    <script>
+      window.addEventListener("exdoc:loaded", () => {
+        if (!window.mermaid) return;
+
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: document.body.classList.contains("dark") ? "dark" : "default"
+        });
+
+        document.querySelectorAll("pre code.mermaid").forEach((code, index) => {
+          const pre = code.parentElement;
+
+          mermaid.render(`mermaid-graph-${index}`, code.textContent).then(({svg}) => {
+            const graph = document.createElement("div");
+            graph.innerHTML = svg;
+            pre.replaceWith(graph);
+          });
+        });
+      });
+    </script>
+    """
+  end
+
+  defp before_closing_body_tag(_formatter), do: ""
 end
