@@ -985,6 +985,39 @@ defmodule Crawler.Export.FilesystemTest do
     assert File.ls!(registry) == ["unrelated.bin"]
   end
 
+  # Each one sees the registry of the root, as its own or as that of an ancestor.
+  test "concurrent first acquisitions never see a partial registry", %{root: root} do
+    for attempt <- 1..10 do
+      parent = Path.join(root, "parent-#{attempt}")
+      File.mkdir!(parent)
+      File.chmod!(parent, 0o700)
+
+      nested =
+        for index <- 1..8 do
+          path = Path.join(parent, "nested-#{index}")
+          File.mkdir!(path)
+          File.chmod!(path, 0o700)
+          path
+        end
+
+      targets =
+        for(index <- 1..8, do: {parent, "archive-#{index}"}) ++
+          for(path <- nested, do: {path, "archive"})
+
+      results =
+        targets
+        |> Enum.map(fn {path, name} ->
+          Task.async(fn ->
+            with {:ok, owner, _receipt} <- acquire(path, name), do: FS.abort(owner)
+          end)
+        end)
+        |> Task.await_many(10_000)
+
+      assert Enum.uniq(results) == [{:ok, :aborted}]
+      assert Enum.sort(root_entries(parent)) == Enum.sort(Enum.map(1..8, &"nested-#{&1}"))
+    end
+  end
+
   test "replaced journal files are never appended to or removed", %{root: root} do
     {:ok, filesystem, receipt} = acquire(root, "archive")
     journal = Path.join(receipt.claim, "journal")

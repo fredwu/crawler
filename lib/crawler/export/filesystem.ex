@@ -1187,19 +1187,34 @@ defmodule Crawler.Export.Filesystem do
   defp ensure_registry(root, uid) do
     registry = Path.join(root, @registry)
 
-    case File.mkdir(registry) do
+    case File.lstat(registry) do
+      {:error, :enoent} -> publish_registry(root, registry, uid)
+      {:ok, _} -> registry_owned(registry, uid)
+      error -> error
+    end
+  end
+
+  # Other exports check the registry at any time, so it appears complete: it is
+  # made under a reserved name and then renamed into place.
+  defp publish_registry(root, registry, uid) do
+    draft = Path.join(root, @prefix <> random())
+
+    published =
+      with :ok <- File.mkdir(draft),
+           :ok <- File.chmod(draft, 0o700),
+           :ok <-
+             File.write(Path.join(draft, @registry_marker), @registry_header <> random(), [
+               :exclusive
+             ]),
+           do: File.rename(draft, registry)
+
+    case published do
       :ok ->
-        with :ok <- File.chmod(registry, 0o700) do
-          File.write(Path.join(registry, @registry_marker), @registry_header <> random(), [
-            :exclusive
-          ])
-        end
+        :ok
 
-      {:error, :eexist} ->
-        registry_owned(registry, uid)
-
-      error ->
-        error
+      {:error, reason} ->
+        File.rm_rf(draft)
+        if reason in [:eexist, :enotempty], do: registry_owned(registry, uid), else: published
     end
   end
 
