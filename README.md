@@ -446,3 +446,7 @@ Copyright (c) 2016 Fred Wu
 
 This work is free. You can redistribute it and/or modify it under the
 terms of the [MIT License](http://fredwu.mit-license.org/).
+
+---
+
+Maintained by [Fred Wu](https://github.com/fredwu) — maker of [Hourbun](https://hourbun.com), simple time tracking and invoicing for freelancers and dev teams.
