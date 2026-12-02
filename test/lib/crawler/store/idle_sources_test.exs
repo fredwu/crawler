@@ -254,6 +254,7 @@ defmodule Crawler.Store.IdleSourcesTest do
       assert evict(1) == ["/a"]
       send(handler, :go)
       await_idle(crawl)
+      wait(fn -> refute executes?(crawl) end)
       assert requests() == ["/a", "/b"]
       assert evict(1) == ["/a"]
     end
