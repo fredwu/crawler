@@ -78,7 +78,19 @@ defmodule Crawler.Store.IdleSourcesTest do
         order = ring(Enum.map(rows, &elem(&1, 0)))
         state = %{state | source_caches: Map.new(rows), source_cache_order: order}
         [{lease, %{arena: arena}}] = Map.to_list(state.executions)
-        reserve = &ResourceManager.reserve_up_to(&1, arena, lease, :analysis, 65_000_000, self())
+
+        reserve = fn current ->
+          ResourceManager.reserve_up_to(
+            current,
+            arena,
+            lease,
+            :analysis,
+            65_000_000,
+            self(),
+            &Crawler.Store.SourceManager.make_room/3
+          )
+        end
+
         assert {{:error, {:limit, :max_retained_bytes}}, _} = reserve.(state)
         pressed = %{state | resources: Resources.press(state.resources, arena)}
         assert {{:ok, receipt, _capacity}, reserved} = reserve.(pressed)

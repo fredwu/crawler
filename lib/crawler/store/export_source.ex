@@ -10,7 +10,7 @@ defmodule Crawler.Store.ExportSource do
   alias Crawler.Deadline
   alias Crawler.Frontier.Ring
   alias Crawler.Store.Authority
-  alias Crawler.Store.CreditWaits
+  alias Crawler.Store.CreditLedger
   alias Crawler.Store.Export
   alias Crawler.Store.ExportRun
   alias Crawler.Store.ResourceManager
@@ -71,7 +71,7 @@ defmodule Crawler.Store.ExportSource do
       Ring.size(owner.waiters) >= @batch ->
         %{arena: arena} = state.executions[opts.execution_lease]
         reason = {:source, key, representation, owner.lease}
-        {:reply, {:error, :source_busy}, CreditWaits.block(state, arena, reason)}
+        {:reply, {:error, :source_busy}, CreditLedger.block(state, arena, reason)}
 
       true ->
         wait(state, opts, job, receipt, epoch, from, owner)

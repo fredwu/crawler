@@ -2,6 +2,7 @@ defmodule Crawler.Analysis.Lexical do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Core
   alias Crawler.Analysis.DocumentHeaders
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Regions
@@ -66,7 +67,7 @@ defmodule Crawler.Analysis.Lexical do
 
     with :ok <- Limits.check(length(headers), limits.max_facts, :headers),
          :ok <- Limits.check(bytes, limits.max_total_bytes, :header_bytes),
-         do: Crawler.Analysis.adopt(budget, headers)
+         do: Core.adopt(budget, headers)
   end
 
   def kind(opts) do
@@ -139,7 +140,7 @@ defmodule Crawler.Analysis.Lexical do
       tags = %{
         tags
         | headers: headers,
-          policy: Enum.reduce(headers, tags.policy, &max(Crawler.Analysis.policy_scratch(&1), &2))
+          policy: Enum.reduce(headers, tags.policy, &max(Core.policy_scratch(&1), &2))
       }
 
       {:ok, %{tags: tags, instructions: []}, budget}
@@ -441,7 +442,7 @@ defmodule Crawler.Analysis.Lexical do
 
   # A tag of a page has a number. Its regions share it, when they keep it.
   defp tag_children(item, tag, number, depth, state) do
-    hold = Crawler.Analysis.policy_scratch(tag)
+    hold = Core.policy_scratch(tag)
 
     with {:ok, budget} <- Budget.reserve(state.budget, hold) do
       attrs = HTMLSpans.active_attributes(tag, item.kind)

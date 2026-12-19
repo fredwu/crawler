@@ -2,6 +2,7 @@ defmodule Crawler.Analysis.Render do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Core
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Regions
   alias Crawler.Analysis.SourceRegion
@@ -22,7 +23,7 @@ defmodule Crawler.Analysis.Render do
   @built_words 12
 
   def run(analysis, occurrences, resolver, opts) when is_function(resolver, 1) do
-    words = Crawler.Analysis.live_heap(analysis, occurrences)
+    words = Core.live_heap(analysis, occurrences)
 
     with {:ok, occurrences, budget} <- render_input(analysis, occurrences) do
       if occurrences == [],
@@ -83,7 +84,7 @@ defmodule Crawler.Analysis.Render do
   end
 
   defp render_input(analysis, %{occurrences: refs} = collection) when is_list(refs) do
-    with {:ok, budget} <- Crawler.Analysis.continuation_budget(analysis, collection),
+    with {:ok, budget} <- Core.continuation_budget(analysis, collection),
          true <-
            budget.counts.occurrences >= length(refs) || {:error, :invalid_budget_continuation},
          do: {:ok, refs, budget}
@@ -91,7 +92,7 @@ defmodule Crawler.Analysis.Render do
 
   defp render_input(analysis, refs) when is_list(refs) do
     with {:ok, budget} <- Budget.count(analysis.budget, :occurrences, length(refs)),
-         {:ok, budget} <- Crawler.Analysis.adopt(budget, refs),
+         {:ok, budget} <- Core.adopt(budget, refs),
          do: {:ok, refs, budget}
   end
 

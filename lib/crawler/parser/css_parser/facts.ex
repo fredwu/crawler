@@ -9,7 +9,7 @@ defmodule Crawler.Parser.CssParser.Facts do
   alias Crawler.Parser.CssParser.Value
 
   # A fact with its cells, and the frames that write and read one in another.
-  @words %{token: Value.token_words(), binding: 14, use: 14, alias: 28, registration: 14}
+  @words %{binding: 14, use: 14, alias: 28, registration: 14}
   @fixed %{token: 13, binding: 16, use: 9, alias: 5, registration: 6}
 
   @header 8
@@ -18,6 +18,7 @@ defmodule Crawler.Parser.CssParser.Facts do
   @closed [nil, false, true]
 
   @doc "The heap words of a fact, beside its name or value and the facts in it."
+  def words(:token), do: Value.token_words()
   def words(kind), do: Map.fetch!(@words, kind)
 
   @doc "The bytes that a fact takes while its binary grows, and at its end."

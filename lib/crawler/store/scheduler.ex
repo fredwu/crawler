@@ -1,7 +1,6 @@
 defmodule Crawler.Store.Scheduler do
   @moduledoc false
 
-  alias Crawler.Fetcher.Requester
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
   alias Crawler.HTTP.PreparedRequest
@@ -18,6 +17,7 @@ defmodule Crawler.Store.Scheduler do
             runs: %{},
             maintenance: Ring.new(),
             claims: %{},
+            claimed_representations: %{},
             outcomes: Ring.new(),
             notifications: Ring.new(),
             notification_runs: %{},
@@ -58,7 +58,6 @@ defmodule Crawler.Store.Scheduler do
 
   def admit(scheduler, opts, prepared, kind \\ :fetch, ingress \\ :reference) do
     key = {opts[:scope], opts[:generation]}
-    prepared = Requester.detach(prepared)
 
     representation =
       if prepared,
@@ -270,7 +269,7 @@ defmodule Crawler.Store.Scheduler do
     with %{job: id} <- scheduler.claims[claim],
          %{job: %{kind: :sitemap, prepared_request: nil}} <- scheduler.frontier.jobs[id],
          {:ok, frontier} <- Frontier.park_claim(scheduler.frontier, claim, :request_preparation) do
-      scheduler = %{scheduler | frontier: frontier, claims: Map.delete(scheduler.claims, claim)}
+      {_value, scheduler} = pop_claim(%{scheduler | frontier: frontier}, claim)
       representation = request_identity(scheduler, opts, prepared)
       rebind_prepared(scheduler, id, prepared, opts, representation, payload)
     else
@@ -311,8 +310,6 @@ defmodule Crawler.Store.Scheduler do
       representation: representation,
       interpretation: {URL.canonical(opts.url), interpretation(opts)}
     }
-
-    prepared = Requester.detach(prepared)
 
     case Frontier.rebind(scheduler.frontier, id, identity, opts, prepared, payload) do
       {:ok, job, frontier} ->
@@ -570,15 +567,40 @@ defmodule Crawler.Store.Scheduler do
 
     value = %{job: job.id, representation: job.representation_id, run: Frontier.run_key(job)}
 
-    scheduler = %{
-      scheduler
-      | frontier: frontier,
-        claims: Map.put(scheduler.claims, claim, value)
-    }
-
-    scheduler = drop_first(scheduler, job.id)
+    scheduler =
+      %{scheduler | frontier: frontier}
+      |> put_claim(claim, value)
+      |> drop_first(job.id)
 
     {:ok, claim, mode, job, schedule(scheduler, value.run)}
+  end
+
+  defp put_claim(scheduler, claim, value) do
+    claimed_reps =
+      Map.update(scheduler.claimed_representations, value.representation, 1, &(&1 + 1))
+
+    %{
+      scheduler
+      | claims: Map.put(scheduler.claims, claim, value),
+        claimed_representations: claimed_reps
+    }
+  end
+
+  defp pop_claim(scheduler, claim) do
+    case Map.pop(scheduler.claims, claim) do
+      {nil, _claims} ->
+        {nil, scheduler}
+
+      {value, claims} ->
+        claimed_reps =
+          case Map.get(scheduler.claimed_representations, value.representation) do
+            nil -> scheduler.claimed_representations
+            1 -> Map.delete(scheduler.claimed_representations, value.representation)
+            n -> Map.put(scheduler.claimed_representations, value.representation, n - 1)
+          end
+
+        {value, %{scheduler | claims: claims, claimed_representations: claimed_reps}}
+    end
   end
 
   def publish(scheduler, claim, source) do
@@ -1015,8 +1037,7 @@ defmodule Crawler.Store.Scheduler do
 
   # No job can use a private source once the last one that read it has left it.
   defp forget(scheduler, claim) do
-    {value, claims} = Map.pop(scheduler.claims, claim)
-    scheduler = %{scheduler | claims: claims}
+    {value, scheduler} = pop_claim(scheduler, claim)
 
     case value && scheduler.representations[value.representation] do
       %{status: :private} -> note_unused(scheduler, value.representation)
@@ -1165,6 +1186,9 @@ defmodule Crawler.Store.Scheduler do
       nil ->
         scheduler
 
+      %{owner: ^job_id} ->
+        scheduler
+
       value ->
         retained? = value.retained? or outcome.status in [:succeeded, :failed, :rejected]
 
@@ -1197,8 +1221,7 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
-  defp claimed?(scheduler, id),
-    do: Enum.any?(scheduler.claims, fn {_claim, held} -> held.representation == id end)
+  defp claimed?(scheduler, id), do: is_map_key(scheduler.claimed_representations, id)
 
   # How a job that can use the representation has ended. `nil` when it cannot use it.
   defp user(scheduler, id, job) do
@@ -1344,39 +1367,5 @@ defmodule Crawler.Store.Scheduler do
   defp schedule(scheduler, key),
     do: %{scheduler | maintenance: Ring.put(scheduler.maintenance, key)}
 
-  defp interpretation(opts) do
-    Map.drop(opts, [
-      :target_handle,
-      :source_revision,
-      :body_resource,
-      :page_resource,
-      :css_obligation_receipt,
-      :cookie_proof,
-      :scheduler_claim,
-      :url,
-      :scope,
-      :generation,
-      :queue,
-      :queue_owner,
-      :queue_name,
-      :force,
-      :execution_lease,
-      :crawler_deadline,
-      :run_deadline,
-      :deadline,
-      :modifier,
-      :req_options,
-      :user_agent,
-      :site,
-      :credentials,
-      :cookie_site,
-      :cookie_navigation,
-      :retrier,
-      :workers,
-      :interval,
-      :timeout,
-      :attempt_timeout,
-      :run_timeout
-    ])
-  end
+  defp interpretation(opts), do: Crawler.Options.strip_interpretation(opts)
 end

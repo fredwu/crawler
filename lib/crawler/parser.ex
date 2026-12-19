@@ -11,10 +11,7 @@ defmodule Crawler.Parser do
   """
 
   alias Crawler.Analysis
-  alias Crawler.Analysis.Budget
   alias Crawler.Export.Producer
-  alias Crawler.MediaType
-  alias Crawler.Parser.Callbacks
   alias Crawler.Parser.CssSheets
   alias Crawler.Parser.Guarder
   alias Crawler.Parser.Prepared
@@ -170,14 +167,14 @@ defmodule Crawler.Parser do
 
   @doc false
   def prepare(%Analysis{} = analysis, opts, css_context) do
-    opts = source_options(analysis, opts)
+    opts = Prepared.source_options(analysis, opts)
 
     if parseable?(opts) do
       with {:ok, groups} <- stylesheet_groups(analysis, opts) do
-        do_prepare_collection(analysis, opts, css_context, groups)
+        Prepared.do_prepare_collection(analysis, opts, css_context, groups)
       end
     else
-      {:ok, opaque(original_source(analysis), opts, analysis)}
+      {:ok, Prepared.opaque(Prepared.original_source(analysis), opts, analysis)}
     end
   end
 
@@ -185,107 +182,34 @@ defmodule Crawler.Parser do
   def prepare_for_parse(source_or_analysis, opts) do
     if parseable?(opts) do
       with {:ok, analysis, opts} <- lexical_analysis(source_or_analysis, opts),
-           opts <- source_options(analysis, opts),
+           opts <- Prepared.source_options(analysis, opts),
            {:ok, groups} <- stylesheet_groups(analysis, opts),
            {:ok, context} <- stylesheet_context(groups, opts) do
-        do_prepare_collection(analysis, opts, context, groups)
+        Prepared.do_prepare_collection(analysis, opts, context, groups)
       end
     else
-      {:ok, opaque(original_source(source_or_analysis), opts)}
+      {:ok, Prepared.opaque(Prepared.original_source(source_or_analysis), opts)}
     end
   end
 
   @doc false
-  def prepare_collection(
-        %Analysis{} = analysis,
-        opts,
-        css_context,
-        %{groups: _groups} = css_collection
-      ) do
-    do_prepare_collection(analysis, source_options(analysis, opts), css_context, css_collection)
-  end
-
-  def prepare_collection(%Analysis{}, _opts, _css_context, _css_collection),
-    do: {:error, :invalid_budget_continuation}
-
-  defp do_prepare_collection(analysis, opts, css_context, css_collection) do
-    with :ok <- managed_snapshot(opts, css_context, css_collection),
-         {:ok, collection} <-
-           occurrence_collection(analysis, Map.merge(opts, css_context), css_collection),
-         {:ok, collection} <- retain_css_revision(collection, css_context),
-         {:ok, collection} <- retain_control_result(collection, analysis, opts),
-         {:ok, groups, members, collection} <- Callbacks.prepare(analysis, opts, collection) do
-      {:ok,
-       %Prepared{
-         source: original_source(analysis),
-         analysis: analysis,
-         analysis_revision: analysis.revision,
-         source_revision: opts[:source_revision],
-         opts: opts,
-         context_key: preparation_key(opts),
-         occurrences: collection.occurrences,
-         collection: collection,
-         css_collection: css_collection,
-         css_revision: css_context[:css_revision],
-         groups: groups,
-         callback_members: members
-       }}
-    end
-  end
-
-  defp retain_css_revision(collection, %{css_revision: revision}) when not is_nil(revision) do
-    with {:ok, budget} <- Budget.charge(collection.budget, Budget.cost(:context)),
-         do: {:ok, %{collection | budget: budget}}
-  end
-
-  defp retain_css_revision(collection, _context), do: {:ok, collection}
-
-  defp retain_control_result(collection, %{mode: :xml}, opts) do
-    if MediaType.feed?(opts[:content_type]) or MediaType.xml?(opts[:content_type]) do
-      with {:ok, budget} <- Budget.charge(collection.budget, 256),
-           do: {:ok, Map.merge(collection, %{budget: budget, control_document: :pending})}
-    else
-      {:ok, collection}
-    end
-  end
-
-  defp retain_control_result(collection, _analysis, _opts), do: {:ok, collection}
-
-  defp occurrence_collection(analysis, context, nil),
-    do: Analysis.occurrences_result(analysis, context)
-
-  defp occurrence_collection(analysis, context, css_collection),
-    do: Analysis.occurrences_result(analysis, context, css_collection)
+  defdelegate prepare_collection(analysis, opts, css_context, css_collection), to: Prepared
 
   @doc false
-  def emit(%Prepared{} = prepared, handler) do
-    occurrences = if prepared.collection, do: prepared.collection.occurrences, else: []
-    Callbacks.emit(prepared.groups, occurrences, prepared.opts, handler)
-  end
+  defdelegate emit(prepared, handler), to: Prepared
 
   @doc false
-  def emit_bound(%Prepared{collection: nil, groups: []}, _handler, _observer), do: []
+  defdelegate emit_bound(prepared, handler, observer), to: Prepared
 
-  def emit_bound(%Prepared{callback_members: members} = prepared, handler, observer)
-      when is_map(members) do
-    Callbacks.emit_bound(
-      prepared.groups,
-      prepared.collection.occurrences,
-      prepared.opts,
-      members,
-      handler,
-      observer
-    )
-  end
-
-  def emit_bound(%Prepared{}, _handler, _observer), do: {:error, :missing_callback_members}
+  @doc false
+  defdelegate opaque(source, opts, analysis \\ nil), to: Prepared
 
   defp page_preparation(%{body: body, opts: opts} = page) do
     case Map.get(page, :interpretation) do
       %Prepared{source: ^body} = prepared ->
-        current = source_options(prepared.analysis, opts)
+        current = Prepared.source_options(prepared.analysis, opts)
 
-        if preparation_key(current) == prepared.context_key,
+        if Prepared.preparation_key(current) == prepared.context_key,
           do: {:ok, %{prepared | opts: current}},
           else: prepare_for_parse(prepared.analysis || body, opts)
 
@@ -299,7 +223,7 @@ defmodule Crawler.Parser do
 
     if goal == cached_goal,
       do: {:ok, analysis, opts},
-      else: lexical_analysis(original_source(analysis), opts)
+      else: lexical_analysis(Prepared.original_source(analysis), opts)
   end
 
   defp lexical_analysis(%Analysis{} = analysis, opts), do: {:ok, analysis, opts}
@@ -327,74 +251,7 @@ defmodule Crawler.Parser do
   defp stylesheet_context(%{groups: groups}, opts),
     do: CssSheets.resolve_groups(opts, groups)
 
-  defp managed_snapshot(_opts, _context, nil), do: :ok
-  defp managed_snapshot(_opts, _context, %{groups: []}), do: :ok
-
-  defp managed_snapshot(_opts, context, _groups) do
-    cond do
-      not Map.has_key?(context, :css_tokens) -> {:error, :missing_managed_css_snapshot}
-      context[:css_revision] == nil -> {:error, :missing_css_revision}
-      true -> :ok
-    end
-  end
-
   defp parseable?(opts) do
     opts[:fetch_kind] in [:manifest, :speculation_rules, :source_map] or Guarder.pass?(opts)
-  end
-
-  defp original_source(%Analysis{} = analysis), do: analysis.regions[analysis.root].source
-  defp original_source(source), do: source
-
-  @doc false
-  def opaque(source, opts, analysis \\ nil) do
-    %Prepared{
-      source: source,
-      analysis: analysis,
-      opts: opts,
-      occurrences: [],
-      groups: [],
-      source_revision: opts[:source_revision],
-      analysis_revision: if(analysis, do: analysis.revision),
-      context_key: preparation_key(opts)
-    }
-  end
-
-  defp source_options(nil, opts), do: opts
-
-  defp source_options(analysis, opts) do
-    kind = analysis.regions[analysis.root].kind
-
-    cond do
-      opts[:srcdoc] == true ->
-        Map.put(opts, :style_group, {:srcdoc, opts[:url], analysis.revision})
-
-      kind in [:html, :xml] ->
-        put_document_group(opts)
-
-      kind == :css ->
-        Map.put_new(opts, :style_group, opts[:url] || opts[:referrer_url])
-
-      true ->
-        opts
-    end
-  end
-
-  defp put_document_group(opts) do
-    case opts[:url] || opts[:referrer_url] do
-      url when is_binary(url) and url != "" -> Map.put(opts, :style_group, url)
-      _other -> opts
-    end
-  end
-
-  defp preparation_key(opts) do
-    {Analysis.context_key(opts),
-     Map.take(opts, [
-       :assets,
-       :respect_robots,
-       :user_agent,
-       :robots_nofollow,
-       :content_type,
-       :headers
-     ])}
   end
 end

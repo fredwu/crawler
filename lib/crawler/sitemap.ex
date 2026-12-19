@@ -5,7 +5,7 @@ defmodule Crawler.Sitemap do
   alias Crawler.Analysis.Budget
   alias Crawler.Charset
   alias Crawler.Deadline
-  alias Crawler.Execution
+  alias Crawler.DispatchPort
   alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Retrier
   alias Crawler.Fetcher.Retryable
@@ -14,7 +14,6 @@ defmodule Crawler.Sitemap do
   alias Crawler.Limits
   alias Crawler.MediaType
   alias Crawler.Parser.Prepared
-  alias Crawler.QueueHandler
   alias Crawler.Site
   alias Crawler.Sitemap.Document
   alias Crawler.Store
@@ -120,7 +119,7 @@ defmodule Crawler.Sitemap do
     cond do
       not control_type?(opts) -> false
       byte_size(body) > opts.max_body -> {:error, {:limit, :max_body}}
-      true -> Execution.run(opts, &ingest_binary(&1, body))
+      true -> DispatchPort.run_execution(opts, &ingest_binary(&1, body))
     end
   end
 
@@ -265,7 +264,7 @@ defmodule Crawler.Sitemap do
     with :ok <- check_deadline(opts) do
       response =
         if opts[:scheduler_kind] == :sitemap,
-          do: Crawler.Fetcher.control_request(opts),
+          do: DispatchPort.control_request(opts),
           else: Requester.send(prepared, Map.put(opts, :control_accounting, true))
 
       case response do
@@ -322,7 +321,7 @@ defmodule Crawler.Sitemap do
 
   defp admit_entry(opts, %{role: :page, url: url}) do
     if page_in_scope?(opts, url) do
-      opts |> page_opts() |> then(&Crawler.crawl_reference(url, &1)) |> admission_result()
+      opts |> page_opts() |> then(&DispatchPort.crawl_reference(url, &1)) |> admission_result()
     else
       :ok
     end
@@ -330,7 +329,7 @@ defmodule Crawler.Sitemap do
 
   defp admit_entry(opts, %{role: :image, url: url}) do
     if HTMLReferences.enabled?(opts, "images") do
-      opts |> image_opts() |> then(&Crawler.crawl_reference(url, &1)) |> admission_result()
+      opts |> image_opts() |> then(&DispatchPort.crawl_reference(url, &1)) |> admission_result()
     else
       :ok
     end
@@ -349,7 +348,7 @@ defmodule Crawler.Sitemap do
         control_depth: depth
       })
 
-    QueueHandler.enqueue_control(url, control_opts) |> admission_result()
+    DispatchPort.enqueue_control(url, control_opts) |> admission_result()
   end
 
   defp admission_result({:error, _reason} = error), do: error

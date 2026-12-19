@@ -60,15 +60,15 @@ defmodule Crawler.QuietVM do
   @doc "The settings of this VM that the tests in another one need."
   def environment do
     timeout = Application.fetch_env!(:ex_unit, :assert_receive_timeout)
-    [crawler: Application.get_all_env(:crawler), ex_unit: [assert_receive_timeout: timeout]]
+    crawler_env = Keyword.delete(Application.get_all_env(:crawler), :default_modules)
+    [crawler: crawler_env, ex_unit: [assert_receive_timeout: timeout]]
   end
 
   # A module that is loaded later would do so in a process that is measured.
   def prepare(module, bytecode, environment) do
+    Application.load(:crawler)
     Application.put_all_env(environment)
     {:ok, _started} = Application.ensure_all_started(:crypto)
-
-    Application.load(:crawler)
 
     for app <-
           [:crawler, :ex_unit, :elixir, :logger, :stdlib, :kernel, :crypto] ++

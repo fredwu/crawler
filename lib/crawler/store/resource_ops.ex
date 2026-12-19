@@ -209,7 +209,15 @@ defmodule Crawler.Store.ResourceOps do
     if live?(holder) do
       %{arena: arena, lease: lease} = context
 
-      case ResourceManager.reserve_up_to(state, arena, lease, kind, maximum, holder) do
+      case ResourceManager.reserve_up_to(
+             state,
+             arena,
+             lease,
+             kind,
+             maximum,
+             holder,
+             &Crawler.Store.SourceManager.make_room/3
+           ) do
         {{:ok, receipt, capacity}, state} -> {{:ok, {receipt, capacity}}, state, receipt}
         {error, state} -> {error, state}
       end

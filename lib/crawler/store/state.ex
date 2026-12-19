@@ -42,7 +42,7 @@ defmodule Crawler.Store.State do
             resource_refs: %{},
             resource_relays: %{},
             draining_holders: MapSet.new(),
-            credit: %Crawler.Store.CreditWaits{},
+            credit: nil,
             execution_returns: %{},
             return_producers: %{},
             return_callers: %{},

@@ -89,7 +89,13 @@ defmodule Crawler.QueueTickets.RosterOptionsTest do
 
     options = :sys.get_state(server)
     GenServer.stop(server)
-    restarted = service(max_tracked_queues: 2, roster_key: options.roster_key)
+
+    restarted =
+      service(
+        max_tracked_queues: 2,
+        roster_key: options.roster_key,
+        roster_table: options.roster_table
+      )
 
     assert QueueTickets.attach(first, 1, restarted, 1) ==
              {:error, {:queue_unusable, :ticket_authority_lost}}
@@ -122,11 +128,23 @@ defmodule Crawler.QueueTickets.RosterOptionsTest do
 
   defp service(options) do
     roster_key = Keyword.get(options, :roster_key, {__MODULE__, make_ref()})
+
+    roster_table =
+      Keyword.get_lazy(options, :roster_table, fn ->
+        :ets.new(:roster_options_test_table, [:set, :public])
+      end)
+
     on_exit(fn -> :persistent_term.erase(roster_key) end)
 
     options =
       Keyword.merge(
-        [name: nil, roster_key: roster_key, transport: Transport, credit_target: nil],
+        [
+          name: nil,
+          roster_key: roster_key,
+          roster_table: roster_table,
+          transport: Transport,
+          credit_target: nil
+        ],
         options
       )
 

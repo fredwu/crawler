@@ -208,23 +208,6 @@ defmodule Crawler.Store.Server.Shared do
 
   def note_limit(state, _scope, _generation, _reason), do: state
 
-  @doc """
-  Records a limit that stopped work of the run, so that work's pages are missing
-  from the run's export too.
-  """
-  def stop_at_limit(state, scope, generation, reason) do
-    state
-    |> note_limit(scope, generation, reason)
-    |> Crawler.Store.ExportRun.limit({scope, generation}, reason)
-  end
-
-  @doc "Like `stop_at_limit/4` for the limit that ended `job`."
-  def stop_at_job_limit(state, %{authority: {scope, generation, _queue}} = job, reason) do
-    state
-    |> note_limit(scope, generation, reason)
-    |> Crawler.Store.ExportRun.job_limit({scope, generation}, job, reason)
-  end
-
   def existing_claim_scope?(state, claim) do
     Map.has_key?(state.scopes, claim.scope) and
       State.generation(state, claim.scope) === claim.generation and
@@ -283,12 +266,13 @@ defmodule Crawler.Store.Server.Shared do
     end
   end
 
-  defp queue_ready?(state, queue),
+  defp queue_ready_count(state, queue),
     do:
-      Crawler.Frontier.ready?(state.scheduler.frontier, queue) or Settlements.ready?(state, queue)
+      Crawler.Frontier.ready_count(state.scheduler.frontier, queue) +
+        Settlements.ready_count(state, queue)
 
   def ensure_queue_ticket(state, queue) when is_pid(queue),
-    do: Crawler.QueueTickets.ensure(queue, if(queue_ready?(state, queue), do: 1, else: 0))
+    do: Crawler.QueueTickets.ensure_async(queue, queue_ready_count(state, queue))
 
   def ensure_queue_ticket(_state, _queue), do: :ok
 

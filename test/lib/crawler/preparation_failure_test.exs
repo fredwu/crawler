@@ -371,7 +371,7 @@ defmodule Crawler.PreparationFailureTest do
       assert QueueTickets.status(feeder) == :untracked
       assert Store.queue_record(feeder) == nil
       assert Registry.lookup(OPQ.Registry, feeder) == []
-      refute Map.has_key?(:persistent_term.get({QueueTickets, :enrollments}, %{}), feeder)
+      refute Map.has_key?(QueueTickets.roster(), feeder)
     end)
   end
 end

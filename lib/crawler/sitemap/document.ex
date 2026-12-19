@@ -54,11 +54,13 @@ defmodule Crawler.Sitemap.Document do
       bound!(byte_size(body), limits.max_body, :max_body)
       state = initial_state(limits, document_url, new_budget(limits), deadline)
 
+      decode_budget = new_budget(Map.delete(limits, :budget_trace))
+
       text =
         case Charset.control_document_result(
                body,
                %{max_body: limits.max_body, deadline: deadline},
-               new_budget(limits)
+               decode_budget
              ) do
           {:ok, decoded, _budget} -> decoded
           {:error, {:limit, _} = reason} -> throw({:document_error, reason})

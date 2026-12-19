@@ -2,6 +2,7 @@ defmodule Crawler.Analysis.SourceRegion do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Core
   alias Crawler.HTMLSpans.Tags
 
   @enforce_keys [:id, :kind, :source]
@@ -26,7 +27,7 @@ defmodule Crawler.Analysis.SourceRegion do
   def policy_scratch(%__MODULE__{facts: %{tags: %Tags{policy: bytes}}}), do: bytes
 
   def policy_scratch(%__MODULE__{facts: %{tags: tags}}),
-    do: Enum.reduce(tags, 0, &max(Crawler.Analysis.policy_scratch(&1), &2))
+    do: Enum.reduce(tags, 0, &max(Core.policy_scratch(&1), &2))
 
   @doc "The most that the reading of one tag of a document can take."
   def read_scratch(%__MODULE__{facts: %{tags: %Tags{read: bytes}}}), do: bytes

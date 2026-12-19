@@ -27,7 +27,16 @@ defmodule Crawler.Mixfile do
   def application do
     [
       mod: {Crawler, []},
-      extra_applications: [:logger]
+      extra_applications: [:logger],
+      env: [
+        default_modules: %{
+          url_filter: Crawler.Fetcher.UrlFilter,
+          retrier: Crawler.Fetcher.Retrier,
+          modifier: Crawler.Fetcher.Modifier,
+          scraper: Crawler.Scraper,
+          parser: Crawler.Parser
+        }
+      ]
     ]
   end
 

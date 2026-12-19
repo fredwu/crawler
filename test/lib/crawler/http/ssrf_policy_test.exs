@@ -1,5 +1,5 @@
 defmodule Crawler.HTTP.SSRFPolicyTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Crawler.Diagnostics
   alias Crawler.Fetcher.Requester

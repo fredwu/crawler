@@ -297,6 +297,25 @@ defmodule Crawler.Store.Server.Exports do
          state,
          opts,
          job,
+         {:discovered, epoch, version, groups, bound, edges, edges_digest}
+       ),
+       do:
+         Crawler.Store.ExportRun.discovered(
+           state,
+           opts,
+           epoch,
+           job.id,
+           version,
+           groups,
+           bound,
+           edges,
+           edges_digest
+         )
+
+  defp export_funded_command(
+         state,
+         opts,
+         job,
          {:discovered, epoch, version, groups, bound, edges}
        ),
        do:
@@ -308,7 +327,8 @@ defmodule Crawler.Store.Server.Exports do
            version,
            groups,
            bound,
-           edges
+           edges,
+           nil
          )
 
   defp export_funded_command(state, _opts, _job, _command),
@@ -331,14 +351,19 @@ defmodule Crawler.Store.Server.Exports do
   end
 
   defp start_export_driver(state, key, nonce, options, closed) do
+    args = [self(), nonce, options, closed, state.ports.finalize]
+
     {pid, monitor} =
-      spawn_monitor(Crawler.Store.ExportRun, :run_driver, [
-        self(),
-        nonce,
-        options,
-        closed,
-        state.ports.finalize
-      ])
+      case Process.whereis(Crawler.ExportDrivers) do
+        sup when is_pid(sup) ->
+          {:ok, pid} =
+            Task.Supervisor.start_child(sup, Crawler.Store.ExportRun, :run_driver, args)
+
+          {pid, Process.monitor(pid)}
+
+        nil ->
+          spawn_monitor(Crawler.Store.ExportRun, :run_driver, args)
+      end
 
     Crawler.Store.ExportRun.driver_started(state, key, nonce, pid, monitor)
   catch

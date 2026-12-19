@@ -38,29 +38,7 @@ defmodule Crawler.QueueHandler do
     {queue, opts} = Map.pop(opts, :crawl_queue, %{})
     opts = if opts[:queue], do: opts, else: Map.merge(opts, queue)
 
-    opts =
-      Map.drop(opts, [
-        :execution_lease,
-        :crawler_ingress,
-        :crawler_deadline,
-        :scheduler_claim,
-        :scheduler_mode,
-        :scheduler_kind,
-        :prepared_request,
-        :target_handle,
-        :representation_id,
-        :cookie_proof,
-        :analysis,
-        :interpretation,
-        :source_revision,
-        :source_entity_bytes,
-        :body_resource,
-        :page_resource,
-        :css_obligation_receipt,
-        :return_reservation,
-        :return_workspace,
-        :queue_admission_caller
-      ])
+    opts = Crawler.Options.strip_execution(opts)
 
     opts = Map.put(opts, :discovery_mode, :parse)
 

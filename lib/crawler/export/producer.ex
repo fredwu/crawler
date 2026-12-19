@@ -8,8 +8,8 @@ defmodule Crawler.Export.Producer do
   alias Crawler.Export.Client
   alias Crawler.Export.Runtime
   alias Crawler.Export.Stage
-  alias Crawler.Parser
   alias Crawler.Parser.CssSheets
+  alias Crawler.Parser.Prepared
   alias Crawler.Store
   alias Crawler.Store.Authority
 
@@ -31,7 +31,7 @@ defmodule Crawler.Export.Producer do
     if managed?(prepared.opts) do
       produce(prepared, credit, if(control?, do: :control, else: :discover))
     else
-      unless control?, do: Parser.emit(prepared, &Dispatcher.dispatch/2)
+      unless control?, do: Prepared.emit(prepared, &Dispatcher.dispatch/2)
       :ok
     end
   end
@@ -168,7 +168,7 @@ defmodule Crawler.Export.Producer do
       source_bytes(replay),
       fn budget ->
         with {:ok, prepared} <-
-               Parser.prepare_collection(replay.analysis, opts, css, %{groups | budget: budget}),
+               Prepared.prepare_collection(replay.analysis, opts, css, %{groups | budget: budget}),
              do: {:ok, prepared, prepared.collection.budget}
       end,
       fn prepared, credit ->
@@ -309,7 +309,7 @@ defmodule Crawler.Export.Producer do
       prepared = pending_callbacks(prepared, reused)
 
       result =
-        Parser.emit_bound(prepared, &Dispatcher.dispatch/2, fn occurrence, raw ->
+        Prepared.emit_bound(prepared, &Dispatcher.dispatch/2, fn occurrence, raw ->
           target = accepted_target(raw)
           Process.put(key, Map.put(Process.get(key), occurrence.id, target))
           :ok

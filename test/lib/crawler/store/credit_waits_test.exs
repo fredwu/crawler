@@ -5,6 +5,7 @@ defmodule Crawler.Store.CreditWaitsTest do
   alias Crawler.Store
   alias Crawler.Store.CreditWaits
   alias Crawler.Store.ResourceManager
+  alias Crawler.Store.Resources
 
   @long 120_000
 
@@ -656,6 +657,97 @@ defmodule Crawler.Store.CreditWaitsTest do
     sources = Enum.count(holds.receipts, fn {_receipt, held} -> is_map_key(held, :source) end)
     assert sources in [stored, stored + 1]
     assert {credit.waits, credit.asked, credit.tried} == {%{}, %{}, %{}}
+  end
+
+  test "a pre-lease caller wakes promptly when credit is released" do
+    holder = start(2_000_000)
+
+    receipt =
+      run(holder, fn owned ->
+        {:ok, receipt} = Store.reserve_resource(owned, :scratch, 16_384)
+        receipt
+      end)
+
+    test = self()
+
+    request = fn retry? ->
+      send(test, {:attempt, retry?})
+      if retry?, do: :granted, else: {:error, :credit_busy}
+    end
+
+    task = Task.async(fn -> Store.with_credit(%{}, request) end)
+
+    assert_receive {:attempt, false}
+    wait(fn -> assert map_size(:sys.get_state(Store).credit.pre_waiters) == 1 end)
+
+    run(holder, fn _owned -> :ok = Store.release_resource(receipt) end)
+
+    assert_receive {:attempt, true}, 1_000
+    assert Task.await(task, 1_000) == :granted
+    assert :sys.get_state(Store).credit.pre_waiters == %{}
+  end
+
+  test "a release between credit_busy refusal and await_credit registration returns retry" do
+    {first, second} = start_pair()
+
+    receipt =
+      run(second, fn owned ->
+        {:ok, receipt} = Store.reserve_resource(owned, :scratch, 16_384)
+        receipt
+      end)
+
+    assert run(first, fn %{execution_lease: lease} ->
+             GenServer.call(Store, {:reserve_resource, lease, :scratch, 20_000_000, self()})
+           end) == {:error, :credit_busy}
+
+    assert Map.has_key?(:sys.get_state(Store).credit.refusals, executor(first))
+
+    run(second, fn _owned -> :ok = Store.release_resource(receipt) end)
+
+    assert run(first, fn %{execution_lease: lease} ->
+             GenServer.call(
+               Store,
+               {:await_credit, lease, make_ref(), %{press?: false, restart: nil}}
+             )
+           end) == :retry
+
+    state = :sys.get_state(Store)
+    assert state.credit.waits == %{}
+    assert state.credit.refusals == %{}
+  end
+
+  test "cumulative small refunds below Resources.small/1 wake a waiting execution" do
+    {first, second} = start_pair()
+    small = Resources.small(:sys.get_state(Store).resources)
+    chunk = div(small, 3) + 1
+    assert chunk < small
+
+    receipts =
+      run(second, fn owned ->
+        for _ <- 1..3 do
+          {:ok, receipt} = Store.reserve_resource(owned, :scratch, chunk)
+          receipt
+        end
+      end)
+
+    :sys.replace_state(Store, &%{&1 | credit: %{&1.credit | released_since_wake: 0}})
+
+    assert wait_for(first, 20_000_000) == :credit_busy
+    refute_credit([first])
+
+    [r1, r2, r3] = receipts
+
+    run(second, fn _owned -> :ok = Store.release_resource(r1) end)
+    refute_credit([first])
+    assert :sys.get_state(Store).credit.released_since_wake in 1..(small - 1)
+
+    run(second, fn _owned -> :ok = Store.release_resource(r2) end)
+    refute_credit([first])
+    assert :sys.get_state(Store).credit.released_since_wake in (2 * chunk)..(small - 1)
+
+    run(second, fn _owned -> :ok = Store.release_resource(r3) end)
+    assert_receive {:credit, ^first, :retry}, 1_000
+    assert :sys.get_state(Store).credit.released_since_wake == 0
   end
 
   # Two executions that hold almost everything and leave 20 MB to neither.

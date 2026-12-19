@@ -8,7 +8,7 @@ defmodule Crawler.Dispatcher.Worker do
   """
   def start_link(opts) do
     Task.start_link(fn ->
-      Crawler.crawl_now(opts)
+      Crawler.DispatchPort.crawl_now(opts)
     end)
   end
 end

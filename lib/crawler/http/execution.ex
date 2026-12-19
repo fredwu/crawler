@@ -4,6 +4,7 @@ defmodule Crawler.HTTP.Execution do
   # Live execution authority and deadline checks for every request hop.
 
   alias Crawler.Deadline
+  alias Crawler.HTTP.Context
   alias Crawler.HTTP.Failure
   alias Crawler.HTTP.Transport
 
@@ -52,17 +53,16 @@ defmodule Crawler.HTTP.Execution do
 
   @doc "Notes that a hop is sent, so a wait for credit is no longer at the start."
   def sent(request) do
-    case context(request) do
+    case Context.get(request) do
       %{credit_restart: :start} = context ->
-        context = %{context | credit_restart: :transport}
-        Req.Request.put_private(request, :crawler_execution_context, context)
+        Context.put(request, %{context | credit_restart: :transport})
 
       _ ->
         request
     end
   end
 
-  def context(request), do: Req.Request.get_private(request, :crawler_execution_context, %{})
+  def context(request), do: Context.get(request)
 
   def check_deadline(request) do
     case request.options[:crawler_deadline] do

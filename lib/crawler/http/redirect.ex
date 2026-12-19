@@ -124,7 +124,7 @@ defmodule Crawler.HTTP.Redirect do
     with :ok <- Execution.check(request),
          {:ok, next} <- URL.resolve(location, URI.to_string(request.url)),
          :ok <- NetworkPolicy.check_url(next, allow_private?),
-         true <- allow.(next, context),
+         true <- redirect_allowed?(allow, next, context),
          :ok <- Execution.check(request) do
       request =
         if Site.same_origin?(request.url, next) do
@@ -158,6 +158,14 @@ defmodule Crawler.HTTP.Redirect do
         Req.Request.halt(request, Failure.new({:redirect_rejected, location}))
     end
   end
+
+  defp redirect_allowed?({module, opts}, next, context) when is_atom(module),
+    do: module.allow_redirect?(next, opts, context)
+
+  defp redirect_allowed?(allow, next, context) when is_function(allow, 2),
+    do: allow.(next, context)
+
+  defp redirect_allowed?(_allow, _next, _context), do: false
 
   defp drop_credentials(request) do
     request = Req.Request.delete_option(request, :auth)

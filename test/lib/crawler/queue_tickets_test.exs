@@ -24,9 +24,10 @@ defmodule Crawler.QueueTicketsTest do
 
   setup do
     roster_key = {QueueTickets, make_ref()}
+    roster_table = :ets.new(:queue_tickets_test_roster, [:set, :public])
 
     on_exit(fn ->
-      roster = :persistent_term.get(roster_key, %{})
+      roster = QueueTickets.roster(roster_table)
 
       Enum.each(roster, fn {queue, _} ->
         if Process.alive?(queue), do: Process.exit(queue, :kill)
@@ -35,7 +36,16 @@ defmodule Crawler.QueueTicketsTest do
       :persistent_term.erase(roster_key)
     end)
 
-    %{opts: [name: nil, roster_key: roster_key, transport: Transport], roster_key: roster_key}
+    %{
+      opts: [
+        name: nil,
+        roster_key: roster_key,
+        roster_table: roster_table,
+        transport: Transport
+      ],
+      roster_key: roster_key,
+      roster_table: roster_table
+    }
   end
 
   test "actual submitted events stay capped until acknowledgement", %{opts: opts} do
@@ -94,10 +104,12 @@ defmodule Crawler.QueueTicketsTest do
     end
   end
 
-  test "deaths while authority is down free the bounded persistent roster", %{
-    opts: opts,
-    roster_key: key
-  } do
+  test "deaths while authority is down free the bounded ETS roster without touching persistent_term",
+       %{
+         opts: opts,
+         roster_key: key,
+         roster_table: table
+       } do
     opts = Keyword.put(opts, :max_tracked_queues, 2)
     {:ok, server} = QueueTickets.start_link(opts)
     first = queue()
@@ -106,13 +118,15 @@ defmodule Crawler.QueueTicketsTest do
     assert QueueTickets.attach(first, 1, server) == :ok
     assert QueueTickets.attach(second, 1, server) == :ok
     assert QueueTickets.attach(spare, 1, server) == {:error, {:limit, :max_tracked_queues}}
-    assert map_size(:persistent_term.get(key)) == 2
+    assert map_size(QueueTickets.roster(table)) == 2
+    assert :persistent_term.get(key, :absent) == :absent
     stop(server)
     kill(first)
     kill(second)
     {:ok, restarted} = QueueTickets.start_link(opts)
     assert QueueTickets.sweep(restarted) == :ok
     assert QueueTickets.stats(restarted).tracked == 0
+    assert QueueTickets.roster(table) == %{}
     assert :persistent_term.get(key, :absent) == :absent
     assert QueueTickets.attach(spare, 1, restarted) == :ok
     assert QueueTickets.ensure(spare, 1, restarted) == {:ok, 1}
@@ -165,7 +179,13 @@ defmodule Crawler.QueueTicketsTest do
     :ok = QueueTickets.attach(queue, 2, server)
     assert QueueTickets.ensure(queue, 2, server) == {:ok, 2}
 
-    other_opts = Keyword.put(opts, :roster_key, {QueueTickets, make_ref()})
+    other_table = :ets.new(:queue_tickets_other_roster, [:set, :public])
+
+    other_opts =
+      opts
+      |> Keyword.put(:roster_key, {QueueTickets, make_ref()})
+      |> Keyword.put(:roster_table, other_table)
+
     {:ok, other} = QueueTickets.start_link(other_opts)
     other_queue = queue()
     :ok = QueueTickets.attach(other_queue, 1, other)
@@ -190,20 +210,56 @@ defmodule Crawler.QueueTicketsTest do
 
   test "multi-batch recovery removes dead enrollments without retaining tombstones", %{
     opts: opts,
-    roster_key: key
+    roster_table: table
   } do
     {:ok, server} = QueueTickets.start_link(Keyword.put(opts, :max_tracked_queues, 130))
     queues = for _ <- 1..130, do: queue()
     Enum.each(queues, &assert(QueueTickets.attach(&1, 1, server) == :ok))
-    assert map_size(:persistent_term.get(key)) == 130
+    assert map_size(QueueTickets.roster(table)) == 130
     stop(server)
     Enum.each(queues, &kill/1)
 
     {:ok, restarted} = QueueTickets.start_link(Keyword.put(opts, :max_tracked_queues, 130))
     Enum.each(1..3, fn _ -> assert QueueTickets.sweep(restarted) == :ok end)
     assert QueueTickets.stats(restarted).tracked == 0
-    assert :persistent_term.get(key, :absent) == :absent
+    assert QueueTickets.roster(table) == %{}
     stop(restarted)
+  end
+
+  test "full application stop and restart quarantines a surviving borrowed queue" do
+    vm = Crawler.QuietVM.boot()
+    on_exit(fn -> Crawler.QuietVM.stop(vm) end)
+
+    {:ok, _} = :peer.call(vm, :application, :ensure_all_started, [:elixir], :infinity)
+
+    result =
+      :peer.call(
+        vm,
+        Code,
+        :eval_string,
+        [
+          """
+          Application.put_all_env(crawler: [allow_private_hosts: true, allow_unpinned_transport: true])
+          {:ok, _} = Application.ensure_all_started(:crawler)
+          {:ok, borrowed} = OPQ.init(worker: Crawler.Dispatcher.Worker, workers: 1)
+          :ok = Crawler.QueueTickets.attach(borrowed, 2)
+          {:ok, 1} = Crawler.QueueTickets.ensure(borrowed, 1)
+          before_stop = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
+          :ok = Application.stop(:crawler)
+          after_stop = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
+          {:ok, _} = Application.ensure_all_started(:crawler)
+          after_start = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
+          attach_result = Crawler.QueueTickets.attach(borrowed, 2)
+          ensure_result = Crawler.QueueTickets.ensure(borrowed, 1)
+          {before_stop, map_size(after_stop), after_start, attach_result, ensure_result}
+          """,
+          []
+        ],
+        :infinity
+      )
+
+    assert {{:absent, 1, :absent, {:error, {:queue_unusable, :ticket_authority_lost}},
+             {:error, {:queue_unusable, :ticket_authority_lost}}}, _} = result
   end
 
   test "acknowledgement emits one coalesced credit signal until scheduling checks again", %{

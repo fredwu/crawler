@@ -4,7 +4,6 @@ defmodule Crawler.Store.Server.Completion do
   # Job completion: settles a scheduler claim and applies its page, alias,
   # and settlement effects. Owns `scheduler_workers` entries as they complete.
 
-  alias Crawler.Fetcher.Requester
   alias Crawler.Job
   alias Crawler.Store.DB
   alias Crawler.Store.ExportRun
@@ -52,7 +51,7 @@ defmodule Crawler.Store.Server.Completion do
     |> Map.merge(%{
       target_handle: job.id,
       scheduler_claim: claim,
-      prepared_request: job |> Job.prepared_request() |> Requester.attach(),
+      prepared_request: Job.prepared_request(job),
       scheduler_mode: mode,
       scheduler_kind: job.kind,
       representation_id: job.representation_id
@@ -98,7 +97,7 @@ defmodule Crawler.Store.Server.Completion do
 
     state =
       if outcome.status == :limited,
-        do: Shared.stop_at_job_limit(state, job, outcome.reason),
+        do: ExportRun.stop_at_job_limit(state, job, outcome.reason),
         else: state
 
     state = ExportRun.document(state, {scope, generation}, job, outcome)
@@ -139,7 +138,7 @@ defmodule Crawler.Store.Server.Completion do
 
     case Crawler.Frontier.outcome(scheduler.frontier, id) do
       %{status: :limited, reason: reason} ->
-        Shared.stop_at_job_limit(state, job, reason)
+        ExportRun.stop_at_job_limit(state, job, reason)
 
       _ ->
         state

@@ -2,6 +2,7 @@ defmodule Crawler.Analysis.Interpretation do
   @moduledoc false
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Core
   alias Crawler.Analysis.CSS
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Occurrence
@@ -34,7 +35,7 @@ defmodule Crawler.Analysis.Interpretation do
     context = Map.put(context, :managed_css_snapshot, Map.has_key?(context, :css_tokens))
 
     with {:ok, budget} <-
-           Crawler.Analysis.adopt(
+           Core.adopt(
              budget,
              Map.take(context, [:css_tokens, :css_references, :import_map])
            ),
@@ -447,7 +448,7 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   defp manifest_result(%{name: "link", namespace: :html} = tag, budget) do
-    hold = Crawler.Analysis.policy_scratch(tag)
+    hold = Core.policy_scratch(tag)
 
     with {:ok, budget} <- Budget.reserve(budget, hold) do
       manifest =
@@ -463,7 +464,7 @@ defmodule Crawler.Analysis.Interpretation do
   defp manifest_result(_tag, budget), do: {:ok, false, budget}
 
   defp attribute(region, opts, state) do
-    hold = Crawler.Analysis.policy_scratch(region.metadata.tag)
+    hold = Core.policy_scratch(region.metadata.tag)
 
     with {:ok, budget} <- Budget.reserve(state.budget, hold),
          {:ok, state} <- attribute_reserved(region, opts, %{state | budget: budget}),
@@ -644,7 +645,7 @@ defmodule Crawler.Analysis.Interpretation do
   end
 
   # The policy of the element of an inline script is read again.
-  defp script_policy(%{metadata: %{tag: tag}}), do: Crawler.Analysis.policy_scratch(tag)
+  defp script_policy(%{metadata: %{tag: tag}}), do: Core.policy_scratch(tag)
   defp script_policy(_region), do: 0
 
   defp enabled_javascript(region, goal, opts, state) do
@@ -771,7 +772,7 @@ defmodule Crawler.Analysis.Interpretation do
 
   defp css(region, opts, state) do
     hold =
-      if region.metadata[:tag], do: Crawler.Analysis.policy_scratch(region.metadata.tag), else: 0
+      if region.metadata[:tag], do: Core.policy_scratch(region.metadata.tag), else: 0
 
     with {:ok, budget} <- Budget.reserve(state.budget, hold),
          {:ok, state} <- css_reserved(region, opts, %{state | budget: budget}),

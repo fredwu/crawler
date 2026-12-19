@@ -49,14 +49,18 @@ defmodule Crawler.Limits do
     :max_cookie_updates
   ]
 
-  def defaults(extra_defaults \\ %{}) do
+  def keys, do: Map.keys(@defaults)
+
+  def defaults(extra_defaults \\ %{}, env \\ nil) do
+    env = env || Map.new(Application.get_all_env(:crawler))
+
     @defaults
     |> Map.merge(Map.new(extra_defaults))
-    |> Map.new(fn {key, value} -> {key, Application.get_env(:crawler, key, value)} end)
+    |> Map.new(fn {key, value} -> {key, Map.get(env, key, value)} end)
   end
 
-  def validate!(opts, extra_defaults \\ %{}) do
-    defaults = defaults(extra_defaults)
+  def validate!(opts, extra_defaults \\ %{}, env \\ nil) do
+    defaults = defaults(extra_defaults, env)
     opts = Map.merge(defaults, Map.new(opts))
 
     Enum.each(Map.keys(defaults), fn key ->

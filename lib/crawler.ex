@@ -3,6 +3,7 @@ defmodule Crawler do
   A high performance web crawler in Elixir.
   """
 
+  alias Crawler.DispatchPort
   alias Crawler.Options
   alias Crawler.Parser.CssSheets
   alias Crawler.Queue
@@ -28,16 +29,46 @@ defmodule Crawler do
     # during their first TLS request, which loads this module on first use.
     Code.ensure_loaded(:pubkey_os_cacerts)
 
+    DispatchPort.register(%{
+      crawl_reference: &__MODULE__.crawl_reference/2,
+      enqueue_control: &QueueHandler.enqueue_control/2,
+      crawl_now: &__MODULE__.crawl_now/1,
+      control_request: &Crawler.Fetcher.control_request/1,
+      run_execution: &Crawler.Execution.run/2,
+      robots_permitted: &Crawler.Robots.permitted_result/1,
+      default_modules: %{
+        url_filter: Crawler.Fetcher.UrlFilter,
+        retrier: Crawler.Fetcher.Retrier,
+        modifier: Crawler.Fetcher.Modifier,
+        scraper: Crawler.Scraper,
+        parser: Crawler.Parser
+      }
+    })
+
+    roster_table =
+      :ets.new(:crawler_queue_tickets_roster, [
+        :set,
+        :public,
+        :named_table,
+        {:read_concurrency, true}
+      ])
+
     children = [
       {Crawler.QueueTickets,
-       Keyword.put(Crawler.QueueTickets.application_options(), :credit_target, Store)},
+       Crawler.QueueTickets.application_options()
+       |> Keyword.put(:credit_target, Store)
+       |> Keyword.put(:roster_table, roster_table)},
       {Task.Supervisor, name: Crawler.CssRunners},
+      {Task.Supervisor, name: Crawler.ExportDrivers},
       {Store, store_options()},
       {DynamicSupervisor, name: Crawler.QueueSupervisor, strategy: :one_for_one},
       CssSheets
     ]
 
-    Supervisor.start_link(children, strategy: :rest_for_one, name: Crawler)
+    case Supervisor.start_link(children, strategy: :rest_for_one, name: Crawler) do
+      {:ok, pid} -> {:ok, pid, {:crawler_app_state, roster_table}}
+      error -> error
+    end
   end
 
   @doc false
@@ -77,7 +108,14 @@ defmodule Crawler do
 
   @doc false
   def crawl_reference(url, opts) do
-    opts = prepare_options(url, Map.put(Enum.into(opts, %{}), :force, false))
+    opts =
+      opts
+      |> Enum.into(%{})
+      |> Map.put(:force, false)
+      |> Options.assign_reference_defaults()
+      |> Options.assign_url(url)
+      |> assign_site()
+
     opts = if is_nil(opts[:generation]), do: Options.assign_scope(opts), else: opts
 
     enqueue_allowed(opts, :reference)
@@ -120,6 +158,11 @@ defmodule Crawler do
   scopes using it stop making progress. Pages they have already stored stay
   readable.
   """
+  def stop({:crawler_app_state, roster_table}) do
+    Crawler.QueueTickets.handoff_roster(roster_table)
+    :ok
+  end
+
   def stop(opts) do
     opts = Enum.into(opts, %{})
     scope = opts[:scope]

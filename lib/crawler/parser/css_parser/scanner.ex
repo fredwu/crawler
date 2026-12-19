@@ -8,7 +8,9 @@ defmodule Crawler.Parser.CssParser.Scanner do
   alias Crawler.Parser.CssParser.Value
   alias Crawler.Parser.Spans
 
-  require Identifier
+  defguardp name_byte(byte)
+            when byte in ?a..?z or byte in ?A..?Z or byte in ?0..?9 or byte in [?_, ?-] or
+                   byte >= 128
 
   @image_properties MapSet.new(~w(
     background background-image
@@ -179,7 +181,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   end
 
   defp code(<<byte, _rest::binary>> = body, offset, state)
-       when Identifier.name_byte(byte) or byte == ?\\ do
+       when name_byte(byte) or byte == ?\\ do
     {word, tail, bytes, budget} = Identifier.take(body, state.budget)
     state = %{state | budget: budget}
     finish = offset + byte_size(body) - byte_size(tail)

@@ -26,14 +26,22 @@ defmodule Crawler.Store.SourceWitness do
     end
   end
 
-  def remember(state, lease, response) do
-    execution = state.executions[lease]
+  def remember(state, lease, %Req.Response{} = response) do
+    remember_fields(state, lease, %{
+      source_revision: Req.Response.get_private(response, :crawler_source_revision),
+      physical_final_url: Req.Response.get_private(response, :crawler_url),
+      physical_witness: Req.Response.get_private(response, :crawler_source_witness)
+    })
+  end
 
+  def remember(state, lease, %{} = witness), do: remember_fields(state, lease, witness)
+
+  defp remember_fields(state, lease, witness) do
     execution =
-      execution
-      |> Map.put(:source_revision, Req.Response.get_private(response, :crawler_source_revision))
-      |> Map.put(:physical_final_url, Req.Response.get_private(response, :crawler_url))
-      |> Map.put(:physical_witness, Req.Response.get_private(response, :crawler_source_witness))
+      state.executions[lease]
+      |> Map.put(:source_revision, witness.source_revision)
+      |> Map.put(:physical_final_url, witness.physical_final_url)
+      |> Map.put(:physical_witness, witness.physical_witness)
 
     %{state | executions: Map.put(state.executions, lease, execution)}
   end

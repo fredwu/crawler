@@ -6,13 +6,13 @@ defmodule Crawler.Fetcher.Requester do
   """
 
   alias Crawler.Cookies
-  alias Crawler.Execution
+  alias Crawler.DispatchPort
   alias Crawler.Fetcher.HTTPPort
   alias Crawler.Fetcher.UrlFilter
   alias Crawler.HTTP
+  alias Crawler.HTTP.Context
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.Limits
-  alias Crawler.Robots
   alias Crawler.Site
 
   @fetch_opts [
@@ -151,42 +151,24 @@ defmodule Crawler.Fetcher.Requester do
       Map.get(
         context,
         :execution_lease,
-        Execution.current_lease() || prepared.request.options[:crawler_execution_lease]
+        Context.current_lease() || prepared.request.options[:crawler_execution_lease]
       )
 
-    Execution.with_lease(lease, fn ->
+    Context.with_lease(lease, fn ->
       send.(prepared, Map.put(context, :execution_lease, lease))
     end)
   end
 
-  defp redirect_rule(opts) do
-    fn url, execution_context ->
-      allow_redirect?(url, Map.merge(opts, Map.take(execution_context, @execution_fields)))
-    end
+  @doc false
+  def allow_redirect?(url, opts, execution_context) do
+    opts = opts |> unwrap_options() |> Map.merge(Map.take(execution_context, @execution_fields))
+    allow_redirect?(url, opts)
   end
 
-  @doc false
-  # A function keeps all that it captures. A request that waits keeps the options of
-  # its redirect rule instead, so that its job can keep only what differs.
-  def detach(%PreparedRequest{context: %{allow_redirect: rule} = context} = prepared)
-      when is_function(rule, 2) do
-    case {Function.info(rule, :module), Function.info(rule, :env)} do
-      {{:module, __MODULE__}, {:env, [%{} = opts]}} ->
-        %{prepared | context: %{context | allow_redirect: opts}}
+  defp redirect_rule(opts), do: {__MODULE__, opts}
 
-      _ ->
-        prepared
-    end
-  end
-
-  def detach(prepared), do: prepared
-
-  @doc false
-  # Gives a detached request its redirect rule back.
-  def attach(%PreparedRequest{context: %{allow_redirect: %{} = opts} = context} = prepared),
-    do: %{prepared | context: %{context | allow_redirect: redirect_rule(opts)}}
-
-  def attach(prepared), do: prepared
+  defp unwrap_options(%Crawler.Job.Options{} = opts), do: Crawler.Job.Options.all(opts)
+  defp unwrap_options(opts), do: opts
 
   @spec unsupported_redirect!() :: no_return()
   defp unsupported_redirect! do
@@ -255,7 +237,7 @@ defmodule Crawler.Fetcher.Requester do
   end
 
   defp robots_redirect(%{respect_robots: true} = opts) do
-    case Robots.permitted_result(opts) do
+    case DispatchPort.robots_permitted(opts) do
       {:ok, allowed?} -> allowed?
       {:error, {kind, _}} = error when kind in [:limit, :deadline] -> error
       {:error, :stale} = error -> error

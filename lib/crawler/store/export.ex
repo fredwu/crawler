@@ -523,14 +523,22 @@ defmodule Crawler.Store.Export do
   the bound's edge digest. Returns staged plans that this version superseded;
   they are already released here and the owner discards their files.
   """
-  def discovered(state, target, version, expected_group_versions, bound, edges) do
+  def discovered(
+        state,
+        target,
+        version,
+        expected_group_versions,
+        bound,
+        edges,
+        edges_digest \\ nil
+      ) do
     with :ok <- admitting(state),
          {:ok, row} <- active_target(state, target) do
       if row.version !== version or not current_versions?(state, row, expected_group_versions) do
         requeue(state, target, row)
       else
         with :ok <- bound(state, row, bound),
-             :ok <- edges(bound, edges) do
+             :ok <- edges(bound, edges, edges_digest) do
           bound = staged_bound(state, bound)
 
           if not row.dirty? and row.bound === bound and
@@ -544,13 +552,19 @@ defmodule Crawler.Store.Export do
     end
   end
 
-  defp edges(bound, edges) when is_map(edges) do
+  defp edges(bound, edges, digest) when is_map(edges) and is_binary(digest) do
+    if digest === bound.edges_digest,
+      do: :ok,
+      else: {:error, :changed_occurrence_collection}
+  end
+
+  defp edges(bound, edges, nil) when is_map(edges) do
     if Plan.edge_digest(edges) === bound.edges_digest,
       do: :ok,
       else: {:error, :changed_occurrence_collection}
   end
 
-  defp edges(_bound, _edges), do: {:error, :changed_occurrence_collection}
+  defp edges(_bound, _edges, _digest), do: {:error, :changed_occurrence_collection}
 
   defp store_discovered(state, target, row, expected_group_versions, bound, edges) do
     with {:ok, membership_charge} <-
@@ -1298,7 +1312,7 @@ defmodule Crawler.Store.Export do
       case row.descriptor.render_mode do
         :copy ->
           if bound.operation === row.descriptor.source_operation and is_nil(bound.css_stamp) and
-               bound.edges_digest == Plan.edge_digest(%{}),
+               bound.edges_digest == Plan.empty_edge_digest(),
              do: :ok,
              else: {:error, :invalid_copy_bound}
 
@@ -1713,7 +1727,7 @@ defmodule Crawler.Store.Export do
     finalizer = Map.get(fields, :finalizer, state.finalizer)
     job_cost = if finalizer, do: 8 * :erlang.external_size(finalizer), else: 0
 
-    with {:ok, base} <- measured(counters(scalars), state, 4096),
+    with {:ok, base} <- scalar_base(scalars, state),
          base = base + job_cost,
          charge = state.charged_bytes + record_delta + base - state.base_charge,
          next = %{
@@ -1726,6 +1740,40 @@ defmodule Crawler.Store.Export do
       {:ok, struct!(next, fields)}
     end
   end
+
+  defp scalar_base(scalars, state) do
+    if fast_scalars?(scalars) do
+      extra = if is_reference(scalars.close_proof), do: 40, else: 0
+      cost = Plan.scalar_counters_bytes(10, 8, @counter) + extra
+
+      if cost <= state.manifest.limits.max_manifest_bytes,
+        do: {:ok, 4096 + cost},
+        else: {:error, {:limit, :max_manifest_bytes}}
+    else
+      measured(counters(scalars), state, 4096)
+    end
+  end
+
+  defp fast_scalars?(
+         %{
+           phase: phase,
+           sequence: seq,
+           dirty_count: dc,
+           pending_fanouts: pf,
+           unsettled: un,
+           unprepared: up,
+           mutation_version: mv,
+           close_proof: cp,
+           dirty_sequence: ds,
+           fanout_sequence: fs
+         } = scalars
+       )
+       when map_size(scalars) == 10 and is_atom(phase) and is_integer(seq) and is_integer(dc) and
+              is_integer(pf) and is_integer(un) and is_integer(up) and is_integer(mv) and
+              is_integer(ds) and is_integer(fs) and (is_nil(cp) or is_reference(cp)),
+       do: true
+
+  defp fast_scalars?(_scalars), do: false
 
   defp counters(scalars) do
     Map.new(scalars, fn

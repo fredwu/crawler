@@ -28,14 +28,16 @@ defmodule Crawler.Store.CreditWaits do
   when its request was refused with all that can be released already released.
   """
 
-  alias Crawler.Frontier.Ring
   alias Crawler.Store.Authority
+  alias Crawler.Store.CreditLedger
   alias Crawler.Store.ExportSource
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.Scheduler
   alias Crawler.Store.Server.Shared
   alias Crawler.Store.SourceManager
+
+  @still 1_000
 
   # `asked` are the arenas that ask again, with their domain, and `tried` the level
   # at which an arena did. `disturbed` are those whose refusal did not count.
@@ -45,6 +47,12 @@ defmodule Crawler.Store.CreditWaits do
   # those others, until they close. `version` counts the waits that begin or end, and
   # `check` is what the pass through the mailbox must leave as it was.
   defstruct waits: %{},
+            pre_waiters: %{},
+            pre_monitors: %{},
+            refusals: %{},
+            release_epoch: 0,
+            released_since_wake: 0,
+            give_up_pending?: false,
             capped: %{},
             asked: %{},
             tried: %{},
@@ -56,11 +64,59 @@ defmodule Crawler.Store.CreditWaits do
             version: 0
 
   @doc """
-  Registers that the execution of `lease` waits. With `press?`, it has waited long,
-  and `restart` is the point from which its job can run again. It does not wait, but
-  asks again, when sources that no job needs gave way.
+  Records whether `pid` received `:credit_busy` at the current release epoch.
+  """
+  def note_reply(state, pid, {:error, :credit_busy}) when is_pid(pid) do
+    credit = state.credit
+    refusals = if map_size(credit.refusals) >= 1_024, do: %{}, else: credit.refusals
+    %{state | credit: %{credit | refusals: Map.put(refusals, pid, credit.release_epoch)}}
+  end
+
+  def note_reply(%{credit: %{refusals: refusals}} = state, pid, _reply)
+      when is_pid(pid) and is_map_key(refusals, pid) do
+    %{state | credit: %{state.credit | refusals: Map.delete(refusals, pid)}}
+  end
+
+  def note_reply(state, _pid, _reply), do: state
+
+  @doc """
+  Registers that the execution of `lease` waits (or a pre-lease caller when
+  `lease` is `nil`). Replies `:retry` immediately if credit was released between
+  the caller's `:credit_busy` refusal and this registration.
   """
   def register(state, lease, worker, ref, flags) do
+    {stale_refusal?, state} = consume_refusal(state, worker)
+
+    if stale_refusal? do
+      {:retry, state}
+    else
+      do_register(state, lease, worker, ref, flags)
+    end
+  end
+
+  def note_give_up_pending(state),
+    do: %{state | credit: %{state.credit | give_up_pending?: true}}
+
+  defp do_register(%{credit: %{give_up_pending?: true}} = state, nil, _worker, _ref, _flags) do
+    {:retry, %{state | credit: %{state.credit | give_up_pending?: false}}}
+  end
+
+  defp do_register(state, nil, worker, ref, _flags) do
+    state = drop_pre_waiter_for_worker(state, worker)
+    monitor = Process.monitor(worker)
+    credit = state.credit
+    waiter = %{worker: worker, ref: ref, monitor: monitor}
+
+    credit = %{
+      credit
+      | pre_waiters: Map.put(credit.pre_waiters, ref, waiter),
+        pre_monitors: Map.put(credit.pre_monitors, monitor, ref)
+    }
+
+    {{:ok, pre_wait_timeout(state)}, %{state | credit: credit}}
+  end
+
+  defp do_register(state, lease, worker, ref, flags) do
     with true <- Shared.resource_execution_current?(state, lease, worker),
          %{arena: arena} <- state.executions[lease],
          %{open?: true, run: run} <- state.resources.arenas[arena] do
@@ -73,6 +129,90 @@ defmodule Crawler.Store.CreditWaits do
       end
     else
       _ -> {{:error, :stale}, state}
+    end
+  end
+
+  defp consume_refusal(%{credit: credit} = state, worker) do
+    case Map.pop(credit.refusals, worker) do
+      {nil, _refusals} ->
+        {false, state}
+
+      {epoch, refusals} ->
+        {epoch != credit.release_epoch, %{state | credit: %{credit | refusals: refusals}}}
+    end
+  end
+
+  defp pre_wait_timeout(%{credit: %{turns: turns}, scheduler: %{pinned: pinned}})
+       when map_size(turns) == 0 and map_size(pinned) == 0,
+       do: :infinity
+
+  defp pre_wait_timeout(%{credit: %{turns: turns}, scheduler: %{pinned: pinned}}) do
+    turn_wait =
+      if map_size(turns) == 0 do
+        :infinity
+      else
+        current = now()
+
+        turns
+        |> Map.values()
+        |> Enum.map(fn %{moved: moved} -> max(@still - (current - moved), 1) end)
+        |> Enum.min()
+      end
+
+    cond do
+      map_size(pinned) > 0 -> min(turn_wait, 250)
+      is_integer(turn_wait) -> min(turn_wait, 250)
+      true -> :infinity
+    end
+  end
+
+  defp drop_pre_waiter_for_worker(%{credit: %{pre_waiters: waiters}} = state, _worker)
+       when map_size(waiters) == 0,
+       do: state
+
+  defp drop_pre_waiter_for_worker(state, worker) do
+    case Enum.find(state.credit.pre_waiters, fn {_ref, waiter} -> waiter.worker == worker end) do
+      {ref, _waiter} -> finish_pre_waiter(state, ref)
+      nil -> state
+    end
+  end
+
+  def finish_pre_waiter(%{credit: credit} = state, ref) do
+    case Map.pop(credit.pre_waiters, ref) do
+      {nil, _waiters} ->
+        state
+
+      {%{monitor: monitor}, waiters} ->
+        Process.demonitor(monitor, [:flush])
+
+        credit = %{
+          credit
+          | pre_waiters: waiters,
+            pre_monitors: Map.delete(credit.pre_monitors, monitor)
+        }
+
+        %{state | credit: credit}
+    end
+  end
+
+  def pre_waiter_down(%{credit: credit} = state, monitor, pid) do
+    state =
+      if is_map_key(credit.refusals, pid),
+        do: %{state | credit: %{state.credit | refusals: Map.delete(state.credit.refusals, pid)}},
+        else: state
+
+    case Map.pop(state.credit.pre_monitors, monitor) do
+      {nil, _monitors} ->
+        state
+
+      {ref, monitors} ->
+        credit = %{
+          state.credit
+          | pre_monitors: monitors,
+            pre_waiters: Map.delete(state.credit.pre_waiters, ref)
+        }
+
+        %{state | credit: credit}
     end
   end
 
@@ -106,12 +246,7 @@ defmodule Crawler.Store.CreditWaits do
   end
 
   @doc "Forgets the wait of an arena that closes."
-  def drop(state, arena) do
-    state = state |> leave(arena) |> untry(arena)
-    credit = state.credit
-    disturbed = MapSet.delete(credit.disturbed, arena)
-    %{state | credit: %{credit | asked: Map.delete(credit.asked, arena), disturbed: disturbed}}
-  end
+  defdelegate drop(state, arena), to: CreditLedger
 
   @doc """
   Marks `arena`, which waits for other work. `reason` names what it waits for, when
@@ -125,19 +260,10 @@ defmodule Crawler.Store.CreditWaits do
     * `{:source, run, representation, lease}` - an export source whose owner has no
       room for another waiter.
   """
-  def block(state, arena, reason \\ nil) do
-    credit = state.credit
-    blocked = if reason, do: Map.put(credit.blocked, arena, reason), else: credit.blocked
-    credit = %{credit | blocked: blocked, version: credit.version + 1}
-    %{state | resources: Resources.block(state.resources, arena), credit: credit}
-  end
+  defdelegate block(state, arena, reason \\ nil), to: CreditLedger
 
   @doc "Ends the mark that `block/3` made."
-  def unblock(state, arena) do
-    credit = state.credit
-    credit = %{credit | blocked: Map.delete(credit.blocked, arena), version: credit.version + 1}
-    %{state | resources: Resources.unblock(state.resources, arena), credit: credit}
-  end
+  defdelegate unblock(state, arena), to: CreditLedger
 
   @doc """
   Notes that `pid` makes `request`, so its execution does not wait now. One that
@@ -161,37 +287,60 @@ defmodule Crawler.Store.CreditWaits do
   defp releases?({:release_resource, _receipt, _lease, _holder}), do: true
   defp releases?({:resources, _authority, [], _release}), do: true
   defp releases?({:end_credit_wait, _lease}), do: true
+  defp releases?({:end_credit_wait, _lease, _ref}), do: true
   defp releases?(_request), do: false
 
   @doc "What `settle/2` compares a turn's end with."
   def observe(state, pid \\ nil)
 
+  def observe(
+        %{credit: %{asked: asked, waits: waits, pre_waiters: pre, refusals: refusals}},
+        _pid
+      )
+      when map_size(asked) == 0 and map_size(waits) == 0 and map_size(pre) == 0 and
+             map_size(refusals) == 0,
+      do: :idle
+
   def observe(%{credit: %{asked: asked}} = state, _pid) when map_size(asked) == 0,
-    do: {state.resources.used, nil}
+    do: {total_used(state), state.resources.open_arenas, nil}
 
   def observe(%{credit: %{asked: asked}} = state, pid) do
     domains = asked |> Map.values() |> Enum.uniq()
-    {state.resources.used, {pid, Map.new(domains, &{&1, level(state, &1)})}}
+
+    {total_used(state), state.resources.open_arenas,
+     {pid, Map.new(domains, &{&1, level(state, &1)})}}
   end
 
   @doc "Wakes the waits that this turn can have helped, and looks for a stall."
-  def settle(%{credit: %{waits: waits, asked: asked}} = state, _before)
-      when map_size(waits) == 0 and map_size(asked) == 0,
+  def settle(state, :idle), do: state
+
+  def settle(
+        %{credit: %{waits: waits, asked: asked, pre_waiters: pre, refusals: refusals}} = state,
+        _before
+      )
+      when map_size(waits) == 0 and map_size(asked) == 0 and map_size(pre) == 0 and
+             map_size(refusals) == 0,
       do: state
 
-  def settle(state, {used, turn}) do
-    state = state |> disturb(turn) |> wake(used)
+  def settle(state, {used, open_arenas, turn}) do
+    state = state |> disturb(turn) |> wake(used, open_arenas)
 
-    with domain when not is_nil(domain) <- Enum.find(stalled(state), &decides?(state, &1)),
-         check = {domain, level(state, domain), state.credit.version},
-         false <- match?({_ref, ^check}, state.credit.check) do
-      ref = make_ref()
-      send(self(), {:credit_stalled, ref})
-      %{state | credit: %{state.credit | check: {ref, check}}}
+    if map_size(state.credit.waits) == 0 and map_size(state.credit.asked) == 0 do
+      state
     else
-      _ -> state
+      with domain when not is_nil(domain) <- Enum.find(stalled(state), &decides?(state, &1)),
+           check = {domain, level(state, domain), state.credit.version},
+           false <- match?({_ref, ^check}, state.credit.check) do
+        ref = make_ref()
+        send(self(), {:credit_stalled, ref})
+        %{state | credit: %{state.credit | check: {ref, check}}}
+      else
+        _ -> state
+      end
     end
   end
+
+  defp total_used(state), do: state.resources.used + ResourceManager.external_bytes(state)
 
   @doc "Takes the next step of a stall, unless something changed since `ref` was sent."
   def confirm(%{credit: %{check: {ref, {domain, level, version}}} = credit} = state, ref) do
@@ -210,64 +359,7 @@ defmodule Crawler.Store.CreditWaits do
   no release left to make, no write holds its payload, and no worker is before or
   after the execution of its claim.
   """
-  def quiet?(state, domain) do
-    not (state.source_cache_scheduled? or state.source_cache_refund_scheduled? or
-           state.scheduler_scheduled? or state.export_scheduled? or state.retiring_scheduled? or
-           state.disposal_scheduled?) and
-      MapSet.size(state.draining_holders) == 0 and Ring.size(state.retiring_runs) == 0 and
-      Ring.size(state.retiring_queues) == 0 and settled?(state, domain) and
-      Enum.all?(state.exports, fn {run, export} ->
-        outside?(domain, run) or map_size(export.custody) == 0
-      end) and
-      Enum.all?(state.scheduler_workers, &claim_waits?(state, domain, &1))
-  end
-
-  # A worker that waits to begin holds nothing that it could release.
-  defp claim_waits?(state, domain, {claim, %{job: %{authority: {scope, generation, _}}} = record}) do
-    outside?(domain, {scope, generation}) or is_map_key(record, :blocked) or
-      open?(state, state.executions[state.execution_claims[claim]])
-  end
-
-  defp open?(state, %{arena: arena}), do: match?(%{open?: true}, state.resources.arenas[arena])
-  defp open?(_state, nil), do: false
-
-  # Grants that a process other than the Store can settle.
-  defp settled?(state, :store), do: settled?(state, :store, state.resources.tally)
-
-  defp settled?(state, run) do
-    case state.resources.runs[run] do
-      nil -> true
-      record -> settled?(state, run, record.tally)
-    end
-  end
-
-  defp settled?(state, domain, tally) do
-    case tally.pending - tally.open_pending do
-      0 -> true
-      pending -> pending == undelivered(state, domain)
-    end
-  end
-
-  # The grants that only an execution which waits could still deliver.
-  defp undelivered(state, domain) do
-    grants =
-      for arena <- waits(state, domain),
-          %{executor: executor} = state.resources.arenas[arena],
-          {receipt, holder} <- Resources.given(state.resources, arena, executor),
-          not is_map_key(state.resource_relays, receipt) and idle?(holder),
-          do: holder
-
-    length(grants)
-  end
-
-  # What has been sent to a process is in its mailbox until the process looks at it,
-  # and one that waits for an answer is still at what it looked at.
-  defp idle?(pid) do
-    case Process.info(pid, [:status, :message_queue_len, :current_function]) do
-      [status: :waiting, message_queue_len: 0, current_function: {module, _, _}] -> module != :gen
-      _ -> false
-    end
-  end
+  defdelegate quiet?(state, domain), to: CreditLedger
 
   # An execution that has died or lost its authority releases what it holds.
   defp held_by_waits?(state, domain) do
@@ -346,8 +438,7 @@ defmodule Crawler.Store.CreditWaits do
   # It was refused when `free` bytes were free.
   defp could_begin?(state, {run, free}), do: ResourceManager.free(state, run) > free
 
-  defp outside?(:store, _run), do: false
-  defp outside?(domain, run), do: domain !== run
+  defp outside?(domain, run), do: CreditLedger.outside?(domain, run)
 
   defp decides?(state, domain), do: quiet?(state, domain) and held_by_waits?(state, domain)
 
@@ -371,10 +462,7 @@ defmodule Crawler.Store.CreditWaits do
   defp waiting?(tally), do: tally.waiting == tally.open
 
   # The waits for credit in `domain`, the oldest arena first.
-  defp waits(state, domain) do
-    arenas = for {arena, %{run: run}} <- state.credit.waits, not outside?(domain, run), do: arena
-    Enum.sort_by(arenas, &state.resources.arenas[&1].order)
-  end
+  defp waits(state, domain), do: CreditLedger.waits(state, domain)
 
   defp level(state, domain), do: Resources.level(ResourceManager.ledger(state), domain)
 
@@ -604,8 +692,6 @@ defmodule Crawler.Store.CreditWaits do
   defp begins_beside?(state, {domain, turn}),
     do: working(state, domain) < turn.window and not waits?(state.credit, turn.arena)
 
-  @still 1_000
-
   defp moving?({_domain, turn}), do: now() - turn.moved < @still
   defp moved({domain, turn}), do: {domain, %{turn | moved: now()}}
   defp now, do: System.monotonic_time(:millisecond)
@@ -617,31 +703,7 @@ defmodule Crawler.Store.CreditWaits do
     do: is_map_key(credit.waits, arena) or is_map_key(credit.asked, arena)
 
   @doc "Notes that an arena of `run` closes."
-  def close(%{credit: %{turns: turns, yielded: yielded} = credit} = state, arena, run) do
-    cond do
-      arena in yielded ->
-        %{state | credit: %{credit | yielded: MapSet.delete(yielded, arena)}}
-
-      map_size(turns) == 0 ->
-        state
-
-      true ->
-        widen_turns(state, run)
-    end
-  end
-
-  defp widen_turns(state, run) do
-    turns =
-      for {domain, turn} <- state.credit.turns,
-          turn = if(outside?(domain, run), do: turn, else: widen(turn)),
-          turn.window < turn.full,
-          into: %{},
-          do: {domain, turn}
-
-    %{state | credit: %{state.credit | turns: turns}}
-  end
-
-  defp widen(turn), do: %{turn | window: turn.window + 1 / turn.window, moved: now()}
+  defdelegate close(state, arena, run), to: CreditLedger
 
   defp disturb(state, nil), do: state
 
@@ -668,14 +730,49 @@ defmodule Crawler.Store.CreditWaits do
       else: level(state, domain) == before[domain]
   end
 
-  defp untry(state, arena),
-    do: %{state | credit: %{state.credit | tried: Map.delete(state.credit.tried, arena)}}
+  defp untry(state, arena), do: CreditLedger.untry(state, arena)
 
-  # A large release can pay for any wait; small ones are found by asking again.
-  defp wake(state, used) do
-    if used - state.resources.used >= Resources.small(state.resources),
-      do: %{state | credit: %{state.credit | waits: wake_all(state.credit.waits)}},
-      else: state
+  # Any memory release or arena closure increments `release_epoch` and wakes
+  # pre-lease waiters; leased waits wake once cumulative releases since the last
+  # wake reach `Resources.small/1` or an arena closes.
+  defp wake(state, used, open_arenas) do
+    current = total_used(state)
+    released = max(used - current, 0)
+    arena_closed? = state.resources.open_arenas < open_arenas
+
+    if released > 0 or arena_closed? do
+      credit = state.credit
+      cumulative = credit.released_since_wake + released
+      wake_leased? = arena_closed? or cumulative >= Resources.small(state.resources)
+      waits = if wake_leased?, do: wake_all(credit.waits), else: credit.waits
+      next_released = if wake_leased?, do: 0, else: cumulative
+      {pre_waiters, pre_monitors} = wake_pre_waiters(credit.pre_waiters, credit.pre_monitors)
+
+      %{
+        state
+        | credit: %{
+            credit
+            | waits: waits,
+              pre_waiters: pre_waiters,
+              pre_monitors: pre_monitors,
+              release_epoch: credit.release_epoch + 1,
+              released_since_wake: next_released
+          }
+      }
+    else
+      state
+    end
+  end
+
+  defp wake_pre_waiters(waiters, monitors) when map_size(waiters) == 0, do: {waiters, monitors}
+
+  defp wake_pre_waiters(waiters, _monitors) do
+    Enum.each(waiters, fn {_ref, %{monitor: monitor} = waiter} ->
+      Process.demonitor(monitor, [:flush])
+      notify(waiter, :retry)
+    end)
+
+    {%{}, %{}}
   end
 
   defp wake_all(waits) do
@@ -687,35 +784,9 @@ defmodule Crawler.Store.CreditWaits do
 
   defp notify(%{worker: worker, ref: ref}, reply), do: send(worker, {:crawler_credit, ref, reply})
 
-  defp leave(state, arena) do
-    case Map.pop(state.credit.waits, arena) do
-      {nil, _} ->
-        state
+  defp leave(state, arena), do: CreditLedger.leave(state, arena)
 
-      {wait, waits} ->
-        resources = Resources.granted(state.resources, arena)
-        capped = cap(state.credit.capped, resources, wait.run, -1)
-        credit = %{state.credit | waits: waits, capped: capped}
-        credit = %{credit | version: credit.version + 1}
-
-        Enum.reduce(
-          wait.ancestors,
-          %{state | resources: resources, credit: credit},
-          &unblock(&2, &1)
-        )
-    end
-  end
-
-  # How many waits each run has whose cap is below the Store's.
-  defp cap(capped, resources, run, change) do
-    count = Map.get(capped, run, 0) + change
-
-    cond do
-      change > 0 and resources.runs[run].limit >= resources.limit -> capped
-      count > 0 -> Map.put(capped, run, count)
-      true -> Map.delete(capped, run)
-    end
-  end
+  defp cap(capped, resources, run, change), do: CreditLedger.cap(capped, resources, run, change)
 
   @doc """
   The arenas of the executions whose callbacks run the one that `observer` started.

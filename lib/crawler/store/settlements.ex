@@ -394,7 +394,9 @@ defmodule Crawler.Store.Settlements do
     end)
   end
 
-  def ready?(state, queue), do: map_size(Map.get(state.settlements.ready, queue, %{})) > 0
+  def ready?(state, queue), do: ready_count(state, queue) > 0
+
+  def ready_count(state, queue), do: map_size(Map.get(state.settlements.ready, queue, %{}))
 
   def next(state, queue) do
     case :maps.next(:maps.iterator(Map.get(state.settlements.ready, queue, %{}))) do

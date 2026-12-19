@@ -33,42 +33,81 @@ defmodule Crawler.Export.Plan do
     :root_bytes
   ]
 
-  def measure(term, limit) when is_integer(limit) and limit >= 0,
-    do: walk(term, 0, 0, limit)
-
   # A map of records is a tree, in which an entry takes at most 34 bytes beside its
   # key and value. The records of one kind share their keys.
   @entry_bytes 40
   @word 8
+
+  # SHA-256 of an empty byte sequence (equivalent to hashing an empty edges map).
+  @empty_edge_digest Base.decode16!(
+                       "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+                     )
+
+  @plan_policy %{
+    binary: :byte_size,
+    bitstring: :unsupported,
+    big_int: 16,
+    float: :external_16,
+    reference: 40,
+    other: :unsupported,
+    function: :unsupported,
+    list: 16,
+    tuple: :sized,
+    map_header: 40,
+    map_entry: :retained,
+    map_space: :iterator
+  }
+
+  def measure(term, limit) when is_integer(limit) and limit >= 0,
+    do: run_walk([{term, 0}], 0, limit)
 
   @doc """
   What an entry of a large map takes that has a reference or another handle as
   its key, and a flat map, a struct, or a tuple as its value. The values of
   `shared` fields are terms that another record of the same owner pays.
   """
-  def entry(key, record, limit, shared \\ []) do
-    with {:ok, used} <- add(@entry_bytes, 0, limit),
-         {:ok, used} <- walk(key, 0, used, limit),
-         do: record(record, shared, used, limit)
+  def entry(key, record, limit, shared \\ [])
+
+  def entry(key, record, limit, shared) when is_map(record) do
+    items = [
+      {key, 0},
+      {:add, @word * (3 + map_size(record)), :bytes},
+      {:map_values, record, shared, 1}
+    ]
+
+    run_walk(items, @entry_bytes, limit)
   end
 
-  defp record(record, shared, used, limit) when is_map(record) do
-    with {:ok, used} <- add(used, @word * (3 + map_size(record)), limit) do
-      record
-      |> Map.drop(shared)
-      |> Map.values()
-      |> Enum.reduce_while({:ok, used}, fn value, {:ok, used} ->
-        value(walk(value, 1, used, limit))
-      end)
-    end
+  def entry(key, record, limit, _shared) do
+    run_walk([{key, 0}, {record, 0}], @entry_bytes, limit)
   end
 
-  defp record(record, _shared, used, limit), do: walk(record, 0, used, limit)
+  @doc """
+  Returns the exact `measure/2` byte cost of a map with `entry_count` atom keys,
+  `counter_count` integer values normalized to `counter_value`, and immediate
+  values in the remaining entries.
+  """
+  def scalar_counters_bytes(entry_count, counter_count, counter_value)
+      when is_integer(entry_count) and entry_count >= 0 and
+             is_integer(counter_count) and counter_count >= 0 and
+             counter_count <= entry_count and is_integer(counter_value) do
+    40 + entry_count * Retained.entry_bytes(entry_count, :atom) +
+      counter_count * integer_bytes(counter_value)
+  end
 
-  defp value({:ok, _used} = measured), do: {:cont, measured}
-  defp value(error), do: {:halt, error}
+  @doc "The precomputed digest of an empty edges map (`%{}`)."
+  def empty_edge_digest, do: @empty_edge_digest
 
-  @doc "The digest of the edges that `Crawler.Export.Manifest.edges/2` makes."
+  @doc """
+  The digest of the edges that `Crawler.Export.Manifest.edges/2` makes.
+  Accepts either an edges map or an already-computed 32-byte SHA-256 digest.
+  """
+  def edge_digest(digest) when is_binary(digest) and byte_size(digest) == 32,
+    do: digest
+
+  def edge_digest(edges) when is_map(edges) and map_size(edges) == 0,
+    do: @empty_edge_digest
+
   def edge_digest(edges) when is_map(edges) do
     edges
     |> Enum.sort()
@@ -78,80 +117,15 @@ defmodule Crawler.Export.Plan do
     |> :crypto.hash_final()
   end
 
-  defp walk(_term, _depth, used, limit) when used > limit,
-    do: {:error, {:limit, :analysis_bytes}}
-
-  defp walk(_term, depth, _used, _limit) when depth > 256,
-    do: {:error, {:limit, :analysis_depth}}
-
-  # A binary of at most 64 bytes is on the heap, a larger one is behind a handle.
-  defp walk(term, _depth, used, limit) when is_binary(term) and byte_size(term) <= 64,
-    do: add(used, 24 + byte_size(term), limit)
-
-  defp walk(term, _depth, used, limit) when is_binary(term),
-    do: add(used, 64 + byte_size(term), limit)
-
-  # An immediate takes the one word that the term which holds it pays.
-  defp walk([], _depth, used, limit), do: add(used, 0, limit)
-
-  defp walk([head | tail], depth, used, limit) do
-    with {:ok, used} <- add(used, 16, limit),
-         {:ok, used} <- walk(head, depth + 1, used, limit),
-         do: walk(tail, depth, used, limit)
-  end
-
-  defp walk(term, depth, used, limit) when is_map(term) do
-    with {:ok, used} <- add(used, 40, limit),
-         do:
-           walk_map(
-             :maps.iterator(term),
-             map_size(term),
-             depth,
-             used,
-             limit
-           )
-  end
-
-  defp walk(term, depth, used, limit) when is_tuple(term) do
-    with {:ok, used} <- add(used, 8 + 8 * tuple_size(term), limit),
-         do: walk_tuple(term, 0, depth, used, limit)
-  end
-
-  defp walk(term, _depth, used, limit) when is_atom(term), do: add(used, 0, limit)
-
-  defp walk(term, _depth, used, limit)
-       when is_integer(term) and term <= 134_217_727 and term >= -134_217_728,
-       do: add(used, 0, limit)
-
-  defp walk(term, _depth, used, limit) when is_integer(term) or is_float(term),
-    do: add(used, 16 + :erlang.external_size(term), limit)
-
-  defp walk(term, _depth, used, limit) when is_reference(term),
-    do: add(used, 40, limit)
-
-  defp walk(_term, _depth, _used, _limit), do: {:error, :unsupported_metadata}
-
-  defp walk_map(iterator, size, depth, used, limit) do
-    case :maps.next(iterator) do
-      :none ->
-        {:ok, used}
-
-      {key, value, next} ->
-        with {:ok, used} <- add(used, Retained.entry_bytes(size, key), limit),
-             {:ok, used} <- walk(key, depth + 1, used, limit),
-             {:ok, used} <- walk(value, depth + 1, used, limit),
-             do: walk_map(next, size, depth, used, limit)
+  defp run_walk(items, bytes, limit) do
+    case Retained.walk(items, bytes, limit, @plan_policy) do
+      {:ok, used} -> {:ok, used}
+      {:error, :depth} -> {:error, {:limit, :analysis_depth}}
+      {:error, :unsupported} -> {:error, :unsupported_metadata}
+      {:error, _limit} -> {:error, {:limit, :analysis_bytes}}
     end
   end
 
-  defp walk_tuple(term, index, _depth, used, _limit) when index == tuple_size(term),
-    do: {:ok, used}
-
-  defp walk_tuple(term, index, depth, used, limit) do
-    with {:ok, used} <- walk(elem(term, index), depth + 1, used, limit),
-         do: walk_tuple(term, index + 1, depth, used, limit)
-  end
-
-  defp add(used, bytes, limit) when used + bytes <= limit, do: {:ok, used + bytes}
-  defp add(_used, _bytes, _limit), do: {:error, {:limit, :analysis_bytes}}
+  defp integer_bytes(value) when value <= 134_217_727 and value >= -134_217_728, do: 0
+  defp integer_bytes(value), do: 16 + :erlang.external_size(value)
 end

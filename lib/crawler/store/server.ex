@@ -48,6 +48,7 @@ defmodule Crawler.Store.Server do
       ports: ports,
       scheduler: Crawler.Store.Scheduler.new(),
       resources: Resources.new(),
+      credit: %CreditWaits{},
       claims: %Claims{},
       settlements: %Settlements{},
       holds: %Holds{}
@@ -57,7 +58,7 @@ defmodule Crawler.Store.Server do
   @impl true
   def handle_call(request, {pid, _} = from, state) do
     state = CreditWaits.active(state, pid, request)
-    request |> route_call(from, state) |> publish(CreditWaits.observe(state, pid))
+    request |> route_call(from, state) |> publish_call(pid, CreditWaits.observe(state, pid))
   end
 
   @impl true
@@ -67,6 +68,13 @@ defmodule Crawler.Store.Server do
   @impl true
   def handle_info(message, state),
     do: message |> route_info(state) |> publish(CreditWaits.observe(state))
+
+  defp publish_call({:reply, reply, state}, pid, before) do
+    state = CreditWaits.note_reply(state, pid, reply)
+    {:reply, reply, settle(state, before)}
+  end
+
+  defp publish_call({:noreply, state}, _pid, before), do: {:noreply, settle(state, before)}
 
   # Writes the Authority mirror before the turn ends, so a reply never precedes
   # the mirror of the transition it reports.
@@ -137,6 +145,7 @@ defmodule Crawler.Store.Server do
   defp route_call(request, from, state), do: dispatch(request, from, state, nil)
 
   defp route_info({:DOWN, ref, :process, pid, reason}, state) do
+    state = CreditWaits.pre_waiter_down(state, ref, pid)
     state = Exports.release_export_driver(state, ref, pid, reason)
     state = Crawler.Store.ExportRun.down(state, ref, pid, reason)
 

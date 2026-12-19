@@ -261,8 +261,10 @@ defmodule Crawler.Export.Client do
   def candidate(opts, epoch, version, descriptor, memberships),
     do: command(opts, {:candidate, epoch, version, descriptor, memberships})
 
-  def discovered(opts, epoch, version, groups, bound, edges),
-    do: command(opts, {:discovered, epoch, version, groups, bound, edges})
+  def discovered(opts, epoch, version, groups, bound, edges) do
+    digest = if is_map(edges), do: Crawler.Export.Plan.edge_digest(edges)
+    command(opts, {:discovered, epoch, version, groups, bound, edges, digest})
+  end
 
   defp target_reply(opts, command),
     do: Store.with_credit(opts, fn _retry? -> target_reply_once(opts, command) end)

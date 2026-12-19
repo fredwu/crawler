@@ -1404,5 +1404,5 @@ defmodule Crawler.Parser.CssSheets do
   # The options that the Store keeps for a later CSS runner of this group,
   # with the authority of the call that records them.
   defp runner_options(opts),
-    do: Map.take(opts, Map.keys(Crawler.Options.assign_defaults(%{})) ++ @runner_keys)
+    do: Map.take(opts, Crawler.Options.default_keys() ++ @runner_keys)
 end

@@ -3,12 +3,11 @@ defmodule Crawler.Store.ResourceManager do
 
   alias Crawler.Frontier
   alias Crawler.Store.Authority
-  alias Crawler.Store.CreditWaits
+  alias Crawler.Store.CreditLedger
   alias Crawler.Store.DB
   alias Crawler.Store.Holds
   alias Crawler.Store.Page
   alias Crawler.Store.Resources
-  alias Crawler.Store.SourceManager
   alias Crawler.Store.State
 
   @doc """
@@ -68,7 +67,7 @@ defmodule Crawler.Store.ResourceManager do
   arena, nothing it can wait for frees that cap.
   """
   def credit_waits?(state, lease \\ nil) do
-    (state.resources.open_arenas > 1 or not CreditWaits.quiet?(state, :store)) and
+    (state.resources.open_arenas > 1 or not CreditLedger.quiet?(state, :store)) and
       not alone_at_run_cap?(state, lease)
   end
 
@@ -79,7 +78,7 @@ defmodule Crawler.Store.ResourceManager do
   def blocked(state, worker, blocked?) do
     with lease when not is_nil(lease) <- state.execution_workers[worker],
          %{arena: arena} <- state.executions[lease] do
-      if blocked?, do: CreditWaits.block(state, arena), else: CreditWaits.unblock(state, arena)
+      if blocked?, do: CreditLedger.block(state, arena), else: CreditLedger.unblock(state, arena)
     else
       _ -> state
     end
@@ -101,7 +100,7 @@ defmodule Crawler.Store.ResourceManager do
   """
   def releasable?(state, domain \\ :store, held \\ []) do
     held = Enum.count(held, &(domain == :store or state.resources.arenas[&1].run === domain))
-    open_arenas(state.resources, domain) > held or not CreditWaits.quiet?(state, domain)
+    open_arenas(state.resources, domain) > held or not CreditLedger.quiet?(state, domain)
   end
 
   defp open_arenas(resources, :store), do: resources.open_arenas
@@ -118,8 +117,8 @@ defmodule Crawler.Store.ResourceManager do
   job needs has given way, or when it has waited long. Another kind asks for all that
   it could ever take, and is content with what keeps it from waiting.
   """
-  def reserve_up_to(state, arena, lease, kind, maximum, holder) do
-    {room, wanted, state} = make_room(state, arena, kind, maximum)
+  def reserve_up_to(state, arena, lease, kind, maximum, holder, make_room_fun) do
+    {room, wanted, state} = make_room(state, arena, kind, maximum, make_room_fun)
     reserved = Resources.reserve_up_to(ledger(state), arena, lease, kind, maximum, holder)
 
     case reserved do
@@ -131,14 +130,14 @@ defmodule Crawler.Store.ResourceManager do
     end
   end
 
-  defp make_room(state, arena, kind, bytes) do
+  defp make_room(state, arena, kind, bytes, make_room_fun) do
     case state.resources.arenas[arena] do
       %{open?: true, run: run, pressed?: pressed?} = record ->
         share = div(state.resources.limit, 8)
         wanted = min(bytes, record.cap - record.granted + record.free) - record.free
         wanted = if kind == :analysis, do: wanted, else: min(wanted, share)
         room = if wanted > share, do: wanted + share, else: wanted
-        {found, state} = SourceManager.make_room(state, run, room)
+        {found, state} = make_room_fun.(state, run, room)
         {if(pressed?, do: :done, else: found), wanted, state}
 
       _ ->
@@ -175,7 +174,7 @@ defmodule Crawler.Store.ResourceManager do
   def close_budget(state), do: %{state | resources: %{state.resources | budget: nil}}
 
   # Bytes charged against the retained budget outside the Resources ledger.
-  defp external_bytes(state) do
+  def external_bytes(state) do
     bytes = Frontier.bytes(state.scheduler.frontier)
 
     bytes.metadata + bytes.payload + state.waiting_bytes + state.cookie_bytes +
@@ -323,7 +322,11 @@ defmodule Crawler.Store.ResourceManager do
 
   defp effect({:delete_grant, ref, pid}, state) do
     Authority.delete_resource(ref, pid)
-    send(self(), {:resource_delivery_consumed, ref, pid})
+
+    if Map.get(state.resource_relays, ref) == pid do
+      send(self(), {:resource_delivery_consumed, ref, pid})
+    end
+
     state
   end
 
@@ -331,9 +334,9 @@ defmodule Crawler.Store.ResourceManager do
     Authority.revoke_arena(arena)
 
     state
-    |> CreditWaits.drop(arena)
-    |> CreditWaits.unblock(arena)
-    |> CreditWaits.close(arena, run)
+    |> CreditLedger.drop(arena)
+    |> CreditLedger.unblock(arena)
+    |> CreditLedger.close(arena, run)
   end
 
   defp effect({:drop_arena, arena}, state) do

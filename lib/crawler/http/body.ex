@@ -35,8 +35,8 @@ defmodule Crawler.HTTP.Body do
 
   alias Crawler.Deadline
   alias Crawler.HTTP.BodyLimitExceeded
+  alias Crawler.HTTP.Context
   alias Crawler.HTTP.DeadlineExceeded
-  alias Crawler.HTTP.Execution
   alias Crawler.HTTP.Failure
 
   @default_max 10_485_760
@@ -377,7 +377,7 @@ defmodule Crawler.HTTP.Body do
   end
 
   defp funding(request) do
-    case Execution.context(request) do
+    case Context.get(request) do
       %{body_receipt: receipt, body_funded: funded, port: _} = context
       when is_reference(receipt) and is_integer(funded) ->
         context

@@ -18,7 +18,7 @@ defmodule Crawler.Store.Server.Executions do
   alias Crawler.Store.Server.Shared
   alias Crawler.Store.SourceManager
 
-  import Crawler.Store.ResourceOps, only: [is_size: 1]
+  defguardp is_size(size) when is_integer(size) and size >= 0
 
   def handle(
         {:begin_preparation, limits, deadline, observer},
@@ -497,13 +497,23 @@ defmodule Crawler.Store.Server.Executions do
     held = CreditWaits.ancestors(state, opts[:execution_observer])
     domain = blocked_domain(state, opts)
     key = {opts[:scope], opts[:generation]}
-    {_evicted?, state} = SourceManager.relieve_wait(state, key)
+    {evicted?, state} = SourceManager.relieve_wait(state, key)
     refused = mark_claim(state, opts, {run, ResourceManager.free(state, run)})
 
     {found, waits} =
-      if ResourceManager.releasable?(refused, domain, held),
-        do: {:more, refused},
-        else: SourceManager.give_up(refused, domain, {:begin, domain, refused.resources.used})
+      if ResourceManager.releasable?(refused, domain, held) do
+        {:more, refused}
+      else
+        case SourceManager.give_up(refused, domain, {:begin, domain, refused.resources.used}) do
+          {status, next} when status in [:more, :freed] ->
+            {status, CreditWaits.note_give_up_pending(next)}
+
+          other ->
+            other
+        end
+      end
+
+    waits = if evicted?, do: CreditWaits.note_give_up_pending(waits), else: waits
 
     cond do
       found == :none and not ResourceManager.releasable?(waits, domain, held) ->

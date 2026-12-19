@@ -104,7 +104,6 @@ defmodule Crawler.Analysis.Budget do
     try do
       work.()
     after
-      Process.flag(:fullsweep_after, previous)
       {_foreign, _last, kept} = Process.get(__MODULE__)
       if outer, do: Process.put(__MODULE__, outer), else: Process.delete(__MODULE__)
 
@@ -113,6 +112,8 @@ defmodule Crawler.Analysis.Budget do
       if heap_words() > (kept || room(heap)) or
            binary_words() > binaries + max(@binary_slack, div(binaries, 2)),
          do: :erlang.garbage_collect()
+
+      Process.flag(:fullsweep_after, previous)
     end
   end
 

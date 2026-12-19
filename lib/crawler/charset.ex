@@ -155,7 +155,8 @@ defmodule Crawler.Charset do
          :ok <- check_deadline(deadline) do
       previous = if bom?, do: view_owned(source), else: 0
 
-      with {:ok, budget} <- Budget.charge(budget, previous) do
+      with {:ok, budget} <-
+             if(previous > 0, do: Budget.charge(budget, previous), else: {:ok, budget}) do
         cond do
           recipe == :keep or source == "" ->
             with :ok <- output_limit(source, cap), do: {:ok, source, budget}

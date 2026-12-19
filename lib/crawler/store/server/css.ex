@@ -7,10 +7,9 @@ defmodule Crawler.Store.Server.Css do
   alias Crawler.Frontier.Copies
   alias Crawler.Job
   alias Crawler.Store.Authority
-  alias Crawler.Store.ResourceManager
-  alias Crawler.Store.Resources
+  alias Crawler.Store.CssState
+  alias Crawler.Store.ExportRun
   alias Crawler.Store.Retained
-  alias Crawler.Store.Server.Shared
 
   # A group's record and its places in the indexes of the Store.
   @record_bytes 768
@@ -200,7 +199,7 @@ defmodule Crawler.Store.Server.Css do
   # A runner that was not admitted has no job to report its limit.
   defp report(state, {scope, generation}, {:error, {kind, _} = reason})
        when kind in [:limit, :deadline],
-       do: Shared.stop_at_job_limit(state, settlement(scope, generation), reason)
+       do: ExportRun.stop_at_job_limit(state, settlement(scope, generation), reason)
 
   defp report(state, _run, _outcome), do: state
 
@@ -208,28 +207,10 @@ defmodule Crawler.Store.Server.Css do
     do: %{kind: :css_settlement, authority: {scope, generation, nil}}
 
   @doc "Has a runner refresh what is left of one of `groups`, if the Store knows one."
-  def refresh(state, run, groups) do
-    case Enum.find(groups, &is_map_key(state.css_jobs, {run, &1})) do
-      nil ->
-        :unknown
-
-      group ->
-        record = %{state.css_jobs[{run, group}] | refresh_pending?: true}
-        pending = Crawler.Frontier.Ring.put(state.css_pending, {run, group})
-        send(self(), :css_pending)
-        {:ok, %{put_css_record(state, {run, group}, record) | css_pending: pending}}
-    end
-  end
+  defdelegate refresh(state, run, groups), to: CssState
 
   @doc "Why the last revision of one of `groups` was not settled, if it was not."
-  def unsettled(state, run, groups) do
-    Enum.find_value(groups, fn group ->
-      case state.css_jobs[{run, group}] do
-        %{outcome: {:error, reason}} when reason != :stale -> reason
-        _ -> nil
-      end
-    end)
-  end
+  defdelegate unsettled(state, run, groups), to: CssState
 
   defp index_css_run(state, {run, _group} = key),
     do:
@@ -265,29 +246,7 @@ defmodule Crawler.Store.Server.Css do
     end
   end
 
-  defp put_css_record(state, {run, _group} = key, record) do
-    active = fn
-      nil ->
-        0
-
-      row ->
-        if row.revision === row.settled and not row.refresh_pending? and not row.active_refresh?,
-          do: 0,
-          else: 1
-    end
-
-    count = Map.get(state.css_unsettled, run, 0) + active.(record) - active.(state.css_jobs[key])
-
-    counts =
-      if count == 0,
-        do: Map.delete(state.css_unsettled, run),
-        else: Map.put(state.css_unsettled, run, count)
-
-    jobs =
-      if record, do: Map.put(state.css_jobs, key, record), else: Map.delete(state.css_jobs, key)
-
-    %{state | css_jobs: jobs, css_unsettled: counts}
-  end
+  defp put_css_record(state, key, record), do: CssState.put_record(state, key, record)
 
   defp record(state, key, opts, revision, receipt) do
     case state.css_jobs[key] do
@@ -326,23 +285,7 @@ defmodule Crawler.Store.Server.Css do
   end
 
   @doc "Takes `bytes` out of what an execution's receipt reserved, as far as it has them."
-  def spend(state, {receipt, lease}, bytes) do
-    case Resources.receipt(state.resources, receipt) do
-      %{capacity: capacity, actual: nil, lease: ^lease} ->
-        left = max(capacity - bytes, 0)
-
-        {_result, state} =
-          ResourceManager.transition(
-            state,
-            Resources.narrow(state.resources, receipt, lease, left)
-          )
-
-        state
-
-      _ ->
-        state
-    end
-  end
+  defdelegate spend(state, credit, bytes), to: CssState
 
   defp base(%{css_options: options}, run, opts) do
     case options do
@@ -569,13 +512,7 @@ defmodule Crawler.Store.Server.Css do
     {run, group} = key
     {scope, generation} = run
 
-    opts =
-      Map.drop(Job.Options.all(record.opts), [
-        :execution_lease,
-        :crawler_deadline,
-        :scheduler_claim,
-        :prepared_request
-      ])
+    opts = record.opts |> Job.Options.all() |> Crawler.Options.strip_css_runner()
 
     if Authority.current?(scope, generation, opts[:queue]) do
       owner = self()

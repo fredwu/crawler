@@ -50,12 +50,12 @@ defmodule Crawler.Analysis do
   """
 
   alias Crawler.Analysis.Budget
+  alias Crawler.Analysis.Core
   alias Crawler.Analysis.Interpretation
   alias Crawler.Analysis.Lexical
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Occurrence
   alias Crawler.Analysis.Render
-  alias Crawler.HTMLSpans
   alias Crawler.MediaType
 
   @enforce_keys [:root, :regions, :revision, :mode, :limits, :stats]
@@ -88,7 +88,7 @@ defmodule Crawler.Analysis do
     opts = Map.new(opts)
 
     with {:ok, limits} <- Limits.new(opts),
-         {:ok, budget} <- validate_budget(Budget.new(limits), seed),
+         {:ok, budget} <- Core.validate_budget(Budget.new(limits), seed),
          do: analyze_source(source, opts, limits, budget)
   end
 
@@ -170,10 +170,10 @@ defmodule Crawler.Analysis do
              {:error, :invalid_limits},
          {:ok, limits} <- Limits.new(opts),
          :ok <- cached_limits(analysis.limits, limits),
-         {:ok, budget} <- validate_budget(Budget.new(limits), seed),
+         {:ok, budget} <- Core.validate_budget(Budget.new(limits), seed),
          :ok <- cached_allocation(analysis),
          {:ok, budget} <-
-           validate_budget(
+           Core.validate_budget(
              %{analysis.allocation.seed | limit: budget.limit, caps: budget.caps},
              budget
            ),
@@ -223,8 +223,8 @@ defmodule Crawler.Analysis do
        })
        when is_integer(retained) and retained >= 0 and is_map(counts) and not is_nil(key) do
     with {:ok, ^limits} <- Limits.new(limits),
-         {:ok, _seed} <- validate_budget(Budget.new(limits), seed),
-         {:ok, _budget} <- validate_budget(seed, budget) do
+         {:ok, _seed} <- Core.validate_budget(Budget.new(limits), seed),
+         {:ok, _budget} <- Core.validate_budget(seed, budget) do
       valid =
         retained == budget.retained - seed.retained and is_integer(heap) and heap >= 0 and
           Map.keys(counts) == Map.keys(budget.counts) and
@@ -286,7 +286,7 @@ defmodule Crawler.Analysis do
 
   @doc "The words of live heap data that work on a collection begins with."
   def live_heap(_analysis, %{heap: heap}), do: heap
-  def live_heap(%__MODULE__{allocation: %{heap: heap}}, _collection), do: heap
+  def live_heap(%__MODULE__{} = analysis, collection), do: Core.live_heap(analysis, collection)
 
   def bind(%{occurrences: refs, budget: budget} = collection, resolver)
       when is_function(resolver, 1) do
@@ -321,83 +321,16 @@ defmodule Crawler.Analysis do
     end
   end
 
-  def continuation_budget(
-        %__MODULE__{budget: base, revision: revision},
-        %{source_revision: revision, budget: %Budget{} = budget}
-      ) do
-    validate_budget(base, budget)
-  end
+  def continuation_budget(%__MODULE__{} = analysis, continuation),
+    do: Core.continuation_budget(analysis, continuation)
 
   def continuation_budget(_analysis, _continuation), do: {:error, :invalid_budget_continuation}
 
-  defp validate_budget(base, %Budget{} = budget) do
-    valid =
-      budget.limit == base.limit and budget.caps == base.caps and budget.scratch == 0 and
-        is_integer(budget.retained) and is_integer(budget.peak) and is_map(budget.counts) and
-        budget.retained >= base.retained and budget.peak >= base.peak and
-        budget.peak >= budget.retained and budget.peak <= budget.limit and
-        Map.keys(budget.counts) == Map.keys(base.counts) and
-        Enum.all?(base.counts, fn {key, value} ->
-          n = budget.counts[key]
-          is_integer(n) and n >= value and n <= budget.caps[key]
-        end)
-
-    if valid, do: {:ok, budget}, else: {:error, :invalid_budget_continuation}
-  end
-
-  defp validate_budget(_base, _budget), do: {:error, :invalid_budget_continuation}
+  @doc false
+  defdelegate policy_scratch(tag), to: Core
 
   @doc false
-  def policy_scratch(tag), do: HTMLSpans.policy_scratch(tag.attributes)
-
-  @doc false
-  def adopt(budget, term), do: adopt_term(budget, term, 0)
-
-  defp adopt_term(_budget, _term, depth) when depth > 256, do: {:error, {:limit, :analysis_depth}}
-
-  defp adopt_term(budget, term, _depth) when is_binary(term),
-    do: Budget.charge(budget, byte_size(term) + Budget.cost(:binary))
-
-  defp adopt_term(budget, [], _depth), do: {:ok, budget}
-
-  defp adopt_term(budget, [head | tail], depth) do
-    with {:ok, budget} <- Budget.charge(budget, Budget.cost(:list_cell)),
-         {:ok, budget} <- adopt_term(budget, head, depth + 1),
-         do: adopt_term(budget, tail, depth)
-  end
-
-  defp adopt_term(budget, term, depth) when is_map(term) do
-    with {:ok, budget} <- Budget.charge(budget, Budget.cost(:json_container)),
-         do: adopt_map(budget, :maps.iterator(term), depth)
-  end
-
-  defp adopt_term(budget, term, depth) when is_tuple(term) do
-    with {:ok, budget} <- Budget.charge(budget, 16 + 8 * tuple_size(term)),
-         do: adopt_tuple(budget, term, 0, depth)
-  end
-
-  defp adopt_term(budget, _term, _depth), do: Budget.charge(budget, 16)
-
-  defp adopt_map(budget, iterator, depth) do
-    case :maps.next(iterator) do
-      :none ->
-        {:ok, budget}
-
-      {key, value, next} ->
-        with {:ok, budget} <- Budget.charge(budget, Budget.cost(:map_entry)),
-             {:ok, budget} <- adopt_term(budget, key, depth + 1),
-             {:ok, budget} <- adopt_term(budget, value, depth + 1),
-             do: adopt_map(budget, next, depth)
-    end
-  end
-
-  defp adopt_tuple(budget, tuple, index, _depth) when index == tuple_size(tuple),
-    do: {:ok, budget}
-
-  defp adopt_tuple(budget, tuple, index, depth) do
-    with {:ok, budget} <- adopt_term(budget, elem(tuple, index), depth + 1),
-         do: adopt_tuple(budget, tuple, index + 1, depth)
-  end
+  defdelegate adopt(budget, term), to: Core
 
   defp revision(source, options, budget) do
     bytes = :erlang.external_size(options)

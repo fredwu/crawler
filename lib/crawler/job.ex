@@ -60,6 +60,12 @@ defmodule Crawler.Job do
 
   @doc "The prepared request of a job, with all options of its redirect rule."
   def prepared_request(
+        %{prepared_request: %{context: %{allow_redirect: {module, %Options{} = opts}}}} = job
+      ),
+      do:
+        put_in(job.prepared_request.context.allow_redirect, {module, Options.all(opts)}).prepared_request
+
+  def prepared_request(
         %{prepared_request: %{context: %{allow_redirect: %Options{} = opts}}} = job
       ),
       do: put_in(job.prepared_request.context.allow_redirect, Options.all(opts)).prepared_request

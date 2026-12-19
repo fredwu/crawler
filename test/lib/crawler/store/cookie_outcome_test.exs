@@ -66,7 +66,7 @@ defmodule Crawler.Store.CookieOutcomeTest do
     assert CookieProof.outcome(replaced, :missing) == nil
   end
 
-  test "control_bytes rejects nil or mismatched sequence after a sequenced control entity" do
+  test "control_bytes rejects mismatched sequence and accepts nil or matching sequence" do
     scope = make_ref()
     on_exit(fn -> Crawler.Store.dispose_scope(scope) end)
 
@@ -76,20 +76,25 @@ defmodule Crawler.Store.CookieOutcomeTest do
 
                assert {:error, :stale_control_entity} =
                         Crawler.Store.account_control_bytes(
-                          Map.put(owned, :control_sequence, 0),
+                          Map.put(owned, :control_sequence, 1),
                           10
                         )
 
                assert :ok = Crawler.Store.account_control_entity(owned, 1, 7)
 
                assert {:error, :stale_control_entity} =
-                        Crawler.Store.account_control_bytes(owned, 20)
+                        Crawler.Store.account_control_bytes(
+                          Map.put(owned, :control_sequence, 0),
+                          20
+                        )
 
                assert {:error, :stale_control_entity} =
                         Crawler.Store.account_control_bytes(
                           Map.put(owned, :control_sequence, 2),
                           20
                         )
+
+               assert :ok = Crawler.Store.account_control_bytes(owned, 15)
 
                assert :ok =
                         Crawler.Store.account_control_bytes(

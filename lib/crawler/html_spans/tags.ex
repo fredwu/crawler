@@ -8,7 +8,7 @@ defmodule Crawler.HTMLSpans.Tags do
 
   import Bitwise
 
-  alias Crawler.HTMLSpans
+  alias Crawler.HTMLSpans.Util
 
   defstruct index: <<>>, headers: [], policy: 0, read: 0, last: 0
 
@@ -82,6 +82,6 @@ defmodule Crawler.HTMLSpans.Tags do
       content_span: if((flags &&& @content) != 0, do: {start + length, content})
     }
 
-    HTMLSpans.reference_tag_at(source, {start, length}, facts)
+    Util.reference_tag_at(source, {start, length}, facts)
   end
 end

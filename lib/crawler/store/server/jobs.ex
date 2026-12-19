@@ -10,6 +10,7 @@ defmodule Crawler.Store.Server.Jobs do
   alias Crawler.Store.Authority
   alias Crawler.Store.CreditWaits
   alias Crawler.Store.DB
+  alias Crawler.Store.ExportRun
   alias Crawler.Store.Holds
   alias Crawler.Store.Page
   alias Crawler.Store.PageCandidates
@@ -25,7 +26,7 @@ defmodule Crawler.Store.Server.Jobs do
   alias Crawler.Store.SourceManager
   alias Crawler.Store.State
 
-  import Crawler.Store.ResourceOps, only: [is_size: 1]
+  defguardp is_size(size) when is_integer(size) and size >= 0
 
   def handle({:admit_job, %{max_frontier_bytes: bytes}, _, _, _}, _from, state, _lease)
       when not is_size(bytes),
@@ -150,7 +151,7 @@ defmodule Crawler.Store.Server.Jobs do
 
         {:limited, key, _scheduler} ->
           {:reply, {:error, {:limit, key}},
-           Shared.stop_at_limit(state, scope, generation, {:limit, key})}
+           ExportRun.stop_at_limit(state, scope, generation, {:limit, key})}
 
         {:error, reason, _scheduler} ->
           {:reply, {:error, reason}, state}
@@ -317,7 +318,7 @@ defmodule Crawler.Store.Server.Jobs do
          true <- claimant === worker or claimant === observer,
          true <- job.authority === {opts[:scope], opts[:generation], opts[:queue]},
          reason when not is_nil(reason) <- Crawler.Store.RunStatus.limit_reason(reason) do
-      {:reply, :ok, Shared.stop_at_job_limit(state, job, reason)}
+      {:reply, :ok, ExportRun.stop_at_job_limit(state, job, reason)}
     else
       _ -> {:reply, {:error, :stale}, state}
     end
@@ -511,7 +512,7 @@ defmodule Crawler.Store.Server.Jobs do
         candidate =
           case Crawler.Frontier.outcome(scheduler.frontier, id) do
             %{status: :limited, reason: reason} ->
-              Shared.stop_at_job_limit(candidate, scheduler.frontier.jobs[id].job, reason)
+              ExportRun.stop_at_job_limit(candidate, scheduler.frontier.jobs[id].job, reason)
 
             _ ->
               candidate
@@ -589,7 +590,7 @@ defmodule Crawler.Store.Server.Jobs do
     if State.current?(state, scope, generation) do
       run = %{state.scopes[scope] | outcome: {:limited, {:deadline, :run}}, run_timer: nil}
       state = Authority.sync(State.put_scope(state, scope, run))
-      state = Shared.stop_at_limit(state, scope, generation, {:deadline, :run})
+      state = ExportRun.stop_at_limit(state, scope, generation, {:deadline, :run})
 
       {:noreply,
        retire_frontier(
@@ -860,7 +861,7 @@ defmodule Crawler.Store.Server.Jobs do
       %{job: %Crawler.Job{} = job, outcome: %Crawler.Job.Outcome{} = outcome} ->
         state =
           if outcome.status == :limited,
-            do: Shared.stop_at_job_limit(state, job, outcome.reason),
+            do: ExportRun.stop_at_job_limit(state, job, outcome.reason),
             else: state
 
         case Crawler.Store.ExportRun.settle(state, job, outcome) do
@@ -1196,8 +1197,12 @@ defmodule Crawler.Store.Server.Jobs do
 
   # The execution reads the body from the stage, for itself.
   defp staged_reply(state, opts, source) do
-    case SourceManager.staged_source(state, source.staged) do
-      {:ok, staged} ->
+    case SourceManager.staged_source(state, source.staged, opts[:representation_id]) do
+      {:ok, staged, %{} = witness} ->
+        state = Shared.remember_physical_source(state, opts.execution_lease, witness)
+        {:reply, {:staged, staged}, state}
+
+      {:ok, staged, nil} ->
         response = :erlang.binary_to_term(staged.head, [:safe])
         state = Shared.remember_physical_source(state, opts.execution_lease, response)
         {:reply, {:staged, staged}, state}
@@ -1404,7 +1409,7 @@ defmodule Crawler.Store.Server.Jobs do
           {:error, reason} -> reason
         end
 
-      {:reply, {:error, reason}, Shared.stop_at_limit(state, scope, generation, reason)}
+      {:reply, {:error, reason}, ExportRun.stop_at_limit(state, scope, generation, reason)}
     end
   end
 

@@ -343,8 +343,11 @@ defmodule Crawler.Store.Resources do
   end
 
   defp needs(state, domain) do
+    large = large_in(state, domain)
+    large_count = length(large)
+
     needs =
-      for arena <- large_in(state, domain), do: {state.large[arena], need(state, arena, domain)}
+      for arena <- large, do: {state.large[arena], need(state, arena, domain, large_count)}
 
     Enum.sort(needs)
   end
@@ -633,9 +636,12 @@ defmodule Crawler.Store.Resources do
   # What `arena` leaves for the oldest large arena of `domain`, the Store or a run,
   # that can still need credit.
   defp owed(state, arena, domain) do
+    large = large_in(state, domain)
+    large_count = length(large)
+
     needs =
-      for other <- large_in(state, domain),
-          need = need(state, other, domain),
+      for other <- large,
+          need = need(state, other, domain, large_count),
           do: {state.large[other], need}
 
     case needs do
@@ -652,23 +658,28 @@ defmodule Crawler.Store.Resources do
   end
 
   # What arenas that are not large may still take without leaving `need`.
-  defp small_room(state, domain) do
+  defp small_room(state, domain, large_count) do
     open = if domain == :store, do: state.open_arenas, else: state.runs[domain].tally.open
-    others = open - length(large_in(state, domain))
+    others = open - large_count
     min(small(state) * others, div(state.limit, 8))
   end
 
   # An arena with its body needs the partial credit that it works in, until it
   # has had it; after that it needs no more, unless it waits again.
-  defp need(state, arena, domain) do
+  defp need(state, arena, domain, large_count) do
     %{body: body, body_cap: cap, partial?: partial?, run: run} = state.arenas[arena]
     margin = partial_floor(state, run)
     waits? = is_map_key(state.waiters, arena)
 
     case state.receipts[body] do
-      %{actual: nil, capacity: capacity} -> max(cap - capacity, 0) + small_room(state, domain)
-      %{actual: _} when not partial? or waits? -> margin + div(margin, 4)
-      _ -> nil
+      %{actual: nil, capacity: capacity} ->
+        max(cap - capacity, 0) + small_room(state, domain, large_count)
+
+      %{actual: _} when not partial? or waits? ->
+        margin + div(margin, 4)
+
+      _ ->
+        nil
     end
   end
 

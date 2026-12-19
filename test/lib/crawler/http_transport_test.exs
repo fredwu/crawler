@@ -150,8 +150,11 @@ defmodule Crawler.HTTPTransportTest do
   test "each hop chooses a Finch pool for its own target" do
     owner = self()
 
-    callback = fn request, _finch, name, _options ->
-      send(owner, {:pool, request.url.host, request.url.path, name, request.options})
+    callback = fn request, finch, name, _options ->
+      send(
+        owner,
+        {:pool, request.url.host, request.url.path, name, finch.pool_tag, request.options}
+      )
 
       response =
         case request.url.path do
@@ -171,23 +174,23 @@ defmodule Crawler.HTTPTransportTest do
                redirect_log_level: false
              )
 
-    assert_received {:pool, "example.com", "/a|b", first, first_options}
+    assert_received {:pool, "example.com", "/a|b", first, first_tag, first_options}
     assert first != Req.Finch
     refute Map.has_key?(first_options, :connect_options)
     refute Map.has_key?(first_options, :inet6)
 
-    assert_received {:pool, "::1", "/plain", second, second_options}
-    assert second != first
+    assert_received {:pool, "::1", "/plain", second, second_tag, second_options}
+    assert {second, second_tag} != {first, first_tag}
     assert second != Req.Finch
     assert second_options[:connect_options] == [timeout: 1_000]
     assert second_options[:inet6]
 
-    assert_received {:pool, "example.com", "/b|c", third, third_options}
-    assert third != second
+    assert_received {:pool, "example.com", "/b|c", third, third_tag, third_options}
+    assert {third, third_tag} != {second, second_tag}
     refute Map.has_key?(third_options, :connect_options)
     refute Map.has_key?(third_options, :inet6)
     assert Req.Response.get_private(response, :crawler_url) == "http://example.com/b|c"
-    refute_received {:pool, _, _, _, _}
+    refute_received {:pool, _, _, _, _, _}
   end
 
   test "a caller-supplied Finch pool stays on every hop" do
@@ -235,8 +238,16 @@ defmodule Crawler.HTTPTransportTest do
                  finch_request: callback
                )
 
-      assert_received {:call, ^path, :bulk, name, options}
-      assert name == Req.Finch == (path == "/plain")
+      assert_received {:call, ^path, pool_tag, name, options}
+
+      if path == "/plain" do
+        assert name == Req.Finch
+        assert pool_tag == :bulk
+      else
+        assert name != Req.Finch
+        assert is_binary(pool_tag) and byte_size(pool_tag) == 32
+      end
+
       assert Enum.sort(options) == [pool_timeout: 7, receive_timeout: 9]
     end
 
@@ -246,8 +257,9 @@ defmodule Crawler.HTTPTransportTest do
                finch_request: callback
              )
 
-    assert_received {:call, "/plain", :default, name, []}
+    assert_received {:call, "/plain", pool_tag, name, []}
     assert name != Req.Finch
+    assert is_binary(pool_tag) and byte_size(pool_tag) == 32
   end
 
   test "Finch pool options beside a pool name or connect options are refused" do

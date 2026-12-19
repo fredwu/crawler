@@ -12,7 +12,7 @@ defmodule Crawler.Store.Server.Grants do
   alias Crawler.Store.Resources
   alias Crawler.Store.Server.Shared
 
-  import Crawler.Store.ResourceOps, only: [is_size: 1]
+  defguardp is_size(size) when is_integer(size) and size >= 0
 
   def handle({:reserve_resource, _lease, _kind, bytes, _holder}, _from, state, _execution)
       when not is_size(bytes),
@@ -76,7 +76,15 @@ defmodule Crawler.Store.Server.Grants do
          true <-
            Shared.current_work?(state, execution, opts[:scope], opts[:generation], opts[:queue]) do
       {reply, state} =
-        ResourceManager.reserve_up_to(state, arena, lease, kind, maximum, holder)
+        ResourceManager.reserve_up_to(
+          state,
+          arena,
+          lease,
+          kind,
+          maximum,
+          holder,
+          &Crawler.Store.SourceManager.make_room/3
+        )
 
       {:reply, ResourceManager.credit_reply(state, reply, lease), state}
     else
@@ -88,6 +96,12 @@ defmodule Crawler.Store.Server.Grants do
     {reply, state} = CreditWaits.register(state, lease, worker, ref, flags)
     {:reply, reply, state}
   end
+
+  def handle({:end_credit_wait, nil, ref}, _from, state, _execution),
+    do: {:reply, :ok, CreditWaits.finish_pre_waiter(state, ref)}
+
+  def handle({:end_credit_wait, lease, _ref}, {worker, _}, state, _execution),
+    do: {:reply, :ok, CreditWaits.finish(state, lease, worker)}
 
   def handle({:end_credit_wait, lease}, {worker, _}, state, _execution),
     do: {:reply, :ok, CreditWaits.finish(state, lease, worker)}

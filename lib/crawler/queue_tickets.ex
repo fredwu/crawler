@@ -26,6 +26,7 @@ defmodule Crawler.QueueTickets do
   end
 
   @roster_key {__MODULE__, :enrollments}
+  @default_roster_table :crawler_queue_tickets_roster
   @recovery_batch 64
 
   def start_link(opts \\ []) do
@@ -54,6 +55,10 @@ defmodule Crawler.QueueTickets do
       when is_pid(queue) and is_integer(desired) and desired >= 0,
       do: GenServer.call(server, {:ensure, queue, desired})
 
+  def ensure_async(queue, desired, server \\ __MODULE__)
+      when is_pid(queue) and is_integer(desired) and desired >= 0,
+      do: GenServer.cast(server, {:ensure, queue, desired})
+
   def ack(%Ticket{} = ticket, server \\ __MODULE__),
     do: GenServer.call(server, {:ack, ticket})
 
@@ -63,25 +68,58 @@ defmodule Crawler.QueueTickets do
   @doc false
   def sweep(server \\ __MODULE__), do: GenServer.call(server, :sweep)
 
+  @doc false
+  def roster(table \\ @default_roster_table) do
+    if table_exists?(table) do
+      table |> :ets.tab2list() |> Map.new()
+    else
+      %{}
+    end
+  end
+
+  @doc false
+  def handoff_roster(table, roster_key \\ @roster_key) do
+    entries = roster(table)
+
+    if map_size(entries) == 0,
+      do: :persistent_term.erase(roster_key),
+      else: :persistent_term.put(roster_key, entries)
+
+    if table_exists?(table), do: :ets.delete(table)
+    :ok
+  end
+
   @impl true
   def init(opts) do
     defaults = Crawler.Limits.defaults()
     max_queues = Keyword.get(opts, :max_tracked_queues, defaults.max_tracked_queues)
     max_tickets = Keyword.get(opts, :max_queue_tickets, defaults.max_queue_tickets)
     roster_key = Keyword.get(opts, :roster_key, @roster_key)
-    roster = :persistent_term.get(roster_key, %{})
+    {roster_table, owns_table?} = resolve_roster_table(opts)
+    handoff = :persistent_term.get(roster_key, %{})
+    roster = Map.merge(handoff, roster(roster_table))
 
     cond do
       not is_integer(max_queues) or max_queues < 1 ->
+        if owns_table?, do: :ets.delete(roster_table)
         {:stop, {:invalid_limit, :max_tracked_queues}}
 
       not is_integer(max_tickets) or max_tickets < 1 ->
+        if owns_table?, do: :ets.delete(roster_table)
         {:stop, {:invalid_limit, :max_queue_tickets}}
 
       map_size(roster) > max_queues ->
+        if owns_table?, do: :ets.delete(roster_table)
         {:stop, {:queue_roster_limit_conflict, map_size(roster)}}
 
       true ->
+        Enum.each(handoff, fn {queue, enrollment} ->
+          :ets.insert(roster_table, {queue, enrollment})
+        end)
+
+        # Clear one-shot handoff only after startup validation succeeds.
+        if map_size(handoff) > 0, do: :persistent_term.erase(roster_key)
+
         entries =
           Map.new(roster, fn {queue, enrollment} ->
             {queue,
@@ -101,6 +139,7 @@ defmodule Crawler.QueueTickets do
           entries: entries,
           recovery: :queue.from_list(Map.keys(roster)),
           roster_key: roster_key,
+          roster_table: roster_table,
           max_queues: max_queues,
           max_tickets: max_tickets,
           credit_target: Keyword.get(opts, :credit_target),
@@ -154,24 +193,8 @@ defmodule Crawler.QueueTickets do
   end
 
   def handle_call({:ensure, queue, desired}, _from, state) do
-    case state.entries[queue] do
-      %{status: :active} = entry ->
-        if Process.alive?(queue) do
-          entry = %{entry | credit_pending?: false}
-          state = put_entry(state, queue, entry)
-          needed = max(min(desired, entry.cap) - MapSet.size(entry.outstanding), 0)
-          {reply, state} = issue(state, queue, entry, needed)
-          {:reply, reply, state}
-        else
-          {:reply, {:error, {:queue_unavailable, queue}}, retire(state, queue)}
-        end
-
-      %{status: :quarantined, reason: reason} ->
-        {:reply, unusable(reason), state}
-
-      nil ->
-        {:reply, {:error, :queue_not_attached}, state}
-    end
+    {reply, state} = do_ensure(state, queue, desired)
+    {:reply, reply, state}
   end
 
   def handle_call({:ack, %Ticket{queue: queue, ref: ref, issuer: issuer}}, _from, state) do
@@ -228,6 +251,32 @@ defmodule Crawler.QueueTickets do
 
   def handle_call(:sweep, _from, state) do
     {:reply, :ok, recover(state)}
+  end
+
+  @impl true
+  def handle_cast({:ensure, queue, desired}, state) do
+    {_reply, state} = do_ensure(state, queue, desired)
+    {:noreply, state}
+  end
+
+  defp do_ensure(state, queue, desired) do
+    case state.entries[queue] do
+      %{status: :active} = entry ->
+        if Process.alive?(queue) do
+          entry = %{entry | credit_pending?: false}
+          state = put_entry(state, queue, entry)
+          needed = max(min(desired, entry.cap) - MapSet.size(entry.outstanding), 0)
+          issue(state, queue, entry, needed)
+        else
+          {{:error, {:queue_unavailable, queue}}, retire(state, queue)}
+        end
+
+      %{status: :quarantined, reason: reason} ->
+        {unusable(reason), state}
+
+      nil ->
+        {{:error, :queue_not_attached}, state}
+    end
   end
 
   @impl true
@@ -326,13 +375,37 @@ defmodule Crawler.QueueTickets do
   end
 
   defp save_roster(state) do
-    roster =
-      Map.new(state.entries, fn {queue, entry} -> {queue, Map.take(entry, [:issuer, :cap])} end)
+    table = state.roster_table
 
-    if map_size(roster) == 0,
-      do: :persistent_term.erase(state.roster_key),
-      else: :persistent_term.put(state.roster_key, roster)
+    if table_exists?(table) do
+      current = Map.keys(state.entries) |> MapSet.new()
+
+      for {queue, _} <- :ets.tab2list(table), not MapSet.member?(current, queue) do
+        :ets.delete(table, queue)
+      end
+
+      Enum.each(state.entries, fn {queue, entry} ->
+        :ets.insert(table, {queue, Map.take(entry, [:issuer, :cap])})
+      end)
+    end
   end
+
+  defp resolve_roster_table(opts) do
+    case Keyword.fetch(opts, :roster_table) do
+      {:ok, table} ->
+        {table, false}
+
+      :error ->
+        if Keyword.get(opts, :name, __MODULE__) == __MODULE__ and
+             table_exists?(@default_roster_table) do
+          {@default_roster_table, false}
+        else
+          {:ets.new(:crawler_queue_tickets_roster_private, [:set, :public]), true}
+        end
+    end
+  end
+
+  defp table_exists?(table), do: :ets.info(table) != :undefined
 
   defp put_entry(state, queue, entry),
     do: %{state | entries: Map.put(state.entries, queue, entry)}

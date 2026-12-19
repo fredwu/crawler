@@ -3,6 +3,7 @@ defmodule Crawler.Options do
   Options for the crawler.
   """
 
+  alias Crawler.DispatchPort
   alias Crawler.Mixfile
   alias Crawler.URL
 
@@ -20,18 +21,44 @@ defmodule Crawler.Options do
   @force false
   @scope nil
   @user_agent "Crawler/#{Mixfile.project()[:version]} (https://github.com/fredwu/crawler)"
-  @url_filter Crawler.Fetcher.UrlFilter
-  @retrier Crawler.Fetcher.Retrier
-  @modifier Crawler.Fetcher.Modifier
   @req_options []
-  @scraper Crawler.Scraper
-  @parser Crawler.Parser
   @encode_uri false
   @queue nil
   @respect_robots true
   @max_body 10_485_760
   @allow_private_hosts false
   @allow_unpinned_transport false
+
+  @default_option_keys [
+    :depth,
+    :html_tag,
+    :javascript_goal,
+    :assets,
+    :save_to,
+    :workers,
+    :interval,
+    :max_depths,
+    :max_pages,
+    :timeout,
+    :retries,
+    :retry_base_delay,
+    :store,
+    :force,
+    :scope,
+    :user_agent,
+    :url_filter,
+    :retrier,
+    :modifier,
+    :req_options,
+    :scraper,
+    :parser,
+    :encode_uri,
+    :queue,
+    :respect_robots,
+    :max_body,
+    :allow_private_hosts,
+    :allow_unpinned_transport
+  ]
 
   @doc """
   Assigns default option values.
@@ -54,42 +81,226 @@ defmodule Crawler.Options do
       10_485_760
   """
   def assign_defaults(opts) do
+    env = Map.new(Application.get_all_env(:crawler))
+
     Map.merge(
       %{
         depth: 0,
         html_tag: "a",
-        javascript_goal: javascript_goal(),
-        assets: assets(),
-        save_to: save_to(),
-        workers: workers(),
-        interval: interval(),
-        max_depths: max_depths(),
-        max_pages: max_pages(),
-        timeout: timeout(),
-        retries: retries(),
-        retry_base_delay: retry_base_delay(),
-        store: store(),
-        force: force(),
-        scope: scope(opts),
-        user_agent: user_agent(),
-        url_filter: url_filter(),
-        retrier: retrier(),
-        modifier: modifier(),
-        req_options: req_options(),
-        scraper: scraper(),
-        parser: parser(),
-        encode_uri: encode_uri(),
-        queue: queue(),
-        respect_robots: respect_robots(),
-        max_body: max_body(),
-        allow_private_hosts: allow_private_hosts(),
-        allow_unpinned_transport: allow_unpinned_transport()
+        javascript_goal: Map.get(env, :javascript_goal, @javascript_goal),
+        assets: Map.get(env, :assets, @assets),
+        save_to: Map.get(env, :save_to, @save_to),
+        workers: Map.get(env, :workers, @workers),
+        interval: Map.get(env, :interval, @interval),
+        max_depths: Map.get(env, :max_depths, @max_depths),
+        max_pages: Map.get(env, :max_pages, @max_pages),
+        timeout: Map.get(env, :timeout, @timeout),
+        retries: Map.get(env, :retries, @retries),
+        retry_base_delay: Map.get(env, :retry_base_delay, @retry_base_delay),
+        store: Map.get(env, :store, @store),
+        force: Map.get(env, :force, @force),
+        scope: scope(opts, env),
+        user_agent: Map.get(env, :user_agent, @user_agent),
+        url_filter: Map.get(env, :url_filter, DispatchPort.default_module(:url_filter, env)),
+        retrier: Map.get(env, :retrier, DispatchPort.default_module(:retrier, env)),
+        modifier: Map.get(env, :modifier, DispatchPort.default_module(:modifier, env)),
+        req_options: Map.get(env, :req_options, @req_options),
+        scraper: Map.get(env, :scraper, DispatchPort.default_module(:scraper, env)),
+        parser: Map.get(env, :parser, DispatchPort.default_module(:parser, env)),
+        encode_uri: Map.get(env, :encode_uri, @encode_uri),
+        queue: Map.get(env, :queue, @queue),
+        respect_robots: Map.get(env, :respect_robots, @respect_robots),
+        max_body: Map.get(env, :max_body, @max_body),
+        allow_private_hosts: Map.get(env, :allow_private_hosts, @allow_private_hosts),
+        allow_unpinned_transport:
+          Map.get(env, :allow_unpinned_transport, @allow_unpinned_transport)
       },
       opts
     )
     |> validate_booleans!()
-    |> Crawler.Limits.validate!(Crawler.Cookies.limits())
+    |> Crawler.Limits.validate!(Crawler.Cookies.limits(), env)
   end
+
+  @doc false
+  # Child links within a bound crawl already inherit validated root options and
+  # limits; skip re-reading application env and re-validating 42 limits per link.
+  def assign_reference_defaults(
+        %{
+          generation: {incarnation, _scope, revision},
+          max_body: max_body,
+          attempt_timeout: attempt_timeout,
+          max_cookies: max_cookies
+        } = opts
+      )
+      when is_reference(incarnation) and is_reference(revision) and is_integer(max_body) and
+             is_integer(attempt_timeout) and is_integer(max_cookies) do
+    opts
+  end
+
+  def assign_reference_defaults(opts), do: assign_defaults(opts)
+
+  @execution_runtime_keys [
+    :execution_lease,
+    :crawler_deadline,
+    :scheduler_claim,
+    :prepared_request
+  ]
+
+  @resource_transient_keys [
+    :body_resource,
+    :page_resource,
+    :css_obligation_receipt,
+    :return_reservation,
+    :return_workspace
+  ]
+
+  @analysis_transient_keys [
+    :analysis,
+    :interpretation,
+    :document_styles,
+    :css_tokens,
+    :css_references,
+    :source_region
+  ]
+
+  @execution_transient_keys @execution_runtime_keys ++
+                              @resource_transient_keys ++
+                              [
+                                :crawler_ingress,
+                                :scheduler_mode,
+                                :scheduler_kind,
+                                :target_handle,
+                                :representation_id,
+                                :cookie_proof,
+                                :analysis,
+                                :interpretation,
+                                :source_revision,
+                                :source_entity_bytes,
+                                :credit_resumed,
+                                :queue_admission_caller
+                              ]
+
+  @response_transient_keys [
+    :alias_url,
+    :alias_created,
+    :alias_candidate,
+    :headers,
+    :content_type,
+    :cookie_navigation,
+    :referrer_url,
+    :robots_nofollow,
+    :before_publish,
+    :json_span,
+    :css_revision
+  ]
+
+  @dispatch_transient_keys @response_transient_keys ++
+                             [
+                               :analysis,
+                               :interpretation,
+                               :prepared_request,
+                               :execution_lease,
+                               :crawler_deadline,
+                               :css_obligation_receipt,
+                               :credit_resumed
+                             ]
+
+  @retained_alias_transient_keys @analysis_transient_keys ++
+                                   @resource_transient_keys ++
+                                   [:prepared_request, :cookie_proof]
+
+  @page_metadata_transient_keys @execution_runtime_keys ++
+                                  @analysis_transient_keys ++
+                                  [
+                                    :scheduler_mode,
+                                    :cookie_proof,
+                                    :req_options,
+                                    :modifier,
+                                    :retrier,
+                                    :return_reservation,
+                                    :return_workspace,
+                                    :before_publish,
+                                    :credit_resumed
+                                  ]
+
+  @export_dispatch_transient_keys @execution_runtime_keys ++
+                                    @resource_transient_keys ++
+                                    [
+                                      :scheduler_mode,
+                                      :scheduler_kind,
+                                      :analysis,
+                                      :interpretation,
+                                      :headers,
+                                      :content_type,
+                                      :css_tokens,
+                                      :css_references,
+                                      :document_styles,
+                                      :before_publish,
+                                      :source_revision,
+                                      :source_entity_bytes
+                                    ]
+
+  @interpretation_transient_keys [
+    :target_handle,
+    :source_revision,
+    :body_resource,
+    :page_resource,
+    :css_obligation_receipt,
+    :cookie_proof,
+    :scheduler_claim,
+    :url,
+    :scope,
+    :generation,
+    :queue,
+    :queue_owner,
+    :queue_name,
+    :force,
+    :execution_lease,
+    :crawler_deadline,
+    :run_deadline,
+    :deadline,
+    :modifier,
+    :req_options,
+    :user_agent,
+    :site,
+    :credentials,
+    :cookie_site,
+    :cookie_navigation,
+    :retrier,
+    :workers,
+    :interval,
+    :timeout,
+    :attempt_timeout,
+    :run_timeout
+  ]
+
+  @doc false
+  def default_keys do
+    @default_option_keys ++
+      Crawler.Limits.keys() ++
+      Map.keys(Crawler.Cookies.limits())
+  end
+
+  @doc false
+  def strip_execution(opts), do: Map.drop(opts, @execution_transient_keys)
+
+  @doc false
+  def strip_dispatch(opts), do: Map.drop(opts, @dispatch_transient_keys)
+
+  @doc false
+  def strip_retained_alias(opts), do: Map.drop(opts, @retained_alias_transient_keys)
+
+  @doc false
+  def strip_page_metadata(opts), do: Map.drop(opts, @page_metadata_transient_keys)
+
+  @doc false
+  def strip_export_dispatch(opts), do: Map.drop(opts, @export_dispatch_transient_keys)
+
+  @doc false
+  def strip_css_runner(opts), do: Map.drop(opts, @execution_runtime_keys)
+
+  @doc false
+  def strip_interpretation(opts), do: Map.drop(opts, @interpretation_transient_keys)
 
   @doc """
   Takes the `url` argument and puts it in the `opts`.
@@ -132,43 +343,11 @@ defmodule Crawler.Options do
     end
   end
 
-  defp scope(%{scope: scope}), do: scope
-  defp scope(%{generation: {_incarnation, scope, _revision}}), do: scope
-  defp scope(_opts), do: scope()
+  defp scope(%{scope: scope}, _env), do: scope
+  defp scope(%{generation: {_incarnation, scope, _revision}}, _env), do: scope
+  defp scope(_opts, env), do: Map.get(env, :scope, @scope)
 
-  defp assets, do: Application.get_env(:crawler, :assets, @assets)
-  defp javascript_goal, do: Application.get_env(:crawler, :javascript_goal, @javascript_goal)
-  defp save_to, do: Application.get_env(:crawler, :save_to, @save_to)
-  defp workers, do: Application.get_env(:crawler, :workers, @workers)
-  defp interval, do: Application.get_env(:crawler, :interval, @interval)
-  defp max_depths, do: Application.get_env(:crawler, :max_depths, @max_depths)
-  defp max_pages, do: Application.get_env(:crawler, :max_pages, @max_pages)
-  defp timeout, do: Application.get_env(:crawler, :timeout, @timeout)
-  defp retries, do: Application.get_env(:crawler, :retries, @retries)
-
-  defp retry_base_delay,
-    do: Application.get_env(:crawler, :retry_base_delay, @retry_base_delay)
-
-  defp store, do: Application.get_env(:crawler, :store, @store)
-  defp force, do: Application.get_env(:crawler, :force, @force)
-  defp scope, do: Application.get_env(:crawler, :scope, @scope)
-  defp user_agent, do: Application.get_env(:crawler, :user_agent, @user_agent)
-  defp url_filter, do: Application.get_env(:crawler, :url_filter, @url_filter)
-  defp retrier, do: Application.get_env(:crawler, :retrier, @retrier)
-  defp modifier, do: Application.get_env(:crawler, :modifier, @modifier)
-  defp req_options, do: Application.get_env(:crawler, :req_options, @req_options)
-  defp scraper, do: Application.get_env(:crawler, :scraper, @scraper)
-  defp parser, do: Application.get_env(:crawler, :parser, @parser)
-  defp encode_uri, do: Application.get_env(:crawler, :encode_uri, @encode_uri)
-  defp queue, do: Application.get_env(:crawler, :queue, @queue)
-  defp respect_robots, do: Application.get_env(:crawler, :respect_robots, @respect_robots)
-  defp max_body, do: Application.get_env(:crawler, :max_body, @max_body)
-
-  defp allow_private_hosts,
-    do: Application.get_env(:crawler, :allow_private_hosts, @allow_private_hosts)
-
-  defp allow_unpinned_transport,
-    do: Application.get_env(:crawler, :allow_unpinned_transport, @allow_unpinned_transport)
+  defp scope(opts), do: scope(opts, %{scope: Application.get_env(:crawler, :scope, @scope)})
 
   defp validate_booleans!(opts) do
     for key <- [:allow_private_hosts, :allow_unpinned_transport] do

@@ -57,6 +57,20 @@ defmodule Crawler.Store.DecodedSource do
   @context_workspace 201_216
   @max_count 134_217_727
   @max_bytes 1_125_899_906_842_623
+  @safe_policy %{
+    binary: :zero,
+    bitstring: :zero,
+    big_int: :zero,
+    float: 0,
+    reference: 0,
+    other: 0,
+    function: :reject,
+    list: 0,
+    tuple: :zero,
+    map_header: 0,
+    map_entry: :zero,
+    map_space: :linear_128
+  }
   @limit_keys [
     :max_bytes,
     :max_total_bytes,
@@ -414,7 +428,7 @@ defmodule Crawler.Store.DecodedSource do
   defp measure_context(%{content_type: type, headers: headers} = context, limit)
        when map_size(context) == 2 and (is_binary(type) or is_nil(type)) and
               (is_list(headers) or is_nil(headers)) do
-    with :ok <- safe_terms([{context, 0}], Retained.first_work(), 0),
+    with :ok <- safe_terms(context),
          {:ok, bytes} <- Retained.bytes(context, limit),
          true <- is_nil(headers) or proper_list?(headers) || {:error, :invalid_decode_context},
          do: {:ok, bytes}
@@ -425,58 +439,11 @@ defmodule Crawler.Store.DecodedSource do
   defp proper_list?([_ | tail]), do: proper_list?(tail)
   defp proper_list?(_), do: false
 
-  defp safe_terms(_, work, _) when work > 100_000, do: {:error, {:limit, :max_retained_bytes}}
-  defp safe_terms([], _, _), do: :ok
-
-  defp safe_terms([{_, depth} | _], _, _) when depth > 256,
-    do: {:error, {:limit, :max_retained_bytes}}
-
-  defp safe_terms([{:tuple, _, 0, _} | rest], work, space),
-    do: safe_terms(rest, work, space - 256)
-
-  defp safe_terms([{:tuple, term, index, depth} | rest], work, space),
-    do:
-      safe_terms(
-        [{elem(term, index - 1), depth + 1}, {:tuple, term, index - 1, depth} | rest],
-        work + 1,
-        space
-      )
-
-  defp safe_terms([{:map, iterator, depth, cost} | rest], work, space) do
-    case :maps.next(iterator) do
-      :none ->
-        safe_terms(rest, work, space - cost)
-
-      {key, value, next} ->
-        safe_terms(
-          [{key, depth + 1}, {value, depth + 1}, {:map, next, depth, cost} | rest],
-          work + 1,
-          space
-        )
-    end
-  end
-
-  defp safe_terms([{term, depth} | rest], work, space) do
-    cond do
-      is_function(term) ->
-        {:error, {:limit, :decoded_source_context_term}}
-
-      is_list(term) and term != [] ->
-        [head | tail] = term
-        safe_terms([{head, depth + 1}, {tail, depth} | rest], work + 1, space)
-
-      is_tuple(term) and space + 256 <= 65_536 ->
-        safe_terms([{:tuple, term, tuple_size(term), depth} | rest], work, space + 256)
-
-      is_map(term) and space + 512 + 128 * map_size(term) <= 65_536 ->
-        cost = 512 + 128 * map_size(term)
-        safe_terms([{:map, :maps.iterator(term), depth, cost} | rest], work, space + cost)
-
-      is_tuple(term) or is_map(term) ->
-        {:error, {:limit, :max_retained_bytes}}
-
-      true ->
-        safe_terms(rest, work + 1, space)
+  defp safe_terms(term) do
+    case Retained.walk([{term, 0}], 0, :infinity, @safe_policy) do
+      {:ok, _bytes} -> :ok
+      {:error, :function} -> {:error, {:limit, :decoded_source_context_term}}
+      {:error, _limit} -> {:error, {:limit, :max_retained_bytes}}
     end
   end
 

@@ -3,6 +3,8 @@ defmodule Crawler.Dispatcher do
   Dispatches requests to a queue for crawling.
   """
 
+  alias Crawler.DispatchPort
+  alias Crawler.Options
   alias Crawler.Store
 
   @doc """
@@ -21,32 +23,12 @@ defmodule Crawler.Dispatcher do
   keep the parent's redirect target or response headers.
   """
   def dispatch(request, opts) do
-    opts =
-      opts
-      |> Enum.into(%{})
-      |> Map.drop([
-        :alias_url,
-        :alias_created,
-        :alias_candidate,
-        :headers,
-        :content_type,
-        :cookie_navigation,
-        :referrer_url,
-        :robots_nofollow,
-        :before_publish,
-        :json_span,
-        :css_revision,
-        :analysis,
-        :interpretation,
-        :prepared_request,
-        :execution_lease,
-        :crawler_deadline
-      ])
+    opts = opts |> Enum.into(%{}) |> Options.strip_dispatch()
 
     result =
       case request do
-        {_, _link, _, url} -> Crawler.crawl_reference(url, opts)
-        {_, url} -> Crawler.crawl_reference(url, opts)
+        {_, _link, _, url} -> DispatchPort.crawl_reference(url, opts)
+        {_, url} -> DispatchPort.crawl_reference(url, opts)
       end
 
     report_limit(result)

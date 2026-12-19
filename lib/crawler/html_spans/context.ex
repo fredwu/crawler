@@ -1,7 +1,7 @@
 defmodule Crawler.HTMLSpans.Context do
   @moduledoc false
 
-  alias Crawler.HTMLSpans
+  alias Crawler.HTMLSpans.Util
 
   # A node with its name, a part of the source, its stack cell, and its depth cell.
   @node_words 22
@@ -197,7 +197,7 @@ defmodule Crawler.HTMLSpans.Context do
         {ctx.html_depths, depths, new?}
       end
 
-    {name_words, name_bytes} = HTMLSpans.copied_name(tag)
+    {name_words, name_bytes} = Util.copied_name(tag)
     extra = if new_key?, do: @map_key_words, else: 0
     held_words = prev_words + @node_words + extra + name_words
     held_bytes = prev_bytes + name_bytes
@@ -354,7 +354,7 @@ defmodule Crawler.HTMLSpans.Context do
   end
 
   defp held(tag, {words, bytes}) do
-    {name_words, name_bytes} = HTMLSpans.copied_name(tag)
+    {name_words, name_bytes} = Util.copied_name(tag)
     {words + @node_words + name_words, bytes + name_bytes}
   end
 
