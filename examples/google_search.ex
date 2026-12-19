@@ -9,7 +9,14 @@ defmodule Crawler.Example.GoogleSearch do
   @site_url "https://www.google.com/search?"
   @search_term "github web scrapers in Elixir"
   @timeout 5_000
-  @forwarded_opts [:req_options, :respect_robots, :scope, :user_agent]
+  @forwarded_opts [
+    :allow_private_hosts,
+    :allow_unpinned_transport,
+    :req_options,
+    :respect_robots,
+    :scope,
+    :user_agent
+  ]
 
   @doc """
   Runs the search crawl and returns the scraped GitHub projects.
@@ -17,7 +24,8 @@ defmodule Crawler.Example.GoogleSearch do
   Live Google Search endpoints disallow `/search` in `robots.txt`. By default,
   `Crawler` obeys `robots.txt` (`respect_robots: true`) and uses its default
   user agent. Pass `:url`, `:req_options`, or `respect_robots: false` to target
-  a test fixture or an explicitly permitted endpoint.
+  a test fixture or an explicitly permitted endpoint, or call `run_demo/1` for
+  a self-contained offline run.
 
   ## Options
 
@@ -27,6 +35,11 @@ defmodule Crawler.Example.GoogleSearch do
   - `:req_options` - options forwarded to `Req` (for example, a test adapter).
   - `:respect_robots` - whether to enforce `robots.txt`. Defaults to the
     configured `Crawler` setting (`true`).
+  - `:allow_private_hosts` - whether to allow loopback or private-network hosts.
+    Defaults to `Crawler`'s default (`false`).
+  - `:allow_unpinned_transport` - whether to allow custom `Req` adapters or
+    transports that bypass DNS IP pinning. Defaults to `Crawler`'s default
+    (`false`).
   - `:user_agent` - custom user agent string. Defaults to `Crawler`'s default.
   - `:scope` - crawl scope for isolating concurrent runs.
   """
@@ -39,6 +52,23 @@ defmodule Crawler.Example.GoogleSearch do
     after
       Agent.stop(data)
     end
+  end
+
+  @doc """
+  Runs the example against an in-memory fixture without making network calls.
+
+  Live Google Search disallows `/search` in `robots.txt` under Crawler's
+  default `respect_robots: true` setting. Use `run_demo/1` to run the example
+  out of the box.
+  """
+  def run_demo(opts \\ []) do
+    defaults = [
+      respect_robots: false,
+      allow_unpinned_transport: true,
+      req_options: [adapter: &demo_adapter/1]
+    ]
+
+    run(Keyword.merge(defaults, opts))
   end
 
   defp crawl(data, timeout, run_opts) do
@@ -70,6 +100,25 @@ defmodule Crawler.Example.GoogleSearch do
 
   defp search_url do
     @site_url <> URI.encode_query(%{"q" => @search_term})
+  end
+
+  defp demo_adapter(request) do
+    body =
+      case {request.url.host, request.url.path} do
+        {"www.google.com", "/search"} ->
+          ~s(<a href="https://github.com/fredwu/crawler">crawler</a>)
+
+        {"github.com", "/fredwu/crawler"} ->
+          """
+          <div id="repository-container-header"><strong><a>crawler</a></strong></div>
+          <div class="Layout-sidebar"><p class="f4">A web crawler in Elixir.</p></div>
+          """
+
+        _ ->
+          ""
+      end
+
+    {request, Req.Response.new(status: 200, headers: [{"content-type", "text/html"}], body: body)}
   end
 
   defp allowed_domains(url) when is_binary(url) do

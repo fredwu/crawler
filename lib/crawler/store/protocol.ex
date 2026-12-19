@@ -688,11 +688,18 @@ defmodule Crawler.Store.Protocol do
   end
 
   def begin_execution(server, opts, deadline, observer) do
+    opts = Map.new(opts)
+
     request =
       {:begin_execution, opts |> with_limits() |> Map.put(:execution_observer, observer),
        deadline}
 
-    with_credit(server, %{crawler_deadline: deadline}, fn _ ->
+    wait_opts =
+      opts
+      |> Map.take([:attempt_timeout])
+      |> Map.put(:crawler_deadline, deadline)
+
+    with_credit(server, wait_opts, fn _ ->
       call(server, request, :infinity)
     end)
   end
@@ -925,8 +932,8 @@ defmodule Crawler.Store.Protocol do
 
   defp pre_lease_wait(max_wait, attempt_timeout, %{kind: :attempt}, remaining)
        when is_integer(attempt_timeout) and attempt_timeout > 0 do
-    half = div(attempt_timeout, 2)
-    requeue_in = if remaining > half, do: remaining - half + 1, else: remaining
+    target = div(attempt_timeout - 1, 2)
+    requeue_in = if remaining > target, do: remaining - target, else: remaining
     if is_integer(max_wait), do: min(max_wait, requeue_in), else: requeue_in
   end
 

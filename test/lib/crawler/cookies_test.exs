@@ -721,6 +721,36 @@ defmodule Crawler.CookiesTest do
     assert Cookies.header(valid, url) == "a!#$%&'*+-.^_`|~09AZaz=val ue; empty="
   end
 
+  test "internal jar cache fields do not consume the max_cookie_jar_bytes quota" do
+    url = "https://sub.example.com/account/settings"
+    header = "session=" <> String.duplicate("x", 64) <> "; Path=/account"
+
+    jar = Cookies.store(nil, url, [header])
+    [stored] = Cookies.entries(jar)
+    cache_fields = [:seq, :normalized_domain, :site, :pair_bytes, :path_length]
+    expected_bytes = :erlang.external_size(Map.drop(stored, cache_fields))
+
+    assert jar.bytes == expected_bytes
+    assert Jar.cookie_size(stored) == expected_bytes
+    assert Jar.retained_cost(jar) > jar.bytes
+
+    {exact, exact_outcome} =
+      Cookies.store_result(nil, url, [header], %{max_cookie_jar_bytes: expected_bytes})
+
+    assert exact_outcome.status == :ok
+    assert exact_outcome.evicted == 0
+    assert exact.bytes == expected_bytes
+    assert Cookies.header(exact, url) == "session=" <> String.duplicate("x", 64)
+
+    {evicted, evicted_outcome} =
+      Cookies.store_result(nil, url, [header], %{max_cookie_jar_bytes: expected_bytes - 1})
+
+    assert evicted_outcome.status == :limited
+    assert evicted_outcome.limits == [:max_cookie_jar_bytes]
+    assert evicted_outcome.evicted == 1
+    assert Cookies.header(evicted, url) == nil
+  end
+
   test "partitioned cookies require secure, https, and a non-empty registrable partition key" do
     page = %{site: "https://example.com/start", navigation: false}
 

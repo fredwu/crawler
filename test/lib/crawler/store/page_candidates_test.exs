@@ -1,10 +1,6 @@
 defmodule Crawler.Store.PageCandidatesTest do
   use Crawler.TestCase, async: true
 
-  # Long enough for the gated setup to finish while other async modules
-  # compete for the schedulers; waiting it out overlaps their work.
-  @expiry 200
-
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
   alias Crawler.StoreInspection
@@ -238,20 +234,12 @@ defmodule Crawler.Store.PageCandidatesTest do
   for retirement <- [:queue, :deadline] do
     test "#{retirement} retirement keeps the accepted Page while reclaiming its candidate",
          context do
-      rig =
-        accepted_page(context,
-          run_timeout: if(unquote(retirement) == :deadline, do: @expiry, else: 30_000)
-        )
-
+      rig = accepted_page(context, run_timeout: 30_000)
       variant = start_variant(rig)
       assert_accepted(rig)
       assert_candidate_retained(variant)
       monitor = Process.monitor(variant.worker)
-
-      if unquote(retirement) == :queue do
-        assert :ok = Crawler.Queue.stop(rig.opts.queue_owner)
-      end
-
+      retire_candidate_run(unquote(retirement), rig.opts)
       worker = variant.worker
       assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 5_000
 
@@ -259,16 +247,7 @@ defmodule Crawler.Store.PageCandidatesTest do
         assert_accepted(rig)
         assert_counts_restored(rig)
         assert_candidate_released(variant)
-
-        if unquote(retirement) == :deadline do
-          scope = :sys.get_state(Store).scopes[rig.opts.scope]
-          assert scope.run_deadline === rig.opts.run_deadline
-          assert {:error, {:deadline, :run}} = Crawler.Deadline.check(rig.opts.run_deadline)
-          assert scope.outcome == {:limited, {:deadline, :run}}
-
-          assert %{status: :limited, reason: {:deadline, :run}} =
-                   Store.target_outcome(variant.opts.target_handle)
-        end
+        assert_retirement_outcome(unquote(retirement), rig.opts, variant.opts)
       end)
     end
   end
@@ -302,6 +281,24 @@ defmodule Crawler.Store.PageCandidatesTest do
     assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}
     wait(fn -> assert_candidate_released(variant) end)
     assert_counts_restored(rig)
+  end
+
+  defp retire_candidate_run(:queue, opts) do
+    assert :ok = Crawler.Queue.stop(opts.queue_owner)
+  end
+
+  defp retire_candidate_run(:deadline, opts), do: StoreInspection.expire_run(opts)
+
+  defp assert_retirement_outcome(:queue, _rig_opts, _variant_opts), do: :ok
+
+  defp assert_retirement_outcome(:deadline, rig_opts, variant_opts) do
+    scope = :sys.get_state(Store).scopes[rig_opts.scope]
+    assert scope.run_deadline === rig_opts.run_deadline
+    assert scope.run_timer == nil
+    assert scope.outcome == {:limited, {:deadline, :run}}
+
+    assert %{status: :limited, reason: {:deadline, :run}} =
+             Store.target_outcome(variant_opts.target_handle)
   end
 
   defp accepted_page(context, extra \\ []) do

@@ -239,7 +239,9 @@ defmodule Crawler.QueueTicketsTest do
         :eval_string,
         [
           """
-          Application.put_all_env(crawler: [allow_private_hosts: true, allow_unpinned_transport: true])
+          Application.put_all_env(
+            crawler: [allow_private_hosts: true, allow_unpinned_transport: true]
+          )
           {:ok, _} = Application.ensure_all_started(:crawler)
           {:ok, borrowed} = OPQ.init(worker: Crawler.Dispatcher.Worker, workers: 1)
           :ok = Crawler.QueueTickets.attach(borrowed, 2)
@@ -260,6 +262,78 @@ defmodule Crawler.QueueTicketsTest do
 
     assert {{:absent, 1, :absent, {:error, {:queue_unusable, :ticket_authority_lost}},
              {:error, {:queue_unusable, :ticket_authority_lost}}}, _} = result
+  end
+
+  test "handoff survives a post-QueueTickets startup failure and clears on full startup" do
+    vm = Crawler.QuietVM.boot()
+    on_exit(fn -> Crawler.QuietVM.stop(vm) end)
+
+    {:ok, _} = :peer.call(vm, :application, :ensure_all_started, [:elixir], :infinity)
+
+    result =
+      :peer.call(
+        vm,
+        Code,
+        :eval_string,
+        [
+          """
+          Application.put_all_env(
+            crawler: [allow_private_hosts: true, allow_unpinned_transport: true]
+          )
+          {:ok, _} = Application.ensure_all_started(:crawler)
+          {:ok, borrowed} = OPQ.init(worker: Crawler.Dispatcher.Worker, workers: 1)
+          :ok = Crawler.QueueTickets.attach(borrowed, 2)
+          {:ok, 1} = Crawler.QueueTickets.ensure(borrowed, 1)
+          :ok = Application.stop(:crawler)
+          blocker = spawn(fn -> receive do :stop -> :ok end end)
+          Process.register(blocker, Crawler.Store)
+          failed_start = Application.ensure_all_started(:crawler)
+          after_failure = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
+          Process.unregister(Crawler.Store)
+          send(blocker, :stop)
+          {:ok, _} = Application.ensure_all_started(:crawler)
+          after_success = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
+          attach_result = Crawler.QueueTickets.attach(borrowed, 2)
+          ensure_result = Crawler.QueueTickets.ensure(borrowed, 1)
+          {failed_start, map_size(after_failure), after_success, attach_result, ensure_result}
+          """,
+          []
+        ],
+        :infinity
+      )
+
+    assert {{{:error, {:crawler, _}}, 1, :absent,
+             {:error, {:queue_unusable, :ticket_authority_lost}},
+             {:error, {:queue_unusable, :ticket_authority_lost}}}, _} = result
+  end
+
+  test "frontier ready_count counts ready jobs in one run up to max_queue_tickets" do
+    frontier = Crawler.Frontier.new(%{max_queue_tickets: 4})
+    scope = make_ref()
+    queue = self()
+    authority = {scope, {make_ref(), scope, make_ref()}, queue}
+
+    frontier =
+      Enum.reduce(1..6, frontier, fn index, acc ->
+        url = "https://tickets.test/#{index}"
+        job = Crawler.Job.new(:fetch, authority, logical_key: url, opts: %{url: url})
+        identity = %Crawler.Job.Identity{representation: url, interpretation: url}
+        charge = %{metadata: 0, payload: 0}
+        {:accepted, _job, next} = Crawler.Frontier.admit(acc, job, identity, charge)
+        next
+      end)
+
+    assert Crawler.Frontier.ready_count(frontier, queue) == 4
+    assert Crawler.Frontier.ready?(frontier, queue)
+
+    {:ok, _claim, _job, frontier} = Crawler.Frontier.checkout(frontier, queue)
+    {:ok, _claim, _job, frontier} = Crawler.Frontier.checkout(frontier, queue)
+    {:ok, _claim, _job, frontier} = Crawler.Frontier.checkout(frontier, queue)
+    assert Crawler.Frontier.ready_count(frontier, queue) == 3
+
+    {:retired, frontier} = Crawler.Frontier.retire_run(frontier, {scope, elem(authority, 1)})
+    assert Crawler.Frontier.ready_count(frontier, queue) == 0
+    refute Crawler.Frontier.ready?(frontier, queue)
   end
 
   test "acknowledgement emits one coalesced credit signal until scheduling checks again", %{

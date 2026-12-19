@@ -2,6 +2,7 @@ defmodule Crawler.Sitemap.Document do
   @moduledoc false
 
   alias Crawler.Analysis
+  alias Crawler.Analysis.Budget
   alias Crawler.Charset
   alias Crawler.Sitemap.Document.Scanner
   alias Crawler.Sitemap.Document.State
@@ -17,11 +18,14 @@ defmodule Crawler.Sitemap.Document do
     try do
       State.check_deadline!(deadline)
       State.bound!(byte_size(body), limits.max_body, :max_body)
-      state = State.initial(limits, document_url, State.new_budget(limits), deadline)
-      text = decode_body(body, limits, deadline)
+      budget = State.new_budget(limits)
+      {text, budget} = decode_body(body, limits, deadline, budget)
+      decoded_retained = budget.retained
       State.check_deadline!(deadline)
       State.bound!(byte_size(text), limits.max_body, :max_body)
+      state = State.initial(limits, document_url, budget, deadline)
       state = scan_text(text, state)
+      state = release_decoded(state, decoded_retained)
       State.check_deadline!(deadline)
       {:ok, State.document(state, byte_size(body), byte_size(text))}
     catch
@@ -42,18 +46,36 @@ defmodule Crawler.Sitemap.Document do
     end
   end
 
-  defp decode_body(body, limits, deadline) do
-    decode_budget = State.new_budget(Map.delete(limits, :budget_trace))
-
+  defp decode_body(body, limits, deadline, budget) do
     case Charset.control_document_result(
            body,
            %{max_body: limits.max_body, deadline: deadline},
-           decode_budget
+           budget
          ) do
-      {:ok, decoded, _budget} -> decoded
-      {:error, {:limit, _} = reason} -> throw({:document_error, reason})
-      {:error, {:deadline, _} = reason} -> throw({:document_error, reason})
-      {:error, _reason} -> throw({:document_error, :invalid_encoding})
+      {:ok, decoded, budget} -> {decoded, budget}
+      {:error, {:limit, _} = reason} -> State.document_error(reason)
+      {:error, {:deadline, _} = reason} -> State.document_error(reason)
+      {:error, _reason} -> State.document_error(:invalid_encoding)
+    end
+  end
+
+  defp release_decoded(state, 0), do: state
+
+  defp release_decoded(state, bytes) do
+    case Budget.refund(state.budget, bytes) do
+      {:ok, budget} ->
+        %{
+          state
+          | budget: budget,
+            prior_retained: state.prior_retained - bytes,
+            working_bytes: 0,
+            peak_working_bytes:
+              max(state.peak_working_bytes + bytes, budget.peak - state.output_bytes),
+            peak_analysis_bytes: budget.peak
+        }
+
+      {:error, reason} ->
+        State.document_error(reason)
     end
   end
 

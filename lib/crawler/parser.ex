@@ -46,8 +46,8 @@ defmodule Crawler.Parser do
   ingestion error is returned without calling the scraper.
 
   A custom parser can use `parse_links/3` with its own link handler. Crawled
-  data is also available asynchronously; see the
-  [README](https://github.com/fredwu/crawler#usage).
+  data is also available asynchronously; see
+  [Running Crawls](guides/running-crawls.md).
 
   ## Examples
 

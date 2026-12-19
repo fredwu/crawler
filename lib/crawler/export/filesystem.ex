@@ -1,10 +1,3 @@
-if is_nil(Process.whereis(Mix.State)) do
-  Enum.each(
-    ["policy.ex", "registry.ex", "journal.ex", "gate.ex"],
-    &Code.require_file(Path.join([__DIR__, "filesystem", &1]))
-  )
-end
-
 defmodule Crawler.Export.Filesystem do
   @moduledoc false
   # Bounded, exclusive filesystem staging under an isolated directory.
@@ -866,10 +859,20 @@ defmodule Crawler.Export.Filesystem do
 
   defp verify_linked(journal, area, path, full, id, digest, size) do
     with :ok <- Policy.raw_matches(full, id),
-         :ok <- verify_file(full, id, size, digest),
          {:ok, journal} <- Journal.append(journal, {:entry, area, path, id}) do
-      {:ok, id, digest, journal}
+      verify_linked_file(journal, full, id, digest, size)
     else
+      {:error, reason} ->
+        _ = Policy.raw_delete(full)
+        {:error, reason, journal}
+    end
+  end
+
+  defp verify_linked_file(journal, full, id, digest, size) do
+    case verify_file(full, id, size, digest) do
+      :ok ->
+        {:ok, id, digest, journal}
+
       {:error, reason} ->
         _ = Policy.raw_delete(full)
         {:error, reason, journal}

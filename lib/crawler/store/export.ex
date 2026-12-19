@@ -528,7 +528,7 @@ defmodule Crawler.Store.Export do
         expected_group_versions,
         bound,
         edges,
-        edges_digest \\ nil
+        edges_digest
       ) do
     with :ok <- admitting(state),
          {:ok, row} <- active_target(state, target) do
@@ -552,12 +552,6 @@ defmodule Crawler.Store.Export do
 
   defp edges(bound, edges, digest) when is_map(edges) and is_binary(digest) do
     if digest === bound.edges_digest,
-      do: :ok,
-      else: {:error, :changed_occurrence_collection}
-  end
-
-  defp edges(bound, edges, nil) when is_map(edges) do
-    if Plan.edge_digest(edges) === bound.edges_digest,
       do: :ok,
       else: {:error, :changed_occurrence_collection}
   end

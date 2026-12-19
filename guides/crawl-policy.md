@@ -16,7 +16,8 @@ Crawler enforces network safety by default across pages, redirects, subresources
 - CGNAT: `100.64.0.0/10`
 - IPv6 unique-local addresses (`fc00::/7`, including AWS IPv6 metadata `fd00:ec2::254`)
 - Multicast, reserved, documentation, and benchmarking ranges
-- IPv4-mapped IPv6 (`::ffff:0:0/96`), deprecated IPv4-compatible IPv6, and NAT64 (`64:ff9b::/96`) addresses wrapping any non-global IPv4 address
+- IPv4-mapped IPv6 (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) addresses wrapping any non-global IPv4 address
+- Deprecated IPv4-compatible IPv6 addresses (`::a.b.c.d`), rejected unconditionally
 
 Set `allow_private_hosts: true` only when intentionally crawling local or private-network targets.
 
@@ -47,7 +48,7 @@ With `respect_robots: true` (the default):
 
 - Crawler fetches `robots.txt` once per origin and scope. The product token of `:user_agent` selects the matching rule group.
 - A `4xx` response allows crawling that origin.
-- A `5xx` response or transport failure disallows that origin for `:robots_failure_ttl` milliseconds, after which the next check re-fetches `robots.txt`.
+- Non-`2xx`/non-`4xx` responses, transport failures, and invalid `robots.txt` encodings (`:invalid_robots_encoding`) disallow that origin for `:robots_failure_ttl` milliseconds, after which the next check re-fetches `robots.txt`.
 - Redirects to disallowed URLs are refused.
 - Crawler discovers and crawls sitemaps listed in the seed site's `robots.txt` (sitemap indexes, text lists, and RSS/Atom feeds). Sitemap files do not consume `:max_pages` slots.
 - Page-level `nofollow`, meta robots directives, and `X-Robots-Tag` headers are honoured.
@@ -87,4 +88,4 @@ The redacted `outcome` map contains `:status` (`:ok` or `:limited`), `:processed
 Crawler follows up to 5 redirects per request. Every redirect hop must pass the URL filter, robots policy, and network safety checks before being fetched.
 
 - Pass `req_options: [redirect: false]` to return redirect responses instead of following them.
-- Passing `:follow_redirects` raises `ArgumentError`; use `:redirect`.
+- Passing `:follow_redirects` in `:req_options` returns `{:error, {:request_preparation, :unsupported_follow_redirects}}` from `Crawler.crawl/2` (and raises `ArgumentError` on direct low-level request helpers); use `:redirect`.

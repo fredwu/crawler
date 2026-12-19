@@ -251,10 +251,10 @@ defmodule Crawler.Store.Server.Exports do
          state,
          opts,
          job,
-         {:refresh_discovered, epoch, target, version, groups, bound, edges}
+         {:refresh_discovered, epoch, target, version, groups, bound, edges, edges_digest}
        ),
        do:
-         Crawler.Store.ExportRun.refresh_discovered(
+         Crawler.Store.ExportRun.Refresh.refresh_discovered(
            state,
            opts,
            job,
@@ -263,7 +263,8 @@ defmodule Crawler.Store.Server.Exports do
            version,
            groups,
            bound,
-           edges
+           edges,
+           edges_digest
          )
 
   defp export_funded_command(state, opts, job, {:source, epoch, operation, type, final_url}) do
@@ -310,25 +311,6 @@ defmodule Crawler.Store.Server.Exports do
            bound,
            edges,
            edges_digest
-         )
-
-  defp export_funded_command(
-         state,
-         opts,
-         job,
-         {:discovered, epoch, version, groups, bound, edges}
-       ),
-       do:
-         Crawler.Store.ExportRun.discovered(
-           state,
-           opts,
-           epoch,
-           job.id,
-           version,
-           groups,
-           bound,
-           edges,
-           nil
          )
 
   defp export_funded_command(state, _opts, _job, _command),

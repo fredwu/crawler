@@ -637,6 +637,36 @@ defmodule Crawler.SitemapTest do
     assert locations(index) == {[], ["child.xml"]}
   end
 
+  test "transcoded sitemaps share one analysis budget across decoding and scanning" do
+    entries = String.duplicate("<url><loc>https://example.com/page-0123456789</loc></url>", 200)
+    header = ~s(<?xml version="1.0" encoding="ISO-8859-1"?><urlset>)
+    latin1 = header <> "<title>caf" <> <<0xE9>> <> "</title>" <> entries <> "</urlset>"
+    utf8 = header <> "<title>café</title>" <> entries <> "</urlset>"
+    utf16 = <<0xFF, 0xFE>> <> :unicode.characters_to_binary(utf8, :utf8, {:utf16, :little})
+    url = "https://example.test/control.xml"
+    defaults = Limits.defaults()
+
+    assert {:ok, utf8_doc} = Document.parse(utf8, url, defaults)
+    assert {:ok, latin1_doc} = Document.parse(latin1, url, defaults)
+    assert {:ok, utf16_doc} = Document.parse(utf16, url, defaults)
+
+    for doc <- [latin1_doc, utf16_doc] do
+      assert doc.stats.output_bytes == utf8_doc.stats.output_bytes
+      assert doc.stats.analysis_bytes == doc.stats.output_bytes
+      assert doc.stats.working_bytes == 0
+      assert doc.stats.prior_analysis_bytes == 0
+      assert doc.stats.peak_analysis_bytes >= utf8_doc.stats.peak_analysis_bytes + byte_size(utf8)
+    end
+
+    tight = %{defaults | max_analysis_bytes: utf8_doc.stats.peak_analysis_bytes}
+    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(latin1, url, tight)
+    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(utf16, url, tight)
+
+    decoder_tight = %{defaults | max_analysis_bytes: 1_024}
+    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(latin1, url, decoder_tight)
+    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(utf16, url, decoder_tight)
+  end
+
   defp locations(body) do
     case Document.parse(body, "https://example.test/control.xml", Limits.defaults()) do
       {:ok, %{entries: entries}} ->

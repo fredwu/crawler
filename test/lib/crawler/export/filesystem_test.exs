@@ -5,8 +5,6 @@ defmodule Crawler.Export.FilesystemTest do
 
   alias Crawler.Export.Filesystem, as: FS
 
-  @source Path.expand("../../../../lib/crawler/export/filesystem.ex", __DIR__)
-
   setup do
     root = Path.join(Crawler.TestHelpers.physical_tmp(), "crawler-fs-test-" <> random())
     File.mkdir!(root)
@@ -1281,6 +1279,8 @@ defmodule Crawler.Export.FilesystemTest do
     receive do :never -> :ok end
     """
 
+    ebin = FS |> :code.which() |> to_string() |> Path.dirname()
+
     port =
       Port.open(
         {:spawn_executable, System.find_executable("elixir")},
@@ -1288,7 +1288,7 @@ defmodule Crawler.Export.FilesystemTest do
           :binary,
           :exit_status,
           :stderr_to_stdout,
-          args: ["-r", @source, "-e", code, "--", root, Atom.to_string(window)],
+          args: ["-pa", ebin, "-e", code, "--", root, Atom.to_string(window)],
           env: [{~c"ERL_FLAGS", ~c"+S 4:4"}]
         ]
       )
@@ -1301,7 +1301,7 @@ defmodule Crawler.Export.FilesystemTest do
           stderr_to_stdout: true
         )
 
-      if status == 0 and String.contains?(command, root) and String.contains?(command, @source) do
+      if status == 0 and String.contains?(command, root) and String.contains?(command, ebin) do
         System.cmd("kill", ["-KILL", Integer.to_string(pid)], stderr_to_stdout: true)
       end
     end)

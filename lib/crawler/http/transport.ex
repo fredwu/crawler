@@ -73,7 +73,8 @@ defmodule Crawler.HTTP.Transport do
 
     returned =
       returned
-      |> restore_uri(transport_uri, uri)
+      |> Map.put(:url, uri)
+      |> Map.put(:headers, request.headers)
       |> restore_callbacks(request)
       |> restore_pool_options(request)
 
@@ -137,7 +138,7 @@ defmodule Crawler.HTTP.Transport do
 
     options
     |> Req.Finch.pool_options()
-    |> Keyword.merge(Map.get(options, :finch, []))
+    |> FinchAdapter.merge_pool_options(Map.get(options, :finch, []))
     |> Keyword.update(
       :conn_opts,
       [skip_target_validation: true],

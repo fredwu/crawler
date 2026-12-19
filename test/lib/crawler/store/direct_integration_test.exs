@@ -2,7 +2,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
   use ExUnit.Case, async: true
 
   # Long enough for the gated setup to finish while other modules run.
-  @expiry 180
+  @expiry 700
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -86,7 +86,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
     opts = options(scope, plug: {Req.Test, name})
     first = Task.async(fn -> Fetcher.fetch(opts) end)
     assert_receive {:direct_transport, executor}
-    duplicate = Task.async(fn -> Fetcher.fetch(%{opts | attempt_timeout: 60}) end)
+    duplicate = Task.async(fn -> Fetcher.fetch(%{opts | attempt_timeout: 150}) end)
     assert {:error, {:deadline, :attempt}} = Task.await(duplicate)
     assert Process.alive?(executor)
     assert length(StoreInspection.owned_by(:sys.get_state(Store).scheduler.claims, scope)) == 1
@@ -272,10 +272,24 @@ defmodule Crawler.Store.DirectIntegrationTest do
       |> Plug.Conn.send_resp(200, "one")
     end)
 
-    opts = options(scope, plug: {Req.Test, name}) |> Map.put(:run_timeout, @expiry)
+    opts = Map.put(options(scope, [plug: {Req.Test, name}], 5_000), :run_timeout, @expiry)
     assert %Page{} = Fetcher.fetch(opts)
-    assert {:error, {:deadline, :run}} = Fetcher.fetch(%{opts | url: "https://direct.test/held"})
+    scope_deadline = :sys.get_state(Store).scopes[scope].run_deadline
+
+    held =
+      Task.async(fn ->
+        Fetcher.fetch(%{opts | url: "https://direct.test/held", run_timeout: 5_000})
+      end)
+
+    on_exit(fn -> if Process.alive?(held.pid), do: Process.exit(held.pid, :kill) end)
     assert_receive {:run_transport, executor}
+    state = :sys.get_state(Store)
+    lease = Map.fetch!(state.execution_workers, executor)
+    assert state.scopes[scope].run_deadline === scope_deadline
+    assert state.executions[lease].deadline === scope_deadline
+    monitor = Process.monitor(executor)
+    assert {:error, {:deadline, :run}} = Task.await(held)
+    assert_receive {:DOWN, ^monitor, :process, ^executor, _reason}
     refute Process.alive?(executor)
 
     wait(fn ->

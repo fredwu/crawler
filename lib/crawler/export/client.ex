@@ -115,8 +115,14 @@ defmodule Crawler.Export.Client do
         {:refresh_candidate, epoch, target, version, descriptor, memberships}
       )
 
-  def refresh_discovered(opts, epoch, target, version, groups, bound, edges),
-    do: command(opts, {:refresh_discovered, epoch, target, version, groups, bound, edges})
+  def refresh_discovered(opts, epoch, target, version, groups, bound, edges, digest \\ nil) do
+    digest = edge_digest(edges, digest)
+
+    command(
+      opts,
+      {:refresh_discovered, epoch, target, version, groups, bound, edges, digest}
+    )
+  end
 
   # A command whose manifest growth other work's credit blocks is not applied
   # and is sent again within the caller's deadline.
@@ -263,15 +269,13 @@ defmodule Crawler.Export.Client do
     do: command(opts, {:candidate, epoch, version, descriptor, memberships})
 
   def discovered(opts, epoch, version, groups, bound, edges, digest \\ nil) do
-    digest =
-      cond do
-        is_binary(digest) and byte_size(digest) == 32 -> digest
-        is_map(edges) -> Crawler.Export.Plan.edge_digest(edges)
-        true -> nil
-      end
-
+    digest = edge_digest(edges, digest)
     command(opts, {:discovered, epoch, version, groups, bound, edges, digest})
   end
+
+  defp edge_digest(_edges, digest) when is_binary(digest) and byte_size(digest) == 32, do: digest
+  defp edge_digest(edges, _digest) when is_map(edges), do: Crawler.Export.Plan.edge_digest(edges)
+  defp edge_digest(_edges, _digest), do: nil
 
   defp target_reply(opts, command),
     do: Store.with_credit(opts, fn _retry? -> target_reply_once(opts, command) end)

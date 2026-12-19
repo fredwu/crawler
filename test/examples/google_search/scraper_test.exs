@@ -24,7 +24,7 @@ defmodule Crawler.Example.GoogleSearch.ScraperTest do
           "https://github.com/fredwu/crawler",
           "https://github.com:8443/fredwu/crawler"
         ] do
-      page = %Page{url: url, body: @body, opts: %{results_agent: data}}
+      page = %Page{url: url, body: @body, opts: %{results_agent: data, content_type: "text/html"}}
 
       assert {:ok, ^page} = Scraper.scrape(page)
 
@@ -50,7 +50,7 @@ defmodule Crawler.Example.GoogleSearch.ScraperTest do
           "/github.com/project",
           nil
         ] do
-      page = %Page{url: url, body: @body, opts: %{results_agent: data}}
+      page = %Page{url: url, body: @body, opts: %{results_agent: data, content_type: "text/html"}}
 
       assert {:ok, ^page} = Scraper.scrape(page)
       assert Agent.get(data, & &1) == initial
@@ -61,10 +61,23 @@ defmodule Crawler.Example.GoogleSearch.ScraperTest do
     page = %Page{
       url: "https://github.com.evil.test/project",
       body: :not_html,
-      opts: %{results_agent: data}
+      opts: %{results_agent: data, content_type: "text/html"}
     }
 
     assert {:ok, ^page} = Scraper.scrape(page)
     assert Agent.get(data, & &1) == initial
+  end
+
+  test "skips pages with a missing or non-HTML content type", %{data: data, initial: initial} do
+    for opts <- [
+          %{results_agent: data},
+          %{results_agent: data, content_type: nil},
+          %{results_agent: data, content_type: "text/plain"}
+        ] do
+      page = %Page{url: "https://github.com/fredwu/crawler", body: @body, opts: opts}
+
+      assert {:ok, ^page} = Scraper.scrape(page)
+      assert Agent.get(data, & &1) == initial
+    end
   end
 end

@@ -2,7 +2,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
   use ExUnit.Case, async: true
 
   # Long enough for the gated setup to finish while other modules run.
-  @expiry 180
+  @expiry 750
 
   import Crawler.TestHelpers, only: [wait: 1]
   alias Crawler.Store

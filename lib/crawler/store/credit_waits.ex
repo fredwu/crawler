@@ -218,7 +218,26 @@ defmodule Crawler.Store.CreditWaits do
   end
 
   defp wait(state, lease, arena, run, %{press?: press?} = flags) do
+    newly_pressed? = press? and not state.resources.arenas[arena].pressed?
     state = leave(state, arena)
+
+    if newly_pressed? do
+      resources = state.resources |> Resources.press(arena) |> Resources.granted(arena)
+
+      credit = %{
+        state.credit
+        | asked: Map.delete(state.credit.asked, arena),
+          tried: Map.delete(state.credit.tried, arena),
+          version: state.credit.version + 1
+      }
+
+      {:retry, %{state | resources: resources, credit: credit}}
+    else
+      register_arena_wait(state, lease, arena, run, flags)
+    end
+  end
+
+  defp register_arena_wait(state, lease, arena, run, %{press?: press?} = flags) do
     ancestors = ancestors(state, state.executions[lease].observer)
     state = Enum.reduce(ancestors, state, &block(&2, &1, {:child, run}))
     resources = Resources.await(state.resources, arena)

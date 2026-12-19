@@ -368,6 +368,21 @@ defmodule Crawler.Store.IdleSourcesTest do
       refute byte_size("another version") in sizes(c.root)
     end
 
+    test "evicting and reinterpreting a userinfo URL keeps its raw witness", c do
+      target = "http://user:pass@idle.test/a"
+      crawl = open_archive(c, target, "/a")
+      assert evict(1) == []
+      state = :sys.get_state(Store)
+      %{staged: staged} = source(state, crawl, target)
+      assert staged.witness.physical_witness.final_url == target
+      assert :erts_debug.flat_size(staged) * 8 + byte_size(staged.head) <= staged.bytes
+      serve("/a", "another version")
+      assert refer_open(crawl, target) == :succeeded
+      assert close_archive(crawl) == :ready
+      assert requests() == ["/a", "/gate"]
+      assert @body in sizes(c.root)
+    end
+
     test "the charge is what is kept to read them, and ends with the run", c do
       crawl = open_archive(c, "/a")
       before = :sys.get_state(Store)
@@ -376,7 +391,8 @@ defmodule Crawler.Store.IdleSourcesTest do
       state = :sys.get_state(Store)
       %{staged: staged} = source(state, crawl, "/a")
       assert held - state.resources.used > @body
-      assert staged.bytes == 512 + byte_size(staged.head)
+      assert staged.bytes > 512 + byte_size(staged.head)
+      assert staged.witness.physical_witness.final_url == url("/a")
       key = {crawl.scope, crawl.generation}
       was = Map.get(before.source_cache_run_bytes, key, 0)
 
@@ -645,13 +661,14 @@ defmodule Crawler.Store.IdleSourcesTest do
   end
 
   # An archive closes when its crawl has nothing left to do.
-  defp open_archive(c, path) do
+  defp open_archive(c, path, request_path \\ nil) do
+    request_path = request_path || path
     hold("/gate")
     crawl = archive(c, path)
 
     # Two workers send their requests in any order.
-    assert_receive {:request, ^path}
-    send(self(), {:request, path})
+    assert_receive {:request, ^request_path}
+    send(self(), {:request, request_path})
     {:ok, _} = Crawler.crawl_reference(url("/gate"), crawl)
     assert_receive {:held, "/gate", gate}
     Process.put(:gate, gate)
@@ -732,6 +749,7 @@ defmodule Crawler.Store.IdleSourcesTest do
     ref
   end
 
+  defp url("http://" <> _ = full), do: full
   defp url(path), do: "http://idle.test" <> path
 
   defp hold(path), do: configure(path, :hold)

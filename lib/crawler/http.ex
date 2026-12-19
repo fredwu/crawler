@@ -22,6 +22,8 @@ defmodule Crawler.HTTP do
     * `{:limit, key}` - a body, decoding, or accounting limit was reached
     * `{:encoding, name}` - the content-coding is not supported or is corrupt
     * `{:redirect_rejected, url}` - a redirect target was refused
+    * `{:ssrf_blocked, target}` - a host or resolved address was blocked by the network policy
+    * `{:unpinned_transport, kind}` - an unpinned transport option was rejected
     * `{:transport, exception}` - the adapter or a request step failed
     * `{:rejected, reason}` - crawl state refused the response
   """

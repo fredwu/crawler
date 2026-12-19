@@ -750,6 +750,74 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert :sys.get_state(Store).credit.released_since_wake == 0
   end
 
+  test "pressure escalation transitions an arena to pressed and wakes immediately" do
+    margin = div(:sys.get_state(Store).resources.limit, 8)
+    _holder = start(free_credit() - 2 * margin)
+    requester = start(0)
+    needed = free_credit() - div(margin, 2)
+    assert needed > margin
+
+    started = System.monotonic_time(:millisecond)
+
+    result =
+      run(requester, fn owned ->
+        opts = Map.put(owned, :crawler_deadline, Crawler.Deadline.after_ms(5_000, :attempt))
+        Store.reserve_resource(opts, :scratch, needed)
+      end)
+
+    elapsed = System.monotonic_time(:millisecond) - started
+    assert {:ok, _receipt} = result
+    assert elapsed < 2_500
+  end
+
+  test "first await_credit with press? returns retry once and sleeps on repeat" do
+    {first, _second} = start_pair()
+
+    assert run(first, fn %{execution_lease: lease} ->
+             flags = %{press?: true, restart: nil}
+             first_reply = GenServer.call(Store, {:await_credit, lease, make_ref(), flags})
+             second_reply = GenServer.call(Store, {:await_credit, lease, make_ref(), flags})
+             {first_reply, second_reply}
+           end) == {:retry, :ok}
+  end
+
+  test "begin_execution forwards attempt_timeout so pre-lease waits wake at half attempt" do
+    test = self()
+    fake = spawn_link(fn -> fake_begin_server(test, 1) end)
+    deadline = Crawler.Deadline.after_ms(400, :attempt)
+
+    assert Crawler.Store.Protocol.begin_execution(
+             fake,
+             %{attempt_timeout: 400},
+             deadline,
+             nil
+           ) == {:error, :requeued}
+
+    assert_receive {:begin_attempt, 1, first_rem}
+    assert_receive {:begin_attempt, 2, second_rem}
+    assert first_rem > 200
+    assert second_rem < 200
+    assert second_rem > 0
+  end
+
+  defp fake_begin_server(test, attempt) do
+    receive do
+      {:"$gen_call", from, {:begin_execution, _opts, deadline}} ->
+        send(test, {:begin_attempt, attempt, Crawler.Deadline.remaining(deadline)})
+        reply = if attempt == 1, do: {:error, :credit_busy}, else: {:error, :requeued}
+        GenServer.reply(from, reply)
+        fake_begin_server(test, attempt + 1)
+
+      {:"$gen_call", from, {:await_credit, nil, _ref, _flags}} ->
+        GenServer.reply(from, {:ok, :infinity})
+        fake_begin_server(test, attempt)
+
+      {:"$gen_call", from, {:end_credit_wait, nil, _ref}} ->
+        GenServer.reply(from, :ok)
+        fake_begin_server(test, attempt)
+    end
+  end
+
   # Two executions that hold almost everything and leave 20 MB to neither.
   defp start_pair(limits \\ %{}) do
     share = div(free_credit(), 2) - 4_000_000

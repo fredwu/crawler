@@ -129,9 +129,9 @@ defmodule Crawler.Frontier.Claims do
   def take_wakeups(state, batch \\ 64) when is_integer(batch) and batch > 0,
     do: take_wakeups(state, batch, [])
 
-  def ready?(state, queue), do: ready_count(state, queue) > 0
+  def ready?(state, queue), do: count_ready(state, queue, 1) > 0
 
-  def ready_count(state, queue), do: Ring.size(Map.get(state.queues, queue, Ring.new()))
+  def ready_count(state, queue), do: count_ready(state, queue, state.limits.max_queue_tickets)
 
   def await_notification(state, id) do
     case state.jobs[id] do
@@ -403,6 +403,81 @@ defmodule Crawler.Frontier.Claims do
 
       {:ok, queue, ring} ->
         take_wakeups(%{state | wakeups: ring}, remaining - 1, [queue | queues])
+    end
+  end
+
+  defp count_ready(state, queue, cap) when cap > 0 do
+    case Map.get(state.queues, queue) do
+      nil -> 0
+      ring -> count_ring_ready(state, queue, :gb_trees.iterator(ring.order), cap, 0)
+    end
+  end
+
+  defp count_ring_ready(_state, _queue, _iter, cap, acc) when acc >= cap, do: cap
+
+  defp count_ring_ready(state, queue, iter, cap, acc) do
+    case :gb_trees.next(iter) do
+      :none ->
+        acc
+
+      {_seq, key, next_iter} ->
+        acc = acc + run_ready_count(state.runs[key], queue, cap - acc)
+        count_ring_ready(state, queue, next_iter, cap, acc)
+    end
+  end
+
+  defp run_ready_count(nil, _queue, _limit), do: 0
+  defp run_ready_count(%{retired?: true}, _queue, _limit), do: 0
+
+  defp run_ready_count(run, queue, limit) do
+    case run.dirs[queue] do
+      nil -> 0
+      dir -> dir_ready_count(run, dir, limit)
+    end
+  end
+
+  defp dir_ready_count(run, dir, limit) do
+    used = run.completed + run.reserved
+    count = min(Index.size(dir.controls), limit)
+    count = count + count_index_groups(dir.groups, dir.counted, -1, limit - count)
+    count = count + count_index_groups(dir.groups, dir.reserved, used - 1, limit - count)
+    count + count_index_groups(dir.groups, dir.fresh, used, limit - count)
+  end
+
+  defp count_index_groups(_groups, _index, _used, 0), do: 0
+
+  defp count_index_groups(groups, index, used, limit) do
+    iter = :gb_trees.iterator_from({used + 1, 0}, index.classes)
+    count_group_iter(groups, iter, used, limit, 0)
+  end
+
+  defp count_group_iter(_groups, _iter, _used, limit, acc) when acc >= limit, do: limit
+
+  defp count_group_iter(groups, iter, used, limit, acc) do
+    case :gb_trees.next(iter) do
+      :none ->
+        acc
+
+      {_place, group_key, next_iter} ->
+        group_index = Map.fetch!(groups, group_key)
+        added = count_eligible(group_index, used, limit - acc)
+        count_group_iter(groups, next_iter, used, limit, acc + added)
+    end
+  end
+
+  defp count_eligible(index, -1, limit), do: min(Index.size(index), limit)
+
+  defp count_eligible(index, used, limit) do
+    iter = :gb_trees.iterator_from({used + 1, 0}, index.classes)
+    count_entries(iter, limit, 0)
+  end
+
+  defp count_entries(_iter, limit, acc) when acc >= limit, do: limit
+
+  defp count_entries(iter, limit, acc) do
+    case :gb_trees.next(iter) do
+      :none -> acc
+      {_place, _id, next_iter} -> count_entries(next_iter, limit, acc + 1)
     end
   end
 end

@@ -3,10 +3,14 @@ defmodule Crawler.Export.IsolatedOwnerTest do
   # this VM and can run beside other modules.
   use ExUnit.Case, async: true
 
+  alias Crawler.Deadline
   alias Crawler.IsolatedOwnerHelpers
+
+  @moduletag timeout: 120_000
 
   # A child VM boots the full code path before it runs its case.
   @watchdog 30_000
+  @max_concurrency 2
 
   @cases [
     {"unproved cleanup keeps publication success and bounded recovery after disposal",
@@ -34,18 +38,18 @@ defmodule Crawler.Export.IsolatedOwnerTest do
     File.chmod!(root, 0o700)
     on_exit(fn -> File.rm_rf!(root) end)
 
-    children =
-      for {_name, module, function, file} <- @cases do
-        path = Path.expand(file, __DIR__)
-        {function, IsolatedOwnerHelpers.start(root, module, function, path)}
-      end
-
-    deadline = Crawler.Deadline.after_ms(@watchdog)
-
     results =
-      Map.new(children, fn {function, child} ->
-        {function, await_case(child, deadline)}
-      end)
+      @cases
+      |> Task.async_stream(
+        fn {_name, module, function, file} ->
+          path = Path.expand(file, __DIR__)
+          {function, run_case(root, module, function, path)}
+        end,
+        max_concurrency: @max_concurrency,
+        timeout: :infinity,
+        ordered: false
+      )
+      |> Map.new(fn {:ok, result} -> result end)
 
     %{results: results}
   end
@@ -61,7 +65,10 @@ defmodule Crawler.Export.IsolatedOwnerTest do
     end
   end
 
-  defp await_case(child, deadline) do
+  defp run_case(root, module, function, path) do
+    child = IsolatedOwnerHelpers.start(root, module, function, path, register_on_exit: false)
+    deadline = Deadline.after_ms(@watchdog)
+
     try do
       assert :ok = IsolatedOwnerHelpers.await(child, deadline)
       :ok

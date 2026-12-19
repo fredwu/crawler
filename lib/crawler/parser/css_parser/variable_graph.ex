@@ -3,15 +3,17 @@ defmodule Crawler.Parser.CssParser.VariableGraph do
 
   alias Crawler.Analysis.Budget
 
-  @defaults [max_work: 100_000, max_pictures: 10_000, max_depth: 256]
-  @max_adopt_depth 256
+  @default_max_depth 256
+  @defaults [max_work: 100_000, max_pictures: 10_000, max_depth: @default_max_depth]
+  @adopt_depth_multiplier 6
+  @adopt_depth_overhead 32
 
   def run_result(sheets, fallbacks?, opts, budget) do
     state = initial(fallbacks?, opts, budget)
 
     try do
       state = hold(state, 4096)
-      state = %{state | budget: adopt(sheets, state.budget)}
+      state = %{state | budget: adopt(sheets, state.budget, max_adopt_depth(state.limits))}
       state = Enum.reduce(sheets, state, &index_sheet/2)
       state = hold(state, Budget.cost(:list_cell, length(state.uses)))
       uses = Enum.reverse(state.uses)
@@ -385,74 +387,78 @@ defmodule Crawler.Parser.CssParser.VariableGraph do
     %{state | budget: budget, held: state.held + bytes}
   end
 
+  defp max_adopt_depth(%{max_depth: max_depth}) do
+    max(max_depth, @default_max_depth) * @adopt_depth_multiplier + @adopt_depth_overhead
+  end
+
   # Inputs can arrive from a cache snapshot rather than a lexical ledger. Adopt
   # their backing conservatively while avoiding repeated charges for shared terms
   # or sub-binaries from the same backing within a sheet field.
-  defp adopt(_term, %{limit: :infinity} = budget), do: budget
+  defp adopt(_term, %{limit: :infinity} = budget, _max_depth), do: budget
 
-  defp adopt(sheets, budget) when is_list(sheets) do
+  defp adopt(sheets, budget, max_depth) when is_list(sheets) do
     {budget, _terms} =
       Enum.reduce(sheets, {budget, MapSet.new()}, fn sheet, {budget, terms} ->
         budget = take!(Budget.charge(budget, Budget.cost(:list_cell) + Budget.cost(:frame)))
-        adopt_sheet(sheet, budget, terms)
+        adopt_sheet(sheet, max_depth, budget, terms)
       end)
 
     budget
   end
 
-  defp adopt(term, budget) do
-    {budget, _terms, _backings} = adopt_term(term, 0, budget, MapSet.new(), MapSet.new())
+  defp adopt(term, budget, max_depth) do
+    {budget, _terms, _backings} = adopt_term(term, max_depth, budget, MapSet.new(), MapSet.new())
     budget
   end
 
-  defp adopt_sheet(sheet, budget, terms) when is_map(sheet) do
+  defp adopt_sheet(sheet, max_depth, budget, terms) when is_map(sheet) do
     budget = take!(Budget.charge(budget, 128 + Budget.cost(:map_entry, map_size(sheet))))
-    adopt_sheet_fields(:maps.iterator(sheet), budget, terms)
+    adopt_sheet_fields(:maps.iterator(sheet), max_depth - 1, budget, terms)
   end
 
-  defp adopt_sheet(other, budget, terms) do
-    {budget, terms, _backings} = adopt_term(other, 1, budget, terms, MapSet.new())
+  defp adopt_sheet(other, max_depth, budget, terms) do
+    {budget, terms, _backings} = adopt_term(other, max_depth - 1, budget, terms, MapSet.new())
     {budget, terms}
   end
 
-  defp adopt_sheet_fields(iterator, budget, terms) do
+  defp adopt_sheet_fields(iterator, remaining, budget, terms) do
     case :maps.next(iterator) do
       :none ->
         {budget, terms}
 
       {key, value, next} ->
-        {budget, terms, _backings} = adopt_term(key, 1, budget, terms, MapSet.new())
-        {budget, terms, _backings} = adopt_term(value, 1, budget, terms, MapSet.new())
-        adopt_sheet_fields(next, budget, terms)
+        {budget, terms, _backings} = adopt_term(key, remaining, budget, terms, MapSet.new())
+        {budget, terms, _backings} = adopt_term(value, remaining, budget, terms, MapSet.new())
+        adopt_sheet_fields(next, remaining, budget, terms)
     end
   end
 
-  defp adopt_term(_term, depth, _budget, _terms, _backings) when depth > @max_adopt_depth,
+  defp adopt_term(_term, remaining, _budget, _terms, _backings) when remaining < 0,
     do: throw({:css_graph_budget, {:limit, :analysis_depth}})
 
-  defp adopt_term(term, _depth, budget, terms, backings) when is_binary(term) do
+  defp adopt_term(term, _remaining, budget, terms, backings) when is_binary(term) do
     adopt_binary(term, budget, terms, backings)
   end
 
-  defp adopt_term([], _depth, budget, terms, backings), do: {budget, terms, backings}
+  defp adopt_term([], _remaining, budget, terms, backings), do: {budget, terms, backings}
 
-  defp adopt_term([head | tail], depth, budget, terms, backings) do
+  defp adopt_term([head | tail], remaining, budget, terms, backings) do
     budget = take!(Budget.charge(budget, Budget.cost(:list_cell) + Budget.cost(:frame)))
-    {budget, terms, backings} = adopt_term(head, depth + 1, budget, terms, backings)
-    adopt_term(tail, depth, budget, terms, backings)
+    {budget, terms, backings} = adopt_term(head, remaining - 1, budget, terms, backings)
+    adopt_term(tail, remaining, budget, terms, backings)
   end
 
-  defp adopt_term(term, depth, budget, terms, backings) when is_map(term) do
+  defp adopt_term(term, remaining, budget, terms, backings) when is_map(term) do
     budget = take!(Budget.charge(budget, 128 + Budget.cost(:map_entry, map_size(term))))
-    adopt_map(:maps.iterator(term), depth, budget, terms, backings)
+    adopt_map(:maps.iterator(term), remaining, budget, terms, backings)
   end
 
-  defp adopt_term(term, depth, budget, terms, backings) when is_tuple(term) do
+  defp adopt_term(term, remaining, budget, terms, backings) when is_tuple(term) do
     budget = take!(Budget.charge(budget, 32 + 8 * tuple_size(term)))
-    adopt_tuple(term, 0, depth, budget, terms, backings)
+    adopt_tuple(term, 0, remaining, budget, terms, backings)
   end
 
-  defp adopt_term(_term, _depth, budget, terms, backings), do: {budget, terms, backings}
+  defp adopt_term(_term, _remaining, budget, terms, backings), do: {budget, terms, backings}
 
   defp adopt_binary(term, budget, terms, backings) do
     size = byte_size(term)
@@ -476,27 +482,27 @@ defmodule Crawler.Parser.CssParser.VariableGraph do
     end
   end
 
-  defp adopt_map(iterator, depth, budget, terms, backings) do
+  defp adopt_map(iterator, remaining, budget, terms, backings) do
     case :maps.next(iterator) do
       :none ->
         {budget, terms, backings}
 
       {key, value, next} ->
-        {budget, terms, backings} = adopt_term(key, depth + 1, budget, terms, backings)
-        {budget, terms, backings} = adopt_term(value, depth + 1, budget, terms, backings)
-        adopt_map(next, depth, budget, terms, backings)
+        {budget, terms, backings} = adopt_term(key, remaining - 1, budget, terms, backings)
+        {budget, terms, backings} = adopt_term(value, remaining - 1, budget, terms, backings)
+        adopt_map(next, remaining, budget, terms, backings)
     end
   end
 
-  defp adopt_tuple(tuple, index, _depth, budget, terms, backings)
+  defp adopt_tuple(tuple, index, _remaining, budget, terms, backings)
        when index == tuple_size(tuple),
        do: {budget, terms, backings}
 
-  defp adopt_tuple(tuple, index, depth, budget, terms, backings) do
+  defp adopt_tuple(tuple, index, remaining, budget, terms, backings) do
     {budget, terms, backings} =
-      adopt_term(elem(tuple, index), depth + 1, budget, terms, backings)
+      adopt_term(elem(tuple, index), remaining - 1, budget, terms, backings)
 
-    adopt_tuple(tuple, index + 1, depth, budget, terms, backings)
+    adopt_tuple(tuple, index + 1, remaining, budget, terms, backings)
   end
 
   defp take!({:ok, budget}), do: budget

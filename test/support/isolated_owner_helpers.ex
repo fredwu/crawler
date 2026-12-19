@@ -10,7 +10,7 @@ defmodule Crawler.IsolatedOwnerHelpers do
   @result_tag "CRAWLER_ISOLATED_OWNER"
   @output_limit 65_536
 
-  def start(parent_root, module, function, source) do
+  def start(parent_root, module, function, source, opts \\ []) do
     root =
       Path.join(parent_root, "#{function}-child-" <> Base.encode16(:crypto.strong_rand_bytes(8)))
 
@@ -71,7 +71,11 @@ defmodule Crawler.IsolatedOwnerHelpers do
 
     {:os_pid, pid} = Port.info(port, :os_pid)
     child = %{port: port, pid: pid, root: root, source: source, nonce: nonce}
-    ExUnit.Callbacks.on_exit(fn -> cleanup(child) end)
+
+    if Keyword.get(opts, :register_on_exit, true) do
+      ExUnit.Callbacks.on_exit(fn -> cleanup(child) end)
+    end
+
     child
   end
 

@@ -13,12 +13,12 @@ defmodule Crawler.Fetcher.UrlFilter do
 
   defmodule Spec do
     @moduledoc """
-    Defines a URL filter.
+    Defines a URL filter, called before each request and redirect.
 
     Return `{:ok, true}` to allow a URL or `{:ok, false}` to reject it with a
     policy warning. Return `{:error, reason}` when filtering fails. The initial
-    URL's error is returned unchanged by the policer, fetcher, and worker.
-    The default parser logs a fixed error message without the reason.
+    URL's error is returned unchanged by the fetcher and worker. The default
+    parser logs a fixed error message without the reason.
     """
 
     @type url :: String.t()

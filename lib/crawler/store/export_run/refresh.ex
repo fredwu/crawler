@@ -354,10 +354,31 @@ defmodule Crawler.Store.ExportRun.Refresh do
     end
   end
 
-  def refresh_discovered(state, opts, job, epoch, target, version, groups, bound, edges) do
+  def refresh_discovered(
+        state,
+        opts,
+        job,
+        epoch,
+        target,
+        version,
+        groups,
+        bound,
+        edges,
+        edges_digest
+      ) do
     case refresh_target(state, opts, job, epoch, target, version) do
       {:ok, _owner} ->
-        Staging.discovered(state, opts, epoch, target, version, groups, bound, edges)
+        Staging.discovered(
+          state,
+          opts,
+          epoch,
+          target,
+          version,
+          groups,
+          bound,
+          edges,
+          edges_digest
+        )
 
       :superseded ->
         superseded_refresh(state, opts, epoch, target, bound)

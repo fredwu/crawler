@@ -64,7 +64,7 @@ defmodule Crawler.Store.ExportRun do
                 groups,
                 bound,
                 edges,
-                edges_digest \\ nil
+                edges_digest
               ),
               to: Staging
 
@@ -98,7 +98,8 @@ defmodule Crawler.Store.ExportRun do
                 version,
                 groups,
                 bound,
-                edges
+                edges,
+                edges_digest
               ),
               to: Refresh
 

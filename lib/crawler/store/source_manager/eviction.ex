@@ -15,7 +15,7 @@ defmodule Crawler.Store.SourceManager.Eviction do
   @misses 8
   # Caches that one turn looks at. It goes on where the last turn ended.
   @look 64
-  @staged_host 512
+  @staged_host 1_024
   # Sources that one turn looks at when nothing else can help.
   @scan 256
 
@@ -65,40 +65,16 @@ defmodule Crawler.Store.SourceManager.Eviction do
 
   def staged_source(
         state,
-        %{run: run, operation: operation, head: head},
-        representation_id \\ nil
+        %{run: run, operation: operation, head: head} = staged,
+        _representation_id \\ nil
       ) do
-    with %{
-           failure: nil,
-           epoch: epoch,
-           helper: %{manifest: manifest, staged: %{^operation => plan}}
-         } <-
+    with %{failure: nil, epoch: epoch, helper: %{staged: %{^operation => plan}}} <-
            state.exports[run] do
-      witness = staged_witness(manifest.responses[representation_id], plan)
-      {:ok, %{epoch: epoch, plan: plan, head: head}, witness}
+      {:ok, %{epoch: epoch, plan: plan, head: head}, Map.get(staged, :witness)}
     else
       _ -> :error
     end
   end
-
-  defp staged_witness(
-         %{source_revision: revision, content_type: content_type, url: final_url},
-         plan
-       ) do
-    %{
-      source_revision: revision,
-      physical_final_url: final_url,
-      physical_witness: %{
-        revision: revision,
-        digest: plan.digest,
-        bytes: plan.bytes,
-        content_type: content_type,
-        final_url: final_url
-      }
-    }
-  end
-
-  defp staged_witness(_response, _plan), do: nil
 
   def give_up(state, domain, key) do
     case give_up_caches(state, domain) do
@@ -332,8 +308,33 @@ defmodule Crawler.Store.SourceManager.Eviction do
 
   defp staged_response(run, operation, source) do
     head = :erlang.term_to_binary(%{source.value | body: nil})
-    %{run: run, operation: operation, head: head, bytes: @staged_host + byte_size(head)}
+    witness = raw_witness(source.value)
+    bytes = @staged_host + byte_size(head) + witness_bytes(witness)
+    %{run: run, operation: operation, head: head, witness: witness, bytes: bytes}
   end
+
+  defp raw_witness(%{private: %{crawler_source_witness: %{} = physical} = private}) do
+    %{
+      source_revision: Map.get(private, :crawler_source_revision),
+      physical_final_url: Map.get(private, :crawler_url),
+      physical_witness: physical
+    }
+  end
+
+  defp raw_witness(_response), do: nil
+
+  defp witness_bytes(%{
+         physical_final_url: raw_url,
+         physical_witness: %{digest: digest, content_type: content_type, final_url: final_url}
+       }) do
+    binary_bytes(raw_url) + binary_bytes(digest) + binary_bytes(content_type) +
+      binary_bytes(final_url)
+  end
+
+  defp witness_bytes(_witness), do: 0
+
+  defp binary_bytes(value) when is_binary(value), do: byte_size(value)
+  defp binary_bytes(_value), do: 0
 
   defp relieve(state, _run, :none, _left), do: state
   defp relieve(state, _run, _pressure, 0), do: state

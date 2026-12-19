@@ -2,7 +2,7 @@ defmodule Crawler.RunStatusTest do
   use Crawler.TestCase, async: true
 
   # Long enough for the gated setup to finish while other modules run.
-  @expiry 200
+  @expiry 700
 
   alias Crawler.Options
   alias Crawler.Queue
@@ -395,7 +395,7 @@ defmodule Crawler.RunStatusTest do
       mode = unquote(mode)
       expired? = unquote(expired?)
       html(context, "/status/new-run", "new root")
-      timeout = if expired?, do: 150, else: 5_000
+      timeout = if expired?, do: @expiry, else: 5_000
       supplied = options(context, "/status/new-run", %{run_timeout: timeout})
       queue = paused_queue(supplied)
 

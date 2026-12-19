@@ -13,7 +13,15 @@ defmodule Crawler.Example.GoogleSearchTest do
 
     original =
       Enum.map(
-        [:scope, :queue, :timeout, :req_options, :respect_robots],
+        [
+          :scope,
+          :queue,
+          :timeout,
+          :req_options,
+          :respect_robots,
+          :allow_private_hosts,
+          :allow_unpinned_transport
+        ],
         &{&1, Application.fetch_env(:crawler, &1)}
       )
 
@@ -89,6 +97,7 @@ defmodule Crawler.Example.GoogleSearchTest do
     for {body, content_type} <- [
           {nil, "text/html"},
           {{:binary, <<1, 2, 3>>}, "text/html"},
+          {html, nil},
           {html, "application/json"},
           {<<0x89, 0x50, 0x4E, 0x47>>, "image/png"}
         ] do
@@ -124,6 +133,51 @@ defmodule Crawler.Example.GoogleSearchTest do
     }
 
     capture_io(fn -> assert GoogleSearch.run() == expected end)
+    assert_cleaned_up(context)
+  end
+
+  test "run_demo/1 works offline and run/1 forwards network safety opt-ins", context do
+    Application.put_env(:crawler, :allow_private_hosts, false)
+    Application.put_env(:crawler, :allow_unpinned_transport, false)
+    Application.put_env(:crawler, :respect_robots, true)
+
+    demo_scope = make_ref()
+    on_exit(fn -> Store.drop_scope(demo_scope) end)
+
+    demo_expected = %{
+      "crawler" => %{
+        url: "https://github.com/fredwu/crawler",
+        desc: "A web crawler in Elixir."
+      }
+    }
+
+    capture_io(fn ->
+      assert GoogleSearch.run_demo(scope: demo_scope) == demo_expected
+    end)
+
+    assert_raise MatchError, fn ->
+      GoogleSearch.run(
+        url: "https://localhost/search",
+        allow_unpinned_transport: true,
+        respect_robots: false,
+        req_options: [adapter: &local_search_response/1]
+      )
+    end
+
+    local_expected = %{
+      "crawler" => %{url: "https://github.com/fredwu/crawler", desc: "A local fixture."}
+    }
+
+    capture_io(fn ->
+      assert GoogleSearch.run(
+               url: "https://localhost/search",
+               allow_private_hosts: true,
+               allow_unpinned_transport: true,
+               respect_robots: false,
+               req_options: [adapter: &local_search_response/1]
+             ) == local_expected
+    end)
+
     assert_cleaned_up(context)
   end
 
@@ -329,6 +383,16 @@ defmodule Crawler.Example.GoogleSearchTest do
           receive(do: (:release -> :ok))
           response(request, ~s(<a href="#{project_url}">#{name}</a>))
       end
+    end
+  end
+
+  defp local_search_response(request) do
+    case {request.url.host, request.url.path} do
+      {"localhost", "/search"} ->
+        response(request, ~s(<a href="https://github.com/fredwu/crawler">crawler</a>))
+
+      {"github.com", "/fredwu/crawler"} ->
+        response(request, project_html("crawler", "A local fixture."))
     end
   end
 

@@ -89,6 +89,14 @@ defmodule Crawler.QueueTickets do
     :ok
   end
 
+  @doc false
+  def clear_handoff(roster_key \\ @roster_key) do
+    if :persistent_term.get(roster_key, :absent) != :absent,
+      do: :persistent_term.erase(roster_key)
+
+    :ok
+  end
+
   @impl true
   def init(opts) do
     defaults = Crawler.Limits.defaults()
@@ -116,9 +124,6 @@ defmodule Crawler.QueueTickets do
         Enum.each(handoff, fn {queue, enrollment} ->
           :ets.insert(roster_table, {queue, enrollment})
         end)
-
-        # Clear one-shot handoff only after startup validation succeeds.
-        if map_size(handoff) > 0, do: :persistent_term.erase(roster_key)
 
         entries =
           Map.new(roster, fn {queue, enrollment} ->

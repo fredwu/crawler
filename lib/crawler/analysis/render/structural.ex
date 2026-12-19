@@ -10,55 +10,98 @@ defmodule Crawler.Analysis.Render.Structural do
   alias Crawler.Parser.SourceMap
   alias Crawler.URL
 
-  @max_cached_base_tags 16
+  @max_cached_base_tags 1
 
   def structural_edits(occurrences, state) do
-    {attrs, base_cache} = collect_base_cache(state.analysis.regions)
-
-    entries =
-      Enum.reduce(
-        occurrences,
-        attrs + length(occurrences),
-        &(length(List.wrap(&1.integrity)) + &2)
-      )
-
-    hold = Budget.cost(:edit, entries) * 3
-
-    with {:ok, budget} <- Budget.reserve(state.budget, hold),
+    with {:ok, attrs, base_cache, cache_hold, budget} <-
+           collect_base_cache(state.analysis.regions, state.budget),
+         entries =
+           Enum.reduce(
+             occurrences,
+             attrs + length(occurrences),
+             &(length(List.wrap(&1.integrity)) + &2)
+           ),
+         hold = Budget.cost(:edit, entries) * 3,
+         {:ok, budget} <- Budget.reserve(budget, hold),
          {:ok, state} <-
            structural_edits_reserved(occurrences, base_cache, %{state | budget: budget}),
-         {:ok, budget} <- Budget.release(state.budget, hold),
+         {:ok, budget} <- Budget.release(state.budget, hold + cache_hold),
          do: {:ok, %{state | budget: budget}}
   end
 
-  defp collect_base_cache(regions) do
-    Enum.reduce(regions, {0, %{}}, fn
-      {id, %{kind: :html} = region}, {count, cache} ->
-        {added, entry} = cache_html_base_tags(region)
-        {count + added, Map.put(cache, id, entry)}
+  defp collect_base_cache(regions, budget) do
+    Enum.reduce_while(regions, {:ok, 0, %{}, 0, budget}, fn
+      {id, %{kind: :html} = region}, {:ok, count, cache, held, budget} ->
+        case cache_html_base_tags(region, budget) do
+          {:ok, added, entry, region_held, budget} ->
+            next = {:ok, count + added, Map.put(cache, id, entry), held + region_held, budget}
+            {:cont, next}
 
-      {id, %{kind: :xml} = region}, {count, cache} ->
-        tags = SourceRegion.tags(region)
-        added = Enum.reduce(tags, 0, &(base_attributes(&1) + &2))
-        {count + added, Map.put(cache, id, {:cached, tags})}
+          error ->
+            {:halt, error}
+        end
+
+      {_id, %{kind: :xml} = region}, {:ok, count, cache, held, budget} ->
+        added = Enum.reduce(SourceRegion.tags(region), 0, &(base_attributes(&1) + &2))
+        {:cont, {:ok, count + added, cache, held, budget}}
 
       _region, acc ->
-        acc
+        {:cont, acc}
     end)
   end
 
-  defp cache_html_base_tags(region) do
-    {attrs, _count, kept} =
+  defp cache_html_base_tags(region, budget) do
+    entry_cost = Budget.cost(:map_entry)
+    tag_cost = SourceRegion.read_scratch(region)
+
+    with {:ok, budget} <- Budget.reserve(budget, entry_cost) do
       region
       |> SourceRegion.tags("base")
-      |> Enum.reduce({0, 0, []}, fn tag, {attrs, count, kept} ->
-        next_kept = if count < @max_cached_base_tags, do: [tag | kept], else: nil
-        {attrs + base_attributes(tag), count + 1, next_kept}
-      end)
-
-    entry = if is_list(kept), do: {:cached, Enum.reverse(kept)}, else: :stream
-    {attrs, entry}
+      |> Enum.reduce_while(
+        {:ok, 0, 0, [], entry_cost, budget},
+        &accumulate_base_tag(&1, &2, tag_cost)
+      )
+      |> finish_html_base_cache()
+    end
   end
+
+  defp accumulate_base_tag(tag, {:ok, attrs, count, kept, held, budget}, tag_cost)
+       when count < @max_cached_base_tags do
+    case Budget.reserve(budget, tag_cost) do
+      {:ok, budget} ->
+        next =
+          {:ok, attrs + base_attributes(tag), count + 1, [tag | kept], held + tag_cost, budget}
+
+        {:cont, next}
+
+      error ->
+        {:halt, error}
+    end
+  end
+
+  defp accumulate_base_tag(tag, {:ok, attrs, count, kept, held, budget}, tag_cost)
+       when is_list(kept) do
+    release = count * tag_cost
+
+    case Budget.release(budget, release) do
+      {:ok, budget} ->
+        {:cont, {:ok, attrs + base_attributes(tag), count + 1, nil, held - release, budget}}
+
+      error ->
+        {:halt, error}
+    end
+  end
+
+  defp accumulate_base_tag(tag, {:ok, attrs, count, nil, held, budget}, _tag_cost) do
+    {:cont, {:ok, attrs + base_attributes(tag), count + 1, nil, held, budget}}
+  end
+
+  defp finish_html_base_cache({:ok, attrs, _count, kept, held, budget}) do
+    entry = if is_list(kept), do: {:cached, Enum.reverse(kept)}, else: :stream
+    {:ok, attrs, entry, held, budget}
+  end
+
+  defp finish_html_base_cache(error), do: error
 
   defp cached_base_tags(region, base_cache) do
     case Map.get(base_cache, region.id) do

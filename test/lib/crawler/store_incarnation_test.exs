@@ -373,6 +373,7 @@ defmodule Crawler.StoreIncarnationTest do
 
     Store.save_cookies(scope, old.url, ["retired=1"], generation, %{queue: queue})
     assert Store.cookie_header(scope, old.url, generation, %{queue: queue}) == nil
+    assert :ok = Store.ops_inc(scope, generation, queue)
     assert {:error, :stale} = StoreInspection.close_export(old)
     assert {:error, :stale} = Store.reserve_resource(old, :snapshot, 1)
   end

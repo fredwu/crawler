@@ -1265,7 +1265,15 @@ defmodule Crawler.Export.StageTest do
         {:ok, helper} = staged_copy(helper(runtime), export.epoch, second, plan, "second.etf")
 
         {:ok, helper, []} =
-          Export.discovered(helper, target, 1, %{}, %{bound | operation: second}, edges)
+          Export.discovered(
+            helper,
+            target,
+            1,
+            %{},
+            %{bound | operation: second},
+            edges,
+            Plan.edge_digest(edges)
+          )
 
         {:ok, 2, helper} = Export.candidate(helper, target, 1, descriptor, memberships)
         {:ok, helper} = staged_copy(helper, export.epoch, third, plan, "third.etf")
@@ -1284,7 +1292,8 @@ defmodule Crawler.Export.StageTest do
             2,
             memberships,
             next,
-            edges
+            edges,
+            Plan.edge_digest(edges)
           )
 
         ledger = Crawler.Store.ResourceManager.ledger(state)

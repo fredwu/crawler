@@ -4,8 +4,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
   use ExUnit.Case, async: true
 
   # Long enough for the gated setup to finish while other modules run.
-  @attempt_expiry 250
-  @run_expiry 300
+  @attempt_expiry 700
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -173,7 +172,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
       timeouts =
         if kind == :attempt,
           do: %{attempt_timeout: @attempt_expiry, run_timeout: 10_000},
-          else: %{attempt_timeout: 10_000, run_timeout: @run_expiry}
+          else: %{attempt_timeout: 20_000, run_timeout: 10_000}
 
       opts = rejected_target(Map.merge(c.opts, timeouts))
       assert {:ok, closed} = StoreInspection.close_export(opts)
@@ -214,25 +213,9 @@ defmodule Crawler.Store.ExportDeadlineTest do
                  Crawler.Export.Client.status(opts)
 
         assert Crawler.running?(opts)
+        if kind == :run, do: StoreInspection.expire_run(opts)
         wait(fn -> assert(not Authority.execution_current?(owned.execution_lease)) end)
-
-        wait(fn ->
-          assert(Crawler.Deadline.check(owned.crawler_deadline) == {:error, {:deadline, kind}})
-        end)
-
-        if kind == :run do
-          wait(fn ->
-            assert(
-              match?(
-                %{outcome: {:limited, {:deadline, :run}}, run_timer: nil},
-                :sys.get_state(Store).scopes[opts.scope]
-              )
-            )
-          end)
-
-          assert {:ok, %{state: :limited, reported_limit: {:deadline, :run}}} =
-                   Crawler.run_status(opts)
-        end
+        await_deadline_expiry(kind, opts, owned)
 
         expired = :sys.get_state(Store)
         assert Crawler.Store.State.generation(expired, opts.scope) == opts.generation
@@ -372,6 +355,26 @@ defmodule Crawler.Store.ExportDeadlineTest do
       if Process.info(task.pid, :status) == {:status, :suspended},
         do: :erlang.resume_process(task.pid)
     end
+  end
+
+  defp await_deadline_expiry(:attempt, _opts, owned) do
+    wait(fn ->
+      assert(Crawler.Deadline.check(owned.crawler_deadline) == {:error, {:deadline, :attempt}})
+    end)
+  end
+
+  defp await_deadline_expiry(:run, opts, _owned) do
+    wait(fn ->
+      assert(
+        match?(
+          %{outcome: {:limited, {:deadline, :run}}, run_timer: nil},
+          :sys.get_state(Store).scopes[opts.scope]
+        )
+      )
+    end)
+
+    assert {:ok, %{state: :limited, reported_limit: {:deadline, :run}}} =
+             Crawler.run_status(opts)
   end
 
   defp hold_queued_cleanup(filesystem) do

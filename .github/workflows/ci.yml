@@ -34,7 +34,7 @@ jobs:
         run: mix compile --force --warnings-as-errors
       - name: Check module cross-references
         run: |
-          test "$(mix xref graph --no-compile --format cycles)" = "No cycles found"
+          mix xref graph --no-compile --format cycles --fail-above 0
           mix xref graph --no-compile --label compile-connected --fail-above 0
       - name: Check formatting
         run: mix format --check-formatted

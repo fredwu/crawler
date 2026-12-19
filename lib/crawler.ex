@@ -69,8 +69,12 @@ defmodule Crawler do
     ]
 
     case Supervisor.start_link(children, strategy: :rest_for_one, name: Crawler) do
-      {:ok, pid} -> {:ok, pid, {:crawler_app_state, roster_table}}
-      error -> error
+      {:ok, pid} ->
+        Crawler.QueueTickets.clear_handoff()
+        {:ok, pid, {:crawler_app_state, roster_table}}
+
+      error ->
+        error
     end
   end
 

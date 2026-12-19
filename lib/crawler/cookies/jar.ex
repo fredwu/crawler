@@ -4,6 +4,7 @@ defmodule Crawler.Cookies.Jar do
   alias Crawler.Cookies.PublicSuffix
 
   @metadata_bytes 4_096
+  @internal_fields [:seq, :normalized_domain, :site, :pair_bytes, :path_length]
   @defaults %{
     max_cookies: 3_000,
     max_cookies_per_site: 180,
@@ -252,7 +253,7 @@ defmodule Crawler.Cookies.Jar do
     end
   end
 
-  def cookie_size(cookie), do: :erlang.external_size(Map.delete(cookie, :seq))
+  def cookie_size(cookie), do: :erlang.external_size(Map.drop(cookie, @internal_fields))
 
   defp entry_cost(cookie), do: @metadata_bytes + 8 * :erlang.external_size(cookie)
 

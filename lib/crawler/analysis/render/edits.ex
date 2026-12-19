@@ -286,28 +286,37 @@ defmodule Crawler.Analysis.Render.Edits do
 
     case child_edits do
       [{{0, size}, value}] when size > 0 ->
-        case Regions.attribute_value_span(state.analysis, child, size) do
-          {:ok, span} ->
-            hold = Budget.cost(:edit, 4) + 32 * byte_size(value) + 512
-            escaped = Escape.attribute_escape(value)
-            esc_size = byte_size(escaped)
-            peak_hold = max(hold, Budget.heap(@mapped_words + Budget.binary_words(esc_size) + 2))
-            net_words = Budget.binary_words(esc_size) + 2
-            bytes = Budget.binary_bytes(esc_size)
-
-            with {:ok, budget} <- check_scratch_peak(state.budget, peak_hold),
-                 {:ok, budget} <- Budget.grow(budget, net_words, bytes) do
-              {:cont, {:ok, [{span, escaped} | edits], %{state | budget: budget}}}
-            else
-              error -> {:halt, error}
-            end
-
-          :fallback ->
-            reduce_built_child_full(child, child_edits, edits, state)
-        end
+        reduce_single_built_child_edit(child, child_edits, size, value, edits, state)
 
       _other ->
         reduce_built_child_full(child, child_edits, edits, state)
+    end
+  end
+
+  defp reduce_single_built_child_edit(child, child_edits, size, value, edits, state) do
+    case Regions.attribute_value_span(state.analysis, child, size) do
+      {:ok, span} ->
+        reduce_attribute_child_edit(span, value, edits, state)
+
+      :fallback ->
+        reduce_built_child_full(child, child_edits, edits, state)
+    end
+  end
+
+  defp reduce_attribute_child_edit(span, value, edits, state) do
+    hold = Budget.cost(:edit, 4) + 32 * byte_size(value) + 512
+
+    with {:ok, budget} <- check_scratch_peak(state.budget, hold),
+         escaped = Escape.attribute_escape(value),
+         esc_size = byte_size(escaped),
+         peak_hold = max(hold, Budget.heap(@mapped_words + Budget.binary_words(esc_size) + 2)),
+         net_words = Budget.binary_words(esc_size) + 2,
+         bytes = Budget.binary_bytes(esc_size),
+         {:ok, budget} <- check_scratch_peak(budget, peak_hold),
+         {:ok, budget} <- Budget.grow(budget, net_words, bytes) do
+      {:cont, {:ok, [{span, escaped} | edits], %{state | budget: budget}}}
+    else
+      error -> {:halt, error}
     end
   end
 

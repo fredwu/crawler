@@ -114,10 +114,19 @@ Pass a module to `:store` that implements `add_page_data/3` (matching `Crawler.S
 
 ## Complete example
 
-See [examples/google_search.ex](https://github.com/fredwu/crawler/blob/master/examples/google_search.ex) for an end-to-end example combining a custom URL filter and scraper to query Google Search and extract GitHub repository names and descriptions (enforcing exact HTTPS hosts and rejecting URL credentials).
+See [examples/google_search.ex](https://github.com/fredwu/crawler/blob/master/examples/google_search.ex) for an end-to-end example combining a custom URL filter and scraper to query a search results page and extract GitHub repository names and descriptions (enforcing exact HTTPS hosts and rejecting URL credentials).
 
-Run it from a cloned repository:
+Run the self-contained offline demo from a cloned repository:
 
 ```shell
-mix run -e "Crawler.Example.GoogleSearch.run()"
+mix run -e "Crawler.Example.GoogleSearch.run_demo()"
+```
+
+Live Google Search disallows `/search` in `robots.txt` under Crawler's default `respect_robots: true` policy. To run Crawler.Example.GoogleSearch.run/1 against your own permitted endpoint or fixture instead, pass `:url` and any needed options (such as `:req_options`, `:allow_private_hosts`, or `:allow_unpinned_transport`):
+
+```elixir
+Crawler.Example.GoogleSearch.run(
+  url: "https://localhost:4000/search",
+  allow_private_hosts: true
+)
 ```

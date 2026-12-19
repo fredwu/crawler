@@ -327,7 +327,7 @@ defmodule Crawler.Store.ExportRun.Staging do
         groups,
         bound,
         edges,
-        edges_digest \\ nil
+        edges_digest
       ) do
     result =
       Shared.change(

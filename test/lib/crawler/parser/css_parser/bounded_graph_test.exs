@@ -422,6 +422,21 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
     assert settled.scratch == 0
   end
 
+  test "a 90-deep CSS fallback chain adopts and resolves within the configured depth" do
+    sheets = [sheet(fallback_chain(90))]
+
+    assert {:ok, outcome, settled} = Variables.analyze_result(sheets, true, [], budget(2_000_000))
+    assert outcome.status == :ok
+    assert [%{token: %{value: "a.png"}}] = outcome.pictures
+    assert settled.scratch == 0
+
+    nested = Enum.reduce(1..2_000, :leaf, fn _n, acc -> [acc] end)
+    deep_sheet = %{sheet("a{background:var(--a)}") | uses: nested}
+
+    assert Variables.analyze_result([deep_sheet], true, [], budget(2_000_000)) ==
+             {:error, {:limit, :analysis_depth}}
+  end
+
   defp budget(bytes),
     do:
       Budget.new(%{
@@ -444,6 +459,11 @@ defmodule Crawler.Parser.CssParser.BoundedGraphTest do
     ":root{--v0:url(a.png);" <>
       Enum.map_join(1..depth, fn n -> "--v#{n}:var(--v#{n - 1}),var(--v#{n - 1});" end) <>
       "}a{background:var(--v#{depth})}"
+  end
+
+  defp fallback_chain(depth) do
+    prefix = Enum.map_join(1..depth, fn n -> "var(--missing#{n}," end)
+    "a{background:" <> prefix <> "url(a.png)" <> String.duplicate(")", depth) <> "}"
   end
 
   defp snapshot(sheets) do

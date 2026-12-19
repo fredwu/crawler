@@ -740,7 +740,7 @@ defmodule Crawler.Export.Stage do
         edges_digest
       )
 
-  defp discovered(runtime, epoch, target, version, memberships, record, edges, _edges_digest),
+  defp discovered(runtime, epoch, target, version, memberships, record, edges, edges_digest),
     do:
       Client.refresh_discovered(
         runtime.opts,
@@ -749,7 +749,8 @@ defmodule Crawler.Export.Stage do
         version,
         memberships,
         record,
-        edges
+        edges,
+        edges_digest
       )
 
   defp edges(collection), do: Manifest.edges(collection.occurrences, collection.source_revision)

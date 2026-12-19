@@ -35,7 +35,7 @@ defmodule Crawler.HTTP.NetworkPolicy do
 
   def check_url(url, false), do: {:error, {:ssrf_blocked, to_string(url)}}
 
-  @doc "Checks whether the host string is allowed (rejecting localhost and non-global IP literals)."
+  @doc "Checks whether the host string is allowed, rejecting localhost and non-global IPs."
   def check_host(host) when is_binary(host) do
     cleaned = host |> trim_brackets() |> String.trim_trailing(".") |> String.downcase()
 
@@ -68,21 +68,36 @@ defmodule Crawler.HTTP.NetworkPolicy do
     options = request.options
     adapter = effective_adapter(request)
 
+    with :ok <- check_pool_transport(options, false) do
+      cond do
+        is_function(options[:finch_request], 4) ->
+          {:error, {:unpinned_transport, :finch_request}}
+
+        not builtin_adapter?(adapter) ->
+          {:error, {:unpinned_transport, :adapter}}
+
+        true ->
+          :ok
+      end
+    end
+  end
+
+  @doc """
+  Checks Finch transport and pool options (`:unix_socket`, `:proxy`, named `:finch`)
+  across top-level and nested option shapes.
+  """
+  def check_pool_transport(_options, true), do: :ok
+
+  def check_pool_transport(options, false) do
     cond do
-      options[:unix_socket] not in [nil, false] ->
+      unix_socket_configured?(options) ->
         {:error, {:unpinned_transport, :unix_socket}}
 
       proxy_configured?(options) ->
         {:error, {:unpinned_transport, :proxy}}
 
-      is_function(options[:finch_request], 4) ->
-        {:error, {:unpinned_transport, :finch_request}}
-
       named_finch_pool?(options) ->
         {:error, {:unpinned_transport, :finch}}
-
-      not builtin_adapter?(adapter) ->
-        {:error, {:unpinned_transport, :adapter}}
 
       true ->
         :ok
@@ -237,11 +252,28 @@ defmodule Crawler.HTTP.NetworkPolicy do
         else: request
 
     if request.url.scheme == "https" do
-      hostname = original_host |> trim_brackets() |> String.to_charlist()
-      connect_opts = Keyword.put(request.options[:connect_options] || [], :hostname, hostname)
-      Req.Request.put_option(request, :connect_options, connect_opts)
+      put_tls_hostname(request, trim_brackets(original_host))
     else
       request
+    end
+  end
+
+  defp put_tls_hostname(request, hostname) do
+    case request.options[:finch] do
+      finch when is_list(finch) ->
+        updated =
+          Keyword.update(
+            finch,
+            :conn_opts,
+            [hostname: hostname],
+            &Keyword.put(&1, :hostname, hostname)
+          )
+
+        Req.Request.put_option(request, :finch, updated)
+
+      _ ->
+        connect_opts = Keyword.put(request.options[:connect_options] || [], :hostname, hostname)
+        Req.Request.put_option(request, :connect_options, connect_opts)
     end
   end
 
@@ -266,17 +298,53 @@ defmodule Crawler.HTTP.NetworkPolicy do
 
   defp builtin_adapter?(adapter), do: adapter in @finch_adapters or adapter in @plug_adapters
 
-  defp proxy_configured?(options) do
-    connect_opts = options[:connect_options]
-    is_list(connect_opts) and Keyword.get(connect_opts, :proxy) not in [nil, false]
+  defp unix_socket_configured?(options) do
+    option_present?(options[:unix_socket]) or
+      finch_keyword_any?(options[:finch], :unix_socket, &option_present?/1)
   end
+
+  defp proxy_configured?(options) do
+    keyword_option_present?(options[:connect_options], :proxy) or
+      finch_proxy_configured?(options[:finch])
+  end
+
+  defp finch_proxy_configured?(finch) when is_list(finch) do
+    finch_keyword_any?(finch, :proxy, &option_present?/1) or
+      finch_keyword_any?(finch, :conn_opts, &keyword_option_present?(&1, :proxy)) or
+      finch_keyword_any?(finch, :connect_options, &keyword_option_present?(&1, :proxy))
+  end
+
+  defp finch_proxy_configured?(_finch), do: false
 
   defp named_finch_pool?(%{finch: finch}) when is_list(finch) do
-    Keyword.get(finch, :name) not in [nil, false]
+    not Keyword.keyword?(finch) or finch_keyword_any?(finch, :name, &option_present?/1)
   end
 
-  defp named_finch_pool?(%{finch: finch}) when finch not in [nil, false], do: true
+  defp named_finch_pool?(%{finch: finch}), do: option_present?(finch)
   defp named_finch_pool?(_options), do: false
+
+  defp finch_keyword_any?(finch, key, pred) when is_list(finch) do
+    if Keyword.keyword?(finch) do
+      finch |> Keyword.get_values(key) |> Enum.any?(pred)
+    else
+      false
+    end
+  end
+
+  defp finch_keyword_any?(_finch, _key, _pred), do: false
+
+  defp keyword_option_present?(opts, key) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      opts |> Keyword.get_values(key) |> Enum.any?(&option_present?/1)
+    else
+      false
+    end
+  end
+
+  defp keyword_option_present?(opts, key) when is_map(opts), do: option_present?(opts[key])
+  defp keyword_option_present?(_opts, _key), do: false
+
+  defp option_present?(value), do: value not in [nil, false]
 
   defp local_hostname?("localhost"), do: true
 
@@ -293,9 +361,27 @@ defmodule Crawler.HTTP.NetworkPolicy do
   defp trim_brackets(host), do: host
 
   defp parse_ip(host) do
-    case :inet.parse_strict_address(String.to_charlist(host)) do
+    charlist = String.to_charlist(host)
+
+    case :inet.parse_strict_address(charlist) do
       {:ok, ip} -> {:ok, ip}
-      {:error, _} -> :error
+      {:error, _} -> parse_relaxed_ip(host, charlist)
+    end
+  end
+
+  defp parse_relaxed_ip(host, charlist) do
+    case :inet.parse_address(charlist) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> parse_zoned_ipv6(host)
+    end
+  end
+
+  defp parse_zoned_ipv6(host) do
+    with [address, _zone] <- String.split(host, "%", parts: 2),
+         {:ok, ip} <- :inet.parse_ipv6strict_address(String.to_charlist(address)) do
+      {:ok, ip}
+    else
+      _ -> :error
     end
   end
 end

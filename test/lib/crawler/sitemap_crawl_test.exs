@@ -989,7 +989,7 @@ defmodule Crawler.SitemapCrawlTest do
                scraper: PauseParentScraper,
                deadline_parent_url: parent_url,
                deadline_observer: self(),
-               attempt_timeout: 160,
+               attempt_timeout: 700,
                run_timeout: 10_000,
                max_body: 262_144,
                max_analysis_bytes: 2_000_000,

@@ -30,8 +30,6 @@ defmodule Crawler.Example.GoogleSearch.Scraper do
     end
   end
 
-  defp html_content_type?(nil), do: true
-
   defp html_content_type?(content_type) when is_binary(content_type) do
     media_type =
       content_type

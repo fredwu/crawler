@@ -54,10 +54,10 @@ end
 # seconds to schedule the sender. refute_receive keeps its short default.
 #
 # Async crawl tests share one Store and its 64 MiB budget; cap parallel cases at
-# 16 (or 2x schedulers on smaller hosts) so pure async modules run concurrently
-# without excessive Store contention.
+# 12 (or 2x schedulers on smaller hosts) so pure async modules run concurrently
+# without excessive Store contention or scheduler starvation.
 ExUnit.start(
   capture_log: true,
   assert_receive_timeout: 5_000,
-  max_cases: min(System.schedulers_online() * 2, 16)
+  max_cases: min(System.schedulers_online() * 2, 12)
 )
