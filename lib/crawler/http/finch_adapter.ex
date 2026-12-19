@@ -248,7 +248,7 @@ defmodule Crawler.HTTP.FinchAdapter do
   defp ensure_fixed_finch(Req.Finch, _options), do: :ok
 
   defp ensure_fixed_finch(name, options) do
-    if Process.whereis(name) do
+    if Process.whereis(Finch.Pool.Manager.supervisor_name(name)) do
       :ok
     else
       default_options = Keyword.put_new(options, :pool_max_idle_time, @fixed_pool_max_idle_time)
@@ -420,6 +420,9 @@ defmodule Crawler.HTTP.FinchAdapter do
           {lease, state} = grant_lease(state, pool, caller_pid, idle_timeout)
           {:reply, {:ok, lease}, state}
 
+        {:error, :pool_exhausted} ->
+          {:reply, {:error, :pool_exhausted}, state}
+
         {:exception, _exception, _stacktrace} = error ->
           {:reply, error, state}
       end
@@ -538,9 +541,16 @@ defmodule Crawler.HTTP.FinchAdapter do
   end
 
   defp safe_start_pool(pool, options) do
-    pool |> Finch.Pool.to_name() |> await_registry_clear(50)
-    :ok = Finch.start_pool(@dynamic_finch, pool, options)
-    :ok
+    pool_name = Finch.Pool.to_name(pool)
+
+    with :ok <- await_registry_clear(pool_name, 50),
+         :ok <- Finch.start_pool(@dynamic_finch, pool, options),
+         true <- dynamic_pool_exists?(pool) do
+      :ok
+    else
+      false -> {:error, :pool_exhausted}
+      {:error, :pool_exhausted} -> {:error, :pool_exhausted}
+    end
   rescue
     exception -> {:exception, exception, __STACKTRACE__}
   end
@@ -554,7 +564,7 @@ defmodule Crawler.HTTP.FinchAdapter do
       [{pid, _data}] ->
         _ = DynamicSupervisor.terminate_child(sup, pid)
         Finch.PoolMetrics.delete_pool(@dynamic_finch, pool_name)
-        await_registry_clear(pool_name, 50)
+        _ = await_registry_clear(pool_name, 50)
         :ok
 
       [] ->
@@ -564,18 +574,24 @@ defmodule Crawler.HTTP.FinchAdapter do
     :exit, _reason -> :ok
   end
 
-  defp await_registry_clear(_pool_name, 0), do: :ok
+  defp await_registry_clear(pool_name, 0) do
+    if stale_registry_entries?(pool_name), do: {:error, :pool_exhausted}, else: :ok
+  end
 
   defp await_registry_clear(pool_name, attempts) do
-    sup_registry = Finch.Pool.Manager.supervisor_registry_name(@dynamic_finch)
-
-    if dead_registry_entries?(sup_registry, pool_name) or
-         dead_registry_entries?(@dynamic_finch, pool_name) do
+    if stale_registry_entries?(pool_name) do
       Process.sleep(1)
       await_registry_clear(pool_name, attempts - 1)
     else
       :ok
     end
+  end
+
+  defp stale_registry_entries?(pool_name) do
+    sup_registry = Finch.Pool.Manager.supervisor_registry_name(@dynamic_finch)
+
+    dead_registry_entries?(sup_registry, pool_name) or
+      dead_registry_entries?(@dynamic_finch, pool_name)
   end
 
   defp dead_registry_entries?(registry, pool_name) do

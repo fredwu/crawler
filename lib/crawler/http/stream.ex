@@ -19,13 +19,7 @@ defmodule Crawler.HTTP.Stream do
   defp run(req, response, finch_request, finch_name, finch_options) do
     meta = %{count: 0, bytes: 0, headers_reversed?: false, trailers_reversed?: false}
 
-    case Finch.stream_while(
-           finch_request,
-           finch_name,
-           {req, response, meta},
-           &collect(&1, &2, req.into),
-           stream_options(finch_name, finch_options)
-         ) do
+    case stream_while(finch_request, finch_name, {req, response, meta}, req.into, finch_options) do
       {:ok, {req, response, meta}} ->
         {req, finalize_response(response, meta)}
 
@@ -42,10 +36,33 @@ defmodule Crawler.HTTP.Stream do
     end
   end
 
-  defp stream_options(Crawler.HTTP.Finch.Dynamic, options),
-    do: Keyword.put(options, :start_pool?, false)
+  defp stream_while(finch_request, Crawler.HTTP.Finch.Dynamic = finch_name, acc, into, options) do
+    Finch.stream_while(
+      finch_request,
+      finch_name,
+      acc,
+      &collect(&1, &2, into),
+      Keyword.put(options, :start_pool?, false)
+    )
+  rescue
+    exception in ArgumentError ->
+      if dynamic_registry_missing?() do
+        {:error, Finch.Error.exception(:pool_not_available), acc}
+      else
+        reraise exception, __STACKTRACE__
+      end
+  end
 
-  defp stream_options(_finch_name, options), do: options
+  defp stream_while(finch_request, finch_name, acc, into, options) do
+    Finch.stream_while(finch_request, finch_name, acc, &collect(&1, &2, into), options)
+  end
+
+  defp dynamic_registry_missing? do
+    is_nil(Process.whereis(Crawler.HTTP.Finch.Dynamic)) or
+      is_nil(
+        Process.whereis(Finch.Pool.Manager.supervisor_registry_name(Crawler.HTTP.Finch.Dynamic))
+      )
+  end
 
   defp collect(event, {req, response, _meta} = acc, into) do
     case Body.check_deadline(req, response) do

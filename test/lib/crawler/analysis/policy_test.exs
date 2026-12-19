@@ -1724,23 +1724,37 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
 
   test "single base tag retries via streaming when edit reservation fails under cache hold" do
     many_attrs = Enum.map_join(1..200, " ", &"data-a#{&1}=\"1\"")
-    source = ~s|<base href="/one/" #{many_attrs}><a href="next.html">Next</a>|
+    links = Enum.map_join(1..120, "", fn _ -> ~s|<a href="next.html">N</a>| end)
+    source = ~s|<base href="/one/" #{many_attrs}>#{links}|
 
     {analysis, bound, _opts} = prepare(source)
-    read_scratch = Crawler.Analysis.SourceRegion.read_scratch(analysis.regions[analysis.root])
+    edit_hold = Budget.cost(:edit, 121) * 3
+    assert edit_hold > 60_000
 
-    # Enough headroom for Render's read_scratch + optional single-base cache
-    # reservation (entry_cost + read_scratch), so collect_base_cache succeeds,
-    # while the subsequent structural edit hold (~216 KB) exceeds remaining space
-    # unless optional caching is released and retried via streaming.
-    headroom = read_scratch * 2 + 8_192
+    # Account for Budget.begin_render (81_920), Render's read_scratch, resolve_all
+    # edit retention for 120 occurrences (~40 KB), and the optional single-base
+    # cache reservation (entry_cost + read_scratch), leaving ~10 KB (< edit_hold)
+    # so collect_base_cache succeeds with cache_hold > 0 while the first
+    # run_structural_edits/5 hits :analysis_bytes and retries via streaming.
+    {:ok, _out, stats} = Crawler.Analysis.Render.run(analysis, bound, &outer_local/1, [])
+    full_delta = stats.budget.peak - bound.budget.retained
+    headroom = full_delta - div(edit_hold, 2)
     consume = Budget.available(bound.budget) - headroom
     assert {:ok, tight_budget} = Budget.charge(bound.budget, consume)
     tight = %{bound | budget: tight_budget}
 
-    assert {:ok, output} = Analysis.render(analysis, tight, &outer_local/1)
-    assert output =~ ~s|href="next.html"|
-    refute output =~ ~s|href="/one/"|
+    Code.ensure_loaded!(Render.Structural)
+    call = {Render.Structural, :run_structural_edits, 5}
+    TraceHelpers.count_calls(call)
+
+    try do
+      assert {:ok, output} = Analysis.render(analysis, tight, &outer_local/1)
+      assert output =~ ~s|href="next.html"|
+      refute output =~ ~s|href="/one/"|
+      assert TraceHelpers.counted_calls(call) == 2
+    after
+      TraceHelpers.stop_counting(call)
+    end
   end
 
   defp prepare(source, changes \\ %{}) do

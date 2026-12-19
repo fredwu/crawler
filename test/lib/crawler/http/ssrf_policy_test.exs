@@ -664,6 +664,18 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
 
     sup = Finch.Pool.Manager.supervisor_name(Crawler.HTTP.Finch.Dynamic)
     assert DynamicSupervisor.count_children(sup).active == 0
+
+    # Also cover the restart interval where the Dynamic Finch Registry itself is absent.
+    if dyn_sup = Process.whereis(Crawler.HTTP.Finch.DynamicSupervisor) do
+      dyn_ref = Process.monitor(dyn_sup)
+      :ok = DynamicSupervisor.terminate_child(Req.FinchSupervisor, dyn_sup)
+      assert_receive {:DOWN, ^dyn_ref, :process, ^dyn_sup, _reason}, 5_000
+    end
+
+    assert Process.whereis(Crawler.HTTP.Finch.Dynamic) == nil
+
+    assert {_returned, %Req.TransportError{reason: :pool_not_available}} =
+             Crawler.HTTP.Stream.stream(req, finch_req, Crawler.HTTP.Finch.Dynamic, [])
   end
 
   test "concurrent cold-start dynamic pool acquires never exit with :noproc" do
