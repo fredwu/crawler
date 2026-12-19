@@ -48,8 +48,16 @@ defmodule Crawler.Export.Runtime do
   end
 
   def stage_source(runtime, path, bytes, source_revision, root_mode, %Funding{} = funding) do
+    with {:ok, operation, _plan} <-
+           stage_source_plan(runtime, path, bytes, source_revision, root_mode, funding),
+         do: {:ok, operation}
+  end
+
+  @doc false
+  def stage_source_plan(runtime, path, bytes, source_revision, root_mode, %Funding{} = funding) do
     with {:ok, plan} <- StagedIO.plan_source(path, bytes, source_revision, root_mode),
-         do: write_plan(runtime, plan, bytes, funding)
+         {:ok, operation} <- write_plan(runtime, plan, bytes, funding),
+         do: {:ok, operation, plan}
   end
 
   @doc "Write one metadata ETF whose plan and bytes `StagedIO.encode/5` produced."
@@ -84,6 +92,30 @@ defmodule Crawler.Export.Runtime do
   `mode` is the credit mode.
   """
   def link(runtime, snapshot, target, staged, rendered, %Funding{} = funding, mode \\ :wait) do
+    with {:ok, link_spec} <-
+           begin_link(runtime, snapshot, target, staged, rendered, funding, mode) do
+      runtime.filesystem
+      |> Filesystem.link(
+        link_spec.operation,
+        {:source, link_spec.source_path},
+        {:archive, link_spec.archive_path},
+        link_spec.bytes,
+        timeout(runtime)
+      )
+      |> finish_link(runtime, link_spec.operation, rendered)
+    end
+  end
+
+  @doc false
+  def begin_link(
+        runtime,
+        snapshot,
+        target,
+        staged,
+        rendered,
+        %Funding{} = funding,
+        mode \\ :wait
+      ) do
     with :ok <- finalizer(runtime),
          %{source_handle: handle, path: path} <- snapshot.artifacts[target],
          %Plan{kind: :source} = source <- staged[handle],
@@ -100,15 +132,13 @@ defmodule Crawler.Export.Runtime do
       credit = StagedIO.credit_spec(funding)
 
       with :ok <- custody(runtime, operation, plan, credit, rendered, mode) do
-        runtime.filesystem
-        |> Filesystem.link(
-          operation,
-          {:source, source.path},
-          {:archive, path},
-          source.bytes,
-          timeout(runtime)
-        )
-        |> written(runtime, operation, rendered)
+        {:ok,
+         %{
+           operation: operation,
+           source_path: source.path,
+           archive_path: path,
+           bytes: source.bytes
+         }}
       end
     else
       nil -> {:error, :ineligible_target}
@@ -116,6 +146,10 @@ defmodule Crawler.Export.Runtime do
       error -> error
     end
   end
+
+  @doc false
+  def finish_link(result, runtime, operation, rendered),
+    do: written(result, runtime, operation, rendered)
 
   @doc "Stage the public manifest of the export `id` from `Finalizer.add_entries/2`."
   def public_manifest(runtime, id, entries, %Funding{} = funding) do
@@ -160,10 +194,25 @@ defmodule Crawler.Export.Runtime do
     operation = make_ref()
 
     with :ok <- custody(runtime, operation, plan, credit, rendered, mode) do
-      runtime.filesystem
-      |> Filesystem.stage(operation, plan.area, plan.path, bytes, timeout(runtime))
-      |> written(runtime, operation, rendered)
+      written(stage_bytes(runtime, operation, plan, bytes), runtime, operation, rendered)
     end
+  end
+
+  defp stage_bytes(runtime, operation, %Plan{digest: digest} = plan, bytes)
+       when is_binary(bytes) and is_binary(digest) and byte_size(digest) == 32 do
+    Filesystem.stage_digested(
+      runtime.filesystem,
+      operation,
+      plan.area,
+      plan.path,
+      bytes,
+      digest,
+      timeout(runtime)
+    )
+  end
+
+  defp stage_bytes(runtime, operation, plan, bytes) do
+    Filesystem.stage(runtime.filesystem, operation, plan.area, plan.path, bytes, timeout(runtime))
   end
 
   defp custody(runtime, operation, plan, credit, rendered, :wait),

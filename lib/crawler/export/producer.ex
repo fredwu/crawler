@@ -51,8 +51,9 @@ defmodule Crawler.Export.Producer do
 
     with_runtime(opts, fn runtime, export ->
       with :ok <- discovery_mode(export.assignment, mode),
-           :ok <- Stage.source(runtime, prepared, credit, export.assignment),
-           :ok <- stage_current(runtime, prepared, credit, mode),
+           {:ok, source_info} <-
+             Stage.source_with_context(runtime, export, prepared, credit, export.assignment),
+           :ok <- stage_current(runtime, export, prepared, credit, mode, source_info),
            :ok <- refresh_all(runtime, export.epoch),
            do: Client.arm(opts, export.epoch)
     end)
@@ -87,7 +88,7 @@ defmodule Crawler.Export.Producer do
           {result, released} =
             try do
               result =
-                Stage.refresh(runtime, batch, fn row, replay, credit, consume ->
+                Stage.refresh_with_epoch(runtime, epoch, batch, fn row, replay, credit, consume ->
                   refresh_row(runtime, row, replay, credit, consume)
                 end)
 
@@ -234,16 +235,44 @@ defmodule Crawler.Export.Producer do
   defp restore_budget(%{budget: budget} = groups, restore),
     do: %{groups | budget: restore.(budget)}
 
-  defp stage_current(runtime, prepared, credit, mode) do
-    with_context(prepared.opts, fn export ->
-      prepared = %{
-        prepared
-        | opts: Map.merge(prepared.opts, export.assignment.dispatch_context)
-      }
-
-      with_bindings(prepared, mode, fn bindings ->
-        staged(Stage.stage(runtime, prepared, credit, export.assignment, bindings))
+  defp stage_current(runtime, export, prepared, credit, mode, source_info) do
+    if needs_dispatch_context?(export, prepared, mode) do
+      with_context(prepared.opts, fn fresh ->
+        stage_with_export(runtime, fresh, prepared, credit, mode, source_info)
       end)
+    else
+      stage_with_export(runtime, export, prepared, credit, mode, source_info)
+    end
+  end
+
+  defp needs_dispatch_context?(export, prepared, :discover) do
+    is_nil(export.assignment.dispatch_context) and
+      (prepared.groups != [] or
+         (not is_nil(prepared.collection) and not is_map(prepared.callback_members)))
+  end
+
+  defp needs_dispatch_context?(_export, _prepared, _mode), do: false
+
+  defp stage_with_export(runtime, export, prepared, credit, mode, source_info) do
+    dispatch_context = export.assignment.dispatch_context
+
+    prepared =
+      if is_map(dispatch_context),
+        do: %{prepared | opts: Map.merge(prepared.opts, dispatch_context)},
+        else: prepared
+
+    with_bindings(prepared, mode, fn bindings ->
+      staged(
+        Stage.stage_with_context(
+          runtime,
+          export,
+          prepared,
+          credit,
+          export.assignment,
+          bindings,
+          source_info
+        )
+      )
     end)
   end
 

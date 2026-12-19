@@ -110,12 +110,24 @@ defmodule Crawler.Export.StagedIO do
 
   def plan_metadata(
         path,
+        source,
+        analysis,
+        original,
+        bound,
+        css_revision,
+        lineage,
+        edges_digest \\ nil
+      )
+
+  def plan_metadata(
+        path,
         %Plan{kind: :source} = source,
         %Analysis{} = analysis,
         original,
         bound,
         css_revision,
-        %{unavailable: unavailable, root: root_ownership} = lineage
+        %{unavailable: unavailable, root: root_ownership} = lineage,
+        edges_digest
       )
       when is_integer(unavailable) and unavailable >= 0 and
              root_ownership in [:borrowed, :retained] and map_size(lineage) == 2 do
@@ -142,7 +154,7 @@ defmodule Crawler.Export.StagedIO do
          replacement = decoded_bytes + bytes,
          {:ok, empty} <- Budget.refund(budget, budget.retained - unavailable),
          {:ok, _} <- Budget.reserve(empty, replacement + 1),
-         {:ok, edges} <- Manifest.edges(bound.occurrences, analysis.revision) do
+         {:ok, edges_digest} <- resolved_edges_digest(bound, analysis.revision, edges_digest) do
       {:ok,
        %Plan{
          kind: :metadata,
@@ -159,7 +171,7 @@ defmodule Crawler.Export.StagedIO do
          limit: budget.limit,
          occurrences: budget.counts.occurrences,
          read_capacity: replacement,
-         edges_digest: Plan.edge_digest(edges),
+         edges_digest: edges_digest,
          unavailable: unavailable,
          root_ownership: root_ownership,
          root_bytes: root_bytes(analysis)
@@ -167,8 +179,17 @@ defmodule Crawler.Export.StagedIO do
     end
   end
 
-  def plan_metadata(_path, _source, _analysis, _original, _bound, _css, _lineage),
+  def plan_metadata(_path, _source, _analysis, _original, _bound, _css, _lineage, _edges_digest),
     do: {:error, :invalid_lineage}
+
+  defp resolved_edges_digest(_bound, _revision, digest)
+       when is_binary(digest) and byte_size(digest) == 32,
+       do: {:ok, digest}
+
+  defp resolved_edges_digest(bound, revision, _digest) do
+    with {:ok, edges} <- Manifest.edges(bound.occurrences, revision),
+         do: {:ok, Plan.edge_digest(edges)}
+  end
 
   @doc "Encode the planned bundle; the caller passes the same inputs it planned."
   def encode(%Plan{kind: :metadata} = plan, analysis, original, bound, funding) do
@@ -197,7 +218,14 @@ defmodule Crawler.Export.StagedIO do
     end
   end
 
-  def replay(%Plan{kind: :metadata} = plan, receipt, funding) do
+  def replay(%Plan{kind: :metadata} = plan, receipt, funding),
+    do: do_replay(plan, receipt, funding, :full)
+
+  @doc false
+  def replay_for_render(%Plan{kind: :metadata} = plan, receipt, funding),
+    do: do_replay(plan, receipt, funding, :render)
+
+  defp do_replay(plan, receipt, funding, mode) do
     with :ok <- authorized(funding, plan.read_capacity + 1),
          true <- funding.unavailable == plan.unavailable or {:error, :funding_lineage_mismatch},
          true <-
@@ -205,7 +233,7 @@ defmodule Crawler.Export.StagedIO do
              {:error, {:limit, :analysis_bytes}},
          {:ok, bytes} <- read_exact(plan, receipt),
          {:ok, source} <- read_exact(source_plan(plan), receipt) do
-      plan |> decode(bytes, source, funding) |> decoded(plan.bytes)
+      plan |> decode(bytes, source, funding, mode) |> decoded(plan.bytes)
     end
   end
 
@@ -234,25 +262,23 @@ defmodule Crawler.Export.StagedIO do
   # Of what a metadata file takes to read, the rest is its encoding.
   defp decoded_bytes(plan), do: plan.read_capacity - plan.bytes
 
-  defp decode(_plan, <<131, 80, _::binary>>, _source, _funding),
+  defp decode(_plan, <<131, 80, _::binary>>, _source, _funding, _mode),
     do: {:error, :compressed_metadata}
 
-  defp decode(plan, bytes, source, funding) do
+  defp decode(plan, bytes, source, funding, mode) do
     decoded = decoded_bytes(plan)
 
     with :ok <- authorized(funding, plan.read_capacity + 1),
          {stripped, used} <- :erlang.binary_to_term(bytes, [:safe, :used]),
          true <- used == plan.bytes or {:error, :trailing_metadata},
          {:ok, bundle} <- attach(stripped, source),
-         :ok <- capsules(plan, bundle),
-         {:ok, measured} <- Plan.measure(bundle, decoded),
-         true <- measured == decoded or {:error, :metadata_shape_mismatch},
+         :ok <- verify_capsules(plan, bundle, mode),
+         original_budget = bundle.original.budget,
+         {:ok, original_bytes} <- measure_original_bytes(bundle, decoded, mode),
          held = bundle.bound.budget,
          {:ok, empty} <- Budget.refund(held, held.retained - plan.unavailable),
          {:ok, reserved} <- Budget.reserve(empty, plan.read_capacity + 1),
          {:ok, budget} <- Budget.settle(reserved, plan.read_capacity + 1, plan.read_capacity),
-         {:ok, original_bytes} <-
-           Plan.measure(Map.delete(bundle.original, :budget), decoded),
          {:ok, budget} <- Budget.refund(budget, original_bytes) do
       analysis = %{bundle.analysis | budget: %{budget | counts: bundle.analysis.budget.counts}}
       bound = %{bundle.bound | budget: budget}
@@ -262,7 +288,7 @@ defmodule Crawler.Export.StagedIO do
         {:ok,
          %{
            analysis: analysis,
-           original_budget: bundle.original.budget,
+           original_budget: original_budget,
            bound: bound,
            css_revision: plan.css_revision,
            source_revision: plan.source_revision
@@ -276,7 +302,51 @@ defmodule Crawler.Export.StagedIO do
     ArgumentError -> {:error, :invalid_metadata}
   end
 
-  defp capsules(plan, %{
+  # Both `bundle` (6 keys) and `bundle.original` (<= 32 keys) are flat maps in
+  # `Plan.measure/2`, so removing `:original` and `:budget` shifts the structural
+  # measure by exactly 16 bytes each (32 bytes total). Render mode skips walking
+  # the discarded `bundle.original.occurrences`; full mode walks it at most once.
+  defp measure_original_bytes(%{original: original} = bundle, decoded, :render)
+       when is_map(original) and map_size(original) <= 32 and is_map_key(original, :budget) do
+    original_budget = original.budget
+    rest = Map.delete(bundle, :original)
+
+    with {:ok, rest_bytes} <- Plan.measure(rest, decoded),
+         {:ok, budget_bytes} <- Plan.measure(original_budget, decoded),
+         original_bytes = decoded - rest_bytes - 32 - budget_bytes,
+         true <- original_bytes >= 0 or {:error, :metadata_shape_mismatch},
+         do: {:ok, original_bytes}
+  end
+
+  defp measure_original_bytes(%{original: original} = bundle, decoded, :full)
+       when is_map(original) and map_size(original) <= 32 and is_map_key(original, :budget) do
+    with {:ok, rest_bytes} <- Plan.measure(Map.delete(bundle, :original), decoded),
+         {:ok, original_bytes} <- Plan.measure(Map.delete(original, :budget), decoded),
+         {:ok, budget_bytes} <- Plan.measure(original.budget, decoded),
+         true <-
+           rest_bytes + 32 + original_bytes + budget_bytes == decoded or
+             {:error, :metadata_shape_mismatch},
+         do: {:ok, original_bytes}
+  end
+
+  defp measure_original_bytes(bundle, decoded, _mode) do
+    with {:ok, measured} <- Plan.measure(bundle, decoded),
+         true <- measured == decoded or {:error, :metadata_shape_mismatch},
+         do: Plan.measure(Map.delete(bundle.original, :budget), decoded)
+  end
+
+  defp verify_capsules(plan, bundle, :full), do: capsules(plan, bundle)
+  defp verify_capsules(plan, bundle, :render), do: capsules_for_render(plan, bundle)
+
+  defp capsules(plan, bundle) do
+    with :ok <- capsules_for_render(plan, bundle),
+         true <-
+           same_bindings?(bundle.original.occurrences, bundle.bound.occurrences) or
+             {:error, :metadata_capsule_mismatch},
+         do: :ok
+  end
+
+  defp capsules_for_render(plan, %{
          analysis: %Analysis{} = analysis,
          original: original,
          bound: bound,
@@ -293,13 +363,12 @@ defmodule Crawler.Export.StagedIO do
          bound.budget.limit == plan.limit and
          bound.budget.counts.occurrences == plan.occurrences and
          original.source_revision == plan.analysis_revision and
-         bound.source_revision == plan.analysis_revision and
-         same_bindings?(original.occurrences, bound.occurrences),
+         bound.source_revision == plan.analysis_revision,
        do: :ok,
        else: {:error, :metadata_capsule_mismatch}
   end
 
-  defp capsules(_plan, _bundle), do: {:error, :metadata_capsule_mismatch}
+  defp capsules_for_render(_plan, _bundle), do: {:error, :metadata_capsule_mismatch}
 
   defp strip(%{analysis: analysis} = bundle),
     do: %{bundle | analysis: put_root_source(analysis, "")}
@@ -380,13 +449,13 @@ defmodule Crawler.Export.StagedIO do
 
   defp read_bytes(file, plan) do
     result =
-      case IO.binread(file, plan.bytes + 1) do
-        :eof when plan.bytes == 0 -> ""
-        result -> result
+      case :file.read(file, plan.bytes + 1) do
+        :eof when plan.bytes == 0 -> {:ok, ""}
+        other -> other
       end
 
     case result do
-      bytes when is_binary(bytes) and byte_size(bytes) == plan.bytes ->
+      {:ok, bytes} when byte_size(bytes) == plan.bytes ->
         if :crypto.hash(:sha256, bytes) == plan.digest,
           do: {:ok, bytes},
           else: {:error, :digest_mismatch}

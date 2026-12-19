@@ -155,21 +155,22 @@ defmodule Crawler.Export.Client do
   # up to `:max_manifest_bytes`, before it replies. A raise that other work's
   # credit blocks answers `{:error, :credit_busy}` and the caller asks again.
   defp reply(opts, command) do
-    with {:ok, workspace} <- Store.reserve_resource(opts, :scratch, 98_304) do
-      try do
-        with {:ok, receipt} <-
-               Store.reserve_resource(opts, :snapshot, min(@reply_bytes, opts.max_manifest_bytes)) do
-          case Store.request({:export, options(opts), {:funded_reply, receipt, command}}) do
-            {:ok, result} ->
-              {:ok, result, receipt}
+    ops = [
+      {:reserve, :scratch, 98_304, self()},
+      {:reserve, :snapshot, min(@reply_bytes, opts.max_manifest_bytes), self()}
+    ]
 
-            error ->
-              Store.release_resource(receipt)
-              error
-          end
-        end
-      after
-        Store.release_resource(workspace)
+    with {:ok, [workspace, receipt]} <- Store.try_resources(opts, ops) do
+      case Store.request_releasing(
+             {:export, options(opts), {:funded_reply, receipt, command}},
+             [workspace]
+           ) do
+        {:ok, result} ->
+          {:ok, result, receipt}
+
+        error ->
+          Store.release_resource(receipt)
+          error
       end
     end
   end
@@ -261,8 +262,14 @@ defmodule Crawler.Export.Client do
   def candidate(opts, epoch, version, descriptor, memberships),
     do: command(opts, {:candidate, epoch, version, descriptor, memberships})
 
-  def discovered(opts, epoch, version, groups, bound, edges) do
-    digest = if is_map(edges), do: Crawler.Export.Plan.edge_digest(edges)
+  def discovered(opts, epoch, version, groups, bound, edges, digest \\ nil) do
+    digest =
+      cond do
+        is_binary(digest) and byte_size(digest) == 32 -> digest
+        is_map(edges) -> Crawler.Export.Plan.edge_digest(edges)
+        true -> nil
+      end
+
     command(opts, {:discovered, epoch, version, groups, bound, edges, digest})
   end
 
@@ -270,20 +277,19 @@ defmodule Crawler.Export.Client do
     do: Store.with_credit(opts, fn _retry? -> target_reply_once(opts, command) end)
 
   defp target_reply_once(opts, command) do
-    with {:ok, workspace} <- Store.reserve_resource(opts, :scratch, 98_304) do
-      try do
-        with {:ok, receipt} <- Store.reserve_resource(opts, :snapshot, 65_536) do
-          case Store.request({:export, options(opts), {:target_reply, receipt, command}}) do
-            {:ok, result} ->
-              {:ok, result, receipt}
+    ops = [{:reserve, :scratch, 98_304, self()}, {:reserve, :snapshot, 65_536, self()}]
 
-            error ->
-              Store.release_resource(receipt)
-              error
-          end
-        end
-      after
-        Store.release_resource(workspace)
+    with {:ok, [workspace, receipt]} <- Store.try_resources(opts, ops) do
+      case Store.request_releasing(
+             {:export, options(opts), {:target_reply, receipt, command}},
+             [workspace]
+           ) do
+        {:ok, result} ->
+          {:ok, result, receipt}
+
+        error ->
+          Store.release_resource(receipt)
+          error
       end
     end
   end

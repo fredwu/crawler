@@ -451,9 +451,16 @@ defmodule Crawler.Export.Manifest do
 
   @doc "The artifacts that a snapshot is of, without those that only an edge names."
   def artifacts(%Snapshot{} = snapshot) do
-    snapshot.artifacts
-    |> Map.take(Map.keys(snapshot.edges))
+    snapshot
+    |> unsorted_artifacts()
     |> Enum.sort_by(fn {_, artifact} -> artifact.path end)
+  end
+
+  @doc false
+  def unsorted_artifacts(%Snapshot{} = snapshot) do
+    for {source, _edges} <- snapshot.edges,
+        {:ok, artifact} <- [Map.fetch(snapshot.artifacts, source)],
+        do: {source, artifact}
   end
 
   def resolve(%Snapshot{} = snapshot, source, occurrence) do
@@ -540,17 +547,39 @@ defmodule Crawler.Export.Manifest do
 
   @doc "The references of one artifact, in the order of their edges."
   def references(%Snapshot{} = snapshot, source, artifact) do
-    for {index, target, url} <- indexed(Map.get(snapshot.edges, source, %{})) do
-      child = snapshot.artifacts[target]
+    case Map.get(snapshot.edges, source) do
+      edges when is_map(edges) and map_size(edges) > 0 ->
+        for {index, target, url} <- indexed(edges),
+            do: reference(snapshot, artifact, index, target, url)
 
-      %{
-        from: artifact.id,
-        edge: index,
-        target: if(child, do: child.id),
-        outcome: if(child, do: :succeeded, else: outcome(snapshot, target)),
-        url: url
-      }
+      _ ->
+        []
     end
+  end
+
+  @doc false
+  def unsorted_references(%Snapshot{} = snapshot, source, artifact) do
+    case Map.get(snapshot.edges, source) do
+      edges when is_map(edges) and map_size(edges) > 0 ->
+        for {{target, url}, indexes} <- edges,
+            index <- List.wrap(indexes),
+            do: reference(snapshot, artifact, index, target, url)
+
+      _ ->
+        []
+    end
+  end
+
+  defp reference(snapshot, artifact, index, target, url) do
+    child = snapshot.artifacts[target]
+
+    %{
+      from: artifact.id,
+      edge: index,
+      target: if(child, do: child.id),
+      outcome: if(child, do: :succeeded, else: outcome(snapshot, target)),
+      url: url
+    }
   end
 
   defp outcome(snapshot, target) do

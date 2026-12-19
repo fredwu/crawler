@@ -16,14 +16,21 @@ defmodule Crawler.Snapper do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Diagnostics
+  alias Crawler.Export.Budget, as: ExportBudget
   alias Crawler.Export.Filesystem
   alias Crawler.Export.Paths
-  alias Crawler.MediaType
   alias Crawler.Parser
   alias Crawler.Parser.Prepared
 
-  @utf8_bom <<0xEF, 0xBB, 0xBF>>
   @managed_keys [:generation, :execution_lease, :scheduler_claim]
+  @filesystem_limits [
+    {:max_bytes, [:max_bytes, :max_staged_bytes]},
+    {:max_file_bytes, [:max_file_bytes]},
+    {:max_metadata_bytes, [:max_metadata_bytes, :max_staged_metadata_bytes]},
+    {:max_files, [:max_files]},
+    {:max_entries, [:max_entries, :max_fs_entries]},
+    {:max_journal_bytes, [:max_journal_bytes, :max_fs_journal_bytes]}
+  ]
 
   @doc """
   Atomically publishes one file below an existing isolated `:save_to` root.
@@ -102,7 +109,7 @@ defmodule Crawler.Snapper do
   end
 
   defp publish(body, budget, path, opts) do
-    case Filesystem.acquire_file(opts[:save_to], path) do
+    case Filesystem.acquire_file(opts[:save_to], path, filesystem_opts(opts)) do
       {:ok, filesystem, receipt} ->
         result =
           try do
@@ -119,31 +126,34 @@ defmodule Crawler.Snapper do
     end
   end
 
-  defp stage_and_publish(filesystem, body, budget, path, opts) do
-    bom? =
-      MediaType.html?(opts[:content_type]) and not MediaType.xhtml?(opts[:content_type]) and
-        not String.starts_with?(body, @utf8_bom)
+  defp filesystem_opts(opts) do
+    for {fs_key, opt_keys} <- @filesystem_limits,
+        {:ok, value} <- [first_configured(opts, opt_keys)],
+        do: {fs_key, value}
+  end
 
-    bytes = byte_size(body) + if(bom?, do: byte_size(@utf8_bom), else: 0)
+  defp first_configured(opts, [key | rest]) do
+    case opts[key] do
+      nil -> first_configured(opts, rest)
+      value -> {:ok, value}
+    end
+  end
+
+  defp first_configured(_opts, []), do: :none
+
+  defp stage_and_publish(filesystem, body, budget, path, opts) do
+    type = opts[:content_type]
+    bytes = ExportBudget.output_size(body, type)
 
     with {:ok, ticket} <-
            filesystem_result(Filesystem.reserve(filesystem, :archive, path, bytes), :write, opts),
-         {:ok, body} <- snapshot_body(body, budget, bom?),
+         {:ok, body, _budget} <- ExportBudget.apply_utf8_bom(body, type, budget),
          :ok <- filesystem_result(Filesystem.write(filesystem, ticket, body), :write, opts),
          _ <- before_publish(opts),
          {:ok, prepared} <- filesystem_result(Filesystem.prepare(filesystem), :prepare, opts),
          :ok <- filesystem_result(Filesystem.promote(prepared), :rename, opts) do
       {:ok, %{public_id: opts[:public_id], path: path}}
     end
-  end
-
-  defp snapshot_body(body, _budget, false), do: {:ok, body}
-  defp snapshot_body(body, nil, true), do: {:ok, @utf8_bom <> body}
-
-  defp snapshot_body(body, budget, true) do
-    with {:ok, _budget} <-
-           Budget.charge(budget, byte_size(body) + byte_size(@utf8_bom) + Budget.cost(:binary)),
-         do: {:ok, @utf8_bom <> body}
   end
 
   defp before_publish(%{before_publish: fun}) when is_function(fun, 0), do: fun.()

@@ -47,10 +47,23 @@ defmodule Crawler.Export.Stage do
 
   def source(%Runtime{} = runtime, %Prepared{} = prepared, credit, assignment) do
     with_context(runtime, fn export ->
-      with :ok <- assigned(runtime, export, assignment),
-           :ok <- physical_source(prepared),
-           do: register_source(runtime, export, prepared, credit, assignment)
+      with {:ok, _source_info} <-
+             source_with_context(runtime, export, prepared, credit, assignment),
+           do: :ok
     end)
+  end
+
+  @doc false
+  def source_with_context(
+        %Runtime{} = runtime,
+        export,
+        %Prepared{} = prepared,
+        credit,
+        assignment
+      ) do
+    with :ok <- assigned(runtime, export, assignment),
+         :ok <- physical_source(prepared),
+         do: register_source(runtime, export, prepared, credit, assignment)
   end
 
   def stage(%Runtime{} = runtime, %Prepared{} = prepared, credit, assignment, bindings)
@@ -70,14 +83,43 @@ defmodule Crawler.Export.Stage do
     end)
   end
 
+  @doc false
+  def stage_with_context(
+        %Runtime{} = runtime,
+        export,
+        %Prepared{} = prepared,
+        credit,
+        assignment,
+        bindings,
+        source_info
+      )
+      when is_map(bindings) do
+    with :ok <- assigned(runtime, export, assignment),
+         :ok <- physical_source(prepared),
+         :ok <- matching_source_metadata(source_info, prepared) do
+      normal(runtime, export, prepared, credit, assignment, bindings, source_info)
+    end
+  end
+
   def refresh(_runtime, status, _prepare_and_admit) when status in [:waiting, :done], do: status
 
-  def refresh(%Runtime{} = runtime, {:batch, rows, visited}, prepare_and_admit)
+  def refresh(%Runtime{} = runtime, {:batch, rows, visited} = batch, prepare_and_admit)
       when is_list(rows) and length(rows) <= 16 and is_integer(visited) and visited >= 0 and
              is_function(prepare_and_admit, 4) do
     with_context(runtime, fn export ->
-      refresh_batch(runtime, export.epoch, rows, visited, prepare_and_admit)
+      refresh_with_epoch(runtime, export.epoch, batch, prepare_and_admit)
     end)
+  end
+
+  @doc false
+  def refresh_with_epoch(_runtime, _epoch, status, _prepare_and_admit)
+      when status in [:waiting, :done],
+      do: status
+
+  def refresh_with_epoch(%Runtime{} = runtime, epoch, {:batch, rows, visited}, prepare_and_admit)
+      when is_list(rows) and length(rows) <= 16 and is_integer(visited) and visited >= 0 and
+             is_function(prepare_and_admit, 4) do
+    refresh_batch(runtime, epoch, rows, visited, prepare_and_admit)
   end
 
   defp refresh_batch(runtime, epoch, rows, visited, prepare_and_admit) do
@@ -153,8 +195,8 @@ defmodule Crawler.Export.Stage do
           with true <-
                  funding.backing_capacity >= :binary.referenced_byte_size(prepared.source) or
                    {:error, {:limit, :backing_capacity}},
-               {:ok, operation} <-
-                 Runtime.stage_source(
+               {:ok, operation, plan} <-
+                 Runtime.stage_source_plan(
                    runtime,
                    assignment.source_path,
                    prepared.source,
@@ -162,12 +204,16 @@ defmodule Crawler.Export.Stage do
                    :borrowed,
                    funding
                  ),
-               do: register(runtime, export.epoch, prepared, operation)
+               :ok <- register(runtime, export.epoch, prepared, operation) do
+            {:ok, %{plan: plan, response: %{source_handle: operation}}}
+          end
         end)
 
       info ->
         with :ok <- matching_source(info, prepared),
-             do: register(runtime, export.epoch, prepared, info.response.source_handle)
+             :ok <- register(runtime, export.epoch, prepared, info.response.source_handle) do
+          {:ok, %{plan: info.plan, response: %{source_handle: info.response.source_handle}}}
+        end
     end)
   end
 
@@ -191,6 +237,16 @@ defmodule Crawler.Export.Stage do
   end
 
   defp matching_source(nil, _prepared), do: {:error, :missing_target_source}
+
+  defp matching_source_metadata(%{plan: %Plan{} = plan}, prepared) do
+    if plan.kind == :source and plan.source_revision === prepared.source_revision and
+         plan.bytes == byte_size(prepared.source) and
+         plan.root_ownership in [:borrowed, :retained],
+       do: :ok,
+       else: {:error, :source_revision_mismatch}
+  end
+
+  defp matching_source_metadata(_info, _prepared), do: {:error, :missing_target_source}
 
   defp normal(
          runtime,
@@ -222,7 +278,8 @@ defmodule Crawler.Export.Stage do
              version,
              %{},
              copy_bound(descriptor),
-             %{}
+             %{},
+             Plan.empty_edge_digest()
            ),
          do: {:ok, version}
   end
@@ -247,8 +304,9 @@ defmodule Crawler.Export.Stage do
   defp stage_collection(runtime, export, prepared, bound, credit, assignment, info) do
     with_memberships(runtime, export.epoch, prepared, true, fn memberships, current? ->
       with {:ok, edges} <- edges(bound),
+           edges_digest = Plan.edge_digest(edges),
            {:ok, descriptor, fresh} <-
-             lexical_candidate(runtime, prepared, bound, credit, assignment, info),
+             lexical_candidate(runtime, prepared, bound, credit, assignment, info, edges_digest),
            {:ok, version} <-
              candidate_result(
                Client.candidate(
@@ -271,16 +329,38 @@ defmodule Crawler.Export.Stage do
               bound,
               credit,
               memberships,
-              %{target: nil, source: info.plan, fresh: fresh, edges: edges}
+              %{
+                target: nil,
+                source: info.plan,
+                fresh: fresh,
+                edges: edges,
+                edges_digest: edges_digest
+              }
             ),
           else: :superseded
       end
     end)
   end
 
-  defp lexical_candidate(runtime, prepared, bound, credit, %{candidate: nil} = assignment, info) do
+  defp lexical_candidate(
+         runtime,
+         prepared,
+         bound,
+         credit,
+         %{candidate: nil} = assignment,
+         info,
+         edges_digest
+       ) do
     with {:ok, operation} <-
-           metadata(runtime, assignment.lexical_path, info.plan, prepared, bound, credit) do
+           metadata(
+             runtime,
+             assignment.lexical_path,
+             info.plan,
+             prepared,
+             bound,
+             credit,
+             edges_digest
+           ) do
       {:ok,
        descriptor(
          assignment,
@@ -292,7 +372,7 @@ defmodule Crawler.Export.Stage do
     end
   end
 
-  defp lexical_candidate(_runtime, prepared, _bound, _credit, assignment, info) do
+  defp lexical_candidate(_runtime, prepared, _bound, _credit, assignment, info, _edges_digest) do
     candidate = assignment.candidate
 
     expected =
@@ -332,28 +412,34 @@ defmodule Crawler.Export.Stage do
   defp with_projection(runtime, prepared, credit, bindings, consume) do
     opts = runtime.opts
 
-    with {:ok, walk} <- Store.reserve_resource(opts, :scratch, @walk_workspace) do
+    ops = [
+      {:reserve, :scratch, @walk_workspace, self()},
+      {:funding,
+       Map.put(Map.take(credit, [:retained, :backing, :unavailable]), :overlap, {:op, 0})}
+    ]
+
+    with {:ok, [walk, funding]} <- Store.resources(opts, ops) do
       try do
-        with {:ok, bytes} <-
-               Retained.copy_bytes(
-                 {prepared.collection, prepared.css_collection, prepared.css_revision, bindings},
-                 prepared.collection.budget.limit
-               ),
-             bytes =
-               max(bytes, Budget.cost(:occurrence, length(prepared.collection.occurrences))) +
-                 membership_workspace(prepared.css_collection),
-             {:ok, funding} <-
-               Store.resource_funding(
-                 opts,
-                 Map.put(Map.take(credit, [:retained, :backing, :unavailable]), :overlap, walk)
-               ) do
-          needed = prepared.collection.budget.retained - credit.unavailable + bytes
-          extra = max(needed - funding.retained_capacity, 0)
-          projection_credit(runtime, credit, extra, consume)
-        end
+        measure_projection(runtime, prepared, credit, bindings, funding, consume)
       after
         Store.release_resource(walk)
       end
+    end
+  end
+
+  defp measure_projection(runtime, prepared, credit, bindings, funding, consume) do
+    with {:ok, bytes} <-
+           Retained.copy_bytes(
+             {prepared.collection, prepared.css_collection, prepared.css_revision, bindings},
+             prepared.collection.budget.limit
+           ) do
+      bytes =
+        max(bytes, Budget.cost(:occurrence, length(prepared.collection.occurrences))) +
+          membership_workspace(prepared.css_collection)
+
+      needed = prepared.collection.budget.retained - credit.unavailable + bytes
+      extra = max(needed - funding.retained_capacity, 0)
+      projection_credit(runtime, credit, extra, consume)
     end
   end
 
@@ -381,7 +467,7 @@ defmodule Crawler.Export.Stage do
 
   defp projection_credit(_runtime, _credit, _bytes, _consume), do: {:error, :unfunded}
 
-  defp metadata(runtime, path, source, prepared, bound, credit) do
+  defp metadata(runtime, path, source, prepared, bound, credit, edges_digest) do
     opts = runtime.opts
 
     with {:ok, walk} <- Store.reserve_resource(opts, :scratch, @walk_workspace) do
@@ -396,7 +482,8 @@ defmodule Crawler.Export.Stage do
                  prepared.collection,
                  bound,
                  prepared.css_revision,
-                 lineage
+                 lineage,
+                 edges_digest
                ) do
           with_overlap(runtime, credit, plan.bytes, fn funding ->
             with {:ok, plan, bytes, _budget} <-
@@ -411,16 +498,15 @@ defmodule Crawler.Export.Stage do
   end
 
   defp with_overlap(runtime, credit, bytes, consume) do
-    opts = runtime.opts
+    ops = [
+      {:reserve, :scratch, bytes, self()},
+      {:funding,
+       Map.put(Map.take(credit, [:retained, :backing, :unavailable]), :overlap, {:op, 0})}
+    ]
 
-    with {:ok, receipt} <- Store.reserve_resource(opts, :scratch, bytes) do
+    with {:ok, [receipt, funding]} <- Store.resources(runtime.opts, ops) do
       try do
-        with {:ok, funding} <-
-               Store.resource_funding(
-                 opts,
-                 Map.put(Map.take(credit, [:retained, :backing, :unavailable]), :overlap, receipt)
-               ),
-             do: consume.(funding)
+        consume.(funding)
       after
         Store.release_resource(receipt)
       end
@@ -513,7 +599,7 @@ defmodule Crawler.Export.Stage do
       source_revision: descriptor.source_revision,
       analysis_revision: nil,
       css_stamp: nil,
-      edges_digest: Plan.edge_digest(%{})
+      edges_digest: Plan.empty_edge_digest()
     }
   end
 
@@ -531,16 +617,19 @@ defmodule Crawler.Export.Stage do
        ) do
     cond do
       is_reference(origin.fresh) ->
-        discovered(
-          runtime,
-          epoch,
-          target,
-          version,
-          memberships,
-          bound_record(origin.fresh, descriptor, prepared, origin.edges),
-          origin.edges
+        discovered_result(
+          discovered(
+            runtime,
+            epoch,
+            target,
+            version,
+            memberships,
+            bound_record(origin.fresh, descriptor, prepared, origin.edges_digest),
+            origin.edges,
+            origin.edges_digest
+          ),
+          version
         )
-        |> discovered_result(version)
 
       version != assignment.version or is_nil(assignment.bound) ->
         stage_bound(
@@ -578,22 +667,32 @@ defmodule Crawler.Export.Stage do
          descriptor,
          prepared,
          memberships,
-         %{target: target, edges: edges}
+         %{target: target, edges: edges, edges_digest: edges_digest}
        ) do
-    expected = bound_record(acknowledged.operation, descriptor, prepared, edges)
+    expected = bound_record(acknowledged.operation, descriptor, prepared, edges_digest)
 
     with true <- acknowledged === expected or {:error, :changed_occurrence_collection},
-         :ok <- discovered(runtime, epoch, target, version, memberships, acknowledged, edges),
+         :ok <-
+           discovered(
+             runtime,
+             epoch,
+             target,
+             version,
+             memberships,
+             acknowledged,
+             edges,
+             edges_digest
+           ),
          do: {:ok, version}
   end
 
-  defp bound_record(operation, descriptor, prepared, edges),
+  defp bound_record(operation, descriptor, prepared, edges_digest),
     do: %{
       operation: operation,
       source_revision: descriptor.source_revision,
       analysis_revision: descriptor.analysis_revision,
       css_stamp: prepared.css_revision,
-      edges_digest: Plan.edge_digest(edges)
+      edges_digest: edges_digest
     }
 
   defp discovered_result(:ok, version), do: {:ok, version}
@@ -613,14 +712,24 @@ defmodule Crawler.Export.Stage do
        ) do
     path = assignment.bound_prefix <> Integer.to_string(version) <> ".etf"
 
-    with {:ok, operation} <- metadata(runtime, path, origin.source, prepared, bound, credit),
-         record = bound_record(operation, descriptor, prepared, origin.edges),
+    with {:ok, operation} <-
+           metadata(runtime, path, origin.source, prepared, bound, credit, origin.edges_digest),
+         record = bound_record(operation, descriptor, prepared, origin.edges_digest),
          :ok <-
-           discovered(runtime, epoch, origin.target, version, memberships, record, origin.edges),
+           discovered(
+             runtime,
+             epoch,
+             origin.target,
+             version,
+             memberships,
+             record,
+             origin.edges,
+             origin.edges_digest
+           ),
          do: {:ok, version}
   end
 
-  defp discovered(runtime, epoch, nil, version, memberships, record, edges),
+  defp discovered(runtime, epoch, nil, version, memberships, record, edges, edges_digest),
     do:
       Client.discovered(
         runtime.opts,
@@ -628,10 +737,11 @@ defmodule Crawler.Export.Stage do
         version,
         memberships,
         record,
-        edges
+        edges,
+        edges_digest
       )
 
-  defp discovered(runtime, epoch, target, version, memberships, record, edges),
+  defp discovered(runtime, epoch, target, version, memberships, record, edges, _edges_digest),
     do:
       Client.refresh_discovered(
         runtime.opts,
@@ -658,7 +768,16 @@ defmodule Crawler.Export.Stage do
              )
            ),
          :ok <-
-           discovered(runtime, epoch, row.target, version, %{}, copy_bound(row.descriptor), %{}),
+           discovered(
+             runtime,
+             epoch,
+             row.target,
+             version,
+             %{},
+             copy_bound(row.descriptor),
+             %{},
+             Plan.empty_edge_digest()
+           ),
          do: {:ok, version}
   end
 
@@ -707,7 +826,13 @@ defmodule Crawler.Export.Stage do
         bound,
         credit,
         memberships,
-        %{target: row.target, source: row.source, fresh: nil, edges: edges}
+        %{
+          target: row.target,
+          source: row.source,
+          fresh: nil,
+          edges: edges,
+          edges_digest: Plan.edge_digest(edges)
+        }
       )
     end
   end

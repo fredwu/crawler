@@ -27,6 +27,7 @@ defmodule Crawler.Export.Renders do
   # failing artifact in that order.
 
   alias Crawler.Deadline
+  alias Crawler.Export.Filesystem
   alias Crawler.Export.Finalizer
   alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
@@ -47,6 +48,7 @@ defmodule Crawler.Export.Renders do
     previous_trap: false,
     queue: [],
     running: %{},
+    linking: nil,
     parked: [],
     failure: nil
   ]
@@ -76,7 +78,7 @@ defmodule Crawler.Export.Renders do
 
   defp loop(state) do
     cond do
-      state.parked != [] ->
+      state.parked != [] and is_nil(state.linking) ->
         state |> stage_parked() |> loop()
 
       launchable?(state) ->
@@ -85,7 +87,7 @@ defmodule Crawler.Export.Renders do
           state -> loop(state)
         end
 
-      map_size(state.running) > 0 ->
+      in_flight?(state) ->
         state |> await() |> loop()
 
       state.failure ->
@@ -96,18 +98,30 @@ defmodule Crawler.Export.Renders do
     end
   end
 
+  defp in_flight(%{running: running, linking: nil}), do: map_size(running)
+  defp in_flight(%{running: running}), do: map_size(running) + 1
+  defp in_flight?(state), do: in_flight(state) > 0
+
   defp launchable?(%{queue: []}), do: false
-  defp launchable?(%{running: running, limit: limit}) when map_size(running) >= limit, do: false
-  defp launchable?(%{failure: nil}), do: true
-  defp launchable?(%{queue: [{index, _, _, _} | _], failure: {failed, _}}), do: index < failed
+  defp launchable?(%{parked: [_ | _]}), do: false
+
+  defp launchable?(state),
+    do: in_flight(state) < state.limit and next_eligible?(state) and not link_blocked?(state)
+
+  defp next_eligible?(%{failure: nil}), do: true
+  defp next_eligible?(%{queue: [{index, _, _, _} | _], failure: {failed, _}}), do: index < failed
+
+  defp link_blocked?(%{linking: nil}), do: false
+  defp link_blocked?(%{queue: [{_, _, %{render_mode: :copy}, _} | _]}), do: true
+  defp link_blocked?(_state), do: false
 
   defp launch(%{queue: [{index, _, _, _} = item | queue]} = state) do
     case start(state, item) do
       {:running, entry} ->
         %{state | queue: queue, running: Map.put(state.running, entry.helper, entry)}
 
-      :done ->
-        %{state | queue: queue}
+      {:linking, entry} ->
+        %{state | queue: queue, linking: entry}
 
       :short ->
         {:short, state}
@@ -120,7 +134,7 @@ defmodule Crawler.Export.Renders do
     end
   end
 
-  defp start(state, {_index, target, %{render_mode: :copy} = artifact, _attempt}) do
+  defp start(state, {index, target, %{render_mode: :copy} = artifact, _attempt}) do
     ops = [
       {:reserve, :snapshot, state.staged[artifact.source_handle].bytes, self()},
       {:funding, %{retained: [], backing: [], overlap: {:op, 0}, unavailable: 0}}
@@ -128,11 +142,7 @@ defmodule Crawler.Export.Renders do
 
     case reserve(state, ops) do
       {:ok, [receipt, funding]} ->
-        try do
-          link(state, target, funding)
-        after
-          Store.release_resource(receipt)
-        end
+        start_link(state, index, target, receipt, funding)
 
       other ->
         other
@@ -200,14 +210,83 @@ defmodule Crawler.Export.Renders do
   # finalizer's own receipts.
   defp room(state, copy), do: div(7 * ResourceManager.envelope(state.owned), 8) - copy
 
-  defp reserve(%{running: running} = state, ops) when map_size(running) == 0,
-    do: Store.resources(state.owned, ops)
-
   defp reserve(state, ops) do
-    case Store.try_resources(state.owned, ops) do
+    if in_flight(state) == 0,
+      do: Store.resources(state.owned, ops),
+      else: try_reserve(state.owned, ops)
+  end
+
+  defp try_reserve(owned, ops) do
+    case Store.try_resources(owned, ops) do
       {:error, reason} when reason in @short -> :short
       reply -> reply
     end
+  end
+
+  # A copy beside renders in flight does not wait for credit that they hold.
+  # Custody is taken in the executor; only the filesystem call runs in a linked
+  # helper so concurrent renders can continue without waiting on disk verification.
+  defp start_link(state, index, target, receipt, funding) do
+    mode = if in_flight(state) == 0, do: :wait, else: :try
+    rendered = {state.snapshot.seal_token, target}
+
+    case Runtime.begin_link(
+           state.runtime,
+           state.snapshot,
+           target,
+           state.staged,
+           rendered,
+           funding,
+           mode
+         ) do
+      {:ok, spec} ->
+        spawn_link_helper(state, index, target, receipt, rendered, spec)
+
+      {:unapplied, _error} ->
+        Store.release_resource(receipt)
+        :short
+
+      error ->
+        Store.release_resource(receipt)
+        error
+    end
+  end
+
+  defp spawn_link_helper(state, index, target, receipt, rendered, spec) do
+    executor = self()
+    filesystem = state.runtime.filesystem
+    timeout = Deadline.remaining(state.owned.crawler_deadline)
+    helper = spawn_link(fn -> run_link_helper(executor, filesystem, spec, timeout) end)
+    monitor = Process.monitor(helper)
+
+    {:linking,
+     %{
+       index: index,
+       target: target,
+       helper: helper,
+       monitor: monitor,
+       receipt: receipt,
+       operation: spec.operation,
+       rendered: rendered
+     }}
+  end
+
+  defp run_link_helper(executor, filesystem, spec, timeout) do
+    result =
+      try do
+        Filesystem.link(
+          filesystem,
+          spec.operation,
+          {:source, spec.source_path},
+          {:archive, spec.archive_path},
+          spec.bytes,
+          timeout
+        )
+      catch
+        kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+      end
+
+    send(executor, {:crawler_linked, self(), result})
   end
 
   # The helper renders, replies, and exits. It ends with the executor, which
@@ -236,40 +315,77 @@ defmodule Crawler.Export.Renders do
 
   defp await(state) do
     deadline = state.owned.crawler_deadline
+    link_helper = if state.linking, do: state.linking.helper
 
     receive do
       {:crawler_rendered, helper, result} when is_map_key(state.running, helper) ->
         {entry, running} = Map.pop!(state.running, helper)
-        state = %{state | running: running}
+        handle_rendered(%{state | running: running}, entry, result, deadline)
 
-        case exited(entry, deadline) do
-          :ok ->
-            settle(state, entry, result)
-
-          {:down_timeout, error} ->
-            state |> cancel([entry]) |> stop(error)
-
-          error ->
-            state |> release([entry]) |> stop(error)
-        end
+      {:crawler_linked, ^link_helper, result} when is_pid(link_helper) ->
+        handle_linked(%{state | linking: nil}, state.linking, result, deadline)
 
       {:DOWN, _monitor, :process, helper, _reason} when is_map_key(state.running, helper) ->
         {entry, running} = Map.pop!(state.running, helper)
-        state = %{state | running: running}
+        handle_render_down(%{state | running: running}, entry, deadline)
 
-        case await_exit(entry, deadline) do
-          :ok -> state |> release([entry]) |> stop({:error, :render_exit})
-          error -> state |> release([entry]) |> stop(error)
-        end
+      {:DOWN, _monitor, :process, ^link_helper, _reason} when is_pid(link_helper) ->
+        handle_link_down(%{state | linking: nil}, state.linking, deadline)
 
       {:EXIT, pid, reason}
-      when not is_map_key(state.running, pid) and state.previous_trap == false and
-             reason != :normal ->
+      when not is_map_key(state.running, pid) and pid != link_helper and
+             state.previous_trap == false and reason != :normal ->
         cancel_all(state)
         exit(reason)
     after
       Deadline.remaining(deadline) -> stop(state, {:error, {:deadline, deadline.kind}})
     end
+  end
+
+  defp handle_rendered(state, entry, result, deadline) do
+    case exited(entry, deadline) do
+      :ok -> settle(state, entry, result)
+      {:down_timeout, error} -> state |> cancel([entry]) |> stop(error)
+      error -> state |> release([entry]) |> stop(error)
+    end
+  end
+
+  defp handle_render_down(state, entry, deadline) do
+    case await_exit(entry, deadline) do
+      :ok -> state |> release([entry]) |> stop({:error, :render_exit})
+      error -> state |> release([entry]) |> stop(error)
+    end
+  end
+
+  defp handle_linked(state, entry, result, deadline) do
+    case exited(entry, deadline) do
+      :ok -> settle_link(state, entry, result)
+      {:down_timeout, error} -> state |> cancel_link(entry) |> stop(error)
+      error -> state |> release_link(entry) |> stop(error)
+    end
+  end
+
+  defp handle_link_down(state, entry, deadline) do
+    case await_exit(entry, deadline) do
+      :ok -> state |> release_link(entry) |> stop({:error, :render_exit})
+      error -> state |> release_link(entry) |> stop(error)
+    end
+  end
+
+  defp settle_link(state, entry, {:raised, kind, reason, stacktrace}) do
+    state |> release_link(entry) |> cancel_all()
+    :erlang.raise(kind, reason, stacktrace)
+  end
+
+  defp settle_link(state, entry, result) do
+    finished =
+      try do
+        Runtime.finish_link(result, state.runtime, entry.operation, entry.rendered)
+      after
+        Store.release_resource(entry.receipt)
+      end
+
+    if match?({:ok, _operation}, finished), do: state, else: fail(state, entry.index, finished)
   end
 
   # Ends the render at once with `error`, whatever failed before it.
@@ -341,26 +457,6 @@ defmodule Crawler.Export.Renders do
 
   defp settle(state, entry, error), do: state |> release([entry]) |> fail(entry.index, error)
 
-  # A copy beside renders in flight does not wait for credit that they hold.
-  defp link(state, target, funding) do
-    mode = if map_size(state.running) == 0, do: :wait, else: :try
-    rendered = {state.snapshot.seal_token, target}
-
-    case Runtime.link(
-           state.runtime,
-           state.snapshot,
-           target,
-           state.staged,
-           rendered,
-           funding,
-           mode
-         ) do
-      {:ok, _operation} -> :done
-      {:unapplied, _error} -> :short
-      error -> error
-    end
-  end
-
   # Stages the first parked output. It waits for credit only when nothing that
   # this executor holds can be released first.
   defp stage_parked(%{parked: [{entry, plan, bytes} | rest]} = state) do
@@ -425,7 +521,34 @@ defmodule Crawler.Export.Renders do
 
   defp cancel_all(state) do
     release_parked(state.parked)
-    %{cancel(state, Map.values(state.running)) | running: %{}, parked: []}
+    state = cancel_link(state, state.linking)
+    %{cancel(state, Map.values(state.running)) | running: %{}, linking: nil, parked: []}
+  end
+
+  defp cancel_link(state, nil), do: state
+
+  defp cancel_link(state, entry) do
+    Process.unlink(entry.helper)
+    Process.exit(entry.helper, :kill)
+
+    receive do
+      {:DOWN, monitor, :process, _helper, _reason} when monitor == entry.monitor -> :ok
+    end
+
+    flush_exit(entry.helper)
+
+    receive do
+      {:crawler_linked, helper, _result} when helper == entry.helper -> :ok
+    after
+      0 -> :ok
+    end
+
+    release_link(state, entry)
+  end
+
+  defp release_link(state, entry) do
+    Store.release_resource(entry.receipt)
+    state
   end
 
   defp release_parked(parked),

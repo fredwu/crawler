@@ -11,10 +11,10 @@ defmodule Crawler.Export.Finalizer do
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
+  alias Crawler.Export.Budget, as: ExportBudget
   alias Crawler.Export.Manifest
   alias Crawler.Export.Plan
   alias Crawler.Export.StagedIO
-  alias Crawler.MediaType
 
   def render(snapshot, target, staged, receipt, funding) do
     case snapshot.artifacts[target] do
@@ -50,7 +50,7 @@ defmodule Crawler.Export.Finalizer do
              true <- source.digest == metadata.source_digest or {:error, :source_digest_mismatch},
              room = room(metadata, funding),
              :ok <- StagedIO.authorized(funding, room),
-             {:ok, payload} <- StagedIO.replay(metadata, receipt, funding),
+             {:ok, payload} <- StagedIO.replay_for_render(metadata, receipt, funding),
              true <-
                byte_size(payload.analysis.regions[payload.analysis.root].source) == source.bytes or
                  {:error, :source_size_mismatch},
@@ -167,8 +167,9 @@ defmodule Crawler.Export.Finalizer do
   end
 
   defp text_bytes(snapshot) do
-    Enum.reduce(Manifest.artifacts(snapshot), {0, 0}, fn {source, artifact}, {text, count} ->
-      references = Manifest.references(snapshot, source, artifact)
+    Enum.reduce(Manifest.unsorted_artifacts(snapshot), {0, 0}, fn {source, artifact},
+                                                                  {text, count} ->
+      references = Manifest.unsorted_references(snapshot, source, artifact)
       {text + object_bytes(Manifest.resource(artifact), references), count + 1}
     end)
   end
@@ -195,7 +196,7 @@ defmodule Crawler.Export.Finalizer do
 
   @doc "Encodes the artifacts of a snapshot for the public manifest."
   def add_entries(entries, snapshot) do
-    Enum.reduce(Manifest.artifacts(snapshot), entries, fn {source, artifact}, entries ->
+    Enum.reduce(Manifest.unsorted_artifacts(snapshot), entries, fn {source, artifact}, entries ->
       resource = Jason.encode!(Manifest.resource(artifact))
       references = encode_all(Manifest.references(snapshot, source, artifact))
       text = byte_size(resource) + byte_size(references) + 2
@@ -208,11 +209,14 @@ defmodule Crawler.Export.Finalizer do
     end)
   end
 
-  defp encode_all(references),
-    do: Enum.reduce(references, "", &append(&2, Jason.encode!(&1)))
+  defp encode_all([]), do: ""
 
-  defp append("", entry), do: entry
-  defp append(text, entry), do: <<text::binary, ",", entry::binary>>
+  defp encode_all(references) do
+    references
+    |> Enum.map(&Jason.encode_to_iodata!/1)
+    |> Enum.intersperse(",")
+    |> IO.iodata_to_binary()
+  end
 
   @doc "The size that `public_manifest/3` can have, and the workspace that it needs."
   def manifest_bytes(entries), do: entries.text + @manifest_bytes
@@ -239,15 +243,9 @@ defmodule Crawler.Export.Finalizer do
   end
 
   defp output(bytes, type, stats) do
-    if MediaType.html?(type) and not MediaType.xhtml?(type) and
-         not String.starts_with?(bytes, <<0xEF, 0xBB, 0xBF>>) do
-      budget = struct!(Budget, stats.budget)
+    budget = struct!(Budget, stats.budget)
 
-      with {:ok, budget} <- Budget.reserve(budget, byte_size(bytes) + 3),
-           {:ok, budget} <- Budget.settle(budget, byte_size(bytes) + 3, byte_size(bytes) + 3),
-           do: {:ok, <<0xEF, 0xBB, 0xBF>> <> bytes, %{stats | budget: Budget.snapshot(budget)}}
-    else
-      {:ok, bytes, stats}
-    end
+    with {:ok, bytes, budget} <- ExportBudget.apply_utf8_bom(bytes, type, budget),
+         do: {:ok, bytes, %{stats | budget: Budget.snapshot(budget)}}
   end
 end

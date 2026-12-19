@@ -647,22 +647,23 @@ defmodule Crawler.Store.ExportLifecycleTest do
     test "#{refusal} acquisition releases unclaimed owner credit only after actual DOWN", c do
       refusal = unquote(refusal)
       opts = preclaim_options(c, refusal)
-      file_server = Process.whereis(:file_server_2)
-      assert :ok = :sys.suspend(file_server)
+      owner = Process.whereis(Store)
       observer = self()
+      {hook, suspender} = install_activation_suspend(owner, observer)
       task = Task.async(fn -> request_filesystem(opts, observer) end)
 
       try do
         assert_receive {:acquisition_owned, owned}, 5000
+        assert_receive {:filesystem_suspended, filesystem}, 5000
         key = {owned.scope, owned.generation}
         wait(fn -> assert(:sys.get_state(Store).exports[key].phase == :acquiring) end)
         before = :sys.get_state(Store)
         record = before.exports[key]
-        filesystem = record.filesystem
+        assert record.filesystem == filesystem
         monitor = Process.monitor(filesystem)
         assert record.receipt == nil
         assert Process.alive?(filesystem)
-        assert :ok = :sys.resume(file_server)
+        resume_activation_suspend(suspender)
         assert {:error, _} = Task.await(task, 5000)
         assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
         wait(fn -> assert(:sys.get_state(Store).exports[key].filesystem == nil) end)
@@ -686,32 +687,32 @@ defmodule Crawler.Store.ExportLifecycleTest do
         if refusal == :destination_exists,
           do: assert(File.read!(Path.join(opts.save_to, "keep")) == "existing destination")
       after
-        :sys.resume(file_server)
+        stop_activation_suspend(owner, hook, suspender)
       end
     end
   end
 
   test "retirement before an unclaimed acknowledgment retains custody until actual DOWN", c do
     opts = preclaim_options(c, :missing_root)
-    file_server = Process.whereis(:file_server_2)
     owner = Process.whereis(Store)
-    assert :ok = :sys.suspend(file_server)
     observer = self()
+    {hook, suspender} = install_activation_suspend(owner, observer)
     task = Task.async(fn -> request_filesystem(opts, observer) end)
 
     try do
       assert_receive {:acquisition_owned, owned}, 5000
+      assert_receive {:filesystem_suspended, filesystem}, 5000
       key = {owned.scope, owned.generation}
       wait(fn -> assert(:sys.get_state(Store).exports[key].phase == :acquiring) end)
       before = :sys.get_state(Store)
       record = before.exports[key]
-      filesystem = record.filesystem
+      assert record.filesystem == filesystem
       nonce = record.nonce
       monitor = Process.monitor(filesystem)
       assert :ok = Store.dispose_scope(owned.scope, owned.generation)
       assert :sys.get_state(Store).exports[key].terminal.operation == :abort
       assert :ok = :sys.suspend(owner)
-      assert :ok = :sys.resume(file_server)
+      resume_activation_suspend(suspender)
       wait(fn -> assert(not Process.alive?(filesystem)) end)
 
       wait(fn ->
@@ -754,8 +755,8 @@ defmodule Crawler.Store.ExportLifecycleTest do
       StoreInspection.assert_totals()
       refute File.exists?(Path.dirname(opts.save_to))
     after
-      :sys.resume(file_server)
       :sys.resume(owner)
+      stop_activation_suspend(owner, hook, suspender)
     end
   end
 
@@ -890,6 +891,55 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert {:ok, export} = Crawler.Export.Client.context(owned)
       Crawler.Export.Client.filesystem(owned, export.epoch)
     end)
+  end
+
+  defp install_activation_suspend(owner, observer) do
+    id = make_ref()
+
+    suspender =
+      spawn(fn ->
+        receive do
+          {:suspend, pid, reply_to} ->
+            true = :erlang.suspend_process(pid)
+            send(reply_to, {:suspended, id})
+            send(observer, {:filesystem_suspended, pid})
+
+            receive do
+              :resume ->
+                if Process.alive?(pid), do: :erlang.resume_process(pid)
+            end
+
+          :stop ->
+            :ok
+        end
+      end)
+
+    handler = fn
+      false, {:in, {:activate_export_filesystem, _run, _nonce, pid}}, _proc ->
+        send(suspender, {:suspend, pid, self()})
+
+        receive do
+          {:suspended, ^id} -> :ok
+        end
+
+        true
+
+      done, _event, _proc ->
+        done
+    end
+
+    :ok = :sys.install(owner, {id, handler, false})
+    {id, suspender}
+  end
+
+  defp resume_activation_suspend(suspender) do
+    send(suspender, :resume)
+  end
+
+  defp stop_activation_suspend(owner, id, suspender) do
+    :sys.remove(owner, id)
+    if Process.alive?(suspender), do: send(suspender, :resume)
+    if Process.alive?(suspender), do: send(suspender, :stop)
   end
 
   defp assert_capacity_refusal(target, reason) do
