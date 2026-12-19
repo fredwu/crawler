@@ -7,6 +7,7 @@ defmodule Crawler.HTTP.Redirect do
   alias Crawler.HTTP.CookieTrace
   alias Crawler.HTTP.Execution
   alias Crawler.HTTP.Failure
+  alias Crawler.HTTP.NetworkPolicy
   alias Crawler.HTTP.Transport
   alias Crawler.Site
   alias Crawler.URL
@@ -113,8 +114,16 @@ defmodule Crawler.HTTP.Redirect do
     allow = Req.Request.get_private(request, :crawler_allow_redirect)
     context = Execution.context(request)
 
+    allow_private? =
+      Map.get(
+        request.options,
+        :crawler_allow_private_hosts,
+        Application.get_env(:crawler, :allow_private_hosts, false)
+      )
+
     with :ok <- Execution.check(request),
          {:ok, next} <- URL.resolve(location, URI.to_string(request.url)),
+         :ok <- NetworkPolicy.check_url(next, allow_private?),
          true <- allow.(next, context),
          :ok <- Execution.check(request) do
       request =
@@ -129,11 +138,17 @@ defmodule Crawler.HTTP.Redirect do
           request = request |> CookieTrace.mark_dependency() |> CookieTrace.observe(observation)
           {request, Req.Response.put_header(response, "location", next)}
 
+        {:error, {:ssrf_blocked, _} = reason} ->
+          Req.Request.halt(request, Failure.new(reason))
+
         {:error, :stale} ->
           Req.Request.halt(request, Failure.new(:stale))
       end
     else
       {:error, {kind, _detail} = reason} when kind in [:limit, :deadline] ->
+        Req.Request.halt(request, Failure.new(reason))
+
+      {:error, {:ssrf_blocked, _} = reason} ->
         Req.Request.halt(request, Failure.new(reason))
 
       {:error, :stale} ->

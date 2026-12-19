@@ -8,6 +8,7 @@ defmodule Crawler.HTTP.Prepare do
   alias Crawler.HTTP.Exchange
   alias Crawler.HTTP.Execution
   alias Crawler.HTTP.InvalidURL
+  alias Crawler.HTTP.NetworkPolicy
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.HTTP.Redirect
   alias Crawler.HTTP.Transport
@@ -34,7 +35,9 @@ defmodule Crawler.HTTP.Prepare do
 
       with {:ok, request} <- prepare_steps(request),
            request = request |> without_req_retry() |> put_plug(),
-           {:ok, url} <- resolve_url(URI.to_string(request.url)) do
+           {:ok, url} <- resolve_url(URI.to_string(request.url)),
+           :ok <- NetworkPolicy.check_transport(request, allow_unpinned_transport?(request)),
+           :ok <- NetworkPolicy.check_url(url, allow_private_hosts?(request)) do
         opaque? = opaque? or opaque?(request)
 
         request =
@@ -231,6 +234,22 @@ defmodule Crawler.HTTP.Prepare do
       {:ok, _none} when request.adapter == Req.Plug -> %{request | adapter: Req.Finch}
       _ -> request
     end
+  end
+
+  defp allow_private_hosts?(request) do
+    Map.get(
+      request.options,
+      :crawler_allow_private_hosts,
+      Application.get_env(:crawler, :allow_private_hosts, false)
+    )
+  end
+
+  defp allow_unpinned_transport?(request) do
+    Map.get(
+      request.options,
+      :crawler_allow_unpinned_transport,
+      Application.get_env(:crawler, :allow_unpinned_transport, false)
+    )
   end
 
   # Retry options from any source (Req defaults, a modifier, or `:req_options`)

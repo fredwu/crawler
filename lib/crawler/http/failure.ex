@@ -20,14 +20,17 @@ defmodule Crawler.HTTP.Failure do
 
   def message(%{reason: {:deadline, kind}}), do: "#{kind} deadline exceeded"
   def message(%{reason: {:limit, key}}), do: "#{key} limit exceeded"
+  def message(%{reason: {:ssrf_blocked, _host}}), do: "request blocked by network policy"
+  def message(%{reason: {:unpinned_transport, _kind}}), do: "unpinned transport rejected"
   def message(%{reason: {:rejected, _reason}}), do: "response accounting rejected"
 
   # A port rejection keeps a limit, deadline, or stale reason, and that the job
   # runs again. Any other reason is private Store detail, so it is wrapped.
   defp tag(reason) when reason in [:stale, :representation_deferred], do: reason
 
-  defp tag({kind, _detail} = reason) when kind in [:limit, :deadline, :redirect_rejected],
-    do: reason
+  defp tag({kind, _detail} = reason)
+       when kind in [:limit, :deadline, :redirect_rejected, :ssrf_blocked, :unpinned_transport],
+       do: reason
 
   defp tag({:rejected, _reason} = reason), do: reason
   defp tag(reason), do: {:rejected, reason}

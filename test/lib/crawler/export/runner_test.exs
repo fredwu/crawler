@@ -359,6 +359,74 @@ defmodule Crawler.Export.RunnerTest do
     end)
   end
 
+  test "a killed render helper is caught as :render_exit, cancels siblings, and releases credit",
+       c do
+    with_cycle(c, ["a", "b"], 1_048_576, fn opts, _base, _failed ->
+      closed = close(opts)
+      watch = hold_renders(self())
+      :ok = :sys.install(Store, {watch, nil})
+      on_exit(fn -> :sys.remove(Store, watch) end)
+      task = Task.async(fn -> Runner.finalize(opts, closed) end)
+
+      first = suspend_render()
+      second = suspend_render()
+      :ok = :sys.remove(Store, watch)
+
+      first_mon = Process.monitor(first)
+      second_mon = Process.monitor(second)
+      Process.exit(first, :kill)
+
+      assert_receive {:DOWN, ^first_mon, :process, ^first, :killed}, 5000
+      assert_receive {:DOWN, ^second_mon, :process, ^second, :killed}, 5000
+      assert Task.await(task, 10_000) == {:error, :render_exit}
+
+      wait(fn -> assert held(first) == [] and held(second) == [] end)
+      refute File.exists?(Path.join(c.root, "archive"))
+      assert_no_run_grants(opts)
+    end)
+  end
+
+  test "killing the executor mid-render terminates active helpers and releases their credit", c do
+    with_cycle(c, ["a", "b"], 1_048_576, fn opts, _base, _failed ->
+      closed = close(opts)
+      watch = hold_renders(self())
+      :ok = :sys.install(Store, {watch, nil})
+      on_exit(fn -> :sys.remove(Store, watch) end)
+      {runner, runner_mon} = spawn_monitor(fn -> Runner.finalize(opts, closed) end)
+
+      first = suspend_render()
+      second = suspend_render()
+      :ok = :sys.remove(Store, watch)
+      executor = held_executor(first)
+
+      assert [_workspace, _slice] = held(first)
+      assert [_workspace, _slice] = held(second)
+
+      first_mon = Process.monitor(first)
+      second_mon = Process.monitor(second)
+      exec_mon = Process.monitor(executor)
+
+      Process.exit(executor, :kill)
+      assert_receive {:DOWN, ^exec_mon, :process, ^executor, :killed}, 5000
+
+      for helper <- [first, second] do
+        try do
+          :erlang.resume_process(helper)
+        rescue
+          ArgumentError -> :ok
+        end
+      end
+
+      assert_receive {:DOWN, ^first_mon, :process, ^first, :killed}, 5000
+      assert_receive {:DOWN, ^second_mon, :process, ^second, :killed}, 5000
+      assert_receive {:DOWN, ^runner_mon, :process, ^runner, :killed}, 5000
+
+      wait(fn -> assert held(first) == [] and held(second) == [] end)
+      refute File.exists?(Path.join(c.root, "archive"))
+      assert_no_run_grants(opts)
+    end)
+  end
+
   test "a copy whose custody does not fit beside a render in flight waits for that render", c do
     c = stage_rewrite_before_copy(c, 8)
     opts = c.opts

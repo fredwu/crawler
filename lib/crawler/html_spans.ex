@@ -47,9 +47,10 @@ defmodule Crawler.HTMLSpans do
   @text_elements ~w(script style textarea title xmp iframe noembed noframes plaintext)
   @end_tag_stop ~c"\t\n\f\r />"
 
-  def tags(body, opts \\ []), do: collect(body, 0, [], opts, [])
+  def tags(body, opts \\ []), do: collect(body, 0, [], opts, Context.new())
 
-  def tags_result(body, opts, budget), do: collect_result(body, 0, [], opts, [], budget)
+  def tags_result(body, opts, budget),
+    do: collect_result(body, 0, [], opts, Context.new(), budget)
 
   @doc """
   Returns the tags that reference policy reads, in source order.
@@ -195,7 +196,7 @@ defmodule Crawler.HTMLSpans do
   in both modes.
   """
   def reduce_tags_result(body, opts, budget, acc, fun) do
-    reduce_tags(body, 0, opts, [], budget, acc, fun, :borrow, {0, 0})
+    reduce_tags(body, 0, opts, Context.new(), budget, acc, fun, :borrow, {0, 0})
   end
 
   defp collect_result(body, offset, acc, opts, context, budget) do
@@ -275,23 +276,33 @@ defmodule Crawler.HTMLSpans do
         consumed = start + length
 
         with {:ok, tag, budget} <- tag(source, start, opts, attributes, budget) do
-          namespace = Context.namespace(tag, context)
-          {content, skip} = content_span(remaining(body, consumed), tag, consumed, namespace)
+          {skip, tag, next_context} =
+            if tag.closing? do
+              {namespace, next_context} = Context.close(tag.name, context)
 
-          facts = %{
-            content_span: content,
-            namespace: namespace,
-            in_template?: Context.in_template?(context),
-            in_shadow_root?: Context.in_shadow_root?(context)
-          }
+              facts = %{
+                content_span: nil,
+                namespace: namespace,
+                in_template?: Context.in_template?(context),
+                in_shadow_root?: Context.in_shadow_root?(context)
+              }
 
-          tag =
-            Map.merge(
-              tag,
-              facts
-            )
+              {0, Map.merge(tag, facts), next_context}
+            else
+              namespace = Context.namespace(tag, context)
+              {content, skip} = content_span(remaining(body, consumed), tag, consumed, namespace)
 
-          next_context = Context.advance(tag, namespace, context)
+              facts = %{
+                content_span: content,
+                namespace: namespace,
+                in_template?: Context.in_template?(context),
+                in_shadow_root?: Context.in_shadow_root?(context)
+              }
+
+              tag = Map.merge(tag, facts)
+              {skip, tag, Context.advance(tag, namespace, context)}
+            end
+
           tag = Map.delete(tag, :context_attributes)
           {:ok, {tag, consumed + skip, next_context}, budget}
         end

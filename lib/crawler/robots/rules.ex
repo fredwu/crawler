@@ -207,12 +207,12 @@ defmodule Crawler.Robots.Rules do
           acc
 
         line, {groups, nil} ->
-          {groups, add_line(%{agents: [], rules: []}, line)}
+          {groups, add_line(new_group(), line)}
 
         line, {groups, current} ->
           case directive(line) do
-            {:agent, _agent} when current.rules != [] ->
-              {push_group(groups, current), add_line(%{agents: [], rules: []}, line)}
+            {:agent, _agent} when current.has_rule? ->
+              {push_group(groups, current), add_line(new_group(), line)}
 
             _ ->
               {groups, add_line(current, line)}
@@ -222,17 +222,27 @@ defmodule Crawler.Robots.Rules do
     push_group(groups, current)
   end
 
-  defp push_group(groups, %{agents: agents} = group) when agents != [] do
-    [%{group | agents: Enum.reverse(agents), rules: Enum.reverse(group.rules)} | groups]
+  defp new_group, do: %{agents: [], rules: [], has_rule?: false}
+
+  defp push_group(groups, %{agents: agents, rules: rules}) when agents != [] do
+    [%{agents: Enum.reverse(agents), rules: Enum.reverse(rules)} | groups]
   end
 
   defp push_group(groups, _current), do: groups
 
   defp add_line(group, line) do
     case directive(line) do
-      {:agent, agent} -> %{group | agents: [agent | group.agents]}
-      {:rule, kind, path} -> %{group | rules: [{kind, compile_rule(path)} | group.rules]}
-      _ -> group
+      {:agent, agent} ->
+        %{group | agents: [agent | group.agents]}
+
+      {:rule, kind, path} ->
+        %{group | rules: [{kind, compile_rule(path)} | group.rules], has_rule?: true}
+
+      :empty_rule ->
+        %{group | has_rule?: true}
+
+      _ ->
+        group
     end
   end
 
@@ -245,7 +255,9 @@ defmodule Crawler.Robots.Rules do
         cond do
           name == "user-agent" and value != "" -> {:agent, agent_name(value)}
           name == "allow" and value != "" -> {:rule, :allow, value}
+          name == "allow" -> :empty_rule
           name == "disallow" and value != "" -> {:rule, :disallow, value}
+          name == "disallow" -> :empty_rule
           name == "sitemap" and value != "" -> {:sitemap, value}
           true -> :skip
         end

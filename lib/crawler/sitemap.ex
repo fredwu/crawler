@@ -53,10 +53,20 @@ defmodule Crawler.Sitemap do
     with :ok <- check_deadline(opts),
          {:ok, response} <-
            Retryable.unwrap(retrier.perform(fn -> request(opts, prepared) end, opts)),
-         {:ok, body} <- inflate_response(response.body, opts),
-         :ok <- Store.account_control_bytes(account_opts(opts, response), byte_size(body)),
-         {:ok, document} <- parse(body, final_url(response, opts.url), opts) do
-      admit_entries(opts, document.entries)
+         {:ok, body, source_receipt} <- inflate_response(response.body, opts) do
+      try do
+        with :ok <- Store.account_control_bytes(account_opts(opts, response), byte_size(body)),
+             {:ok, document, analysis_receipt} <-
+               parse(body, final_url(response, opts.url), opts) do
+          try do
+            admit_entries(opts, document.entries)
+          after
+            Store.release_resource(analysis_receipt)
+          end
+        end
+      after
+        release_optional(source_receipt)
+      end
     else
       {:warn, reason} -> {:error, reason}
       error -> error
@@ -80,12 +90,19 @@ defmodule Crawler.Sitemap do
 
   # When the Store could not pay the whole share, running out of what it paid is
   # a retained-budget limit, not the analysis limit. A parsed document keeps its
-  # share until its entries are admitted.
+  # committed share until its entries are admitted.
   defp parse_share(body, url, opts, share) do
     with {:ok, receipt, paid} <- Store.reserve_resource_up_to(opts, :analysis, share) do
       case Document.parse(body, url, %{opts | max_analysis_bytes: paid}) do
-        {:ok, _document} = parsed ->
-          parsed
+        {:ok, document} ->
+          case Store.commit_resource(receipt, document.stats.analysis_bytes) do
+            :ok ->
+              {:ok, document, receipt}
+
+            error ->
+              Store.release_resource(receipt)
+              error
+          end
 
         error ->
           Store.release_resource(receipt)
@@ -178,12 +195,27 @@ defmodule Crawler.Sitemap do
 
   defp ingest_binary(opts, input) do
     with :ok <- check_deadline(opts),
-         {:ok, body} <- inflate_input(input, opts),
-         {:ok, document} <- analyze_binary(opts, body),
-         result = document.kind in @catalogs,
-         :ok <-
-           ingest_entries(Map.put(opts, :source_entity_bytes, byte_size(body)), document, result) do
-      result
+         {:ok, body, source_receipt} <- inflate_input(input, opts) do
+      try do
+        with {:ok, document, analysis_receipt} <- analyze_binary(opts, body) do
+          try do
+            result = document.kind in @catalogs
+
+            with :ok <-
+                   ingest_entries(
+                     Map.put(opts, :source_entity_bytes, byte_size(body)),
+                     document,
+                     result
+                   ) do
+              result
+            end
+          after
+            Store.release_resource(analysis_receipt)
+          end
+        end
+      after
+        release_optional(source_receipt)
+      end
     end
   end
 
@@ -204,7 +236,7 @@ defmodule Crawler.Sitemap do
                  opts
                ),
              :ok <- Store.commit_resource(receipt, collection.budget.retained - seed.retained) do
-          {:ok, document}
+          {:ok, document, receipt}
         else
           error ->
             Store.release_resource(receipt)
@@ -422,21 +454,38 @@ defmodule Crawler.Sitemap do
     do: {:error, {:limit, :max_body}}
 
   defp inflate(<<31, 139, _rest::binary>> = body, opts, unpaid) do
-    with {:ok, receipt} <- reserve_source(opts, unpaid),
-         credit = %{input: unpaid, funded: unpaid, fund: &extend_source(opts, receipt, &1)},
-         {:ok, inflated} <- Body.gunzip(body, opts.max_body, opts[:deadline], credit),
-         {:ok, bytes} <- Retained.bytes(inflated, opts.max_retained_bytes),
-         :ok <- Store.commit_resource(receipt, unpaid + bytes),
-         do: {:ok, inflated}
+    with {:ok, receipt} <- reserve_source(opts, unpaid) do
+      credit = %{input: unpaid, funded: unpaid, fund: &extend_source(opts, receipt, &1)}
+
+      with {:ok, inflated} <- Body.gunzip(body, opts.max_body, opts[:deadline], credit),
+           {:ok, bytes} <- Retained.bytes(inflated, opts.max_retained_bytes),
+           :ok <- Store.commit_resource(receipt, unpaid + bytes) do
+        {:ok, inflated, receipt}
+      else
+        error ->
+          Store.release_resource(receipt)
+          error
+      end
+    end
   end
 
-  defp inflate(body, _opts, 0), do: {:ok, body}
+  defp inflate(body, _opts, 0), do: {:ok, body, nil}
 
   defp inflate(body, opts, unpaid) do
-    with {:ok, receipt} <- reserve_source(opts, unpaid),
-         :ok <- Store.commit_resource(receipt, unpaid),
-         do: {:ok, body}
+    with {:ok, receipt} <- reserve_source(opts, unpaid) do
+      case Store.commit_resource(receipt, unpaid) do
+        :ok ->
+          {:ok, body, receipt}
+
+        error ->
+          Store.release_resource(receipt)
+          error
+      end
+    end
   end
+
+  defp release_optional(nil), do: :ok
+  defp release_optional(receipt), do: Store.release_resource(receipt)
 
   defp reserve_source(opts, bytes),
     do: Store.reserve_resource(opts, :source, bytes + @source_overhead)

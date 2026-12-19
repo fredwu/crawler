@@ -187,60 +187,74 @@ defmodule Crawler.Fetcher do
 
     with {:ok, receipt} <-
            Store.reserve_resource(opts, :response, funded + 16_384, Process.whereis(Store)) do
-      result =
-        send_request(
-          prepared,
-          Map.merge(Map.take(opts, [:scope, :generation, :queue, :execution_lease]), %{
-            deadline: opts.crawler_deadline,
-            credit_restart: opts.credit_restart,
-            control_accounting: opts[:scheduler_kind] == :sitemap,
-            body_receipt: receipt,
-            body_funded: funded
-          })
-        )
-
-      case result do
-        {:ok, %Req.Response{status: status} = response} when status in 200..299 ->
-          capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
-
-          source = %{
-            response
-            | private:
-                Map.take(response.private, [
-                  :crawler_url,
-                  :crawler_reuse,
-                  :crawler_control_sequence
-                ])
-          }
-
-          source =
-            source
-            |> Req.Response.put_private(:crawler_source_revision, make_ref())
-            |> Req.Response.put_private(:crawler_response_receipt, receipt)
-            |> Crawler.Store.SourceWitness.physical(opts)
-
-          with {:ok, bytes} <- Crawler.Store.Retained.bytes(source, opts.max_body + 16_384),
-               {:ok, copy_bytes} <-
-                 Crawler.Store.Retained.bytes(%{source | body: nil}, opts.max_body + 16_384),
-               :ok <- fit_receipt(restartable(opts, :transport), receipt, capacity, bytes),
-               :ok <-
-                 Store.publish_source(
-                   opts,
-                   receipt,
-                   source,
-                   {bytes, copy_bytes + min(byte_size(source.body || <<>>), 64)}
-                 ) do
-            {:ok, source}
-          end
-
-        {:status, status, reuse, headers} ->
-          with :ok <- Store.note_response(opts, reuse, reservation(receipt)),
-               do: {:ok, Req.Response.new(status: status, headers: headers)}
-
-        error ->
-          Store.note_response(opts, nil, reservation(receipt))
-          error
+      try do
+        make_reserved_request(opts, prepared, receipt, funded)
+      catch
+        kind, reason ->
+          Store.release_resources(opts, reservation(receipt))
+          :erlang.raise(kind, reason, __STACKTRACE__)
       end
+    end
+  end
+
+  defp make_reserved_request(opts, prepared, receipt, funded) do
+    result =
+      send_request(
+        prepared,
+        Map.merge(Map.take(opts, [:scope, :generation, :queue, :execution_lease]), %{
+          deadline: opts.crawler_deadline,
+          credit_restart: opts.credit_restart,
+          control_accounting: opts[:scheduler_kind] == :sitemap,
+          body_receipt: receipt,
+          body_funded: funded
+        })
+      )
+
+    case result do
+      {:ok, %Req.Response{status: status} = response} when status in 200..299 ->
+        capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
+
+        source = %{
+          response
+          | private:
+              Map.take(response.private, [
+                :crawler_url,
+                :crawler_reuse,
+                :crawler_control_sequence
+              ])
+        }
+
+        source =
+          source
+          |> Req.Response.put_private(:crawler_source_revision, make_ref())
+          |> Req.Response.put_private(:crawler_response_receipt, receipt)
+          |> Crawler.Store.SourceWitness.physical(opts)
+
+        with {:ok, bytes} <- Crawler.Store.Retained.bytes(source, opts.max_body + 16_384),
+             {:ok, copy_bytes} <-
+               Crawler.Store.Retained.bytes(%{source | body: nil}, opts.max_body + 16_384),
+             :ok <- fit_receipt(restartable(opts, :transport), receipt, capacity, bytes),
+             :ok <-
+               Store.publish_source(
+                 opts,
+                 receipt,
+                 source,
+                 {bytes, copy_bytes + min(byte_size(source.body || <<>>), 64)}
+               ) do
+          {:ok, source}
+        else
+          error ->
+            Store.note_response(opts, nil, reservation(receipt))
+            error
+        end
+
+      {:status, status, reuse, headers} ->
+        with :ok <- Store.note_response(opts, reuse, reservation(receipt)),
+             do: {:ok, Req.Response.new(status: status, headers: headers)}
+
+      error ->
+        Store.note_response(opts, nil, reservation(receipt))
+        error
     end
   end
 
@@ -527,15 +541,14 @@ defmodule Crawler.Fetcher do
     available = Budget.available(pipeline.budget)
 
     with {:ok, receipt, capacity} <-
-           reserve_staged(opts, pipeline, :response, available, attempt, false),
-         {:ok, seed} <- Budget.charge(pipeline.budget, available - capacity) do
+           reserve_staged(opts, pipeline, :response, available, attempt, false) do
       # Without a type nothing is converted.
       opts = if pipeline.decoded?, do: %{opts | content_type: nil}, else: opts
 
-      case Charset.decode_owned_result(body, opts, seed) do
-        {:ok, decoded, budget, ownership} ->
-          {:ok, receipt, restore.(seed), {decoded, restore.(budget), ownership}}
-
+      with {:ok, seed} <- Budget.charge(pipeline.budget, available - capacity),
+           {:ok, decoded, budget, ownership} <- Charset.decode_owned_result(body, opts, seed) do
+        {:ok, receipt, restore.(seed), {decoded, restore.(budget), ownership}}
+      else
         error ->
           Store.release_resources(opts, reservation(receipt))
           error
@@ -732,10 +745,17 @@ defmodule Crawler.Fetcher do
     available = Budget.available(budget)
 
     with {:ok, receipt, capacity} <-
-           reserve_staged(opts, pipeline, :analysis, available, attempt, true, prefix),
-         {:ok, budget} <- Budget.charge(budget, available - capacity),
-         pipeline = %{pipeline | unavailable: pipeline.unavailable + available - capacity},
-         do: {:ok, receipt, budget, pipeline}
+           reserve_staged(opts, pipeline, :analysis, available, attempt, true, prefix) do
+      case Budget.charge(budget, available - capacity) do
+        {:ok, budget} ->
+          pipeline = %{pipeline | unavailable: pipeline.unavailable + available - capacity}
+          {:ok, receipt, budget, pipeline}
+
+        error ->
+          Store.release_resources(opts, reservation(receipt))
+          error
+      end
+    end
   end
 
   # Reserves up to `maximum` of Store-held `kind` credit, or all of it, and checks the
@@ -757,11 +777,19 @@ defmodule Crawler.Fetcher do
           {:funding, %{credit(pipeline, {:op, offset}) | unavailable: unavailable}}
         ]
 
-    with {:ok, results} <- Store.resources(waiting(opts, pipeline), ops),
-         [reserved, funding] = Enum.drop(results, offset),
-         {receipt, capacity} = if(op == :reserve, do: {reserved, maximum}, else: reserved),
-         :ok <- StagedIO.authorized(funding, capacity),
-         do: {:ok, receipt, capacity}
+    with {:ok, results} <- Store.resources(waiting(opts, pipeline), ops) do
+      [reserved, funding] = Enum.drop(results, offset)
+      {receipt, capacity} = if(op == :reserve, do: {reserved, maximum}, else: reserved)
+
+      case StagedIO.authorized(funding, capacity) do
+        :ok ->
+          {:ok, receipt, capacity}
+
+        error ->
+          Store.release_resources(opts, reservation(receipt))
+          error
+      end
+    end
   end
 
   defp historical_seed(history, current) do

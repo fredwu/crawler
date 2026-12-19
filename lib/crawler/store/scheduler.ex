@@ -200,6 +200,7 @@ defmodule Crawler.Store.Scheduler do
       terminal_outcome: nil,
       attempted?: false,
       evicted?: false,
+      retained?: false,
       identity: identity,
       initial: if(job.prepared_request, do: job.prepared_request.equivalence)
     }
@@ -317,6 +318,12 @@ defmodule Crawler.Store.Scheduler do
       {:ok, job, frontier} ->
         previous = scheduler.frontier.jobs[id].job.representation_id
         scheduler = drop_rebound_intent(scheduler, frontier, id)
+
+        scheduler =
+          if previous != job.representation_id,
+            do: drop_sharer(scheduler, previous, id),
+            else: scheduler
+
         key = Frontier.run_key(job)
         existing = scheduler.representations[job.representation_id]
 
@@ -596,7 +603,8 @@ defmodule Crawler.Store.Scheduler do
     value = %{
       value
       | status: if(private?, do: :private, else: :ready),
-        source: if(private?, do: nil, else: source)
+        source: if(private?, do: nil, else: source),
+        retained?: false
     }
 
     initial =
@@ -925,6 +933,7 @@ defmodule Crawler.Store.Scheduler do
 
         scheduler = if notify?, do: requeue_notification(scheduler, id), else: scheduler
         scheduler = forget_resumed(scheduler, id)
+        scheduler = note_terminal_sharer(scheduler, job.representation_id, id, outcome)
         scheduler = note_ended(scheduler, job.representation_id, outcome)
 
         case scheduler.representations[job.representation_id] do
@@ -1050,7 +1059,7 @@ defmodule Crawler.Store.Scheduler do
   defp unused?(scheduler, id, %{status: :private, source: %{}} = value),
     do: not kept?(scheduler, value, value.owner) and not claimed?(scheduler, id)
 
-  defp unused?(scheduler, id, %{status: :ready, source: %{receipt: _}}),
+  defp unused?(scheduler, id, %{status: :ready, source: %{receipt: _}, retained?: false}),
     do: ended?(scheduler, id, [:limited, :cancelled])
 
   defp unused?(_scheduler, _id, _value), do: false
@@ -1095,7 +1104,9 @@ defmodule Crawler.Store.Scheduler do
   """
   def evict_source(scheduler, id, staged \\ nil) do
     %{source: source} = value = scheduler.representations[id]
-    value = value |> evicted(staged) |> reown(yielders(scheduler, id))
+    yielders = yielders(scheduler, id)
+    sharers = Enum.filter(value.sharers, &(user(scheduler, id, &1) == :unfinished))
+    value = %{value | sharers: sharers} |> evicted(staged) |> reown(yielders)
 
     {source,
      %{
@@ -1106,7 +1117,9 @@ defmodule Crawler.Store.Scheduler do
      }}
   end
 
-  defp reown(%{status: :vacant} = value, [job]), do: %{value | status: :pending, owner: job}
+  defp reown(%{status: :vacant} = value, [job]),
+    do: %{value | status: :pending, owner: job, sharers: List.delete(value.sharers, job)}
+
   defp reown(value, _yielders), do: value
 
   defp evicted(%{status: :private} = value, _staged), do: %{value | source: nil}
@@ -1120,10 +1133,57 @@ defmodule Crawler.Store.Scheduler do
       | status: :vacant,
         source: nil,
         evicted?: true,
+        retained?: false,
         attempted?: false,
         terminal_reuse: nil,
         terminal_outcome: nil
     }
+  end
+
+  defp drop_sharer(scheduler, rep_id, job_id) do
+    case scheduler.representations[rep_id] do
+      %{sharers: []} ->
+        scheduler
+
+      %{sharers: sharers} = value ->
+        %{
+          scheduler
+          | representations:
+              Map.put(scheduler.representations, rep_id, %{
+                value
+                | sharers: List.delete(sharers, job_id)
+              })
+        }
+
+      nil ->
+        scheduler
+    end
+  end
+
+  defp note_terminal_sharer(scheduler, rep_id, job_id, outcome) do
+    case scheduler.representations[rep_id] do
+      nil ->
+        scheduler
+
+      value ->
+        retained? = value.retained? or outcome.status in [:succeeded, :failed, :rejected]
+
+        sharers =
+          case value.sharers do
+            [] -> []
+            list -> List.delete(list, job_id)
+          end
+
+        %{
+          scheduler
+          | representations:
+              Map.put(scheduler.representations, rep_id, %{
+                value
+                | retained?: retained?,
+                  sharers: sharers
+              })
+        }
+    end
   end
 
   defp ended?(scheduler, id, endings) do
@@ -1250,7 +1310,13 @@ defmodule Crawler.Store.Scheduler do
 
         value =
           if transferred?,
-            do: %{value | owner: id, status: :pending, waiting: waiting},
+            do: %{
+              value
+              | owner: id,
+                status: :pending,
+                waiting: waiting,
+                sharers: List.delete(value.sharers, id)
+            },
             else: %{value | waiting: waiting}
 
         scheduler = %{

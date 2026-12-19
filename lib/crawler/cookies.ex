@@ -7,6 +7,7 @@ defmodule Crawler.Cookies do
   @months ~w(jan feb mar apr may jun jul aug sep oct nov dec)
   @date_delimiters ~r/[\t\x20-\x2F\x3B-\x40\x5B-\x60\x7B-\x7E]+/
   @max_expires_at DateTime.new!(~D[9999-12-31], ~T[23:59:59], "Etc/UTC")
+  @token_chars ~c"!#$%&'*+-.^_`|~"
 
   # Limits apply to each scope jar. Capacity eviction removes the oldest-created
   # identity; replacement retains its creation order. Serialized cookie bytes
@@ -206,8 +207,15 @@ defmodule Crawler.Cookies do
     if stored_shape?(cookie, scheme), do: cookie, else: :reject
   end
 
-  # SameSite=None is kept only with Secure. Http still cannot plant it.
+  # SameSite=None requires Secure. Partitioned (CHIPS) requires Secure, HTTPS,
+  # and a non-empty registrable partition key.
   defp stored_shape?(%{same_site: :none, secure?: false}, _scheme), do: false
+
+  defp stored_shape?(%{partition: partition} = cookie, scheme) when not is_nil(partition) do
+    cookie.secure? and scheme == "https" and is_binary(partition) and partition != "" and
+      prefix_ok?(cookie, scheme)
+  end
+
   defp stored_shape?(cookie, scheme), do: prefix_ok?(cookie, scheme)
 
   # `__Host-` and `__Secure-` are case-sensitive. An http response cannot plant
@@ -370,7 +378,7 @@ defmodule Crawler.Cookies do
   defp partition_ok?(cookie, document_host) do
     case Map.get(cookie, :partition) do
       nil -> true
-      partition -> partition == PublicSuffix.registrable_domain(document_host)
+      partition -> partition != "" and partition == PublicSuffix.registrable_domain(document_host)
     end
   end
 
@@ -428,16 +436,48 @@ defmodule Crawler.Cookies do
 
   defp parse_pair(pair, attrs) do
     case String.split(pair, "=", parts: 2) do
-      [name, value] -> named_cookie(String.trim(name), value, attrs)
+      [name, value] -> named_cookie(trim_spaces(name), trim_spaces(value), attrs)
       _ -> :error
     end
   end
 
-  defp named_cookie("", _value, _attrs), do: :error
-
   defp named_cookie(name, value, attrs) do
-    {:ok, name, String.trim(value), attributes(attrs)}
+    if valid_cookie_name?(name) and no_ctl_bytes?(value) do
+      {:ok, name, value, attributes(attrs)}
+    else
+      :error
+    end
   end
+
+  defp trim_spaces(binary), do: binary |> trim_leading_spaces() |> trim_trailing_spaces()
+
+  defp trim_leading_spaces(<<?\s, rest::binary>>), do: trim_leading_spaces(rest)
+  defp trim_leading_spaces(binary), do: binary
+
+  defp trim_trailing_spaces(binary) do
+    size = byte_size(binary)
+
+    if size > 0 and :binary.at(binary, size - 1) == ?\s do
+      binary |> binary_part(0, size - 1) |> trim_trailing_spaces()
+    else
+      binary
+    end
+  end
+
+  defp valid_cookie_name?(<<>>), do: false
+  defp valid_cookie_name?(name), do: token_bytes?(name)
+
+  defp token_bytes?(<<>>), do: true
+
+  defp token_bytes?(<<byte, rest::binary>>)
+       when byte in ?0..?9 or byte in ?A..?Z or byte in ?a..?z or byte in @token_chars,
+       do: token_bytes?(rest)
+
+  defp token_bytes?(_binary), do: false
+
+  defp no_ctl_bytes?(<<byte, _rest::binary>>) when byte <= 0x1F or byte == 0x7F, do: false
+  defp no_ctl_bytes?(<<_byte, rest::binary>>), do: no_ctl_bytes?(rest)
+  defp no_ctl_bytes?(<<>>), do: true
 
   defp attributes(segments) do
     Map.new(segments, fn segment ->

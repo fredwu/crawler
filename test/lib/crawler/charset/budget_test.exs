@@ -4,6 +4,7 @@ defmodule Crawler.Charset.BudgetTest do
   alias Crawler.Analysis.Budget
   alias Crawler.Charset
   alias Crawler.Charset.Encoding
+  alias Crawler.Deadline
 
   defp budget(bytes \\ 2_000_000) do
     Budget.new(%{
@@ -387,6 +388,120 @@ defmodule Crawler.Charset.BudgetTest do
              _ ->
                false
            end)
+  end
+
+  test "control_document_result routes through budgeted encoding and enforces max_body and budget" do
+    utf8_bom = <<0xEF, 0xBB, 0xBF>> <> "<urlset>café</urlset>"
+
+    assert {:ok, "<urlset>café</urlset>", ledger} =
+             Charset.control_document_result(utf8_bom, %{}, budget())
+
+    assert ledger.scratch == 0
+
+    xml = ~s(<?xml version="1.0"?><urlset><loc>café😀</loc></urlset>)
+
+    for endian <- [:little, :big] do
+      wire = :unicode.characters_to_binary(xml, :utf8, {:utf16, endian})
+      assert {:ok, ^xml, ledger} = Charset.control_document_result(wire, %{}, budget())
+      assert ledger.scratch == 0
+      assert Charset.control_document(wire) == xml
+    end
+
+    latin = ~s(<?xml encoding="windows-1252"?>) <> :binary.copy(<<0x99>>, 40_000)
+
+    {result, calls} =
+      traced({Encoding, :decode_result, 3}, fn ->
+        Charset.control_document_result(latin, %{max_body: byte_size(latin)}, budget())
+      end)
+
+    assert result == {:error, {:limit, :max_body}}
+    # Stops after the first chunk exceeds max_body instead of expanding the entire input.
+    assert length(calls) == 1
+
+    {result, calls} =
+      traced({Encoding, :decode_result, 3}, fn ->
+        Charset.control_document_result(latin, %{max_body: byte_size(latin) - 1}, budget())
+      end)
+
+    assert result == {:error, {:limit, :max_body}}
+    assert calls == []
+
+    assert Charset.control_document(latin, %{max_body: byte_size(latin)}) == :error
+
+    assert Charset.control_document_result(latin, %{}, budget(4_096)) ==
+             {:error, {:limit, :analysis_bytes}}
+
+    invalid_utf8_bom = <<0xEF, 0xBB, 0xBF>> <> :binary.copy(<<0xFF>>, 40_000)
+
+    {result, calls} =
+      traced({Encoding, :decode_result, 3}, fn ->
+        Charset.control_document_result(invalid_utf8_bom, %{max_body: 40_000}, budget())
+      end)
+
+    assert result == {:error, {:limit, :max_body}}
+    assert length(calls) == 1
+  end
+
+  test "control_document_result enforces deadlines before decoding and validates limits" do
+    latin = ~s(<?xml encoding="latin1"?>) <> :binary.copy(<<0xE9>>, 1_024)
+
+    for kind <- [:attempt, :run] do
+      expired = %Deadline{at: Deadline.now() - 1, kind: kind}
+
+      {result, calls} =
+        traced({Encoding, :decode_result, 3}, fn ->
+          Charset.control_document_result(latin, %{deadline: expired}, budget())
+        end)
+
+      assert result == {:error, {:deadline, kind}}
+      assert calls == []
+      assert Charset.control_document(latin, %{deadline: expired}) == :error
+    end
+
+    assert Charset.control_document_result("ok", %{max_body: -1}, budget()) ==
+             {:error, :invalid_limits}
+
+    assert Charset.control_document_result("ok", %{deadline: :invalid}, budget()) ==
+             {:error, :invalid_limits}
+
+    assert Charset.control_document_result(<<0xFF, 0xFE>>, %{max_body: 0}, budget()) ==
+             {:ok, "", budget()}
+
+    assert Charset.control_document_result(<<0xFF>>, %{}, budget()) ==
+             {:error, :invalid_encoding}
+  end
+
+  test "chunked control_document_result preserves multibyte UTF-8 and UTF-16 surrogate boundaries" do
+    deadline = Deadline.after_ms(30_000)
+
+    for pad <- [16_380, 16_381, 16_382, 16_383, 16_384] do
+      text = :binary.copy("a", pad) <> "😀é" <> :binary.copy("b", 128)
+      bom_invalid = <<0xEF, 0xBB, 0xBF>> <> text <> <<0xFF>>
+      expected_utf8 = text <> <<0xEF, 0xBF, 0xBD>>
+
+      assert {:ok, ^expected_utf8, ledger} =
+               Charset.control_document_result(
+                 bom_invalid,
+                 %{max_body: byte_size(expected_utf8), deadline: deadline},
+                 budget(4_000_000)
+               )
+
+      assert ledger.scratch == 0
+    end
+
+    for endian <- [:little, :big], chars <- [8_191, 8_192] do
+      text = "<?xml?>" <> :binary.copy("a", chars - 7) <> "😀" <> :binary.copy("b", 64)
+      wire = :unicode.characters_to_binary(text, :utf8, {:utf16, endian})
+
+      assert {:ok, ^text, ledger} =
+               Charset.control_document_result(
+                 wire,
+                 %{max_body: byte_size(text), deadline: deadline},
+                 budget(4_000_000)
+               )
+
+      assert ledger.scratch == 0
+    end
   end
 
   defp traced(mfa, fun) do

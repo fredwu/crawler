@@ -126,6 +126,77 @@ defmodule Crawler.HTMLTokenScopeTest do
              [node("template", :html)]
   end
 
+  test "unmatched and foreign-unmatched closing tags scale linearly" do
+    for builder <- [
+          fn n -> String.duplicate("<div>", n) <> String.duplicate("</span>", n) end,
+          fn n -> "<svg>" <> String.duplicate("<g>", n) <> String.duplicate("</span>", n) end
+        ] do
+      one = min_reductions(fn -> HTMLSpans.tags(builder.(1_000)) end)
+      two = min_reductions(fn -> HTMLSpans.tags(builder.(2_000)) end)
+
+      assert two / one <= 2.4,
+             "expected linear scaling for unmatched closing tags, got " <>
+               "#{Float.round(two / one, 2)}x (#{one} -> #{two})"
+    end
+  end
+
+  test "scope-blocked closing tags scale linearly and preserve scope boundaries" do
+    for {prefix, close} <- [
+          {"<p><table>", "</p>"},
+          {"<p><button>", "</p>"},
+          {"<li><ul>", "</li>"}
+        ] do
+      build = fn n ->
+        prefix <>
+          String.duplicate("<div>", n) <>
+          String.duplicate(close, n) <>
+          ~s|<a href="after">After</a>|
+      end
+
+      tags = HTMLSpans.tags(build.(10))
+      anchor = Enum.find(tags, &(&1.name == "a" and not &1.closing?))
+      assert anchor.namespace == :html
+      refute anchor.in_template?
+
+      one = min_reductions(fn -> HTMLSpans.tags(build.(1_000)) end)
+      two = min_reductions(fn -> HTMLSpans.tags(build.(2_000)) end)
+
+      assert two / one <= 2.4,
+             "expected linear scaling for #{prefix}...#{close}, got " <>
+               "#{Float.round(two / one, 2)}x (#{one} -> #{two})"
+    end
+  end
+
+  test "valid long omitted-end-tag HTML with 3,000 li or p elements parses completely" do
+    for tag <- ["li", "p"] do
+      source =
+        "<template>" <>
+          String.duplicate("<#{tag}>item", 3_000) <>
+          ~s|<a href="/inside">In</a></template><a href="/outside">Out</a>|
+
+      tags = HTMLSpans.tags(source)
+      opened = Enum.filter(tags, &(&1.name == tag and not &1.closing?))
+      assert length(opened) == 3_000
+
+      assert [inside, outside] = Enum.filter(tags, &(&1.name == "a" and not &1.closing?))
+      assert inside.in_template?
+      refute outside.in_template?
+      assert inside.namespace == :html
+      assert outside.namespace == :html
+    end
+  end
+
+  defp min_reductions(fun) do
+    1..3
+    |> Enum.map(fn _ ->
+      {:reductions, start} = Process.info(self(), :reductions)
+      _ = fun.()
+      {:reductions, stop} = Process.info(self(), :reductions)
+      stop - start
+    end)
+    |> Enum.min()
+  end
+
   defp anchors(source) do
     source
     |> HTMLSpans.tags()

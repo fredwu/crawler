@@ -557,6 +557,7 @@ defmodule Crawler.Execution do
     Process.delete(:crawler_request_result)
     Process.delete(:crawler_gave_way)
     Process.delete(:crawler_fetched)
+    Process.delete(:crawler_completion_result)
   end
 
   # Returns the result, or `{:ended, result}` when preparing it also ended the

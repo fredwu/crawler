@@ -60,9 +60,17 @@ defmodule Crawler.Site do
   def http_url?(url) when is_binary(url), do: uri(url) != :error
   def http_url?(_url), do: false
 
-  @doc "Whether the text before `://` in `url` is exactly `http` or `https`."
-  def http_scheme?(url) when is_binary(url),
-    do: hd(String.split(url, "://", parts: 2)) in ["http", "https"]
+  @doc "Whether `url` starts with an `http://` or `https://` scheme (case-insensitive)."
+  def http_scheme?(<<h, t1, t2, p, "://", _rest::binary>>)
+      when h in [?h, ?H] and t1 in [?t, ?T] and t2 in [?t, ?T] and p in [?p, ?P],
+      do: true
+
+  def http_scheme?(<<h, t1, t2, p, s, "://", _rest::binary>>)
+      when h in [?h, ?H] and t1 in [?t, ?T] and t2 in [?t, ?T] and p in [?p, ?P] and
+             s in [?s, ?S],
+      do: true
+
+  def http_scheme?(_url), do: false
 
   defp origin_key(%URI{scheme: scheme, host: host, port: port})
        when is_binary(scheme) and is_binary(host) and host != "" do

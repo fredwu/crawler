@@ -2,6 +2,10 @@ defmodule Crawler.HTTP.Stream do
   @moduledoc false
 
   alias Crawler.HTTP.Body
+  alias Crawler.HTTP.BodyLimitExceeded
+
+  @max_header_count 1_024
+  @max_header_bytes 262_144
 
   def stream(req, finch_request, finch_name, finch_options) do
     response = Req.Response.new()
@@ -13,15 +17,24 @@ defmodule Crawler.HTTP.Stream do
   end
 
   defp run(req, response, finch_request, finch_name, finch_options) do
+    meta = %{count: 0, bytes: 0, headers_reversed?: false, trailers_reversed?: false}
+
     case Finch.stream_while(
            finch_request,
            finch_name,
-           {req, response},
+           {req, response, meta},
            &collect(&1, &2, req.into),
            finch_options
          ) do
-      {:ok, acc} ->
-        acc
+      {:ok, {req, response, meta}} ->
+        {req, finalize_response(response, meta)}
+
+      {:ok, halted} ->
+        halted
+
+      {:error, exception, {err_req, err_response, _meta}} ->
+        Body.release({err_req, err_response})
+        {req, normalize_error(exception)}
 
       {:error, exception, acc} ->
         Body.release(acc)
@@ -29,57 +42,117 @@ defmodule Crawler.HTTP.Stream do
     end
   end
 
-  defp collect(event, {req, response}, into) do
+  defp collect(event, {req, response, _meta} = acc, into) do
     case Body.check_deadline(req, response) do
-      :ok -> collect_event(event, {req, response}, into)
+      :ok -> collect_event(event, acc, into)
       {:error, error} -> {:halt, Req.Request.halt(req, error)}
     end
   end
 
-  defp collect_event({:status, status}, {req, response}, _into) do
-    {:cont, {req, %{response | status: status}}}
+  defp collect_event({:status, status}, {req, response, meta}, _into) do
+    {:cont, {req, %{response | status: status}, meta}}
   end
 
-  defp collect_event({:headers, fields}, {req, response}, _into) do
-    {:cont, {req, append_headers(response, fields)}}
+  defp collect_event({:headers, fields}, {req, response, meta}, _into) do
+    headers =
+      if not meta.headers_reversed? and map_size(response.headers) > 0,
+        do: reverse_fields(response.headers),
+        else: response.headers
+
+    case append_fields(headers, fields, meta.count, meta.bytes) do
+      {:ok, headers, count, bytes} ->
+        {:cont,
+         {req, %{response | headers: headers},
+          %{meta | count: count, bytes: bytes, headers_reversed?: true}}}
+
+      {:error, error} ->
+        Body.release({req, response})
+        {:halt, Req.Request.halt(req, error)}
+    end
   end
 
-  defp collect_event({:data, data}, acc, into) do
-    into.({:data, data}, acc)
+  defp collect_event({:data, data}, {req, response, meta}, into) do
+    {response, meta} = finalize_headers(response, meta)
+
+    case into.({:data, data}, {req, response}) do
+      {:cont, {next_req, next_response}} -> {:cont, {next_req, next_response, meta}}
+      {:halt, halted} -> {:halt, halted}
+    end
   end
 
-  defp collect_event({:trailers, fields}, {req, response}, _into) do
-    {:cont, {req, update_in(response.trailers, &Map.merge(&1, pair_map(fields)))}}
+  defp collect_event({:trailers, fields}, {req, response, meta}, _into) do
+    trailers =
+      if not meta.trailers_reversed? and map_size(response.trailers) > 0,
+        do: reverse_fields(response.trailers),
+        else: response.trailers
+
+    case append_fields(trailers, fields, meta.count, meta.bytes) do
+      {:ok, trailers, count, bytes} ->
+        {:cont,
+         {req, %{response | trailers: trailers},
+          %{meta | count: count, bytes: bytes, trailers_reversed?: true}}}
+
+      {:error, error} ->
+        Body.release({req, response})
+        {:halt, Req.Request.halt(req, error)}
+    end
   end
 
-  defp append_headers(response, fields) do
-    Enum.reduce(fields, response, fn {name, value}, response ->
-      append_header(response, name, value)
+  defp append_fields(acc, [], count, bytes), do: {:ok, acc, count, bytes}
+
+  defp append_fields(acc, [{name, value} | rest], count, bytes) do
+    raw_name = field_binary(name)
+    value = field_binary(value)
+    next_count = count + 1
+    next_bytes = bytes + byte_size(raw_name) + byte_size(value)
+
+    cond do
+      next_count > @max_header_count ->
+        {:error,
+         %BodyLimitExceeded{
+           key: :response_header_count,
+           limit: @max_header_count,
+           reason: {:limit, :response_header_count}
+         }}
+
+      next_bytes > @max_header_bytes ->
+        {:error,
+         %BodyLimitExceeded{
+           key: :response_header_bytes,
+           limit: @max_header_bytes,
+           reason: {:limit, :response_header_bytes}
+         }}
+
+      true ->
+        name = String.downcase(raw_name, :ascii)
+        acc = Map.update(acc, name, [value], &[value | &1])
+        append_fields(acc, rest, next_count, next_bytes)
+    end
+  end
+
+  defp finalize_headers(response, %{headers_reversed?: true} = meta) do
+    {%{response | headers: reverse_fields(response.headers)}, %{meta | headers_reversed?: false}}
+  end
+
+  defp finalize_headers(response, meta), do: {response, meta}
+
+  defp finalize_response(response, meta) do
+    {response, meta} = finalize_headers(response, meta)
+
+    if meta.trailers_reversed?,
+      do: %{response | trailers: reverse_fields(response.trailers)},
+      else: response
+  end
+
+  defp reverse_fields(fields) do
+    Map.new(fields, fn
+      {name, [_single] = values} -> {name, values}
+      {name, values} -> {name, Enum.reverse(values)}
     end)
   end
 
-  defp append_header(%Req.Response{headers: headers} = response, name, value) do
-    %{response | headers: append_field(headers, field_name(name), field_value(value))}
-  end
-
-  defp append_field(fields, name, value) do
-    Map.update(fields, name, [value], &(&1 ++ [value]))
-  end
-
-  defp field_name(name) do
-    name
-    |> to_string()
-    |> String.downcase(:ascii)
-  end
-
-  defp field_value(value) when is_binary(value), do: value
-  defp field_value(value), do: to_string(value)
-
-  defp pair_map(fields) do
-    Enum.reduce(fields, %{}, fn {name, value}, acc ->
-      Map.update(acc, field_name(name), [field_value(value)], &(&1 ++ [field_value(value)]))
-    end)
-  end
+  defp field_binary(value) when is_binary(value), do: value
+  defp field_binary(value), do: to_string(value)
 
   defp normalize_error(%Finch.Error{reason: reason}) do
     %Req.HTTPError{protocol: :http2, reason: reason}
@@ -87,6 +160,10 @@ defmodule Crawler.HTTP.Stream do
 
   defp normalize_error(%Finch.TransportError{reason: reason}) do
     %Req.TransportError{reason: reason}
+  end
+
+  defp normalize_error(%Finch.HTTPError{reason: {:max_header_list_size_exceeded, _, _}}) do
+    BodyLimitExceeded.exception(key: :response_header_bytes)
   end
 
   defp normalize_error(%Finch.HTTPError{module: module, reason: reason}) do

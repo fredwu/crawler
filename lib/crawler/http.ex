@@ -50,7 +50,10 @@ defmodule Crawler.HTTP do
     :crawler_cookie_site,
     :crawler_cookie_navigation,
     :crawler_cookie_credentials,
-    :crawler_deadline
+    :crawler_deadline,
+    :crawler_allow_private_hosts,
+    :crawler_allow_unpinned_transport,
+    :crawler_dns_resolver
   ]
 
   @doc false

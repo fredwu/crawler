@@ -113,14 +113,14 @@ defmodule Crawler.Store.Server.Cookies do
       sequence = opts[:control_sequence]
 
       cond do
-        is_integer(sequence) and sequence != record.control_sequence ->
-          {{:error, :stale_control_entity}, record, scope}
+        is_integer(sequence) and sequence > 0 and sequence == record.control_sequence ->
+          charge_control(record, scope, max(previous, bytes) - previous, opts)
 
         is_nil(sequence) and record.control_sequence == 0 ->
           charge_control(record, scope, max(previous, bytes) - previous, opts)
 
         true ->
-          charge_control(record, scope, max(previous, bytes) - previous, opts)
+          {{:error, :stale_control_entity}, record, scope}
       end
     end)
   end

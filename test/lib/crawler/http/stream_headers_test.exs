@@ -164,6 +164,91 @@ defmodule Crawler.HTTP.StreamHeadersTest do
     assert response.body == page
   end
 
+  test "a streamed response preserves wire order for many repeated headers" do
+    headers = Enum.map(1..500, &{"x-item", Integer.to_string(&1)})
+
+    port =
+      serve(fn _request, socket ->
+        reply(socket, 200, "OK", headers, "ok")
+      end)
+
+    assert {:ok, response} = get("http://127.0.0.1:#{port}/many", unique("stream-many"))
+    assert response.body == "ok"
+    assert Req.Response.get_header(response, "x-item") == Enum.map(1..500, &Integer.to_string/1)
+  end
+
+  test "a streamed response enforces the header count limit" do
+    at_limit = Enum.map(1..1_022, &{"x-h", Integer.to_string(&1)})
+    over_limit = Enum.map(1..1_023, &{"x-h", Integer.to_string(&1)})
+
+    ok_port = serve(fn _request, socket -> reply(socket, 200, "OK", at_limit, "ok") end)
+    bad_port = serve(fn _request, socket -> reply(socket, 200, "OK", over_limit, "ok") end)
+
+    assert {:ok, response} = get("http://127.0.0.1:#{ok_port}/ok", unique("header-count-ok"))
+    assert length(Req.Response.get_header(response, "x-h")) == 1_022
+
+    assert {:error, {:limit, :response_header_count}} =
+             get("http://127.0.0.1:#{bad_port}/over", unique("header-count-over"))
+  end
+
+  test "a streamed response enforces the total header byte limit" do
+    value = String.duplicate("a", 4_096)
+    over_bytes = List.duplicate({"x-big", value}, 65)
+
+    port = serve(fn _request, socket -> reply(socket, 200, "OK", over_bytes, "ok") end)
+
+    assert {:error, {:limit, :response_header_bytes}} =
+             get("http://127.0.0.1:#{port}/bytes", unique("header-bytes-over"))
+  end
+
+  test "chunked trailers preserve order and close open inflate streams on trailer overflow" do
+    ok_port =
+      serve(fn _request, socket ->
+        :gen_tcp.send(socket, [
+          "HTTP/1.1 200 OK\r\n",
+          "transfer-encoding: chunked\r\n",
+          "connection: close\r\n\r\n",
+          "2\r\nok\r\n",
+          "0\r\n",
+          "x-trailer: first\r\n",
+          "x-trailer: second\r\n\r\n"
+        ])
+
+        :gen_tcp.close(socket)
+      end)
+
+    assert {:ok, response} = get("http://127.0.0.1:#{ok_port}/trailers", unique("trailers-ok"))
+    assert response.body == "ok"
+    assert response.trailers["x-trailer"] == ["first", "second"]
+
+    gzip = :zlib.gzip("chunked-body")
+    hex = Integer.to_string(byte_size(gzip), 16)
+    trailer_flood = List.duplicate("x-t: 1\r\n", 1_025)
+
+    bad_port =
+      serve(fn _request, socket ->
+        :gen_tcp.send(socket, [
+          "HTTP/1.1 200 OK\r\n",
+          "content-encoding: gzip\r\n",
+          "transfer-encoding: chunked\r\n",
+          "connection: close\r\n\r\n",
+          hex,
+          "\r\n",
+          gzip,
+          "\r\n",
+          "0\r\n",
+          trailer_flood,
+          "\r\n"
+        ])
+
+        :gen_tcp.close(socket)
+      end)
+
+    assert closes(:trailer_limit, fn ->
+             get("http://127.0.0.1:#{bad_port}/trailer-flood", unique("trailers-over"))
+           end) == 1
+  end
+
   defp get(url, scope, opts \\ []) do
     DirectRequest.get(
       url,
@@ -223,6 +308,8 @@ defmodule Crawler.HTTP.StreamHeadersTest do
   defp assert_kind(:error, {:error, _error}), do: :ok
 
   defp assert_kind(:exhausted, {:error, {:transport, %Req.TooManyRedirectsError{}}}), do: :ok
+
+  defp assert_kind(:trailer_limit, {:error, {:limit, :response_header_count}}), do: :ok
 
   defp redirect_hop(request, socket, page) do
     case request_path(request) do

@@ -300,6 +300,27 @@ defmodule Crawler.Cookies.JarTest do
     assert_raise FunctionClauseError, fn -> Cookies.store([%{}], @url, []) end
   end
 
+  test "rejected ctl and invalid partitioned cookies leave jar state and indexes unchanged" do
+    {jar, outcome} =
+      Cookies.store_result(
+        nil,
+        @url,
+        [
+          "bad=1\r\nX-Injected: 1; Path=/",
+          "part=1; Path=/; Partitioned",
+          "part2=1; Path=/; Secure; Partitioned"
+        ],
+        %{site: "not-a-url"}
+      )
+
+    assert outcome.status == :ok
+    assert outcome.processed == 3
+    assert jar.entries == %{}
+    assert jar.domains == %{}
+    assert jar.sites == %{}
+    assert jar.bytes == 0
+  end
+
   defp assert_detached(value) when is_binary(value) do
     assert :binary.referenced_byte_size(value) == byte_size(value)
   end

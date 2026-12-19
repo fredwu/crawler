@@ -679,6 +679,108 @@ defmodule Crawler.CookiesTest do
     refute Cookies.request_navigation?(%{html_tag: "a", reference_tag: "a", page_open: false})
   end
 
+  test "set-cookie rejects control bytes and invalid rfc 6265 token bytes" do
+    url = "https://example.com/"
+
+    invalid_headers = [
+      "id\r\n=1",
+      "\nid=1",
+      "id\x00=1",
+      "id\x1f=1",
+      "id\x7f=1",
+      "id\t=1",
+      "bad name=1",
+      "bad:name=1",
+      "bad/name=1",
+      "bad(name)=1",
+      ~s(bad"name=1),
+      "bad@name=1",
+      "bad,name=1",
+      "café=1",
+      <<0xFF, "=1">>,
+      "id=1\r\nX-Injected: 1",
+      "id=1\n",
+      "id=1\r",
+      "id=1\x00x",
+      "id=1\t2",
+      "id=1\x1f",
+      "id=1\x7f"
+    ]
+
+    for header <- invalid_headers do
+      assert Cookies.entries(Cookies.store([], url, [header])) == [],
+             "expected header #{inspect(header)} to be rejected"
+    end
+
+    valid =
+      Cookies.store([], url, [
+        " a!#$%&'*+-.^_`|~09AZaz = val ue ; Path=/",
+        "empty=; Path=/"
+      ])
+
+    assert Cookies.header(valid, url) == "a!#$%&'*+-.^_`|~09AZaz=val ue; empty="
+  end
+
+  test "partitioned cookies require secure, https, and a non-empty registrable partition key" do
+    page = %{site: "https://example.com/start", navigation: false}
+
+    assert Cookies.entries(
+             Cookies.store([], "https://cdn.test/a", ["part=1; Path=/; Partitioned"], page)
+           ) == []
+
+    assert Cookies.entries(
+             Cookies.store([], "http://cdn.test/a", ["part=1; Path=/; Secure; Partitioned"], page)
+           ) == []
+
+    assert Cookies.entries(
+             Cookies.store([], "http://cdn.test/a", ["part=1; Path=/; Partitioned"], page)
+           ) == []
+
+    for bad_context <- [
+          %{site: "not-a-url", navigation: false},
+          %{site: "https://foo..com/start", navigation: false}
+        ] do
+      assert Cookies.entries(
+               Cookies.store(
+                 [],
+                 "https://cdn.test/a",
+                 ["part=1; Path=/; Secure; SameSite=None; Partitioned"],
+                 bad_context
+               )
+             ) == []
+    end
+
+    assert Cookies.entries(
+             Cookies.store([], "https://foo..com/a", ["part=1; Path=/; Secure; Partitioned"])
+           ) == []
+
+    valid =
+      Cookies.store(
+        [],
+        "https://cdn.test/a",
+        ["part=1; Path=/; Secure; SameSite=None; Partitioned"],
+        page
+      )
+
+    assert [%{name: "part", secure?: true, partition: "example.com"}] = Cookies.entries(valid)
+  end
+
+  test "public suffix exceptions outrank exact and wildcard rules regardless of label count" do
+    rules = %{
+      exact: MapSet.new(["sub.foo.bar"]),
+      wildcard: MapSet.new(["bar", "foo.bar"]),
+      exception: MapSet.new(["foo.bar"])
+    }
+
+    assert PublicSuffix.suffix("a.sub.foo.bar", rules) == "bar"
+    assert PublicSuffix.suffix("sub.foo.bar", rules) == "bar"
+    assert PublicSuffix.suffix("foo.bar", rules) == "bar"
+
+    assert PublicSuffix.registrable_domain("city.kawasaki.jp") == "city.kawasaki.jp"
+    assert PublicSuffix.registrable_domain("www.city.kawasaki.jp") == "city.kawasaki.jp"
+    refute PublicSuffix.public_suffix?("city.kawasaki.jp")
+  end
+
   defp pairs(nil), do: %{}
 
   defp pairs(header) do

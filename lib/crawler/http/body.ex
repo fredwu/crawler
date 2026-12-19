@@ -47,6 +47,8 @@ defmodule Crawler.HTTP.Body do
   # These caps bound header tokenization and native decoder allocation before body decoding.
   @max_content_encoding_bytes 8192
   @max_content_encoding_layers 8
+  # Minimum cumulative compressed input allowance before aborting zero-output floods.
+  @min_encoded_input 65_536
 
   @doc """
   Reserves the body bound before a request whose adapter delivers the whole
@@ -151,35 +153,42 @@ defmodule Crawler.HTTP.Body do
   are paid already, and `:fund` raises the paid capacity.
   """
   def gunzip(data, max, deadline, %{input: input, funded: funded, fund: fund}) do
-    state = %{
-      blank(max, deadline)
-      | layers: [init_layer(:gzip, deadline)],
-        encoding: :gzip,
-        whole?: true,
-        input: input,
-        funded: funded,
-        fund: fund
-    }
+    bytes = IO.iodata_length(data)
 
-    result =
-      case pull(state, data) do
-        {:ok, state} -> flush(state)
-        stop -> stop
-      end
+    if bytes > max_encoded_input(max) do
+      {:error, {:limit, :max_body}}
+    else
+      state = %{
+        blank(max, deadline)
+        | layers: [init_layer(:gzip, deadline)],
+          encoding: :gzip,
+          whole?: true,
+          input: input,
+          input_total: bytes,
+          funded: funded,
+          fund: fund
+      }
 
-    result =
+      result =
+        case pull(state, data) do
+          {:ok, state} -> flush(state)
+          stop -> stop
+        end
+
+      result =
+        case result do
+          {:ok, state} -> state |> close() |> flatten()
+          stop -> stop
+        end
+
       case result do
-        {:ok, state} -> state |> close() |> flatten()
-        stop -> stop
+        {:ok, body, _state} ->
+          {:ok, body}
+
+        {:stop, state} ->
+          close(state)
+          {:error, gunzip_error(state)}
       end
-
-    case result do
-      {:ok, body, _state} ->
-        {:ok, body}
-
-      {:stop, state} ->
-        close(state)
-        {:error, gunzip_error(state)}
     end
   end
 
@@ -409,6 +418,8 @@ defmodule Crawler.HTTP.Body do
       # Encoded input that is live beside the output: the whole body, or the
       # chunk that a streaming adapter delivered last.
       input: 0,
+      # Cumulative encoded input bytes read across all chunks.
+      input_total: 0,
       whole?: false,
       funded: nil,
       fund: nil
@@ -503,12 +514,26 @@ defmodule Crawler.HTTP.Body do
     with {:ok, data, state} <- own(state, data), do: take(state, data)
   end
 
-  defp consume(state, data), do: state |> with_input(data) |> pull(data)
+  defp consume(state, data) do
+    bytes = IO.iodata_length(data)
+    input_total = state.input_total + bytes
 
-  defp with_input(%{whole?: true} = state, data),
-    do: %{state | input: state.input + IO.iodata_length(data)}
+    if input_total > max_encoded_input(state.max) do
+      {:stop, %{state | overflow: true, chunks: [], input_total: input_total}}
+    else
+      state
+      |> with_input(bytes)
+      |> Map.put(:input_total, input_total)
+      |> pull(data)
+    end
+  end
 
-  defp with_input(state, data), do: %{state | input: IO.iodata_length(data)}
+  defp max_encoded_input(max), do: max(max * 2, @min_encoded_input)
+
+  defp with_input(%{whole?: true} = state, bytes),
+    do: %{state | input: state.input + bytes}
+
+  defp with_input(state, bytes), do: %{state | input: bytes}
 
   # Feeds one input through the decoders and keeps what comes out. Each output
   # passes through the inner layers before the next one is produced, so at most

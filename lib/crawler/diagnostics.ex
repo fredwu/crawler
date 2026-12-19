@@ -17,6 +17,7 @@ defmodule Crawler.Diagnostics do
         target
         |> URI.parse()
         |> Map.put(:userinfo, nil)
+        |> Map.put(:query, nil)
         |> URI.to_string()
 
       :skip ->

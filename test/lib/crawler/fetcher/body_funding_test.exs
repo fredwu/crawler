@@ -404,6 +404,101 @@ defmodule Crawler.Fetcher.BodyFundingTest do
     refute_received {:fund, _}
   end
 
+  test "a 2xx response failing retained-size checks releases its dual-held Store receipt", c do
+    plug = fn conn ->
+      conn
+      |> Plug.Conn.put_resp_content_type("text/plain")
+      |> Plug.Conn.put_resp_header("x-pad", String.duplicate("a", 20_000))
+      |> Plug.Conn.send_resp(200, "ok")
+    end
+
+    opts =
+      c
+      |> options("https://funding.test/oversized-headers")
+      |> Map.merge(%{max_body: 1_024, req_options: [plug: plug]})
+      |> Crawler.Options.assign_defaults()
+
+    assert :ok =
+             Execution.run_job(opts, fn owned ->
+               assert {:error, {:limit, :max_retained_bytes}} = Fetcher.fetch(owned)
+               assert store_held_receipts(owned.scope, owned.generation) == []
+               assert executor_receipts(self(), [:response]) == []
+               :ok
+             end)
+  end
+
+  test "Sitemap.execute and Sitemap.ingest release source and analysis receipts on success and error",
+       c do
+    gzip_xml_plug = fn conn ->
+      conn
+      |> Plug.Conn.put_resp_content_type("application/xml")
+      |> Plug.Conn.send_resp(200, :zlib.gzip("<urlset/>"))
+    end
+
+    bad_gzip_plug = fn conn ->
+      conn
+      |> Plug.Conn.put_resp_content_type("application/xml")
+      |> Plug.Conn.send_resp(200, <<31, 139, 8, 0, 0, 0, 0, 0, 0, 0, 255, 255>>)
+    end
+
+    opts =
+      Crawler.Options.assign_defaults(%{
+        scope: c.scope,
+        url: "https://funding.test/sitemap.xml",
+        site: "https://funding.test/sitemap.xml",
+        content_type: "application/xml",
+        sitemap_fetch: true,
+        respect_robots: false,
+        retries: 0,
+        req_options: [plug: gzip_xml_plug]
+      })
+
+    assert :ok =
+             Execution.run(opts, fn owned ->
+               assert :ok = Store.account_control_document(owned)
+               {:ok, prepared} = Fetcher.Requester.prepare(owned)
+               assert :ok = Crawler.Sitemap.execute(owned, prepared)
+               assert executor_receipts(self(), [:analysis, :source]) == []
+
+               bad_opts = Map.put(owned, :req_options, plug: bad_gzip_plug)
+               {:ok, bad_prepared} = Fetcher.Requester.prepare(bad_opts)
+               assert {:error, :invalid_gzip} = Crawler.Sitemap.execute(bad_opts, bad_prepared)
+               assert executor_receipts(self(), [:analysis, :source]) == []
+
+               :ok
+             end)
+
+    assert :ok =
+             Execution.run(opts, fn owned ->
+               assert Crawler.Sitemap.ingest(owned, :zlib.gzip("<feed/>")) == true
+               assert executor_receipts(self(), [:analysis, :source]) == []
+
+               assert {:error, :invalid_gzip} =
+                        Crawler.Sitemap.ingest(
+                          owned,
+                          <<31, 139, 8, 0, 0, 0, 0, 0, 0, 0, 255, 255>>
+                        )
+
+               assert executor_receipts(self(), [:analysis, :source]) == []
+               :ok
+             end)
+  end
+
+  defp store_held_receipts(scope, generation) do
+    store = Process.whereis(Store)
+
+    :ets.match_object(
+      Crawler.Store.Resources,
+      {{:grant, :_, store}, :_, {scope, generation}, :_}
+    )
+  end
+
+  defp executor_receipts(executor, kinds) do
+    Enum.filter(:sys.get_state(Store).resources.receipts, fn {_ref, record} ->
+      record.executor == executor and record.kind in kinds
+    end)
+  end
+
   # The requests that run before the first one answers. The other one either
   # reaches its adapter or stays in a wait for credit.
   defp overlapping(first, other) do

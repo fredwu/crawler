@@ -359,13 +359,7 @@ defmodule Crawler.Store.State do
   end
 
   @doc "Removes one cached origin, and the scope's map when it becomes empty."
-  def forget_robot(state, scope, origin) do
-    state = delete_robot(state, scope, origin)
-
-    if map_size(state.robots[scope]) == 0,
-      do: %{state | robots: Map.delete(state.robots, scope)},
-      else: state
-  end
+  def forget_robot(state, scope, origin), do: delete_robot(state, scope, origin)
 
   defp monitor({:loading, ref, _pid, _queue, _waiters}), do: [ref]
   defp monitor(_entry), do: []
@@ -417,10 +411,16 @@ defmodule Crawler.Store.State do
 
   defp delete_robot(state, scope, origin) do
     origins = Map.get(state.robots, scope, %{})
+    remaining = Map.delete(origins, origin)
+
+    robots =
+      if map_size(remaining) == 0,
+        do: Map.delete(state.robots, scope),
+        else: Map.put(state.robots, scope, remaining)
 
     %{
       state
-      | robots: Map.put(state.robots, scope, Map.delete(origins, origin)),
+      | robots: robots,
         robots_monitors: Map.drop(state.robots_monitors, monitor(origins[origin]))
     }
   end

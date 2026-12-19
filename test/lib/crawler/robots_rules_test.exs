@@ -82,6 +82,62 @@ defmodule Crawler.RobotsRulesTest do
            )
   end
 
+  test "empty disallow or allow closes its group instead of merging with the next user-agent" do
+    rules =
+      Robots.Rules.parse("""
+      User-agent: GoodBot
+      Disallow:
+
+      User-agent: *
+      Disallow: /
+      """)
+
+    assert Robots.Rules.allowed?(rules, "http://example.com/", "GoodBot/1.0")
+    assert Robots.Rules.allowed?(rules, "http://example.com/secret", "GoodBot/1.0")
+    refute Robots.Rules.allowed?(rules, "http://example.com/", "OtherBot/1.0")
+    refute Robots.Rules.allowed?(rules, "http://example.com/secret", "OtherBot/1.0")
+
+    shared =
+      Robots.Rules.parse("""
+      User-agent: BotA
+      User-agent: BotB
+      Disallow: # allow all
+
+      User-agent: *
+      Disallow: /
+      """)
+
+    assert Robots.Rules.allowed?(shared, "http://example.com/secret", "BotA/1.0")
+    assert Robots.Rules.allowed?(shared, "http://example.com/secret", "BotB/1.0")
+    refute Robots.Rules.allowed?(shared, "http://example.com/secret", "OtherBot/1.0")
+
+    empty_allow =
+      Robots.Rules.parse("""
+      User-agent: GoodBot
+      Allow:
+
+      User-agent: *
+      Disallow: /
+      """)
+
+    assert Robots.Rules.allowed?(empty_allow, "http://example.com/secret", "GoodBot/1.0")
+    refute Robots.Rules.allowed?(empty_allow, "http://example.com/secret", "OtherBot/1.0")
+
+    mixed =
+      Robots.Rules.parse("""
+      User-agent: GoodBot
+      Disallow:
+      Disallow: /private
+
+      User-agent: *
+      Disallow: /
+      """)
+
+    assert Robots.Rules.allowed?(mixed, "http://example.com/public", "GoodBot/1.0")
+    refute Robots.Rules.allowed?(mixed, "http://example.com/private", "GoodBot/1.0")
+    refute Robots.Rules.allowed?(mixed, "http://example.com/public", "OtherBot/1.0")
+  end
+
   test "wildcards, end anchors, and query patterns compare the request target" do
     rules =
       Robots.Rules.parse("""

@@ -182,4 +182,147 @@ defmodule Crawler.ExecutionTest do
     assert Store.find({"https://execution.test/own", scope}) != nil
     assert Store.current?(sibling, generation)
   end
+
+  test "clear_execution removes :crawler_completion_result from the executor dictionary" do
+    scope = make_ref()
+    parent = self()
+    on_exit(fn -> Store.dispose_scope(scope) end)
+
+    opts = %{
+      scope: scope,
+      url: "https://execution.test/clear-completion",
+      respect_robots: false
+    }
+
+    assert :ok =
+             Execution.run_job(opts, fn owned ->
+               send(parent, {:target, owned.target_handle})
+
+               Process.put(
+                 :crawler_completion_result,
+                 {:ok, Crawler.Job.Outcome.new(:failed, :leaked)}
+               )
+
+               :ok
+             end)
+
+    assert_receive {:target, target}
+    assert %{status: :succeeded} = Store.target_outcome(target)
+  end
+
+  test "Store.State removes empty scope maps from state.robots when deleting the last origin" do
+    scope = make_ref()
+    origin = "https://robots-cleanup.test"
+    state = %Crawler.Store.State{incarnation: make_ref()}
+
+    {{:reply, :owner}, state} =
+      Crawler.Store.State.claim_robots(
+        state,
+        scope,
+        origin,
+        {self(), make_ref()},
+        self(),
+        nil,
+        "*"
+      )
+
+    assert Map.has_key?(state.robots, scope)
+
+    {[], state} = Crawler.Store.State.forget_robots(state, scope, origin, self(), nil)
+    refute Map.has_key?(state.robots, scope)
+
+    {{:reply, :owner}, state} =
+      Crawler.Store.State.claim_robots(
+        state,
+        scope,
+        origin,
+        {self(), make_ref()},
+        self(),
+        nil,
+        "*"
+      )
+
+    {:loading, ref, _, _, _} = state.robots[scope][origin]
+    {[], state} = Crawler.Store.State.robots_down(state, ref)
+    refute Map.has_key?(state.robots, scope)
+  end
+
+  test "Store.Scheduler prunes completed and rebound sharers while retaining succeeded sources" do
+    alias Crawler.HTTP.PreparedRequest
+    alias Crawler.Job.Outcome
+    alias Crawler.Store.Scheduler
+
+    scope = make_ref()
+    generation = {make_ref(), scope, make_ref()}
+
+    opts =
+      Crawler.Options.assign_defaults(%{
+        scope: scope,
+        generation: generation,
+        queue: self(),
+        url: "https://sharers.test/script",
+        javascript_goal: :script,
+        cookie_proof: make_ref()
+      })
+
+    prepared = %PreparedRequest{
+      request: nil,
+      equivalence: :frozen,
+      context: %PreparedRequest.Context{allow_redirect: true, policy: %{}, cookie_partition: nil}
+    }
+
+    other = %{opts | javascript_goal: :module}
+    third = %{opts | javascript_goal: :worker}
+
+    {:accepted, _owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, second, state} = Scheduler.admit(state, other, prepared)
+    {:accepted, third_id, state} = Scheduler.admit(state, third, prepared)
+
+    {:ok, claim1, :fetch, job1, state} = checkout_scheduler(state, opts.queue)
+    rep_id = job1.representation_id
+    assert Enum.sort(state.representations[rep_id].sharers) == Enum.sort([second, third_id])
+
+    source = %{
+      value: :response,
+      receipt: :body,
+      cookies?: false,
+      reuse: %{disposition: :candidate, dependency: :initial}
+    }
+
+    {:ok, state} = Scheduler.publish(state, claim1, source)
+
+    {:ok, state} =
+      Scheduler.complete(state, claim1, Outcome.new(:limited, {:limit, :max_retained_bytes}))
+
+    state = Scheduler.release(state, claim1)
+
+    state = drain_scheduler(state)
+    {:ok, claim2, :interpret, %{id: ^second}, state} = checkout_scheduler(state, opts.queue)
+    {:ok, state} = Scheduler.complete(state, claim2, Outcome.new(:succeeded))
+    state = Scheduler.release(state, claim2)
+
+    refute second in state.representations[rep_id].sharers
+    assert third_id in state.representations[rep_id].sharers
+
+    {:ok, claim3, :interpret, %{id: ^third_id}, state} = checkout_scheduler(state, opts.queue)
+    state = Scheduler.park(state, claim3)
+    state = Scheduler.reattempt(state, third_id, make_ref())
+
+    assert state.representations[rep_id].sharers == []
+    assert {:ok, ^rep_id, false, _state} = Scheduler.take_unused(state)
+  end
+
+  defp checkout_scheduler(state, queue) do
+    case Crawler.Store.Scheduler.checkout(state, queue) do
+      {:maintenance, state} -> checkout_scheduler(drain_scheduler(state), queue)
+      result -> result
+    end
+  end
+
+  defp drain_scheduler(state) do
+    case Crawler.Store.Scheduler.maintenance(state) do
+      {:done, _count, state} -> state
+      {:more, _count, state} -> drain_scheduler(state)
+    end
+  end
 end

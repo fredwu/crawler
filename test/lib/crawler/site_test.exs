@@ -36,4 +36,24 @@ defmodule Crawler.SiteTest do
     assert Site.origin("http://[::1]/a") == "http://[::1]"
     assert Site.origin("http://[FE80::1]:4000/a") == "http://[fe80::1]:4000"
   end
+
+  test "http_scheme? requires an http or https scheme delimiter and is case-insensitive" do
+    assert Site.http_scheme?("http://example.com")
+    assert Site.http_scheme?("https://example.com")
+    assert Site.http_scheme?("HTTP://example.com/path")
+    assert Site.http_scheme?("HTTPS://example.com/path")
+    assert Site.http_scheme?("Http://example.com")
+    assert Site.http_scheme?("HtTpS://example.com")
+
+    refute Site.http_scheme?("http")
+    refute Site.http_scheme?("https")
+    refute Site.http_scheme?("HTTP")
+    refute Site.http_scheme?("HTTPS")
+    refute Site.http_scheme?("http:example.com")
+    refute Site.http_scheme?("http:/example.com")
+    refute Site.http_scheme?("ftp://example.com")
+    refute Site.http_scheme?(" http://example.com")
+    refute Site.http_scheme?("")
+    refute Site.http_scheme?(nil)
+  end
 end

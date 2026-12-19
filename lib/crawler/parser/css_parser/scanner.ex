@@ -27,10 +27,13 @@ defmodule Crawler.Parser.CssParser.Scanner do
   @packed [:resources, :comments, :bindings, :uses, :registrations]
   # A block that is open, or a function that is open with its fallback.
   @frame_words 12
+  # Cap active paren/function/fallback nesting depth to bound memory and fallback AST depth.
+  @max_nesting_depth 256
 
   def analyze_result(body, opts, budget) when is_binary(body) do
     budget = take!(Budget.reserve(budget, @scan_scratch))
-    state = walk(body, 0, initial(Keyword.get(opts, :mode, :stylesheet), budget))
+    max_depth = Keyword.get(opts, :max_depth, @max_nesting_depth)
+    state = walk(body, 0, initial(Keyword.get(opts, :mode, :stylesheet), max_depth, budget))
     state = drop_name(state, state.decl_bytes + state.property_bytes)
 
     budget = take!(Budget.grow(state.budget, @facts_words))
@@ -67,7 +70,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
     end
   end
 
-  defp initial(mode, budget) do
+  defp initial(mode, max_depth, budget) do
     %{
       budget: budget,
       stack_bytes: 0,
@@ -75,6 +78,10 @@ defmodule Crawler.Parser.CssParser.Scanner do
       live_bytes: 0,
       mode: mode,
       stack: [],
+      stack_depth: 0,
+      overflow_depth: 0,
+      max_depth: max_depth,
+      fallbacks: [],
       resources: <<>>,
       comments: <<>>,
       depth: 0,
@@ -139,7 +146,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
     state = drop_name(%{state | budget: budget}, bytes)
     finish = offset + 1 + byte_size(body) - byte_size(tail)
     state = hash_import(state)
-    walk(tail, finish, finish_token(state, %{stack: consume_hash(state.stack)}))
+    walk(tail, finish, finish_token(state, %{stack: consume_hash(state)}))
   end
 
   defp step(<<")", tail::binary>>, offset, state) do
@@ -148,7 +155,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp step(<<",", tail::binary>>, offset, state) do
     state = state |> comma_var() |> comma_import()
-    walk(tail, offset + 1, finish_token(state, %{stack: next_candidate(state.stack)}))
+    walk(tail, offset + 1, finish_token(state, %{stack: next_candidate(state)}))
   end
 
   defp step(<<"(", tail::binary>>, offset, state) do
@@ -167,7 +174,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
         state =
           %{state | budget: budget} |> accept_quoted(token, valid?) |> release_token(token)
 
-        walk(tail, finish, finish_token(state, %{stack: used_candidate(state.stack)}))
+        walk(tail, finish, finish_token(state, %{stack: used_candidate(state)}))
     end
   end
 
@@ -208,7 +215,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
       tail,
       finish,
       finish_token(state, %{
-        stack: used_candidate(state.stack),
+        stack: used_candidate(state),
         comments: comments
       })
     )
@@ -217,7 +224,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp function("var", body, offset, state) do
     state = %{state | budget: take!(Budget.count(state.budget, :facts))}
     state = import_call(state, "var")
-    state = push_frame(state, fn -> {:var, :name, nil, empty_fallback()} end)
+    state = push_frame(state, fn -> {:var, :name, nil} end)
     walk(body, offset, finish_token(state, %{}))
   end
 
@@ -233,13 +240,13 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp function_frame(_name), do: :other
 
   defp atom(body, tail, offset, finish, state) do
-    if image_set_candidate?(state.stack) and is_nil(state.import_rule) do
+    if image_set_candidate?(state) and is_nil(state.import_rule) do
       {token, bare_tail, bare_finish, budget} = Value.bare(body, offset, state.budget)
       state = %{state | budget: budget}
       {keep?, state} = token_test(state, token.value, &bare_url?/1)
       state = if keep?, do: keep_resource(state, token), else: state
       state = release_token(state, token)
-      walk(bare_tail, bare_finish, finish_ident(state, %{stack: used_candidate(state.stack)}))
+      walk(bare_tail, bare_finish, finish_ident(state, %{stack: used_candidate(state)}))
     else
       walk(tail, finish, finish_ident(state))
     end
@@ -262,7 +269,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp accept_quoted(state, token, true) do
     cond do
       import?(state) -> feed_address(state, token)
-      candidate?(state.stack) -> keep_resource(capture_syntax(state, token), token)
+      candidate?(state) -> keep_resource(capture_syntax(state, token), token)
       true -> capture_syntax(state, token)
     end
   end
@@ -325,21 +332,14 @@ defmodule Crawler.Parser.CssParser.Scanner do
     %{state | property: %{state.property | initial: typed(token, :url)}}
   end
 
-  defp put_var_url(state, token) do
+  defp put_var_url(%{fallbacks: [fallback | rest]} = state, token) do
     state = keep_bytes(state, token)
-    state = reserve_stack_copy(state)
     token = typed(token, :url)
-    state = %{state | stack: add_fallback_url(state.stack, token)}
-    release_stack_copy(state)
-  end
-
-  defp add_fallback_url([{:var, :fallback, name, fallback} | tail], token) do
     fallback = %{fallback | urls: [token | fallback.urls]}
-    [{:var, :fallback, name, fallback} | tail]
+    %{state | fallbacks: [fallback | rest]}
   end
 
-  defp add_fallback_url([frame | tail], token), do: [frame | add_fallback_url(tail, token)]
-  defp add_fallback_url([], _token), do: []
+  defp put_var_url(state, _token), do: state
 
   defp resource_kind(%{font_src?: true}), do: :font
   defp resource_kind(_state), do: :url
@@ -674,9 +674,9 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
   defp declaration_context?(state), do: state.mode == :declarations or state.depth > 0
 
-  defp feed_var_name(%{stack: [{:var, :name, _name, fallback} | tail]} = state, word) do
+  defp feed_var_name(%{overflow_depth: 0, stack: [{:var, :name, _name} | tail]} = state, word) do
     {word, state} = keep_name(state, word)
-    %{state | stack: [{:var, :args, word, fallback} | tail]}
+    %{state | stack: [{:var, :args, word} | tail]}
   end
 
   defp feed_var_name(state, _word), do: state
@@ -687,15 +687,24 @@ defmodule Crawler.Parser.CssParser.Scanner do
     %{state | import_rule: ImportRule.ident(state.import_rule, fold(word))}
   end
 
-  defp close_top(%{stack: [{:var, _stage, name, fallback} | tail]} = state) do
-    state = commit_var(%{state | stack: tail}, name, fallback)
+  defp close_top(%{overflow_depth: overflow} = state) when overflow > 0 do
+    close_import_paren(%{state | overflow_depth: overflow - 1})
+  end
+
+  defp close_top(%{stack: [{:var, :fallback, name} | tail], fallbacks: [fallback | rest]} = state) do
+    state = commit_var(%{state | stack: tail, fallbacks: rest}, name, fallback)
+    state |> pop_frame_budget() |> release_live() |> close_import_paren()
+  end
+
+  defp close_top(%{stack: [{:var, _stage, name} | tail]} = state) do
+    state = commit_var(%{state | stack: tail}, name, nil)
     state |> pop_frame_budget() |> release_live() |> close_import_paren()
   end
 
   defp close_top(%{stack: []} = state), do: close_import_paren(state)
 
   defp close_top(%{stack: [_frame | tail]} = state) do
-    stack = used_candidate(tail)
+    stack = used_candidate_stack(tail)
     state |> Map.put(:stack, stack) |> pop_frame_budget() |> close_import_paren()
   end
 
@@ -722,24 +731,14 @@ defmodule Crawler.Parser.CssParser.Scanner do
     end
   end
 
-  defp attach_fallback_alias(state, name, fallback) do
-    state = state |> fact(:alias) |> reserve_stack_copy()
-    state = %{state | stack: put_fallback_alias(state.stack, name, fallback)}
-    release_stack_copy(state)
-  end
-
-  defp put_fallback_alias([{:var, :fallback, outer, acc} | tail], name, fallback) do
+  defp attach_fallback_alias(%{fallbacks: [acc | rest]} = state, name, fallback) do
+    state = fact(state, :alias)
     nested = %{name: name, fallback: fallback}
     acc = %{acc | aliases: [nested | acc.aliases]}
-    [{:var, :fallback, outer, acc} | tail]
+    %{state | fallbacks: [acc | rest]}
   end
 
-  defp put_fallback_alias([frame | tail], name, fallback) do
-    [frame | put_fallback_alias(tail, name, fallback)]
-  end
-
-  defp put_fallback_alias([], _name, _fallback), do: []
-
+  defp normalize_fallback(nil), do: nil
   defp normalize_fallback(%{urls: [], aliases: []}), do: nil
 
   defp normalize_fallback(fallback),
@@ -764,8 +763,12 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp image_name?(name) when is_binary(name), do: MapSet.member?(@image_properties, name)
   defp image_name?(_name), do: false
 
-  defp comma_var(%{stack: [{:var, :args, name, fallback} | tail]} = state) do
-    %{state | stack: [{:var, :fallback, name, fallback} | tail]}
+  defp comma_var(%{overflow_depth: 0, stack: [{:var, :args, name} | tail]} = state) do
+    %{
+      state
+      | stack: [{:var, :fallback, name} | tail],
+        fallbacks: [empty_fallback() | state.fallbacks]
+    }
   end
 
   defp comma_var(state), do: state
@@ -816,12 +819,11 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp import?(%{import_rule: rule}) when is_map(rule), do: true
   defp import?(_state), do: false
 
-  defp var_frame?(%{stack: [{:var, _stage, _name, _fallback} | _]}), do: true
+  defp var_frame?(%{overflow_depth: 0, stack: [{:var, _stage, _name} | _]}), do: true
   defp var_frame?(_state), do: false
 
-  defp fallback_context?(%{stack: stack}), do: Enum.any?(stack, &fallback_frame?/1)
-  defp fallback_frame?({:var, :fallback, _name, _fallback}), do: true
-  defp fallback_frame?(_frame), do: false
+  defp fallback_context?(%{fallbacks: [_ | _]}), do: true
+  defp fallback_context?(_state), do: false
 
   defp suppressed?(%{suppress_depth: depth, depth: current}) when is_integer(depth),
     do: current >= depth
@@ -879,19 +881,33 @@ defmodule Crawler.Parser.CssParser.Scanner do
   defp namespace_prelude(:namespace), do: :namespace
   defp namespace_prelude(_rule), do: nil
 
-  defp candidate?([{:image_set, true} | _]), do: true
-  defp candidate?([{:image, true} | _]), do: true
-  defp candidate?(_stack), do: false
-  defp image_set_candidate?([{:image_set, true} | _]), do: true
-  defp image_set_candidate?(_stack), do: false
-  defp used_candidate([{:image_set, _candidate} | tail]), do: [{:image_set, false} | tail]
-  defp used_candidate([{:image, _candidate} | tail]), do: [{:image, false} | tail]
-  defp used_candidate(stack), do: stack
-  defp next_candidate([{:image_set, _candidate} | tail]), do: [{:image_set, true} | tail]
-  defp next_candidate([{:image, _candidate} | tail]), do: [{:image, true} | tail]
-  defp next_candidate(stack), do: stack
-  defp consume_hash([{:image, _candidate} | _tail] = stack), do: stack
-  defp consume_hash(stack), do: used_candidate(stack)
+  defp candidate?(%{overflow_depth: 0, stack: [{:image_set, true} | _]}), do: true
+  defp candidate?(%{overflow_depth: 0, stack: [{:image, true} | _]}), do: true
+  defp candidate?(_state), do: false
+
+  defp image_set_candidate?(%{overflow_depth: 0, stack: [{:image_set, true} | _]}), do: true
+  defp image_set_candidate?(_state), do: false
+
+  defp used_candidate(%{overflow_depth: 0, stack: stack}), do: used_candidate_stack(stack)
+  defp used_candidate(%{stack: stack}), do: stack
+
+  defp used_candidate_stack([{:image_set, _candidate} | tail]), do: [{:image_set, false} | tail]
+  defp used_candidate_stack([{:image, _candidate} | tail]), do: [{:image, false} | tail]
+  defp used_candidate_stack(stack), do: stack
+
+  defp next_candidate(%{overflow_depth: 0, stack: [{:image_set, _candidate} | tail]}),
+    do: [{:image_set, true} | tail]
+
+  defp next_candidate(%{overflow_depth: 0, stack: [{:image, _candidate} | tail]}),
+    do: [{:image, true} | tail]
+
+  defp next_candidate(%{stack: stack}), do: stack
+
+  defp consume_hash(%{overflow_depth: 0, stack: [{:image, _candidate} | _tail] = stack}),
+    do: stack
+
+  defp consume_hash(%{overflow_depth: 0, stack: stack}), do: used_candidate_stack(stack)
+  defp consume_hash(%{stack: stack}), do: stack
 
   defp bare_url?(value) do
     String.contains?(value, ["/", "."]) and
@@ -1005,6 +1021,11 @@ defmodule Crawler.Parser.CssParser.Scanner do
     {result, %{state | budget: take!(Budget.release(budget, bytes))}}
   end
 
+  defp push_frame(%{stack_depth: depth, max_depth: max_depth} = state, _build)
+       when depth >= max_depth do
+    %{state | overflow_depth: state.overflow_depth + 1}
+  end
+
   defp push_frame(state, build) do
     bytes = Budget.heap(@frame_words)
     budget = take!(Budget.reserve(state.budget, bytes))
@@ -1013,6 +1034,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
     %{
       state
       | stack: [frame | state.stack],
+        stack_depth: state.stack_depth + 1,
         stack_bytes: state.stack_bytes + bytes,
         budget: budget
     }
@@ -1023,16 +1045,11 @@ defmodule Crawler.Parser.CssParser.Scanner do
 
     %{
       state
-      | budget: take!(Budget.release(state.budget, bytes)),
+      | stack_depth: state.stack_depth - 1,
+        budget: take!(Budget.release(state.budget, bytes)),
         stack_bytes: state.stack_bytes - bytes
     }
   end
-
-  defp reserve_stack_copy(state),
-    do: %{state | budget: take!(Budget.reserve(state.budget, state.stack_bytes))}
-
-  defp release_stack_copy(state),
-    do: %{state | budget: take!(Budget.release(state.budget, state.stack_bytes))}
 
   defp take!({:ok, budget}), do: budget
   defp take!({:error, reason}), do: throw({:css_budget, reason})

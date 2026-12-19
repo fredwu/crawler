@@ -110,6 +110,71 @@ defmodule Crawler.RobotsFailureTest do
     assert held(receipt) == 0
   end
 
+  test "an invalid utf-8 robots body is cached as a temporary failure and expires", c do
+    reply(c, [Req.Response.new(status: 200, body: <<0xFF>>), Req.Response.new(status: 404)])
+
+    assert permitted(c, robots_failure_ttl: 200) == {:ok, false}
+    assert permitted(c, robots_failure_ttl: 200) == {:ok, false}
+    assert %{@origin => failure} = receipts(c)
+    assert held(failure) > byte_size(@origin)
+
+    Crawler.TestHelpers.wait(fn -> assert receipts(c) == %{} end)
+    assert permitted(c, robots_failure_ttl: 200) == {:ok, true}
+    assert held(failure) == 0
+  end
+
+  test "parse_result releases its dual-held Store receipt when retained measurement fails", c do
+    run = {c.scope, c.generation}
+
+    opts =
+      Crawler.Options.assign_defaults(%{
+        url: @origin <> "/page",
+        scope: c.scope,
+        generation: c.generation
+      })
+
+    assert {:error, {:limit, :max_retained_bytes}} =
+             Crawler.Execution.run(opts, fn owned ->
+               before = run_receipts(run)
+
+               owned = Map.put(owned, :user_agent, String.duplicate("a", 20_000))
+               result = Robots.parse_result("", owned)
+
+               assert run_receipts(run) == before
+               result
+             end)
+
+    assert run_receipts(run) == []
+  end
+
+  test "store_fetch releases its dual-held Store receipt when finish_robots returns stale", c do
+    run = {c.scope, c.generation}
+
+    adapter = fn request ->
+      assert :ok = Store.forget_robots(c.scope, @origin, Robots.Rules.allow_all(), c.generation)
+      {request, Req.Response.new(status: 200, body: "User-agent: *\nAllow: /\n")}
+    end
+
+    assert permitted_with_adapter(c, adapter) == {:error, :stale}
+    assert receipts(c) == %{}
+    assert run_receipts(run) == []
+  end
+
+  test "cache_failure releases its dual-held Store receipt when cache_robots_failure fails", c do
+    run = {c.scope, c.generation}
+
+    adapter = fn request ->
+      assert :ok =
+               Store.forget_robots(c.scope, @origin, Robots.Rules.disallow_all(), c.generation)
+
+      {request, Req.Response.new(status: 503)}
+    end
+
+    assert permitted_with_adapter(c, adapter) == {:ok, false}
+    assert receipts(c) == %{}
+    assert run_receipts(run) == []
+  end
+
   defp permitted(c, opts \\ []) do
     agent = c.replies
 
@@ -117,6 +182,10 @@ defmodule Crawler.RobotsFailureTest do
       {request, Agent.get_and_update(agent, fn [reply | rest] -> {reply, rest} end)}
     end
 
+    permitted_with_adapter(c, adapter, opts)
+  end
+
+  defp permitted_with_adapter(c, adapter, opts \\ []) do
     opts
     |> Map.new()
     |> Map.merge(%{
@@ -132,6 +201,12 @@ defmodule Crawler.RobotsFailureTest do
 
   defp reply(c, replies), do: Agent.update(c.replies, fn _ -> replies end)
   defp receipts(c), do: Map.get(StoreInspection.robots_receipts(), {c.scope, c.generation}, %{})
+
+  defp run_receipts(run) do
+    for {ref, receipt} <- :sys.get_state(Store).resources.receipts,
+        receipt.run == run,
+        do: ref
+  end
 
   defp held(receipt) do
     case :sys.get_state(Store).resources.receipts[receipt] do

@@ -163,34 +163,43 @@ defmodule Crawler.Cookies.PublicSuffix do
     end
   end
 
-  defp suffix(domain) do
+  defp suffix(domain), do: suffix_for(domain, @exact, @wildcard, @exception)
+
+  @doc false
+  def suffix(domain, %{exact: exact, wildcard: wildcard, exception: exception})
+      when is_binary(domain) do
+    suffix_for(normalize(domain), exact, wildcard, exception)
+  end
+
+  defp suffix_for(domain, exact, wildcard, exception) do
     labels = String.split(domain, ".", trim: true)
-    labels |> prevailing(matches(labels)) |> suffix_labels(labels)
+    labels |> prevailing(matches(labels, exact, wildcard, exception)) |> suffix_labels(labels)
   end
 
-  defp matches(labels) do
-    exact_matches(labels) ++ wildcard_matches(labels) ++ exception_matches(labels)
+  defp matches(labels, exact, wildcard, exception) do
+    exact_matches(labels, exact) ++
+      wildcard_matches(labels, wildcard) ++ exception_matches(labels, exception)
   end
 
-  defp exact_matches(labels) do
+  defp exact_matches(labels, exact) do
     labels
     |> tails()
-    |> Enum.filter(&MapSet.member?(@exact, &1))
+    |> Enum.filter(&MapSet.member?(exact, &1))
     |> Enum.map(&{:exact, label_count(&1), &1})
   end
 
-  defp exception_matches(labels) do
+  defp exception_matches(labels, exception) do
     labels
     |> tails()
-    |> Enum.filter(&MapSet.member?(@exception, &1))
+    |> Enum.filter(&MapSet.member?(exception, &1))
     |> Enum.map(&{:exception, label_count(&1), &1})
   end
 
-  defp wildcard_matches(labels) do
+  defp wildcard_matches(labels, wildcard) do
     labels
     |> Enum.drop(1)
     |> tails()
-    |> Enum.filter(&MapSet.member?(@wildcard, &1))
+    |> Enum.filter(&MapSet.member?(wildcard, &1))
     |> Enum.map(&{:wildcard, label_count(&1) + 1, &1})
   end
 
@@ -204,7 +213,7 @@ defmodule Crawler.Cookies.PublicSuffix do
 
   defp prevailing(_labels, matches) do
     Enum.max_by(matches, fn {kind, count, _rule} ->
-      {count, exception_rank(kind)}
+      {exception_rank(kind), count}
     end)
   end
 

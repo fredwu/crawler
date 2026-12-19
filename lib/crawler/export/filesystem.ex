@@ -468,38 +468,60 @@ defmodule Crawler.Export.Filesystem do
          :ok <- missing(target),
          :ok <- journal_room(receipt),
          :ok <- append(receipt, {:promoting, :archive}) do
-      {:ok, {source, receipt.area_ids.archive, target, :missing}}
+      {:ok, {source, receipt.area_ids.archive, target, :missing, []}}
     end
   end
 
   defp prepare_destination(%{mode: :standalone, file_path: path} = receipt) do
-    source = Path.join(area_path(receipt, :archive), path)
+    archive = area_path(receipt, :archive)
+    source = Path.join(archive, path)
     target = Path.join(receipt.root, path)
+    dir_parts = Enum.drop(Path.split(path), -1)
 
     with :ok <- validate_area(receipt, :archive),
          :ok <- source_identity(receipt, path),
-         :ok <- parents(receipt, :root, Enum.drop(Path.split(path), -1)),
+         :ok <- parents(receipt, :root, dir_parts),
          :ok <- path_unowned(receipt, :root, target),
          :ok <- regular_or_missing(target),
+         {:ok, source_parents} <- directory_boundaries(archive, dir_parts),
+         {:ok, target_parents} <- directory_boundaries(receipt.root, dir_parts),
          {:ok, source_id} <- raw_identity(source),
          {:ok, target_id} <- expected_target(target),
          :ok <- journal_room(receipt),
          :ok <- append(receipt, {:promoting, path}) do
-      {:ok, {source, source_id, target, target_id}}
+      extra = [{archive, receipt.area_ids.archive}] ++ source_parents ++ target_parents
+      {:ok, {source, source_id, target, target_id, extra}}
     end
   end
 
-  defp prepared(state, {source, source_id, target, target_id}) do
+  defp directory_boundaries(base, parts) do
+    parts
+    |> Enum.scan(base, &Path.join(&2, &1))
+    |> Enum.reduce_while({:ok, []}, fn dir, {:ok, acc} ->
+      case raw_identity(dir) do
+        {:ok, {:directory, _, _, _} = id} -> {:cont, {:ok, [{dir, id} | acc]}}
+        {:ok, _} -> {:halt, {:error, :unsafe_path}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
+  defp prepared(state, {source, source_id, target, target_id, extra_boundaries}) do
     selected_owner = state.owner
     gate = state.gate
     receipt = state.receipt
 
-    boundaries = [
-      {receipt.root, receipt.root_id},
-      {Path.join(receipt.root, @registry), receipt.registry_id},
-      {receipt.claim, receipt.claim_id},
-      {receipt.stage, receipt.stage_id}
-    ]
+    boundaries =
+      [
+        {receipt.root, receipt.root_id},
+        {Path.join(receipt.root, @registry), receipt.registry_id},
+        {receipt.claim, receipt.claim_id},
+        {receipt.stage, receipt.stage_id}
+      ] ++ extra_boundaries
 
     {@prepared_tag,
      fn operation ->
@@ -779,22 +801,24 @@ defmodule Crawler.Export.Filesystem do
         limits: limits
       }
 
-      case make_areas(receipt) do
-        :ok ->
-          area_ids =
-            Map.new(@areas, fn area ->
-              {:ok, id} = identity(area_path(receipt, area))
-              {area, id}
-            end)
-
-          {:ok, Map.put(receipt, :area_ids, area_ids)}
-
-        {:error, reason} ->
-          {:error, {:setup, reason, receipt}}
+      with :ok <- make_areas(receipt),
+           {:ok, area_ids} <- area_identities(receipt) do
+        {:ok, Map.put(receipt, :area_ids, area_ids)}
+      else
+        {:error, reason} -> {:error, {:setup, reason, receipt}}
       end
     else
       {:error, reason} -> {:error, {:incomplete_claim, reason}}
     end
+  end
+
+  defp area_identities(receipt) do
+    Enum.reduce_while(@areas, {:ok, %{}}, fn area, {:ok, ids} ->
+      case identity(area_path(receipt, area)) do
+        {:ok, id} -> {:cont, {:ok, Map.put(ids, area, id)}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp claim(path) do

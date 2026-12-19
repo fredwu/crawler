@@ -63,7 +63,7 @@ defmodule Crawler.Fetcher.StagedSource do
 
   # A text of another charset is staged as UTF-8, and is not decoded again.
   defp response(head, body, plan, receipt) do
-    response = %{:erlang.binary_to_term(head) | body: body}
+    response = %{:erlang.binary_to_term(head, [:safe]) | body: body}
     witness = Req.Response.get_private(response, :crawler_source_witness)
 
     response

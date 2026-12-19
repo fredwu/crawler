@@ -39,16 +39,24 @@ defmodule Crawler.Robots do
   end
 
   def parse_result(body, opts) when is_binary(body) do
+    store = Process.whereis(Store)
+
     with :ok <- Crawler.Deadline.check(opts.crawler_deadline),
          true <- String.valid?(body) || {:error, :invalid_robots_encoding},
          {:ok, lines} <- count_rule_lines(body, 0, 1, opts),
          cost = 4096 + 32 * byte_size(body) + 8192 * lines,
          true <- cost <= opts.max_analysis_bytes || {:error, {:limit, :max_analysis_bytes}},
-         {:ok, receipt} <- Store.reserve_resource(opts, :analysis, cost, Process.whereis(Store)),
-         rules = body |> Rules.parse() |> detach_rules() |> Rules.compile(opts[:user_agent]),
-         {:ok, bytes} <- Crawler.Store.Retained.bytes(rules, cost),
-         :ok <- Store.commit_resource(receipt, bytes) do
-      {:ok, rules, receipt}
+         {:ok, receipt} <- Store.reserve_resource(opts, :analysis, cost, store) do
+      rules = body |> Rules.parse() |> detach_rules() |> Rules.compile(opts[:user_agent])
+
+      with {:ok, bytes} <- Retained.bytes(rules, cost),
+           :ok <- Store.commit_resource(receipt, bytes) do
+        {:ok, rules, receipt}
+      else
+        error ->
+          release_store_receipt(opts, receipt, store)
+          error
+      end
     end
   end
 
@@ -128,18 +136,7 @@ defmodule Crawler.Robots do
   defp store_fetch(opts, origin) do
     case fetch(opts, origin) do
       {:cache, rules, receipt} ->
-        with :ok <-
-               Store.finish_robots(
-                 opts[:scope],
-                 origin,
-                 rules,
-                 opts[:generation],
-                 opts[:queue],
-                 %{robots_receipt: receipt}
-               ),
-             :ok <- follow_site_sitemaps(opts, origin, rules) do
-          rules
-        end
+        finish_fetch(opts, origin, rules, receipt)
 
       {:error, reason} = error ->
         result =
@@ -160,23 +157,47 @@ defmodule Crawler.Robots do
     end
   end
 
+  defp finish_fetch(opts, origin, rules, receipt) do
+    case Store.finish_robots(
+           opts[:scope],
+           origin,
+           rules,
+           opts[:generation],
+           opts[:queue],
+           %{robots_receipt: receipt}
+         ) do
+      :ok ->
+        with :ok <- follow_site_sitemaps(opts, origin, rules), do: rules
+
+      error ->
+        release_store_receipt(opts, receipt, Process.whereis(Store))
+        error
+    end
+  end
+
   # A failure that the Store cannot pay to keep is not kept.
   defp cache_failure(opts, origin, rules) do
+    store = Process.whereis(Store)
+
     with {:ok, bytes} <- Retained.bytes({origin, rules}, opts.max_analysis_bytes),
          bytes = bytes + @failure_overhead,
-         {:ok, receipt} <-
-           Store.reserve_resource(opts, :analysis, bytes, Process.whereis(Store)),
-         :ok <- Store.commit_resource(receipt, bytes),
-         :ok <-
-           Store.cache_robots_failure(
-             opts[:scope],
-             origin,
-             rules,
-             opts[:generation],
-             opts[:queue],
-             %{ttl: opts.robots_failure_ttl, receipt: receipt}
-           ) do
-      rules
+         {:ok, receipt} <- Store.reserve_resource(opts, :analysis, bytes, store) do
+      with :ok <- Store.commit_resource(receipt, bytes),
+           :ok <-
+             Store.cache_robots_failure(
+               opts[:scope],
+               origin,
+               rules,
+               opts[:generation],
+               opts[:queue],
+               %{ttl: opts.robots_failure_ttl, receipt: receipt}
+             ) do
+        rules
+      else
+        _ ->
+          release_store_receipt(opts, receipt, store)
+          forget(opts, origin, rules)
+      end
     else
       _ -> forget(opts, origin, rules)
     end
@@ -208,8 +229,15 @@ defmodule Crawler.Robots do
     # The body funds its credit as it arrives, like a page body; only the
     # first bytes are reserved before the request.
     with {:ok, response_receipt} <-
-           Store.reserve_resource(robots_opts, :response, funded + 16_384),
-         :ok <- Store.account_control_document(robots_opts),
+           Store.reserve_resource(robots_opts, :response, funded + 16_384) do
+      result = fetch_with_receipt(robots_opts, opts, response_receipt, funded)
+      Store.release_resources(robots_opts, [response_receipt])
+      result
+    end
+  end
+
+  defp fetch_with_receipt(robots_opts, opts, response_receipt, funded) do
+    with :ok <- Store.account_control_document(robots_opts),
          {:ok, prepared} <- Requester.prepare(robots_opts) do
       context =
         Map.merge(robots_opts, %{
@@ -218,33 +246,64 @@ defmodule Crawler.Robots do
           body_funded: funded
         })
 
-      case Requester.send_traced(prepared, context) do
-        {{:ok, %{status: status, body: body} = response}, _transported?} ->
-          capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
+      handle_fetch_result(
+        Requester.send_traced(prepared, context),
+        robots_opts,
+        opts,
+        response_receipt,
+        funded
+      )
+    end
+  end
 
-          with {:ok, bytes} <-
-                 Crawler.Store.Retained.bytes({body, response.headers}, opts.max_body + 16_384),
-               :ok <- fit_receipt(robots_opts, response_receipt, capacity, bytes),
-               :ok <- Store.commit_resource(response_receipt, bytes) do
-            cond do
-              status in 200..299 and is_binary(body) -> cache_rules(body, robots_opts)
-              status in 400..499 -> cache_rules("", robots_opts)
-              true -> {:temporary, Rules.disallow_all()}
-            end
-          end
+  defp handle_fetch_result(
+         {{:ok, %{status: status, body: body} = response}, _transported?},
+         robots_opts,
+         opts,
+         response_receipt,
+         funded
+       ) do
+    capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
 
-        {{:error, {kind, _detail}} = error, _transported?}
-        when kind in [:deadline, :limit] ->
-          error
-
-        {{:error, :stale} = error, _transported?} ->
-          error
-
-        {{:error, reason}, transported?} ->
-          remote? = remote?(reason, transported?)
-          {if(remote?, do: :temporary, else: :local), Rules.disallow_all()}
+    with {:ok, bytes} <- Retained.bytes({body, response.headers}, opts.max_body + 16_384),
+         :ok <- fit_receipt(robots_opts, response_receipt, capacity, bytes),
+         :ok <- Store.commit_resource(response_receipt, bytes) do
+      cond do
+        status in 200..299 and is_binary(body) -> cache_rules(body, robots_opts)
+        status in 400..499 -> cache_rules("", robots_opts)
+        true -> {:temporary, Rules.disallow_all()}
       end
     end
+  end
+
+  defp handle_fetch_result(
+         {{:error, {kind, _detail}} = error, _transported?},
+         _robots_opts,
+         _opts,
+         _response_receipt,
+         _funded
+       )
+       when kind in [:deadline, :limit],
+       do: error
+
+  defp handle_fetch_result(
+         {{:error, :stale} = error, _transported?},
+         _robots_opts,
+         _opts,
+         _response_receipt,
+         _funded
+       ),
+       do: error
+
+  defp handle_fetch_result(
+         {{:error, reason}, transported?},
+         _robots_opts,
+         _opts,
+         _response_receipt,
+         _funded
+       ) do
+    remote? = remote?(reason, transported?)
+    {if(remote?, do: :temporary, else: :local), Rules.disallow_all()}
   end
 
   # Failures that the origin or the path to it caused. A step can return the
@@ -265,6 +324,16 @@ defmodule Crawler.Robots do
     do: Store.extend_resource(opts, receipt, bytes)
 
   defp cache_rules(body, opts) do
-    with {:ok, rules, receipt} <- parse_result(body, opts), do: {:cache, rules, receipt}
+    case parse_result(body, opts) do
+      {:ok, rules, receipt} -> {:cache, rules, receipt}
+      {:error, :invalid_robots_encoding} -> {:temporary, Rules.disallow_all()}
+      {:error, _} = error -> error
+    end
   end
+
+  defp release_store_receipt(opts, receipt, store) when is_pid(store),
+    do: Store.release_resources(opts, [{receipt, store}, receipt])
+
+  defp release_store_receipt(opts, receipt, _store),
+    do: Store.release_resources(opts, [receipt])
 end

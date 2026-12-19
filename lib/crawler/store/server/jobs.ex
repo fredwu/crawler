@@ -1198,7 +1198,7 @@ defmodule Crawler.Store.Server.Jobs do
   defp staged_reply(state, opts, source) do
     case SourceManager.staged_source(state, source.staged) do
       {:ok, staged} ->
-        response = :erlang.binary_to_term(staged.head)
+        response = :erlang.binary_to_term(staged.head, [:safe])
         state = Shared.remember_physical_source(state, opts.execution_lease, response)
         {:reply, {:staged, staged}, state}
 

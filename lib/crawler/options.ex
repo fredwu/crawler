@@ -30,6 +30,8 @@ defmodule Crawler.Options do
   @queue nil
   @respect_robots true
   @max_body 10_485_760
+  @allow_private_hosts false
+  @allow_unpinned_transport false
 
   @doc """
   Assigns default option values.
@@ -79,10 +81,13 @@ defmodule Crawler.Options do
         encode_uri: encode_uri(),
         queue: queue(),
         respect_robots: respect_robots(),
-        max_body: max_body()
+        max_body: max_body(),
+        allow_private_hosts: allow_private_hosts(),
+        allow_unpinned_transport: allow_unpinned_transport()
       },
       opts
     )
+    |> validate_booleans!()
     |> Crawler.Limits.validate!(Crawler.Cookies.limits())
   end
 
@@ -158,4 +163,20 @@ defmodule Crawler.Options do
   defp queue, do: Application.get_env(:crawler, :queue, @queue)
   defp respect_robots, do: Application.get_env(:crawler, :respect_robots, @respect_robots)
   defp max_body, do: Application.get_env(:crawler, :max_body, @max_body)
+
+  defp allow_private_hosts,
+    do: Application.get_env(:crawler, :allow_private_hosts, @allow_private_hosts)
+
+  defp allow_unpinned_transport,
+    do: Application.get_env(:crawler, :allow_unpinned_transport, @allow_unpinned_transport)
+
+  defp validate_booleans!(opts) do
+    for key <- [:allow_private_hosts, :allow_unpinned_transport] do
+      unless is_boolean(Map.get(opts, key)) do
+        raise ArgumentError, "#{inspect(key)} must be a boolean, got: #{inspect(opts[key])}"
+      end
+    end
+
+    opts
+  end
 end

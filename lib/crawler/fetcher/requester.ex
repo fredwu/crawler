@@ -95,7 +95,20 @@ defmodule Crawler.Fetcher.Requester do
           crawler_cookie_site: opts[:cookie_site] || opts[:url],
           crawler_cookie_navigation: Cookies.request_navigation?(opts),
           crawler_cookie_credentials: Cookies.credential_mode(opts),
-          crawler_deadline: opts[:deadline] || opts[:crawler_deadline]
+          crawler_deadline: opts[:deadline] || opts[:crawler_deadline],
+          crawler_allow_private_hosts:
+            Map.get(
+              opts,
+              :allow_private_hosts,
+              Application.get_env(:crawler, :allow_private_hosts, false)
+            ),
+          crawler_allow_unpinned_transport:
+            Map.get(
+              opts,
+              :allow_unpinned_transport,
+              Application.get_env(:crawler, :allow_unpinned_transport, false)
+            ),
+          crawler_dns_resolver: opts[:dns_resolver]
         )
 
       HTTP.prepare(request, opts[:site] || opts[:url], context(opts, cookie_limits))
@@ -194,6 +207,16 @@ defmodule Crawler.Fetcher.Requester do
       opts[:robots_fetch] == true,
       opts[:sitemap_fetch] == true,
       opts[:user_agent],
+      Map.get(
+        opts,
+        :allow_private_hosts,
+        Application.get_env(:crawler, :allow_private_hosts, false)
+      ),
+      Map.get(
+        opts,
+        :allow_unpinned_transport,
+        Application.get_env(:crawler, :allow_unpinned_transport, false)
+      ),
       if(filter != UrlFilter, do: make_ref())
     }
   end

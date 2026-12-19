@@ -101,6 +101,8 @@ defmodule Crawler.IsolatedOwnerHelpers do
     ExUnit.start(autorun: false, capture_log: true)
     Application.put_env(:logger, :backends, [])
     Application.put_env(:logger, :default_handler, false)
+    Application.put_env(:crawler, :allow_private_hosts, true)
+    Application.put_env(:crawler, :allow_unpinned_transport, true)
     for app <- [:req, :opq, :plug], do: {:ok, _} = Application.ensure_all_started(app)
     {:ok, tickets} = Crawler.QueueTickets.start_link(Keyword.put(Crawler.QueueTickets.application_options(), :credit_target, Crawler.Store))
     {:ok, store} = Crawler.Store.start_link(Crawler.store_options())

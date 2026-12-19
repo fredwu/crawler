@@ -273,6 +273,78 @@ defmodule Crawler.Parser.CssParser.BoundedScannerTest do
              )
   end
 
+  test "deeply nested parens and var fallbacks scale linearly and release all scratch" do
+    builders = [
+      fn n ->
+        ".x{background:var(--a," <>
+          String.duplicate("(", n) <>
+          String.duplicate("var(--b) ", n) <>
+          String.duplicate(")", n) <> ")}"
+      end,
+      fn n ->
+        ".x{background:var(--a," <>
+          String.duplicate("(", n) <>
+          String.duplicate("url(a.png) ", n) <>
+          String.duplicate(")", n) <> ")}"
+      end,
+      fn n ->
+        ".x{background:" <>
+          String.duplicate("var(--a,", n) <>
+          "url(a.png)" <>
+          String.duplicate(")", n) <> "}"
+      end
+    ]
+
+    for build <- builders do
+      assert {:ok, _facts, next} = Scanner.analyze_result(build.(400), [], budget())
+      assert next.scratch == 0
+
+      one =
+        min_reductions(fn ->
+          assert {:ok, _, _} = Scanner.analyze_result(build.(1_000), [], budget())
+        end)
+
+      two =
+        min_reductions(fn ->
+          assert {:ok, _, _} = Scanner.analyze_result(build.(2_000), [], budget())
+        end)
+
+      assert two / one <= 2.4,
+             "expected linear scaling for nested CSS, got " <>
+               "#{Float.round(two / one, 2)}x (#{one} -> #{two})"
+    end
+  end
+
+  test "nesting depth cap bounds stack growth and recovers cleanly for following rules" do
+    deep =
+      ".a{background:" <>
+        String.duplicate("(", 300) <>
+        "var(--x,url(deep.png))" <>
+        String.duplicate(")", 300) <>
+        "}.b{background:url(after.png)}"
+
+    assert {:ok, facts, next} = Scanner.analyze_result(deep, [max_depth: 16], budget())
+    assert next.scratch == 0
+
+    urls =
+      facts
+      |> css_list(:resources)
+      |> Enum.map(& &1.value)
+
+    assert "after.png" in urls
+  end
+
+  defp min_reductions(fun) do
+    1..3
+    |> Enum.map(fn _ ->
+      {:reductions, start} = Process.info(self(), :reductions)
+      fun.()
+      {:reductions, stop} = Process.info(self(), :reductions)
+      stop - start
+    end)
+    |> Enum.min()
+  end
+
   defp traced(mfa, fun) do
     owner = self()
 

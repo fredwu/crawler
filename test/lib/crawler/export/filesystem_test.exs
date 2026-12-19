@@ -536,6 +536,49 @@ defmodule Crawler.Export.FilesystemTest do
     assert Enum.sort(root_entries(root)) == ["keep.bin", "nested"]
   end
 
+  test "standalone promotion checks intermediate parent directories against tampering", %{
+    root: root
+  } do
+    outside = Path.join(root, "outside")
+    File.mkdir!(outside)
+    File.chmod!(outside, 0o700)
+
+    {:ok, owner, receipt} = FS.acquire_file(root, "resources/nested/file.bin")
+    assert :ok = write_new(owner, :archive, "resources/nested/file.bin", "payload")
+    {:ok, prepared} = FS.prepare(owner)
+
+    resources_dir = Path.join(root, "resources")
+    File.rm_rf!(resources_dir)
+    File.ln_s!(outside, resources_dir)
+
+    assert {:error, :ownership_changed} = FS.promote(prepared)
+    assert File.ls!(outside) == []
+
+    File.rm!(resources_dir)
+    assert {:ok, :aborted} = FS.abort(owner)
+    refute File.exists?(receipt.stage)
+  end
+
+  test "standalone promotion refuses a replaced staged archive parent directory", %{root: root} do
+    {:ok, owner, receipt} = FS.acquire_file(root, "resources/file.bin")
+    assert :ok = write_new(owner, :archive, "resources/file.bin", "payload")
+    {:ok, prepared} = FS.prepare(owner)
+
+    staged_dir = Path.join([receipt.stage, "archive", "resources"])
+    saved = staged_dir <> ".saved"
+    File.rename!(staged_dir, saved)
+    File.mkdir!(staged_dir)
+    File.chmod!(staged_dir, 0o700)
+    File.write!(Path.join(staged_dir, "file.bin"), "tampered")
+
+    assert {:error, :ownership_changed} = FS.promote(prepared)
+    refute File.exists?(Path.join(root, "resources/file.bin"))
+
+    File.rm_rf!(staged_dir)
+    File.rename!(saved, staged_dir)
+    assert {:ok, :aborted} = FS.abort(owner)
+  end
+
   test "standalone paths starting above a nested managed destination cannot enter it", %{
     root: root
   } do

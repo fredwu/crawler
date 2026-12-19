@@ -53,8 +53,19 @@ defmodule Crawler.Sitemap.Document do
       check_deadline!(deadline)
       bound!(byte_size(body), limits.max_body, :max_body)
       state = initial_state(limits, document_url, new_budget(limits), deadline)
-      text = Charset.control_document(body)
-      if text == :error, do: throw({:document_error, :invalid_encoding})
+
+      text =
+        case Charset.control_document_result(
+               body,
+               %{max_body: limits.max_body, deadline: deadline},
+               new_budget(limits)
+             ) do
+          {:ok, decoded, _budget} -> decoded
+          {:error, {:limit, _} = reason} -> throw({:document_error, reason})
+          {:error, {:deadline, _} = reason} -> throw({:document_error, reason})
+          {:error, _reason} -> throw({:document_error, :invalid_encoding})
+        end
+
       check_deadline!(deadline)
       bound!(byte_size(text), limits.max_body, :max_body)
 

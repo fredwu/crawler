@@ -3,6 +3,7 @@ defmodule Crawler.HTTP.BodyEncodingLimitsTest do
 
   alias Crawler.HTTP.Body
   alias Crawler.HTTP.BodyLimitExceeded
+  alias Crawler.HTTP.BodyTooLarge
   alias Crawler.HTTP.UnsupportedEncoding
 
   test "eight listed encoding layers decode and release all eight resources" do
@@ -87,6 +88,89 @@ defmodule Crawler.HTTP.BodyEncodingLimitsTest do
       trace_resources(fn -> finish("invalid gzip", List.duplicate("gzip", 8)) end)
 
     assert calls == %{open: 8, close: 8}
+  end
+
+  test "zero-output gzip flood aborts across streamed chunks and closes its decoder" do
+    # RFC 1952 gzip header with FCOMMENT flag (0x10) and unterminated comment bytes
+    # that inflate consumes while producing zero decoded output bytes.
+    header = <<0x1F, 0x8B, 8, 0x10, 0, 0, 0, 0, 0, 255>>
+    first_chunk = header <> :binary.copy("a", 8_192 - byte_size(header))
+    chunk = :binary.copy("a", 8_192)
+
+    {{result, halted_state}, calls} =
+      trace_resources(fn ->
+        acc = {request(), response(["gzip"])}
+        assert {:cont, acc} = Body.stream({:data, first_chunk}, acc)
+
+        acc =
+          Enum.reduce(1..7, acc, fn _step, acc ->
+            assert {:cont, next} = Body.stream({:data, chunk}, acc)
+            next
+          end)
+
+        assert {:halt, {req, resp}} = Body.stream({:data, <<?a>>}, acc)
+        state = Req.Response.get_private(resp, :crawler_body)
+        {Body.finish({req, resp}), state}
+      end)
+
+    assert halted_state.overflow
+    assert halted_state.closed?
+    assert halted_state.size == 0
+    assert {_request, %BodyTooLarge{max_body: 1000}} = result
+    assert calls == %{open: 1, close: 1}
+  end
+
+  test "zero-output deflate flood aborts cleanly and closes its decoder" do
+    # Zlib header followed by empty non-final stored deflate blocks (0 output bytes each).
+    header = <<0x78, 0x9C>>
+    empty_blocks = :binary.copy(<<0x00, 0x00, 0x00, 0xFF, 0xFF>>, 2_000)
+
+    {{result, halted_state}, calls} =
+      trace_resources(fn ->
+        acc = {request(), response(["deflate"])}
+        assert {:cont, acc} = Body.stream({:data, header <> empty_blocks}, acc)
+
+        {status, {req, resp}} =
+          Enum.reduce_while(1..10, acc, fn _step, acc ->
+            case Body.stream({:data, empty_blocks}, acc) do
+              {:cont, next} -> {:cont, next}
+              {:halt, stopped} -> {:halt, {:halted, stopped}}
+            end
+          end)
+
+        assert status == :halted
+        state = Req.Response.get_private(resp, :crawler_body)
+        {Body.finish({req, resp}), state}
+      end)
+
+    assert halted_state.overflow
+    assert halted_state.closed?
+    assert halted_state.size == 0
+    assert {_request, %BodyTooLarge{max_body: 1000}} = result
+    assert calls == %{open: 1, close: 1}
+  end
+
+  test "gunzip rejects oversized zero-output compressed input before allocating a decoder" do
+    flood = <<0x1F, 0x8B, 8, 0x10, 0, 0, 0, 0, 0, 255>> <> :binary.copy("a", 70_000)
+    credit = %{input: 0, funded: 0, fund: fn _ -> :ok end}
+
+    {result, calls} = trace_resources(fn -> Body.gunzip(flood, 1000, nil, credit) end)
+    assert result == {:error, {:limit, :max_body}}
+    assert calls == %{open: 0, close: 0}
+  end
+
+  test "legitimate incompressible gzip payload up to max_body still decodes" do
+    body = :crypto.strong_rand_bytes(50_000)
+    gzip = :zlib.gzip(body)
+
+    req =
+      [url: "http://example.test/incompressible"]
+      |> Req.new()
+      |> Req.Request.register_options([:crawler_max_body])
+      |> Req.Request.merge_options(crawler_max_body: byte_size(body))
+
+    assert {_request, %{body: ^body}} =
+             Body.finish({req, %{response(["gzip"]) | body: gzip}})
   end
 
   defp trace_resources(fun) do

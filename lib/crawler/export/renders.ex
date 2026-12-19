@@ -44,6 +44,7 @@ defmodule Crawler.Export.Renders do
     :snapshot,
     :staged,
     :limit,
+    previous_trap: false,
     queue: [],
     running: %{},
     parked: [],
@@ -56,14 +57,21 @@ defmodule Crawler.Export.Renders do
       |> Enum.with_index()
       |> Enum.map(fn {target, index} -> {index, target, snapshot.artifacts[target], :sized} end)
 
-    loop(%__MODULE__{
-      owned: owned,
-      runtime: runtime,
-      snapshot: snapshot,
-      staged: staged,
-      limit: max(workers, 1),
-      queue: queue
-    })
+    previous_trap = Process.flag(:trap_exit, true)
+
+    try do
+      loop(%__MODULE__{
+        owned: owned,
+        runtime: runtime,
+        snapshot: snapshot,
+        staged: staged,
+        limit: max(workers, 1),
+        previous_trap: previous_trap,
+        queue: queue
+      })
+    after
+      Process.flag(:trap_exit, previous_trap)
+    end
   end
 
   defp loop(state) do
@@ -177,7 +185,9 @@ defmodule Crawler.Export.Renders do
            }}
 
         other ->
+          Process.unlink(helper)
           send(helper, :cancel)
+          flush_exit(helper)
           other
       end
     end
@@ -233,16 +243,30 @@ defmodule Crawler.Export.Renders do
         state = %{state | running: running}
 
         case exited(entry, deadline) do
-          :ok -> settle(state, entry, result)
-          error -> state |> release([entry]) |> stop(error)
+          :ok ->
+            settle(state, entry, result)
+
+          {:down_timeout, error} ->
+            state |> cancel([entry]) |> stop(error)
+
+          error ->
+            state |> release([entry]) |> stop(error)
         end
 
       {:DOWN, _monitor, :process, helper, _reason} when is_map_key(state.running, helper) ->
         {entry, running} = Map.pop!(state.running, helper)
+        state = %{state | running: running}
 
-        %{state | running: running}
-        |> release([entry])
-        |> fail(entry.index, {:error, :render_exit})
+        case await_exit(entry, deadline) do
+          :ok -> state |> release([entry]) |> stop({:error, :render_exit})
+          error -> state |> release([entry]) |> stop(error)
+        end
+
+      {:EXIT, pid, reason}
+      when not is_map_key(state.running, pid) and state.previous_trap == false and
+             reason != :normal ->
+        cancel_all(state)
+        exit(reason)
     after
       Deadline.remaining(deadline) -> stop(state, {:error, {:deadline, deadline.kind}})
     end
@@ -252,10 +276,37 @@ defmodule Crawler.Export.Renders do
   defp stop(state, error), do: %{cancel_all(state) | queue: [], failure: {-1, error}}
 
   defp exited(entry, deadline) do
+    case await_down(entry, deadline) do
+      :ok -> await_exit(entry, deadline)
+      error -> {:down_timeout, error}
+    end
+  end
+
+  defp await_down(entry, deadline) do
+    monitor = entry.monitor
+
     receive do
-      {:DOWN, monitor, :process, _helper, _reason} when monitor == entry.monitor -> :ok
+      {:DOWN, ^monitor, :process, _helper, _reason} -> :ok
     after
       Deadline.remaining(deadline) -> {:error, {:deadline, deadline.kind}}
+    end
+  end
+
+  defp await_exit(entry, deadline) do
+    helper = entry.helper
+
+    receive do
+      {:EXIT, ^helper, _reason} -> :ok
+    after
+      Deadline.remaining(deadline) -> {:error, {:deadline, deadline.kind}}
+    end
+  end
+
+  defp flush_exit(helper) do
+    receive do
+      {:EXIT, ^helper, _reason} -> :ok
+    after
+      0 -> :ok
     end
   end
 
@@ -388,6 +439,8 @@ defmodule Crawler.Export.Renders do
       receive do
         {:DOWN, monitor, :process, _helper, _reason} when monitor == entry.monitor -> :ok
       end
+
+      flush_exit(entry.helper)
 
       receive do
         {:crawler_rendered, helper, _result} when helper == entry.helper -> :ok
