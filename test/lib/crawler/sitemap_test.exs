@@ -665,6 +665,15 @@ defmodule Crawler.SitemapTest do
     decoder_tight = %{defaults | max_analysis_bytes: 1_024}
     assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(latin1, url, decoder_tight)
     assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(utf16, url, decoder_tight)
+
+    blank_text = String.duplicate("\n", 6_000)
+
+    utf16_blanks =
+      <<0xFF, 0xFE>> <> :unicode.characters_to_binary(blank_text, :utf8, {:utf16, :little})
+
+    assert {:ok, blanks_doc} = Document.parse(utf16_blanks, url, defaults)
+    assert blanks_doc.stats.peak_working_bytes >= byte_size(blank_text)
+    assert blanks_doc.stats.peak_working_bytes == blanks_doc.stats.peak_analysis_bytes
   end
 
   defp locations(body) do

@@ -336,6 +336,54 @@ defmodule Crawler.QueueTicketsTest do
     refute Crawler.Frontier.ready?(frontier, queue)
   end
 
+  test "frontier ready_count respects max_pages across fresh groups while sharing variants" do
+    frontier = Crawler.Frontier.new(%{max_queue_tickets: 10})
+    scope = make_ref()
+    queue = self()
+    authority = {scope, {make_ref(), scope, make_ref()}, queue}
+    charge = %{metadata: 0, payload: 0}
+
+    # Four distinct fresh logical groups competing for max_pages: 1 -> only 1 is dispatchable
+    capped =
+      Enum.reduce(1..4, frontier, fn index, acc ->
+        url = "https://cap.test/#{index}"
+
+        job =
+          Crawler.Job.new(:fetch, authority,
+            logical_key: url,
+            opts: %{url: url, max_pages: 1}
+          )
+
+        identity = %Crawler.Job.Identity{representation: url, interpretation: url}
+        {:accepted, _job, next} = Crawler.Frontier.admit(acc, job, identity, charge)
+        next
+      end)
+
+    assert Crawler.Frontier.ready_count(capped, queue) == 1
+
+    # Three variants of one logical group share the single page reservation -> all 3 dispatchable
+    shared =
+      Enum.reduce(1..3, frontier, fn index, acc ->
+        url = "https://shared.test/page"
+
+        job =
+          Crawler.Job.new(:fetch, authority,
+            logical_key: url,
+            opts: %{url: url, max_pages: 1}
+          )
+
+        identity = %Crawler.Job.Identity{
+          representation: "#{url}#v#{index}",
+          interpretation: "#{url}#v#{index}"
+        }
+
+        {:accepted, _job, next} = Crawler.Frontier.admit(acc, job, identity, charge)
+        next
+      end)
+
+    assert Crawler.Frontier.ready_count(shared, queue) == 3
+  end
+
   test "acknowledgement emits one coalesced credit signal until scheduling checks again", %{
     opts: opts
   } do

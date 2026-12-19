@@ -20,12 +20,13 @@ defmodule Crawler.Sitemap.Document do
       State.bound!(byte_size(body), limits.max_body, :max_body)
       budget = State.new_budget(limits)
       {text, budget} = decode_body(body, limits, deadline, budget)
+      decode_peak = budget.peak
       decoded_retained = budget.retained
       State.check_deadline!(deadline)
       State.bound!(byte_size(text), limits.max_body, :max_body)
       state = State.initial(limits, document_url, budget, deadline)
       state = scan_text(text, state)
-      state = release_decoded(state, decoded_retained)
+      state = release_decoded(state, decoded_retained, decode_peak)
       State.check_deadline!(deadline)
       {:ok, State.document(state, byte_size(body), byte_size(text))}
     catch
@@ -59,18 +60,24 @@ defmodule Crawler.Sitemap.Document do
     end
   end
 
-  defp release_decoded(state, 0), do: state
+  defp release_decoded(state, 0, decode_peak) do
+    %{state | peak_working_bytes: max(state.peak_working_bytes, decode_peak)}
+  end
 
-  defp release_decoded(state, bytes) do
+  defp release_decoded(state, bytes, decode_peak) do
     case Budget.refund(state.budget, bytes) do
       {:ok, budget} ->
+        peak_working =
+          decode_peak
+          |> max(state.peak_working_bytes + bytes)
+          |> max(budget.peak - state.output_bytes)
+
         %{
           state
           | budget: budget,
             prior_retained: state.prior_retained - bytes,
             working_bytes: 0,
-            peak_working_bytes:
-              max(state.peak_working_bytes + bytes, budget.peak - state.output_bytes),
+            peak_working_bytes: peak_working,
             peak_analysis_bytes: budget.peak
         }
 

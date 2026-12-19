@@ -1698,6 +1698,30 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
     end
   end
 
+  test "optional base caching falls back to streaming under a tight analysis budget" do
+    many_attrs = Enum.map_join(1..200, " ", &"data-a#{&1}=\"1\"")
+
+    source =
+      ~s|<base href="/one/" #{many_attrs}><base href="/two/"><a href="next.html">Next</a>|
+
+    {analysis, bound, _opts} = prepare(source)
+    read_scratch = Crawler.Analysis.SourceRegion.read_scratch(analysis.regions[analysis.root])
+    assert read_scratch > byte_size(source) * 2
+
+    # Leave enough available headroom for Render's single read_scratch plus output
+    # and structural edits, but strictly less than a second read_scratch for
+    # optional base tag caching.
+    headroom = read_scratch * 2 - 4_096
+    consume = Budget.available(bound.budget) - headroom
+    assert {:ok, tight_budget} = Budget.charge(bound.budget, consume)
+    tight = %{bound | budget: tight_budget}
+
+    assert {:ok, output} = Analysis.render(analysis, tight, &outer_local/1)
+    assert output =~ ~s|href="next.html"|
+    refute output =~ ~s|href="/one/"|
+    refute output =~ ~s|href="/two/"|
+  end
+
   defp prepare(source, changes \\ %{}) do
     opts = Map.merge(@opts, changes)
     assert {:ok, analysis} = Analysis.analyze(source, opts)

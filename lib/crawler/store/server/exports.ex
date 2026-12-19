@@ -254,7 +254,7 @@ defmodule Crawler.Store.Server.Exports do
          {:refresh_discovered, epoch, target, version, groups, bound, edges, edges_digest}
        ),
        do:
-         Crawler.Store.ExportRun.Refresh.refresh_discovered(
+         Crawler.Store.ExportRun.refresh_discovered(
            state,
            opts,
            job,

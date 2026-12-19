@@ -426,8 +426,17 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
              run_dynamic_pool(20_003, &capture_dynamic_pool/4)
 
     assert {^pid_a, _, _, _, _} = Finch.Pool.Manager.get_pool_supervisor(name_a, pool_a)
-    assert :not_found == Finch.Pool.Manager.get_pool_supervisor(name_b, pool_b)
+    refute Process.alive?(pid_b)
+
+    refute Map.has_key?(
+             :sys.get_state(Crawler.HTTP.Finch.DynamicManager).pools,
+             Finch.Pool.to_name(pool_b)
+           )
+
     assert {^pid_c, _, _, _, _} = Finch.Pool.Manager.get_pool_supervisor(name_c, pool_c)
+
+    assert DynamicSupervisor.count_children(Finch.Pool.Manager.supervisor_name(name_c)).active <=
+             2
 
     # Active in-flight pools must never be evicted mid-request
     owner = self()
@@ -466,6 +475,123 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
 
     assert {_req, %Req.Response{status: 200}} =
              run_dynamic_pool(20_009, &capture_dynamic_pool/4)
+  end
+
+  test "DynamicManager restart resets dynamic Finch pools cleanly without leaking capacity" do
+    original_cap = Application.fetch_env(:crawler, :max_dynamic_pools)
+    Application.put_env(:crawler, :max_dynamic_pools, 2)
+    on_exit(fn -> restore_env(:max_dynamic_pools, original_cap) end)
+
+    # Create one idle pool and one active in-flight pool
+    assert {_req, %Req.Response{body: {name_idle, _pool_idle, pid_idle}}} =
+             run_dynamic_pool(21_001, &capture_dynamic_pool/4)
+
+    owner = self()
+    task = Task.async(fn -> run_dynamic_pool(21_002, blocking_stream(owner, :active)) end)
+    assert_receive {:in_flight, :active, active_caller}, 5_000
+
+    manager_pid = Process.whereis(Crawler.HTTP.Finch.DynamicManager)
+    finch_pid = Process.whereis(name_idle)
+    ref_manager = Process.monitor(manager_pid)
+    ref_finch = Process.monitor(finch_pid)
+    ref_idle = Process.monitor(pid_idle)
+
+    Process.exit(manager_pid, :kill)
+    assert_receive {:DOWN, ^ref_manager, :process, ^manager_pid, :killed}, 5_000
+    assert_receive {:DOWN, ^ref_finch, :process, ^finch_pid, _reason}, 5_000
+    assert_receive {:DOWN, ^ref_idle, :process, ^pid_idle, _reason}, 5_000
+
+    send(active_caller, :release)
+    assert {_req, %Req.Response{status: 200, body: :active}} = Task.await(task, 5_000)
+
+    wait_for_manager_restart(manager_pid, 100)
+
+    # Full capacity is available again after the coordinated restart
+    assert {_req, %Req.Response{status: 200}} = run_dynamic_pool(21_003, &capture_dynamic_pool/4)
+    assert {_req, %Req.Response{status: 200}} = run_dynamic_pool(21_004, &capture_dynamic_pool/4)
+    assert {_req, %Req.Response{status: 200}} = run_dynamic_pool(21_005, &capture_dynamic_pool/4)
+  end
+
+  test "DynamicManager owns pool_max_idle_time and preserves pinned hostname on recreate" do
+    owner = self()
+
+    stub_stream = fn req, finch_req, name, _opts ->
+      pool = request_pool(finch_req)
+
+      {pid, _pool_name, _mod, _count, pool_config} =
+        Finch.Pool.Manager.get_pool_supervisor(name, pool)
+
+      send(owner, {:managed_pool, name, pool, pid, pool_config})
+      {req, Req.Response.new(status: 200, body: "ok")}
+    end
+
+    prepare = fn ->
+      assert {:ok, prepared} =
+               Requester.prepare(%{
+                 url: "https://example.com/idle-test",
+                 url_filter: AllowEverythingFilter,
+                 allow_private_hosts: false,
+                 allow_unpinned_transport: false,
+                 dns_resolver: fn "example.com" -> [{93, 184, 216, 34}] end,
+                 req_options: [finch: [pool_max_idle_time: 30]]
+               })
+
+      %{prepared | request: Req.Request.put_option(prepared.request, :finch_request, stub_stream)}
+    end
+
+    assert {:ok, %Req.Response{status: 200}} = Requester.send(prepare.())
+    assert_receive {:managed_pool, name, pool, pid1, config1}
+    assert config1.conn_opts[:hostname] == "example.com"
+    assert config1.pool_max_idle_time == :infinity
+
+    ref = Process.monitor(pid1)
+    assert_receive {:DOWN, ^ref, :process, ^pid1, _reason}, 5_000
+    refute Process.alive?(pid1)
+
+    refute Map.has_key?(
+             :sys.get_state(Crawler.HTTP.Finch.DynamicManager).pools,
+             Finch.Pool.to_name(pool)
+           )
+
+    # Re-acquiring creates a fresh pool with the exact pinned hostname rather than default config
+    assert {:ok, %Req.Response{status: 200}} = Requester.send(prepare.())
+    assert_receive {:managed_pool, ^name, ^pool, pid2, config2}
+    assert pid2 != pid1
+    assert config2.conn_opts[:hostname] == "example.com"
+    assert config2.pool_max_idle_time == :infinity
+  end
+
+  test "IPv6 and relaxed HTTP requests use fixed pools rather than DynamicManager" do
+    owner = self()
+
+    stub_stream = fn req, _finch_req, name, _opts ->
+      send(owner, {:pool_name, name})
+      {req, Req.Response.new(status: 200, body: "ok")}
+    end
+
+    cases = [
+      {"http://[::1]:8080/plain", Crawler.HTTP.Finch.Inet6},
+      {"http://127.0.0.1:8080/a|b", Crawler.HTTP.Finch.Relaxed},
+      {"http://[::1]:8080/a|b", Crawler.HTTP.Finch.RelaxedInet6}
+    ]
+
+    for {url, expected_pool} <- cases do
+      assert {:ok, prepared} =
+               Requester.prepare(%{
+                 url: url,
+                 url_filter: AllowEverythingFilter,
+                 allow_private_hosts: true,
+                 allow_unpinned_transport: true
+               })
+
+      prepared = %{
+        prepared
+        | request: Req.Request.put_option(prepared.request, :finch_request, stub_stream)
+      }
+
+      assert {:ok, %Req.Response{status: 200}} = Requester.send(prepared)
+      assert_received {:pool_name, ^expected_pool}
+    end
   end
 
   test "IPv6 Host header preserves non-default ports and omits default ports" do
@@ -575,6 +701,19 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
     else
       Process.sleep(1)
       wait_for_zero_leases(attempts - 1)
+    end
+  end
+
+  defp wait_for_manager_restart(_old_pid, 0), do: flunk("expected DynamicManager to restart")
+
+  defp wait_for_manager_restart(old_pid, attempts) do
+    case Process.whereis(Crawler.HTTP.Finch.DynamicManager) do
+      pid when is_pid(pid) and pid != old_pid ->
+        :ok
+
+      _other ->
+        Process.sleep(1)
+        wait_for_manager_restart(old_pid, attempts - 1)
     end
   end
 end

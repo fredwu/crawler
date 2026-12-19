@@ -17,6 +17,7 @@ defmodule Crawler.HTTP.FinchAdapter do
   @inet6_pool Crawler.HTTP.Finch.Inet6
   @relaxed_pool Crawler.HTTP.Finch.Relaxed
   @relaxed_inet6_pool Crawler.HTTP.Finch.RelaxedInet6
+  @dynamic_supervisor Crawler.HTTP.Finch.DynamicSupervisor
   @dynamic_finch Crawler.HTTP.Finch.Dynamic
   @dynamic_manager Crawler.HTTP.Finch.DynamicManager
   @max_dynamic_pools 128
@@ -227,7 +228,7 @@ defmodule Crawler.HTTP.FinchAdapter do
     conn_opts = Keyword.get(options, :conn_opts, [])
     other_opts = Keyword.delete(options, :conn_opts)
 
-    if other_opts == [] do
+    if other_opts in [[], [protocols: [:http1]]] do
       match_fixed_conn_opts(Enum.sort(conn_opts))
     else
       :dynamic
@@ -258,13 +259,25 @@ defmodule Crawler.HTTP.FinchAdapter do
     end
   end
 
-  defp ensure_dynamic_manager do
-    if Process.whereis(@dynamic_manager) do
+  defp ensure_dynamic_stack do
+    if Process.whereis(@dynamic_supervisor) do
       :ok
     else
+      children = [
+        {Finch, name: @dynamic_finch, pools: %{default: []}},
+        %{
+          id: @dynamic_manager,
+          start: {GenServer, :start_link, [__MODULE__, :ok, [name: @dynamic_manager]]},
+          restart: :permanent
+        }
+      ]
+
       child = %{
-        id: @dynamic_manager,
-        start: {GenServer, :start_link, [__MODULE__, :ok, [name: @dynamic_manager]]},
+        id: @dynamic_supervisor,
+        start:
+          {Supervisor, :start_link,
+           [children, [strategy: :one_for_all, name: @dynamic_supervisor]]},
+        type: :supervisor,
         restart: :permanent
       }
 
@@ -276,11 +289,10 @@ defmodule Crawler.HTTP.FinchAdapter do
   end
 
   # Acquires a leased dynamic Finch pool keyed by a binary tag inside one fixed
-  # pre-named Finch instance so zero dynamic atoms are ever created and active
-  # pools are never evicted mid-request.
+  # pre-named Finch instance so zero dynamic atoms are ever created, active
+  # pools are never evicted mid-request, and idle expiry stays coordinated.
   defp acquire_dynamic_pool(options, uri, unix_socket) do
-    ensure_fixed_finch(@dynamic_finch, [])
-    ensure_dynamic_manager()
+    ensure_dynamic_stack()
 
     tag = :crypto.hash(:sha256, :erlang.term_to_binary(options))
     pool = build_pool(uri, unix_socket, tag)
@@ -333,11 +345,13 @@ defmodule Crawler.HTTP.FinchAdapter do
 
   @impl true
   def handle_call({:acquire, pool, options}, {caller_pid, _tag}, state) do
+    {idle_timeout, finch_options} = split_idle_timeout(options)
+
     if dynamic_pool_exists?(pool) do
-      {lease, state} = grant_lease(state, pool, caller_pid)
+      {lease, state} = grant_lease(state, pool, caller_pid, idle_timeout)
       {:reply, {:ok, lease}, state}
     else
-      start_and_lease_pool(state, pool, options, caller_pid)
+      start_and_lease_pool(state, pool, finch_options, idle_timeout, caller_pid)
     end
   end
 
@@ -354,9 +368,33 @@ defmodule Crawler.HTTP.FinchAdapter do
     end
   end
 
+  def handle_info({:idle_expire, key, seq}, state) do
+    case Map.get(state.pools, key) do
+      %{count: 0, last_used: ^seq} = entry ->
+        stop_dynamic_pool(entry.pool)
+        {:noreply, %{state | pools: Map.delete(state.pools, key)}}
+
+      _other ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp start_and_lease_pool(state, pool, options, caller_pid) do
+  defp split_idle_timeout(options) do
+    case Keyword.get(options, :pool_max_idle_time, :infinity) do
+      :infinity ->
+        {:infinity, options}
+
+      timeout when is_integer(timeout) and timeout > 0 ->
+        {timeout, Keyword.put(options, :pool_max_idle_time, :infinity)}
+
+      _invalid ->
+        {:infinity, options}
+    end
+  end
+
+  defp start_and_lease_pool(state, pool, finch_options, idle_timeout, caller_pid) do
     state = prune_dead_idle_pools(state)
     cap = max_dynamic_pools()
     state = maybe_evict_idle(state, cap)
@@ -364,9 +402,9 @@ defmodule Crawler.HTTP.FinchAdapter do
     if dynamic_pool_count() >= cap do
       {:reply, {:error, :pool_exhausted}, state}
     else
-      case safe_start_pool(pool, options) do
+      case safe_start_pool(pool, finch_options) do
         :ok ->
-          {lease, state} = grant_lease(state, pool, caller_pid)
+          {lease, state} = grant_lease(state, pool, caller_pid, idle_timeout)
           {:reply, {:ok, lease}, state}
 
         {:exception, _exception, _stacktrace} = error ->
@@ -380,7 +418,7 @@ defmodule Crawler.HTTP.FinchAdapter do
     if active >= cap, do: evict_idle_pools(state, active - cap + 1), else: state
   end
 
-  defp grant_lease(state, pool, caller_pid) do
+  defp grant_lease(state, pool, caller_pid, idle_timeout) do
     key = Finch.Pool.to_name(pool)
     seq = System.unique_integer([:monotonic, :positive])
     lease = make_ref()
@@ -388,8 +426,12 @@ defmodule Crawler.HTTP.FinchAdapter do
 
     entry =
       case Map.fetch(state.pools, key) do
-        {:ok, existing} -> %{existing | count: existing.count + 1, last_used: seq}
-        :error -> %{pool: pool, count: 1, last_used: seq}
+        {:ok, existing} ->
+          cancel_idle_timer(existing.timer_ref)
+          %{existing | count: existing.count + 1, last_used: seq, timer_ref: nil}
+
+        :error ->
+          %{pool: pool, count: 1, last_used: seq, idle_timeout: idle_timeout, timer_ref: nil}
       end
 
     next_state = %{
@@ -410,24 +452,41 @@ defmodule Crawler.HTTP.FinchAdapter do
       {{key, mon_ref}, leases} ->
         if demonitor?, do: Process.demonitor(mon_ref, [:flush])
         seq = System.unique_integer([:monotonic, :positive])
-
-        pools =
-          case Map.fetch(state.pools, key) do
-            {:ok, entry} ->
-              Map.put(state.pools, key, %{entry | count: max(entry.count - 1, 0), last_used: seq})
-
-            :error ->
-              state.pools
-          end
-
+        pools = decrement_pool_lease(state.pools, key, seq)
         %{state | pools: pools, leases: leases, monitors: Map.delete(state.monitors, mon_ref)}
     end
+  end
+
+  defp decrement_pool_lease(pools, key, seq) do
+    case Map.fetch(pools, key) do
+      {:ok, entry} ->
+        count = max(entry.count - 1, 0)
+        timer_ref = maybe_schedule_idle_expire(key, seq, count, entry.idle_timeout)
+        Map.put(pools, key, %{entry | count: count, last_used: seq, timer_ref: timer_ref})
+
+      :error ->
+        pools
+    end
+  end
+
+  defp maybe_schedule_idle_expire(key, seq, 0, timeout) when is_integer(timeout) and timeout > 0,
+    do: Process.send_after(self(), {:idle_expire, key, seq}, timeout)
+
+  defp maybe_schedule_idle_expire(_key, _seq, _count, _timeout), do: nil
+
+  defp cancel_idle_timer(nil), do: :ok
+
+  defp cancel_idle_timer(timer_ref) do
+    _ = Process.cancel_timer(timer_ref)
+    :ok
   end
 
   defp prune_dead_idle_pools(state) do
     pools =
       Map.reject(state.pools, fn {_key, entry} ->
-        entry.count == 0 and not dynamic_pool_exists?(entry.pool)
+        dead? = entry.count == 0 and not dynamic_pool_exists?(entry.pool)
+        if dead?, do: cancel_idle_timer(entry.timer_ref)
+        dead?
       end)
 
     %{state | pools: pools}
@@ -441,13 +500,22 @@ defmodule Crawler.HTTP.FinchAdapter do
       |> Enum.take(needed)
 
     Enum.reduce(idle, state, fn {key, entry}, acc ->
+      cancel_idle_timer(entry.timer_ref)
       stop_dynamic_pool(entry.pool)
       %{acc | pools: Map.delete(acc.pools, key)}
     end)
   end
 
   defp dynamic_pool_exists?(pool) do
-    Finch.Pool.Manager.get_pool_supervisor(@dynamic_finch, pool) != :not_found
+    pool_name = Finch.Pool.to_name(pool)
+    registry = Finch.Pool.Manager.supervisor_registry_name(@dynamic_finch)
+
+    case Registry.lookup(registry, pool_name) do
+      [{pid, _data}] -> Process.alive?(pid)
+      [] -> false
+    end
+  rescue
+    ArgumentError -> false
   end
 
   defp dynamic_pool_count do
@@ -463,7 +531,19 @@ defmodule Crawler.HTTP.FinchAdapter do
   end
 
   defp stop_dynamic_pool(pool) do
-    Finch.stop_pool(@dynamic_finch, pool)
+    pool_name = Finch.Pool.to_name(pool)
+    registry = Finch.Pool.Manager.supervisor_registry_name(@dynamic_finch)
+    sup = Finch.Pool.Manager.supervisor_name(@dynamic_finch)
+
+    case Registry.lookup(registry, pool_name) do
+      [{pid, _data}] ->
+        _ = DynamicSupervisor.terminate_child(sup, pid)
+        Finch.PoolMetrics.delete_pool(@dynamic_finch, pool_name)
+        :ok
+
+      [] ->
+        :ok
+    end
   catch
     :exit, _reason -> :ok
   end

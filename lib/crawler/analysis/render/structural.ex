@@ -33,6 +33,9 @@ defmodule Crawler.Analysis.Render.Structural do
     Enum.reduce_while(regions, {:ok, 0, %{}, 0, budget}, fn
       {id, %{kind: :html} = region}, {:ok, count, cache, held, budget} ->
         case cache_html_base_tags(region, budget) do
+          {:ok, added, :stream, region_held, budget} ->
+            {:cont, {:ok, count + added, cache, held + region_held, budget}}
+
           {:ok, added, entry, region_held, budget} ->
             next = {:ok, count + added, Map.put(cache, id, entry), held + region_held, budget}
             {:cont, next}
@@ -54,25 +57,36 @@ defmodule Crawler.Analysis.Render.Structural do
     entry_cost = Budget.cost(:map_entry)
     tag_cost = SourceRegion.read_scratch(region)
 
-    with {:ok, budget} <- Budget.reserve(budget, entry_cost) do
-      region
-      |> SourceRegion.tags("base")
-      |> Enum.reduce_while(
-        {:ok, 0, 0, [], entry_cost, budget},
-        &accumulate_base_tag(&1, &2, tag_cost)
-      )
-      |> finish_html_base_cache()
+    case Budget.reserve(budget, entry_cost) do
+      {:ok, budget} ->
+        region
+        |> SourceRegion.tags("base")
+        |> Enum.reduce_while(
+          {:ok, 0, 0, [], entry_cost, budget},
+          &accumulate_base_tag(&1, &2, tag_cost)
+        )
+        |> finish_html_base_cache(entry_cost)
+
+      {:error, {:limit, :analysis_bytes}} ->
+        added = Enum.reduce(SourceRegion.tags(region, "base"), 0, &(base_attributes(&1) + &2))
+        {:ok, added, :stream, 0, budget}
+
+      error ->
+        error
     end
   end
 
   defp accumulate_base_tag(tag, {:ok, attrs, count, kept, held, budget}, tag_cost)
-       when count < @max_cached_base_tags do
+       when is_list(kept) and count < @max_cached_base_tags do
     case Budget.reserve(budget, tag_cost) do
       {:ok, budget} ->
         next =
           {:ok, attrs + base_attributes(tag), count + 1, [tag | kept], held + tag_cost, budget}
 
         {:cont, next}
+
+      {:error, {:limit, :analysis_bytes}} ->
+        release_base_cache(tag, attrs, count, held, budget, tag_cost)
 
       error ->
         {:halt, error}
@@ -81,6 +95,14 @@ defmodule Crawler.Analysis.Render.Structural do
 
   defp accumulate_base_tag(tag, {:ok, attrs, count, kept, held, budget}, tag_cost)
        when is_list(kept) do
+    release_base_cache(tag, attrs, count, held, budget, tag_cost)
+  end
+
+  defp accumulate_base_tag(tag, {:ok, attrs, count, nil, held, budget}, _tag_cost) do
+    {:cont, {:ok, attrs + base_attributes(tag), count + 1, nil, held, budget}}
+  end
+
+  defp release_base_cache(tag, attrs, count, held, budget, tag_cost) do
     release = count * tag_cost
 
     case Budget.release(budget, release) do
@@ -92,16 +114,18 @@ defmodule Crawler.Analysis.Render.Structural do
     end
   end
 
-  defp accumulate_base_tag(tag, {:ok, attrs, count, nil, held, budget}, _tag_cost) do
-    {:cont, {:ok, attrs + base_attributes(tag), count + 1, nil, held, budget}}
+  defp finish_html_base_cache({:ok, attrs, _count, kept, held, budget}, _entry_cost)
+       when is_list(kept) do
+    {:ok, attrs, {:cached, Enum.reverse(kept)}, held, budget}
   end
 
-  defp finish_html_base_cache({:ok, attrs, _count, kept, held, budget}) do
-    entry = if is_list(kept), do: {:cached, Enum.reverse(kept)}, else: :stream
-    {:ok, attrs, entry, held, budget}
+  defp finish_html_base_cache({:ok, attrs, _count, nil, held, budget}, entry_cost) do
+    with {:ok, budget} <- Budget.release(budget, entry_cost) do
+      {:ok, attrs, :stream, held - entry_cost, budget}
+    end
   end
 
-  defp finish_html_base_cache(error), do: error
+  defp finish_html_base_cache(error, _entry_cost), do: error
 
   defp cached_base_tags(region, base_cache) do
     case Map.get(base_cache, region.id) do

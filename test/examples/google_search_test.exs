@@ -87,6 +87,18 @@ defmodule Crawler.Example.GoogleSearchTest do
     assert_cleaned_up(context)
   end
 
+  test "run_demo enforces its offline fixture adapter even when caller passes req_options",
+       context do
+    output =
+      capture_io(fn ->
+        results = GoogleSearch.run_demo(req_options: [receive_timeout: 1_000])
+        assert Map.has_key?(results, "crawler")
+      end)
+
+    assert output =~ "crawler"
+    assert_cleaned_up(context)
+  end
+
   test "skips non-HTML and non-binary bodies cleanly", context do
     {:ok, agent} = Agent.start_link(fn -> %{} end)
     on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)

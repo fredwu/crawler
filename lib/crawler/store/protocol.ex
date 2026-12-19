@@ -820,6 +820,7 @@ defmodule Crawler.Store.Protocol do
       ref: make_ref(),
       press_at: press_at,
       pressed?: false,
+      half_attempt_retried?: false,
       max_wait: :infinity,
       attempt_timeout: opts[:attempt_timeout],
       restart: opts[:credit_restart],
@@ -870,6 +871,7 @@ defmodule Crawler.Store.Protocol do
   defp await_next(:wait, wait, deadline) do
     case await_credit(wait, deadline) do
       :retry -> {:retry, wait}
+      :half_attempt_retry -> {:retry, %{wait | half_attempt_retried?: true}}
       :press -> {:retry, %{wait | pressed?: true}}
       other -> other
     end
@@ -913,35 +915,53 @@ defmodule Crawler.Store.Protocol do
   end
 
   defp await_credit(
-         %{ref: ref, max_wait: max_wait, attempt_timeout: attempt_timeout},
+         %{
+           ref: ref,
+           max_wait: max_wait,
+           attempt_timeout: attempt_timeout,
+           half_attempt_retried?: retried?
+         },
          deadline
        ) do
     remaining = Deadline.remaining(deadline)
-    timeout = pre_lease_wait(max_wait, attempt_timeout, deadline, remaining)
 
-    if timeout < remaining do
-      receive do
-        {:crawler_credit, ^ref, reply} -> reply
-      after
-        timeout -> :retry
-      end
-    else
-      await_until_deadline(ref, remaining)
+    case pre_lease_wait(max_wait, attempt_timeout, retried?, deadline, remaining) do
+      :half_attempt_retry ->
+        :half_attempt_retry
+
+      {timeout, reply} when timeout < remaining ->
+        receive do
+          {:crawler_credit, ^ref, message} -> message
+        after
+          timeout -> reply
+        end
+
+      _other ->
+        await_until_deadline(ref, remaining)
     end
   end
 
-  defp pre_lease_wait(max_wait, attempt_timeout, %{kind: :attempt}, remaining)
+  defp pre_lease_wait(max_wait, attempt_timeout, false, %{kind: :attempt}, remaining)
        when is_integer(attempt_timeout) and attempt_timeout > 0 do
     target = div(attempt_timeout - 1, 2)
-    requeue_in = if remaining > target, do: remaining - target, else: remaining
-    if is_integer(max_wait), do: min(max_wait, requeue_in), else: requeue_in
+
+    if remaining <= target do
+      :half_attempt_retry
+    else
+      requeue_in = remaining - target
+
+      if is_integer(max_wait) and max_wait < requeue_in,
+        do: {max_wait, :retry},
+        else: {requeue_in, :half_attempt_retry}
+    end
   end
 
-  defp pre_lease_wait(max_wait, _attempt_timeout, _deadline, remaining)
+  defp pre_lease_wait(max_wait, _attempt_timeout, _retried?, _deadline, remaining)
        when is_integer(max_wait),
-       do: min(max_wait, remaining)
+       do: {min(max_wait, remaining), :retry}
 
-  defp pre_lease_wait(_max_wait, _attempt_timeout, _deadline, remaining), do: remaining
+  defp pre_lease_wait(_max_wait, _attempt_timeout, _retried?, _deadline, remaining),
+    do: {remaining, :timeout}
 
   defp await_until_deadline(ref, remaining) do
     receive do

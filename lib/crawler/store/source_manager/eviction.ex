@@ -316,12 +316,31 @@ defmodule Crawler.Store.SourceManager.Eviction do
   defp raw_witness(%{private: %{crawler_source_witness: %{} = physical} = private}) do
     %{
       source_revision: Map.get(private, :crawler_source_revision),
-      physical_final_url: Map.get(private, :crawler_url),
-      physical_witness: physical
+      physical_final_url: detach_binary(Map.get(private, :crawler_url)),
+      physical_witness: detach_witness(physical)
     }
   end
 
   defp raw_witness(_response), do: nil
+
+  defp detach_witness(
+         %{digest: digest, content_type: content_type, final_url: final_url} = physical
+       ) do
+    %{
+      physical
+      | digest: detach_binary(digest),
+        content_type: detach_binary(content_type),
+        final_url: detach_binary(final_url)
+    }
+  end
+
+  defp detach_binary(value) when is_binary(value) do
+    if :binary.referenced_byte_size(value) > byte_size(value),
+      do: :binary.copy(value),
+      else: value
+  end
+
+  defp detach_binary(value), do: value
 
   defp witness_bytes(%{
          physical_final_url: raw_url,

@@ -244,8 +244,8 @@ defmodule Crawler.HTTPTransportTest do
         assert name == Req.Finch
         assert pool_tag == :bulk
       else
-        assert name != Req.Finch
-        assert is_binary(pool_tag) and byte_size(pool_tag) == 32
+        assert name == Crawler.HTTP.Finch.Relaxed
+        assert pool_tag == :bulk
       end
 
       assert Enum.sort(options) == [pool_timeout: 7, receive_timeout: 9]

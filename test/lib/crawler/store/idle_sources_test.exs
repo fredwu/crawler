@@ -383,6 +383,30 @@ defmodule Crawler.Store.IdleSourcesTest do
       assert @body in sizes(c.root)
     end
 
+    test "evicting detaches sub-binary witness strings and keeps long content types", c do
+      long_subtype = String.duplicate("a", 130)
+
+      raw_buffer =
+        :binary.copy("X", 8_192) <> "application/vnd." <> long_subtype <> :binary.copy("Y", 8_192)
+
+      long_type = binary_part(raw_buffer, 8_192, byte_size("application/vnd.") + 130)
+      assert :binary.referenced_byte_size(long_type) > byte_size(long_type)
+
+      serve("/a", :binary.copy("b", @body), long_type)
+      crawl = open_archive(c, "/a")
+      assert evict(1) == []
+      state = :sys.get_state(Store)
+      %{staged: staged} = source(state, crawl, "/a")
+      witness_type = staged.witness.physical_witness.content_type
+      assert witness_type == long_type
+      assert :binary.referenced_byte_size(witness_type) == byte_size(witness_type)
+      assert :erts_debug.flat_size(staged) * 8 + byte_size(staged.head) <= staged.bytes
+      serve("/a", "another version", long_type)
+      assert refer_open(crawl, "/a") == :succeeded
+      assert close_archive(crawl) == :ready
+      assert requests() == ["/a", "/gate"]
+    end
+
     test "the charge is what is kept to read them, and ends with the run", c do
       crawl = open_archive(c, "/a")
       before = :sys.get_state(Store)

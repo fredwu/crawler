@@ -441,7 +441,33 @@ defmodule Crawler.Frontier.Claims do
     count = min(Index.size(dir.controls), limit)
     count = count + count_index_groups(dir.groups, dir.counted, -1, limit - count)
     count = count + count_index_groups(dir.groups, dir.reserved, used - 1, limit - count)
-    count + count_index_groups(dir.groups, dir.fresh, used, limit - count)
+    count + count_fresh_groups(dir.groups, dir.fresh, used, limit - count)
+  end
+
+  defp count_fresh_groups(_groups, _index, _used, 0), do: 0
+
+  defp count_fresh_groups(groups, index, used, limit) do
+    iter = :gb_trees.iterator_from({used + 1, 0}, index.classes)
+    count_fresh_iter(groups, index, iter, used, limit, 0)
+  end
+
+  defp count_fresh_iter(_groups, _index, _iter, _used, limit, acc) when acc >= limit, do: limit
+
+  defp count_fresh_iter(groups, index, iter, used, limit, acc) do
+    case :gb_trees.next(iter) do
+      :none ->
+        acc
+
+      {{max_pages, _seq}, _group_key, _next_iter} when max_pages <= used ->
+        next_iter = :gb_trees.iterator_from({used + 1, 0}, index.classes)
+        count_fresh_iter(groups, index, next_iter, used, limit, acc)
+
+      {_place, group_key, next_iter} ->
+        group_index = Map.fetch!(groups, group_key)
+        added = count_eligible(group_index, used, limit - acc)
+        next_used = if added > 0, do: used + 1, else: used
+        count_fresh_iter(groups, index, next_iter, next_used, limit, acc + added)
+    end
   end
 
   defp count_index_groups(_groups, _index, _used, 0), do: 0

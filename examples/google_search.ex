@@ -62,13 +62,17 @@ defmodule Crawler.Example.GoogleSearch do
   out of the box.
   """
   def run_demo(opts \\ []) do
-    defaults = [
-      respect_robots: false,
-      allow_unpinned_transport: true,
-      req_options: [adapter: &demo_adapter/1]
-    ]
+    caller_req_options = opts |> Keyword.get(:req_options, []) |> List.wrap()
 
-    run(Keyword.merge(defaults, opts))
+    demo_opts =
+      Keyword.merge(
+        opts,
+        respect_robots: false,
+        allow_unpinned_transport: true,
+        req_options: Keyword.merge(caller_req_options, adapter: &demo_adapter/1)
+      )
+
+    run(demo_opts)
   end
 
   defp crawl(data, timeout, run_opts) do

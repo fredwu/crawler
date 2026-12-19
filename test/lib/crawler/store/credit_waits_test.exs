@@ -800,6 +800,44 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert second_rem > 0
   end
 
+  test "begin_execution retries once immediately if await_credit crosses the half-attempt mark" do
+    test = self()
+    fake = spawn_link(fn -> fake_delayed_register_server(test, 1) end)
+    deadline = Crawler.Deadline.after_ms(100, :attempt)
+
+    assert Crawler.Store.Protocol.begin_execution(
+             fake,
+             %{attempt_timeout: 140},
+             deadline,
+             nil
+           ) == {:error, {:limit, :max_retained_bytes}}
+
+    assert_receive {:delayed_attempt, 1, first_rem}
+    assert_receive {:delayed_attempt, 2, second_rem}
+    refute_received {:delayed_attempt, 3, _}
+    assert first_rem > 69
+    assert second_rem <= 69
+    assert second_rem > 0
+  end
+
+  defp fake_delayed_register_server(test, attempt) do
+    receive do
+      {:"$gen_call", from, {:begin_execution, _opts, deadline}} ->
+        send(test, {:delayed_attempt, attempt, Crawler.Deadline.remaining(deadline)})
+        GenServer.reply(from, {:error, :credit_busy})
+        fake_delayed_register_server(test, attempt + 1)
+
+      {:"$gen_call", from, {:await_credit, nil, _ref, _flags}} ->
+        if attempt == 2, do: Process.sleep(40)
+        GenServer.reply(from, {:ok, :infinity})
+        fake_delayed_register_server(test, attempt)
+
+      {:"$gen_call", from, {:end_credit_wait, nil, _ref}} ->
+        GenServer.reply(from, :ok)
+        fake_delayed_register_server(test, attempt)
+    end
+  end
+
   defp fake_begin_server(test, attempt) do
     receive do
       {:"$gen_call", from, {:begin_execution, _opts, deadline}} ->
