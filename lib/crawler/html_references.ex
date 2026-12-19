@@ -7,6 +7,7 @@ defmodule Crawler.HTMLReferences do
   @svg_presentation ~w(fill stroke filter clip-path mask marker marker-start marker-mid marker-end cursor)
   @background_tags ~w(body table thead tbody tfoot tr td th)
   @math_inert @svg_paint ++ ~w(base script style svg)
+  @ascii_space ~c"\t\n\f\r "
 
   @doc """
   Reference attribute names of an analyzed tag, from its active attributes.
@@ -72,7 +73,13 @@ defmodule Crawler.HTMLReferences do
     tag == "iframe" and namespace == :html and attribute(attrs, "srcdoc") != nil
   end
 
-  def enabled?(opts, channel), do: channel in List.wrap(opts[:assets])
+  def enabled?(opts, channel) do
+    case opts[:assets] do
+      assets when is_list(assets) -> channel in assets
+      nil -> false
+      asset -> asset == channel
+    end
+  end
 
   def script_source(attrs) do
     cond do
@@ -91,6 +98,10 @@ defmodule Crawler.HTMLReferences do
     end
   end
 
+  def local_reference?(<<?#, _rest::binary>>), do: true
+
+  def local_reference?(<<byte, _rest::binary>>) when byte > 0x20 and byte < 0x80, do: false
+
   def local_reference?(value) when is_binary(value) do
     value |> String.trim() |> String.starts_with?("#")
   end
@@ -100,7 +111,7 @@ defmodule Crawler.HTMLReferences do
   def import_map?(attrs) do
     case attribute(attrs, "type") do
       type when is_binary(type) ->
-        trimmed = Regex.replace(~r/^[\t\n\f\r ]+|[\t\n\f\r ]+$/, type, "")
+        trimmed = ascii_trim(type)
         String.downcase(trimmed, :ascii) == "importmap" and is_nil(attribute(attrs, "src"))
 
       _type ->
@@ -111,8 +122,7 @@ defmodule Crawler.HTMLReferences do
   def speculation_rules?(attrs) do
     case attribute(attrs, "type") do
       type when is_binary(type) ->
-        trimmed = Regex.replace(~r/^[\t\n\f\r ]+|[\t\n\f\r ]+$/, type, "")
-        String.downcase(trimmed, :ascii) == "speculationrules"
+        type |> ascii_trim() |> String.downcase(:ascii) == "speculationrules"
 
       _type ->
         false
@@ -123,7 +133,7 @@ defmodule Crawler.HTMLReferences do
     if attribute(attrs, "crawler-speculation-rules") != nil do
       choice("link", "link", :speculation_rules, false, :always)
     else
-      classify(considered_rels(attrs), normalized(attrs, "as"), attrs)
+      classify(considered_rels(rel_tokens(attrs), attrs), normalized(attrs, "as"), attrs)
     end
   end
 
@@ -178,6 +188,20 @@ defmodule Crawler.HTMLReferences do
   def credentials(_tag, "background", attrs, :html), do: keyword_credentials(attrs, :include)
   def credentials(_tag, _attr, _attrs, _namespace), do: :include
 
+  @doc false
+  def link_credentials(%{html_tag: "font"}, _attrs), do: :same_origin
+
+  def link_credentials(%{html_tag: "script"}, attrs) do
+    keyword_credentials(attrs, script_link_default(attrs))
+  end
+
+  def link_credentials(%{html_tag: "a", page_open: false}, attrs) do
+    keyword_credentials(attrs, :include)
+  end
+
+  def link_credentials(%{html_tag: "a"}, _attrs), do: :include
+  def link_credentials(_choice, attrs), do: keyword_credentials(attrs, :include)
+
   def script_credentials(attrs) do
     cond do
       speculation_rules?(attrs) -> :include
@@ -196,7 +220,7 @@ defmodule Crawler.HTMLReferences do
     case attribute(attrs, "type") do
       "" -> "text/javascript"
       nil -> language_type(attribute(attrs, "language"))
-      type -> Regex.replace(~r/^[\t\n\f\r ]+|[\t\n\f\r ]+$/, type, "")
+      type -> ascii_trim(type)
     end
   end
 
@@ -233,10 +257,26 @@ defmodule Crawler.HTMLReferences do
 
   def active_attributes(attrs), do: Enum.uniq_by(attrs, &elem(&1, 0))
 
-  def attribute(attrs, name) do
-    Enum.find_value(attrs, fn {key, value} ->
-      if String.downcase(to_string(key), :ascii) == name, do: value
-    end)
+  def attribute([], _name), do: nil
+  def attribute([{name, value} | _rest], name), do: value
+
+  def attribute([{key, value} | rest], name) when is_binary(key) do
+    if byte_size(key) == byte_size(name) and ascii_iequal?(key, name),
+      do: value,
+      else: attribute(rest, name)
+  end
+
+  def attribute([{key, value} | rest], name) do
+    if String.downcase(to_string(key), :ascii) == name,
+      do: value,
+      else: attribute(rest, name)
+  end
+
+  defp ascii_iequal?(<<>>, <<>>), do: true
+
+  defp ascii_iequal?(<<left, rest_left::binary>>, <<right, rest_right::binary>>) do
+    lower = if left in ?A..?Z, do: left + 32, else: left
+    lower == right and ascii_iequal?(rest_left, rest_right)
   end
 
   defp element_attributes("a", attrs, opts, :svg) do
@@ -300,15 +340,20 @@ defmodule Crawler.HTMLReferences do
   end
 
   defp element_attributes("link", attrs, opts, :html) do
-    href =
-      cond do
-        document_links?(opts) -> ["href"]
-        link_enabled?(attrs, opts) and not blocked_navigation?(attrs, opts) -> ["href"]
-        true -> []
-      end
+    rels = rel_tokens(attrs)
+    as = normalized(attrs, "as")
+
+    choice =
+      if attribute(attrs, "crawler-speculation-rules") != nil,
+        do: choice("link", "link", :speculation_rules, false, :always),
+        else: classify(considered_rels(rels, attrs), as, attrs)
+
+    href = link_href_attributes(choice, rels, attrs, opts)
 
     images =
-      if image_preload?(attrs), do: channel_attributes(opts, "images", ["imagesrcset"]), else: []
+      if "preload" in rels and as == "image",
+        do: channel_attributes(opts, "images", ["imagesrcset"]),
+        else: []
 
     href ++ images
   end
@@ -336,6 +381,25 @@ defmodule Crawler.HTMLReferences do
 
   defp element_attributes(_tag, _attrs, _opts, :html), do: []
 
+  defp link_href_attributes(choice, rels, attrs, opts) do
+    cond do
+      document_links?(opts) ->
+        ["href"]
+
+      choice == :skip ->
+        []
+
+      channel_open?(choice.channel, attrs, opts) and not blocked_choice?(choice, rels, opts) ->
+        ["href"]
+
+      true ->
+        []
+    end
+  end
+
+  defp blocked_choice?(%{nofollow: true}, rels, opts), do: skip_link_rels?(rels, opts)
+  defp blocked_choice?(_choice, _rels, _opts), do: false
+
   defp channel_attributes(opts, channel, names) do
     if enabled?(opts, channel), do: names, else: []
   end
@@ -344,19 +408,8 @@ defmodule Crawler.HTMLReferences do
     if attribute(attrs, "href") == nil, do: ["xlink:href"], else: ["href"]
   end
 
-  defp image_preload?(attrs) do
-    "preload" in rel_tokens(attrs) and normalized(attrs, "as") == "image"
-  end
-
   defp document_links?(opts),
     do: MediaType.css?(opts[:content_type]) or MediaType.javascript?(opts[:content_type])
-
-  defp link_enabled?(attrs, opts) do
-    case link_choice(attrs) do
-      :skip -> false
-      %{channel: channel} -> channel_open?(channel, attrs, opts)
-    end
-  end
 
   defp link_role(attrs) do
     case link_choice(attrs) do
@@ -440,19 +493,6 @@ defmodule Crawler.HTMLReferences do
     }
   end
 
-  defp link_credentials(%{html_tag: "font"}, _attrs), do: :same_origin
-
-  defp link_credentials(%{html_tag: "script"}, attrs) do
-    keyword_credentials(attrs, script_link_default(attrs))
-  end
-
-  defp link_credentials(%{html_tag: "a", page_open: false}, attrs) do
-    keyword_credentials(attrs, :include)
-  end
-
-  defp link_credentials(%{html_tag: "a"}, _attrs), do: :include
-  defp link_credentials(_choice, attrs), do: keyword_credentials(attrs, :include)
-
   defp script_link_default(attrs) do
     cond do
       "modulepreload" in rel_tokens(attrs) -> :same_origin
@@ -479,8 +519,7 @@ defmodule Crawler.HTMLReferences do
 
   defp crossorigin_keyword(_value), do: :missing
 
-  defp considered_rels(attrs) do
-    rels = rel_tokens(attrs)
+  defp considered_rels(rels, attrs) do
     rels = if disabled?(attrs), do: Enum.reject(rels, &(&1 == "stylesheet")), else: rels
 
     if from_header?(attrs),
@@ -502,13 +541,6 @@ defmodule Crawler.HTMLReferences do
 
   defp channel_open?({:track, channel}, attrs, opts) do
     enabled?(opts, channel) and acceptable_track_type?(attrs)
-  end
-
-  defp blocked_navigation?(attrs, opts) do
-    case link_choice(attrs) do
-      %{nofollow: true} -> skip_link?(attrs, opts)
-      _choice -> false
-    end
   end
 
   defp disabled?(attrs), do: attribute(attrs, "disabled") != nil
@@ -572,23 +604,82 @@ defmodule Crawler.HTMLReferences do
       (page_nofollow?(opts) or "nofollow" in rel_tokens(attrs))
   end
 
+  defp skip_link_rels?(rels, opts) do
+    opts[:respect_robots] != false and
+      (page_nofollow?(opts) or "nofollow" in rels)
+  end
+
   defp page_nofollow?(opts) do
     opts[:respect_robots] != false and opts[:robots_nofollow] == true
   end
 
   defp ascii_essence(type) do
-    type
-    |> String.split(";", parts: 2)
-    |> hd()
-    |> String.replace(~r/^[\t\n\f\r ]+|[\t\n\f\r ]+$/, "")
+    case :binary.split(type, ";") do
+      [essence, _rest] -> ascii_trim(essence)
+      [essence] -> ascii_trim(essence)
+    end
   end
 
-  defp rel_tokens(attrs),
-    do:
-      attrs
-      |> normalized("rel")
-      |> String.split(~r/[\t\n\f\r ]+/, trim: true)
+  defp rel_tokens(attrs) do
+    case attribute(attrs, "rel") do
+      nil -> []
+      "" -> []
+      value when is_binary(value) -> split_ascii_spaces(String.downcase(value, :ascii), [])
+      value -> value |> to_string() |> String.downcase(:ascii) |> split_ascii_spaces([])
+    end
+  end
 
-  defp normalized(attrs, name),
-    do: attrs |> attribute(name) |> to_string() |> String.downcase(:ascii)
+  defp normalized(attrs, name) do
+    case attribute(attrs, name) do
+      nil -> ""
+      "" -> ""
+      value when is_binary(value) -> String.downcase(value, :ascii)
+      value -> value |> to_string() |> String.downcase(:ascii)
+    end
+  end
+
+  defp ascii_trim(value) do
+    size = byte_size(value)
+    start = trim_leading(value, 0, size)
+    finish = trim_trailing(value, start, size)
+    binary_part(value, start, finish - start)
+  end
+
+  defp trim_leading(_value, offset, size) when offset >= size, do: offset
+
+  defp trim_leading(value, offset, size) do
+    if :binary.at(value, offset) in @ascii_space,
+      do: trim_leading(value, offset + 1, size),
+      else: offset
+  end
+
+  defp trim_trailing(_value, start, finish) when finish <= start, do: start
+
+  defp trim_trailing(value, start, finish) do
+    if :binary.at(value, finish - 1) in @ascii_space,
+      do: trim_trailing(value, start, finish - 1),
+      else: finish
+  end
+
+  defp split_ascii_spaces(value, acc), do: split_ascii_spaces(value, 0, byte_size(value), acc)
+
+  defp split_ascii_spaces(value, offset, size, acc) do
+    start = trim_leading(value, offset, size)
+
+    if start >= size do
+      Enum.reverse(acc)
+    else
+      finish = next_ascii_space(value, start, size)
+      token = binary_part(value, start, finish - start)
+      split_ascii_spaces(value, finish, size, [token | acc])
+    end
+  end
+
+  defp next_ascii_space(_value, offset, size) when offset >= size, do: offset
+
+  defp next_ascii_space(value, offset, size) do
+    if :binary.at(value, offset) in @ascii_space,
+      do: offset,
+      else: next_ascii_space(value, offset + 1, size)
+  end
 end

@@ -84,16 +84,17 @@ defmodule Crawler.Analysis.DocumentHeaders do
   defp link_element(_attrs, _url, acc, budget), do: {:ok, acc, budget}
 
   defp link_attributes(rel, url, attrs) do
-    [{"rel", rel}, {"href", url}]
+    [{"href", url}, {"rel", rel}]
     |> param("as", attrs)
     |> param("imagesrcset", attrs)
     |> param("type", attrs)
     |> param("crossorigin", attrs)
+    |> Enum.reverse()
   end
 
   defp param(attributes, name, attrs) do
     case attrs[name] do
-      value when is_binary(value) -> attributes ++ [{name, value}]
+      value when is_binary(value) -> [{name, value} | attributes]
       _other -> attributes
     end
   end
@@ -218,6 +219,10 @@ defmodule Crawler.Analysis.DocumentHeaders do
   def name_matches_result(_key, _name, _budget), do: {:error, :unsupported_header_name}
 
   defp name_matches?(<<>>, <<>>), do: true
+
+  defp name_matches?(<<char, rest::binary>>, <<expected, tail::binary>>) when char < 0x80 do
+    lower_char(char) == expected and name_matches?(rest, tail)
+  end
 
   defp name_matches?(<<char::utf8, rest::binary>>, <<expected, tail::binary>>) do
     lower_char(char) == expected and name_matches?(rest, tail)

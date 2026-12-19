@@ -86,7 +86,7 @@ defmodule Crawler.Cookies.Jar do
 
       {cookie, entries} ->
         domain = elem(identity, 0)
-        site = PublicSuffix.registrable_domain(domain)
+        site = Map.get(cookie, :site) || PublicSuffix.registrable_domain_normalized(domain)
         bucket = jar.domains |> Map.fetch!(domain) |> MapSet.delete(identity)
         site_order = :gb_trees.delete(cookie.seq, Map.fetch!(jar.sites, site))
 
@@ -114,13 +114,21 @@ defmodule Crawler.Cookies.Jar do
 
   def put(jar, cookie) do
     cookie = detach(cookie)
-    identity = identity(cookie)
+    domain = :binary.copy(PublicSuffix.normalize(cookie.domain))
+    site = :binary.copy(PublicSuffix.registrable_domain_normalized(domain))
+    identity = {domain, cookie.path, cookie.name, cookie.partition}
     previous = Map.get(jar.entries, identity)
     seq = if previous, do: previous.seq, else: jar.next_seq
     jar = delete(jar, identity)
-    cookie = Map.put(cookie, :seq, seq)
-    domain = elem(identity, 0)
-    site = PublicSuffix.registrable_domain(domain)
+
+    cookie =
+      Map.merge(cookie, %{
+        seq: seq,
+        normalized_domain: domain,
+        site: site,
+        pair_bytes: byte_size(cookie.name) + 1 + byte_size(cookie.value),
+        path_length: String.length(cookie.path)
+      })
 
     jar = %{
       jar
@@ -194,19 +202,35 @@ defmodule Crawler.Cookies.Jar do
   defp limited(limits, true, name), do: MapSet.put(limits, name)
   defp limited(limits, false, _name), do: limits
 
-  def candidates(jar, host) do
-    host
-    |> PublicSuffix.normalize()
-    |> String.split(".")
-    |> domain_candidates(jar, [])
+  def candidates(jar, host), do: candidates_normalized(jar, PublicSuffix.normalize(host))
+
+  @doc false
+  def candidates_normalized(%__MODULE__{domains: domains}, _host) when map_size(domains) == 0,
+    do: []
+
+  def candidates_normalized(%__MODULE__{} = jar, normalized_host)
+      when is_binary(normalized_host) do
+    walk_domain_candidates(normalized_host, 0, byte_size(normalized_host), jar, [])
   end
 
-  defp domain_candidates([], _jar, found), do: found
+  defp walk_domain_candidates(host, offset, size, jar, found) do
+    suffix = if offset == 0, do: host, else: binary_part(host, offset, size - offset)
+    found = collect_bucket(jar, suffix, found)
 
-  defp domain_candidates([_label | rest] = labels, jar, found) do
-    bucket = Map.get(jar.domains, Enum.join(labels, "."), MapSet.new())
-    found = Enum.reduce(bucket, found, &[Map.fetch!(jar.entries, &1) | &2])
-    domain_candidates(rest, jar, found)
+    case :binary.match(host, ".", scope: {offset, size - offset}) do
+      {dot, 1} when dot + 1 < size ->
+        walk_domain_candidates(host, dot + 1, size, jar, found)
+
+      _done ->
+        found
+    end
+  end
+
+  defp collect_bucket(jar, domain, found) do
+    case Map.get(jar.domains, domain) do
+      nil -> found
+      bucket -> Enum.reduce(bucket, found, &[Map.fetch!(jar.entries, &1) | &2])
+    end
   end
 
   def cookie_size(cookie), do: :erlang.external_size(Map.delete(cookie, :seq))

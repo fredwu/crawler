@@ -83,7 +83,7 @@ defmodule Crawler.URL.Plain do
     start = scheme + 3
 
     with {:ok, stop, rest} <- host(rest, start, nil),
-         {:ok, path, rest} <- port(rest, stop, default_ports(scheme)) do
+         {:ok, path, rest} <- port(rest, stop, scheme) do
       {:ok, stop - start, path, rest}
     end
   end
@@ -101,11 +101,11 @@ defmodule Crawler.URL.Plain do
   defp host(rest, index, first) when first in ?a..?z, do: {:ok, index, rest}
   defp host(_rest, _index, _first), do: :error
 
-  defp port(<<?:, digit, rest::binary>>, index, default) when digit in ?1..?9,
-    do: port(rest, index + 2, default, digit - ?0)
+  defp port(<<?:, digit, rest::binary>>, index, scheme) when digit in ?1..?9,
+    do: port(rest, index + 2, default_ports(scheme), digit - ?0)
 
-  defp port(<<?:, _rest::binary>>, _index, _default), do: :error
-  defp port(rest, index, _default), do: {:ok, index, rest}
+  defp port(<<?:, _rest::binary>>, _index, _scheme), do: :error
+  defp port(rest, index, _scheme), do: {:ok, index, rest}
 
   defp port(<<digit, rest::binary>>, index, default, port)
        when digit in ?0..?9 and port < 10_000,

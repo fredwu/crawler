@@ -66,9 +66,6 @@ defmodule Crawler.Sitemap do
       after
         release_optional(source_receipt)
       end
-    else
-      {:warn, reason} -> {:error, reason}
-      error -> error
     end
   end
 
@@ -276,14 +273,13 @@ defmodule Crawler.Sitemap do
           {:error, Retryable.new({:http_status, status}, response)}
 
         {:ok, %{status: status}} ->
-          {:warn, {:http_status, status}}
+          {:error, {:http_status, status}}
 
-        {:error, {kind, _detail} = reason}
-        when kind in [:limit, :deadline, :encoding, :redirect_rejected] ->
-          {:warn, warn_reason(reason)}
+        {:error, {:encoding, _name}} ->
+          {:error, :unsupported_encoding}
 
-        {:error, :stale} ->
-          {:warn, :stale}
+        {:error, {:redirect_rejected, _url}} ->
+          {:error, :redirect_rejected}
 
         {:error, {:transport, error}} ->
           if Retryable.transient?(error),
@@ -293,14 +289,8 @@ defmodule Crawler.Sitemap do
         error ->
           error
       end
-    else
-      {:error, reason} -> {:warn, reason}
     end
   end
-
-  defp warn_reason({:encoding, _name}), do: :unsupported_encoding
-  defp warn_reason({:redirect_rejected, _url}), do: :redirect_rejected
-  defp warn_reason(reason), do: reason
 
   defp admit_entries(opts, entries) do
     {references, controls} = Enum.split_with(entries, &(&1.role != :control))

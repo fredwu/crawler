@@ -53,6 +53,15 @@ defmodule Crawler.HTMLSpans do
   @doc "The heap words, and the bytes beside the heap, of a tag that is read again."
   defdelegate reference_tag_size(tag), to: Util
 
+  @doc false
+  defdelegate reference_attributes(tag), to: Util
+
+  @doc false
+  defdelegate read_scratch(tag, attributes), to: Util
+
+  @doc false
+  defdelegate kept_tag(tag, attributes), to: Util
+
   @doc "What the policy of a tag can take while it reads these attributes."
   def policy_scratch(attributes) do
     Enum.reduce(attributes, 512, fn attr, bytes ->
@@ -133,17 +142,28 @@ defmodule Crawler.HTMLSpans do
   end
 
   # A tag can open one element and close others.
+  defp hold_context(budget, held, held), do: {:ok, budget}
+
   defp hold_context(budget, {words, bytes}, {held_words, held_bytes}) do
     {words, bytes} = {words - held_words, bytes - held_bytes}
 
-    with {:ok, budget} <- Budget.grow(budget, max(words, 0), max(bytes, 0)),
+    with {:ok, budget} <- grow_context(budget, words, bytes),
          do: release_context(budget, {max(-words, 0), max(-bytes, 0)})
   end
+
+  defp grow_context(budget, words, bytes) when words > 0 or bytes > 0,
+    do: Budget.grow(budget, max(words, 0), max(bytes, 0))
+
+  defp grow_context(budget, _words, _bytes), do: {:ok, budget}
+
+  defp release_context(budget, {0, 0}), do: {:ok, budget}
 
   defp release_context(budget, {words, bytes}),
     do: Budget.shrink(budget, {Budget.heap(words) + bytes, words})
 
   defp release_tag(:retain, _allocated, held, budget), do: release_context(budget, held)
+
+  defp release_tag(:borrow, {0, 0}, held, budget), do: release_context(budget, held)
 
   defp release_tag(:borrow, allocated, held, budget) do
     with {:ok, budget} <- Budget.shrink(budget, allocated),
@@ -156,35 +176,37 @@ defmodule Crawler.HTMLSpans do
     end
 
     case Markup.next_result(body, offset, Context.foreign?(context), project, budget) do
-      {:ok, {start, length, :tag, attributes}, budget} ->
+      {:ok, {start, length, :tag, attributes, closing?, {_name_start, name_length}}, budget} ->
         source = binary_part(body, start, length)
         consumed = start + length
 
-        with {:ok, tag, budget} <- Util.tag(source, start, opts, attributes, budget) do
+        with {:ok, tag, budget} <-
+               Util.tag(source, start, opts, attributes, {closing?, name_length}, budget) do
           {skip, tag, next_context} =
             if tag.closing? do
               {namespace, next_context} = Context.close(tag.name, context)
 
-              facts = %{
-                content_span: nil,
-                namespace: namespace,
-                in_template?: Context.in_template?(context),
-                in_shadow_root?: Context.in_shadow_root?(context)
+              tag = %{
+                tag
+                | content_span: nil,
+                  namespace: namespace,
+                  in_template?: Context.in_template?(context),
+                  in_shadow_root?: Context.in_shadow_root?(context)
               }
 
-              {0, Map.merge(tag, facts), next_context}
+              {0, tag, next_context}
             else
               namespace = Context.namespace(tag, context)
-              {content, skip} = content_span(remaining(body, consumed), tag, consumed, namespace)
+              {content, skip} = open_content_span(body, tag, consumed, namespace)
 
-              facts = %{
-                content_span: content,
-                namespace: namespace,
-                in_template?: Context.in_template?(context),
-                in_shadow_root?: Context.in_shadow_root?(context)
+              tag = %{
+                tag
+                | content_span: content,
+                  namespace: namespace,
+                  in_template?: Context.in_template?(context),
+                  in_shadow_root?: Context.in_shadow_root?(context)
               }
 
-              tag = Map.merge(tag, facts)
               {skip, tag, Context.advance(tag, namespace, context)}
             end
 
@@ -226,19 +248,24 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  defp content_span(body, %{closing?: false, name: name}, offset, :html)
+  defp open_content_span(body, %{closing?: false, name: name}, offset, :html)
        when name in @text_elements do
-    {length, consumed} = raw_end(body, name)
+    {length, consumed} = raw_end(remaining(body, offset), name)
     {{offset, length}, consumed}
   end
 
-  defp content_span(body, %{closing?: false, self_closing?: false, name: name}, offset, :svg)
+  defp open_content_span(
+         body,
+         %{closing?: false, self_closing?: false, name: name},
+         offset,
+         :svg
+       )
        when name in ["script", "style"] do
-    {length, consumed} = raw_end(body, name)
+    {length, consumed} = raw_end(remaining(body, offset), name)
     {{offset, length}, consumed}
   end
 
-  defp content_span(_body, _tag, _offset, _namespace), do: {nil, 0}
+  defp open_content_span(_body, _tag, _offset, _namespace), do: {nil, 0}
 
   defp raw_end(body, "plaintext"), do: {byte_size(body), byte_size(body)}
   defp raw_end(body, "script"), do: ScriptData.finish(body)
@@ -322,6 +349,15 @@ defmodule Crawler.HTMLSpans do
   defdelegate reference_tag?(name, attributes), to: Util
 
   @doc "Projects the active attributes to `{name, decoded}` pairs."
+  def attribute_projection([], :html), do: []
+  def attribute_projection([attr], :html), do: [{attr.name, attr.decoded}]
+
+  def attribute_projection([first, second], :html) do
+    if first.name == second.name,
+      do: [{first.name, first.decoded}],
+      else: [{first.name, first.decoded}, {second.name, second.decoded}]
+  end
+
   def attribute_projection(attributes, :html),
     do: attributes |> Enum.uniq_by(& &1.name) |> Enum.map(&{&1.name, &1.decoded})
 
@@ -347,14 +383,20 @@ defmodule Crawler.HTMLSpans do
 
   @doc false
   def active_attributes(tag, kind \\ nil) do
-    kind = active_attribute_mode(tag, kind)
-
-    if kind == :html do
-      Enum.uniq_by(tag.attributes, & &1.name)
+    if active_attribute_mode(tag, kind) == :html do
+      unique_html_attributes(tag.attributes)
     else
       Enum.flat_map(tag.attributes, &active_xml_attribute/1)
     end
   end
+
+  defp unique_html_attributes([]), do: []
+  defp unique_html_attributes([_attr] = attrs), do: attrs
+
+  defp unique_html_attributes([first, second] = attrs),
+    do: if(first.name == second.name, do: [first], else: attrs)
+
+  defp unique_html_attributes(attrs), do: Enum.uniq_by(attrs, & &1.name)
 
   defp active_xml_attribute(attr) do
     case active_attribute_name(attr, :xml) do

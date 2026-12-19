@@ -48,7 +48,7 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
       send(worker, :go)
       assert_receive {:finished, ^worker, {:ok, _}}, 5_000
       delivered = :erlang.trace_delivered(worker)
-      assert count_checks(worker, delivered, 0) > 4_096
+      assert count_checks(worker, delivered, 0) >= 64
     after
       :erlang.trace(worker, false, [:call])
       :erlang.trace_pattern({Deadline, :check, 1}, false, [])

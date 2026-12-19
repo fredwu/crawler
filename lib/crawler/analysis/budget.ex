@@ -80,6 +80,9 @@ defmodule Crawler.Analysis.Budget do
   # so a word of live data pays 2.62 times a heap of 2.19 words.
   @heap_word 46
   @copied 2.62
+  @limit_divisor 8 * @copied
+  @collect_threshold 65_536
+  @collect_min_step 256
 
   # The growth that a phase may leave on the heap, and beside it.
   @slack_words 8_192
@@ -97,14 +100,14 @@ defmodule Crawler.Analysis.Budget do
   """
   def sweeping(work) do
     previous = Process.flag(:fullsweep_after, 0)
-    outer = Process.put(__MODULE__, {0, 0, nil})
+    outer = Process.put(__MODULE__, {0, 0, nil, 0})
     heap = heap_words()
     binaries = binary_words()
 
     try do
       work.()
     after
-      {_foreign, _last, kept} = Process.get(__MODULE__)
+      {_foreign, _last, kept, _work} = Process.get(__MODULE__)
       if outer, do: Process.put(__MODULE__, outer), else: Process.delete(__MODULE__)
 
       # A caller that keeps the results of many small phases has a large heap, which
@@ -167,7 +170,7 @@ defmodule Crawler.Analysis.Budget do
 
   defp begin_work(budget, words, bytes) do
     with {:ok, budget} <- charge(budget, bytes) do
-      if Process.get(__MODULE__), do: Process.put(__MODULE__, {foreign(words), 0, nil})
+      if Process.get(__MODULE__), do: Process.put(__MODULE__, {foreign(words), 0, nil, 0})
       {:ok, %{budget | counts: Map.put(budget.counts, :heap, words)}}
     end
   end
@@ -186,8 +189,8 @@ defmodule Crawler.Analysis.Budget do
   also do this, for the work that charges as it goes.
   """
   def collect(%__MODULE__{counts: %{heap: words}} = budget) do
-    with {foreign, last, _kept} <- Process.get(__MODULE__) do
-      limit = foreign + (@phase_bytes + heap(words) + budget.scratch) / (8 * @copied)
+    with {foreign, last, _kept, _work} <- Process.get(__MODULE__) do
+      limit = foreign + (@phase_bytes + heap(words) + budget.scratch) / @limit_divisor
       held = heap_words()
       if held > limit and held > last, do: shrink_process(foreign, limit)
     end
@@ -204,7 +207,7 @@ defmodule Crawler.Analysis.Budget do
   defp shrink_process(foreign, limit) do
     :erlang.garbage_collect()
     if heap_words() > limit, do: :erlang.garbage_collect()
-    Process.put(__MODULE__, {foreign, div(5 * heap_words(), 3), nil})
+    Process.put(__MODULE__, {foreign, div(5 * heap_words(), 3), nil, 0})
   end
 
   defp heap_words do
@@ -224,8 +227,8 @@ defmodule Crawler.Analysis.Budget do
 
   # The heap that the results need, with the room that a collection leaves.
   defp keep(words) do
-    with {foreign, last, _kept} <- Process.get(__MODULE__),
-         do: Process.put(__MODULE__, {foreign, last, room(foreign) + div(4 * words, 3)})
+    with {foreign, last, _kept, work} <- Process.get(__MODULE__),
+         do: Process.put(__MODULE__, {foreign, last, room(foreign) + div(4 * words, 3), work})
   end
 
   @doc "Ends a rendering, which leaves only its output."
@@ -257,9 +260,61 @@ defmodule Crawler.Analysis.Budget do
 
   @doc "Charge permanent heap data of `words` words, and `bytes` beside the heap."
   @spec grow(t(), non_neg_integer(), non_neg_integer(), keyword(non_neg_integer())) :: result()
-  def grow(%__MODULE__{} = budget, words, bytes \\ 0, counters \\ []) do
-    with {:ok, budget} <- charge(budget, heap(words) + bytes, counters),
-         do: {:ok, budget |> add_heap(words) |> collect()}
+  def grow(%__MODULE__{} = budget, words, bytes \\ 0, counters \\ [])
+      when is_integer(words) and words >= 0 and is_integer(bytes) and bytes >= 0 do
+    delta = @heap_word * words + bytes
+    next_retained = budget.retained + delta
+    total = next_retained + budget.scratch
+
+    if budget.limit != :infinity and total > budget.limit do
+      {:error, {:limit, :analysis_bytes}}
+    else
+      grow_counts(budget, words, delta, next_retained, max(budget.peak, total), counters)
+    end
+  end
+
+  defp grow_counts(budget, words, delta, next_retained, next_peak, []) do
+    counts =
+      case budget.counts do
+        %{heap: held} = c -> %{c | heap: held + words}
+        c -> c
+      end
+
+    next = %{budget | retained: next_retained, peak: next_peak, counts: counts}
+    {:ok, maybe_collect(next, delta)}
+  end
+
+  defp grow_counts(budget, words, delta, next_retained, next_peak, [{key, amount}])
+       when is_map_key(@errors, key) and is_integer(amount) and amount >= 0 do
+    counts = budget.counts
+    next_count = Map.fetch!(counts, key) + amount
+    cap = Map.fetch!(budget.caps, key)
+
+    if cap == :infinity or next_count <= cap do
+      counts =
+        case counts do
+          %{heap: held} -> %{counts | key => next_count, heap: held + words}
+          _ -> Map.put(counts, key, next_count)
+        end
+
+      next = %{budget | retained: next_retained, peak: next_peak, counts: counts}
+      {:ok, maybe_collect(next, delta)}
+    else
+      {:error, {:limit, Map.fetch!(@errors, key)}}
+    end
+  end
+
+  defp grow_counts(budget, words, delta, next_retained, next_peak, counters) do
+    with {:ok, counts} <- count_changes(budget, counters) do
+      counts =
+        case counts do
+          %{heap: held} -> %{counts | heap: held + words}
+          _ -> counts
+        end
+
+      next = %{budget | retained: next_retained, peak: next_peak, counts: counts}
+      {:ok, maybe_collect(next, delta)}
+    end
   end
 
   @doc "What `later` has charged beyond `budget`."
@@ -273,6 +328,26 @@ defmodule Crawler.Analysis.Budget do
   @doc "Release heap data of `words` words once it ceases to be live."
   def shrink_heap(budget, words), do: shrink(budget, {heap(words), words})
 
+  defp maybe_collect(%__MODULE__{counts: %{heap: _held}} = budget, delta) do
+    case Process.get(__MODULE__) do
+      {foreign, last, kept, work} ->
+        next = work + max(delta, @collect_min_step)
+
+        if next >= @collect_threshold do
+          Process.put(__MODULE__, {foreign, last, kept, 0})
+          collect(budget)
+        else
+          Process.put(__MODULE__, {foreign, last, kept, next})
+          budget
+        end
+
+      _other ->
+        budget
+    end
+  end
+
+  defp maybe_collect(budget, _delta), do: budget
+
   defp add_heap(%{counts: %{heap: held}} = budget, words),
     do: %{budget | counts: %{budget.counts | heap: held + words}}
 
@@ -284,10 +359,27 @@ defmodule Crawler.Analysis.Budget do
   @spec charge(t(), non_neg_integer(), keyword(non_neg_integer())) :: result()
   def charge(budget, bytes, counters \\ [])
 
+  def charge(%__MODULE__{} = budget, bytes, []) when is_integer(bytes) and bytes >= 0 do
+    with :ok <- capacity(budget, bytes) do
+      next_retained = budget.retained + bytes
+
+      {:ok,
+       %{budget | retained: next_retained, peak: max(budget.peak, next_retained + budget.scratch)}}
+    end
+  end
+
   def charge(%__MODULE__{} = budget, bytes, counters) when is_integer(bytes) and bytes >= 0 do
     with {:ok, counts} <- count_changes(budget, counters),
          :ok <- capacity(budget, bytes) do
-      {:ok, peak(%{budget | retained: budget.retained + bytes, counts: counts})}
+      next_retained = budget.retained + bytes
+
+      {:ok,
+       %{
+         budget
+         | retained: next_retained,
+           peak: max(budget.peak, next_retained + budget.scratch),
+           counts: counts
+       }}
     end
   end
 
@@ -297,15 +389,24 @@ defmodule Crawler.Analysis.Budget do
 
   @doc "Reserve overlapping scratch before work. The caller retains its byte token."
   @spec reserve(t(), non_neg_integer()) :: result()
+  def reserve(%__MODULE__{} = budget, 0), do: {:ok, budget}
+
   def reserve(%__MODULE__{} = budget, bytes) when is_integer(bytes) and bytes >= 0 do
-    with :ok <- capacity(budget, bytes),
-         do: {:ok, collect(peak(%{budget | scratch: budget.scratch + bytes}))}
+    with :ok <- capacity(budget, bytes) do
+      next_scratch = budget.scratch + bytes
+      total = budget.retained + next_scratch
+
+      {:ok,
+       maybe_collect(%{budget | scratch: next_scratch, peak: max(budget.peak, total)}, bytes)}
+    end
   end
 
   def reserve(_budget, _bytes), do: {:error, :invalid_budget_charge}
 
   @doc "Convert this reservation into retained bytes; unused capacity is released."
   @spec settle(t(), non_neg_integer(), non_neg_integer()) :: result()
+  def settle(%__MODULE__{} = budget, 0, 0), do: {:ok, budget}
+
   def settle(%__MODULE__{} = budget, reserved, retained)
       when is_integer(reserved) and reserved >= 0 and is_integer(retained) and retained >= 0 do
     if reserved <= budget.scratch and retained <= reserved do
@@ -317,9 +418,12 @@ defmodule Crawler.Analysis.Budget do
 
   def settle(_budget, _reserved, _retained), do: {:error, :invalid_budget_charge}
 
+  def release(budget, 0), do: {:ok, budget}
   def release(budget, reserved), do: settle(budget, reserved, 0)
 
   @doc "Release retained authority only once the corresponding values cease to be live."
+  def refund(%__MODULE__{} = budget, 0), do: {:ok, budget}
+
   def refund(%__MODULE__{} = budget, bytes) when is_integer(bytes) and bytes >= 0 do
     if bytes <= budget.retained,
       do: {:ok, %{budget | retained: budget.retained - bytes}},
@@ -414,6 +518,10 @@ defmodule Crawler.Analysis.Budget do
   def snapshot(%__MODULE__{} = budget),
     do: Map.take(budget, [:limit, :retained, :scratch, :peak, :counts, :caps])
 
+  @doc false
+  def check_capacity(%__MODULE__{} = budget, bytes) when is_integer(bytes) and bytes >= 0,
+    do: capacity(budget, bytes)
+
   defp capacity(%{limit: :infinity}, _bytes), do: :ok
 
   defp capacity(budget, bytes) do
@@ -422,7 +530,17 @@ defmodule Crawler.Analysis.Budget do
       else: {:error, {:limit, :analysis_bytes}}
   end
 
-  defp peak(budget), do: %{budget | peak: max(budget.peak, budget.retained + budget.scratch)}
+  defp count_changes(%{counts: counts}, []), do: {:ok, counts}
+
+  defp count_changes(budget, [{key, amount}])
+       when is_map_key(@errors, key) and is_integer(amount) and amount >= 0 do
+    next = Map.fetch!(budget.counts, key) + amount
+    cap = Map.fetch!(budget.caps, key)
+
+    if cap == :infinity or next <= cap,
+      do: {:ok, Map.put(budget.counts, key, next)},
+      else: {:error, {:limit, Map.fetch!(@errors, key)}}
+  end
 
   defp count_changes(budget, counters) do
     Enum.reduce_while(counters, {:ok, budget.counts}, fn

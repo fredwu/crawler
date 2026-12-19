@@ -9,6 +9,8 @@ defmodule Crawler.Charset.HTML do
   alias Crawler.HTMLSpans
 
   @prescan_bytes 1024
+  @meta_tag_regex ~r/<meta(?:[\t\n\f\r \/>]|$)/i
+  @non_utf8_charset_regex ~r/charset\s*=\s*(?!(?-i:"utf-8"|'utf-8'|utf-8(?:[\t\n\f\r >;]|$)))/i
 
   def charset(body) do
     chunk =
@@ -54,45 +56,74 @@ defmodule Crawler.Charset.HTML do
     scratch = Budget.cost(:frame)
 
     with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      acc = %{edits: [], count: 0, bytes: 0, size: byte_size(body), cap: cap}
-
-      with {:ok, acc, budget} <-
-             HTMLSpans.reduce_tags_result(body, [attributes: false], budget, acc, &rewrite_meta/3),
-           {:ok, decoded, budget, owned} <- apply_edits(body, acc, budget, owned),
-           {:ok, budget} <- Budget.release(budget, scratch),
-           do: {:ok, decoded, budget, owned}
+      if needs_meta_rewrite?(body) do
+        rewrite_meta_tags(body, budget, cap, owned, scratch)
+      else
+        skip_meta_rewrite(body, budget, cap, owned, scratch)
+      end
     end
+  end
+
+  defp needs_meta_rewrite?(body) do
+    Regex.match?(@meta_tag_regex, body) and Regex.match?(@non_utf8_charset_regex, body)
+  end
+
+  defp skip_meta_rewrite(body, _budget, cap, _owned, _scratch)
+       when is_integer(cap) and byte_size(body) > cap,
+       do: {:error, {:limit, :max_body}}
+
+  defp skip_meta_rewrite(body, budget, _cap, owned, scratch) do
+    with {:ok, budget} <- Budget.release(budget, scratch),
+         do: {:ok, body, budget, owned}
+  end
+
+  defp rewrite_meta_tags(body, budget, cap, owned, scratch) do
+    acc = %{edits: [], count: 0, bytes: 0, size: byte_size(body), cap: cap}
+
+    with {:ok, acc, budget} <-
+           HTMLSpans.reduce_tags_result(body, [attributes: false], budget, acc, &rewrite_meta/3),
+         {:ok, decoded, budget, owned} <- apply_edits(body, acc, budget, owned),
+         {:ok, budget} <- Budget.release(budget, scratch),
+         do: {:ok, decoded, budget, owned}
   end
 
   defp rewrite_meta(%{name: "meta", closing?: false} = tag, acc, budget) do
     scratch = 4_096 + byte_size(tag.source) * 512
 
     with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      rewritten = :binary.copy(rewrite_tag(tag.source))
+      rewritten =
+        if Regex.match?(@non_utf8_charset_regex, tag.source),
+          do: rewrite_tag(tag.source),
+          else: tag.source
 
-      if rewritten == tag.source do
-        with {:ok, budget} <- Budget.release(budget, scratch), do: {:cont, acc, budget}
-      else
-        {start, length} = tag.span
-        size = acc.size + byte_size(rewritten) - length
-        bytes = Budget.cost(:edit) + :binary.referenced_byte_size(rewritten)
-
-        with {:ok, budget} <- Budget.settle(budget, scratch, bytes) do
-          acc = %{
-            acc
-            | edits: [{start, length, rewritten} | acc.edits],
-              count: acc.count + 1,
-              bytes: acc.bytes + bytes,
-              size: size
-          }
-
-          {:cont, acc, budget}
-        end
-      end
+      settle_meta_rewrite(tag, rewritten, acc, budget, scratch)
     end
   end
 
   defp rewrite_meta(_tag, acc, budget), do: {:cont, acc, budget}
+
+  defp settle_meta_rewrite(%{source: source}, source, acc, budget, scratch) do
+    with {:ok, budget} <- Budget.release(budget, scratch), do: {:cont, acc, budget}
+  end
+
+  defp settle_meta_rewrite(tag, rewritten, acc, budget, scratch) do
+    rewritten = :binary.copy(rewritten)
+    {start, length} = tag.span
+    size = acc.size + byte_size(rewritten) - length
+    bytes = Budget.cost(:edit) + :binary.referenced_byte_size(rewritten)
+
+    with {:ok, budget} <- Budget.settle(budget, scratch, bytes) do
+      acc = %{
+        acc
+        | edits: [{start, length, rewritten} | acc.edits],
+          count: acc.count + 1,
+          bytes: acc.bytes + bytes,
+          size: size
+      }
+
+      {:cont, acc, budget}
+    end
+  end
 
   defp apply_edits(_body, %{size: size, cap: cap}, _budget, _owned)
        when is_integer(cap) and size > cap,
@@ -156,29 +187,34 @@ defmodule Crawler.Charset.HTML do
     scratch = 4_096 + byte_size(declaration) * 512
 
     with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      rewritten = :binary.copy(rewrite_xml_encoding(declaration))
-
-      if rewritten == declaration do
-        with {:ok, budget} <- Budget.release(budget, scratch + Budget.cost(:frame)),
-             do: {:ok, body, budget, owned}
-      else
-        size = byte_size(rewritten) + byte_size(rest)
-
-        if cap != :infinity and size > cap do
-          {:error, {:limit, :max_body}}
-        else
-          bytes = Budget.cost(:binary) + size
-
-          with {:ok, budget} <- Budget.charge(budget, bytes) do
-            decoded = IO.iodata_to_binary([rewritten, rest])
-
-            with {:ok, budget} <- Budget.release(budget, scratch + Budget.cost(:frame)),
-                 {:ok, budget} <- Budget.refund(budget, owned),
-                 do: {:ok, decoded, budget, bytes}
-          end
-        end
-      end
+      rewritten = rewrite_xml_encoding(declaration)
+      settle_xml_rewrite(body, declaration, rewritten, rest, budget, cap, owned, scratch)
     end
+  end
+
+  defp settle_xml_rewrite(body, declaration, declaration, _rest, budget, _cap, owned, scratch) do
+    with {:ok, budget} <- Budget.release(budget, scratch + Budget.cost(:frame)),
+         do: {:ok, body, budget, owned}
+  end
+
+  defp settle_xml_rewrite(_body, _declaration, rewritten, rest, budget, cap, owned, scratch) do
+    size = byte_size(rewritten) + byte_size(rest)
+
+    if cap != :infinity and size > cap do
+      {:error, {:limit, :max_body}}
+    else
+      commit_xml_rewrite(rewritten, rest, size, budget, owned, scratch)
+    end
+  end
+
+  defp commit_xml_rewrite(rewritten, rest, size, budget, owned, scratch) do
+    bytes = Budget.cost(:binary) + size
+
+    with {:ok, budget} <- Budget.charge(budget, bytes),
+         decoded = IO.iodata_to_binary([rewritten, rest]),
+         {:ok, budget} <- Budget.release(budget, scratch + Budget.cost(:frame)),
+         {:ok, budget} <- Budget.refund(budget, owned),
+         do: {:ok, decoded, budget, bytes}
   end
 
   defp xml_declaration(<<"<?xml", space, _rest::binary>> = body) when space in ~c" \t\n\r" do
@@ -204,24 +240,25 @@ defmodule Crawler.Charset.HTML do
   end
 
   defp rewrite_tag(tag) do
-    tag = if content_type_meta?(tag), do: rewrite_content_charset(tag), else: tag
-    rewrite_charset_attr(tag)
+    lower = Labels.ascii_lower(tag)
+    updated = if content_type_meta?(lower), do: rewrite_content_charset(tag, lower), else: tag
+    updated_lower = if updated == tag, do: lower, else: Labels.ascii_lower(updated)
+    rewrite_charset_attr(updated, updated_lower)
   end
 
-  defp content_type_meta?(tag) do
-    tag |> Labels.ascii_lower() |> HTMLScanner.attributes() |> Map.get("http-equiv") ==
-      "content-type"
+  defp content_type_meta?(lower) do
+    lower |> HTMLScanner.attributes() |> Map.get("http-equiv") == "content-type"
   end
 
-  defp rewrite_charset_attr(tag) do
-    case HTMLScanner.find_attr_value(Labels.ascii_lower(tag), "charset") do
+  defp rewrite_charset_attr(tag, lower) do
+    case HTMLScanner.find_attr_value(lower, "charset") do
       {start, finish} -> replace_label(tag, start, finish)
       _ -> tag
     end
   end
 
-  defp rewrite_content_charset(tag) do
-    case HTMLScanner.find_attr_value(Labels.ascii_lower(tag), "content") do
+  defp rewrite_content_charset(tag, lower) do
+    case HTMLScanner.find_attr_value(lower, "content") do
       nil ->
         tag
 

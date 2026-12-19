@@ -5,7 +5,11 @@ defmodule Crawler.Cookies do
   alias Crawler.Cookies.PublicSuffix
 
   @months ~w(jan feb mar apr may jun jul aug sep oct nov dec)
+  @months_indexed Enum.with_index(@months, 1)
   @date_delimiters ~r/[\t\x20-\x2F\x3B-\x40\x5B-\x60\x7B-\x7E]+/
+  @time_regex ~r/^(\d{1,2}):(\d{1,2}):(\d{1,2})(?:\D.*)?$/
+  @day_regex ~r/^(\d{1,2})(?:\D.*)?$/
+  @year_regex ~r/^(\d{2,4})(?:\D.*)?$/
   @max_expires_at DateTime.new!(~D[9999-12-31], ~T[23:59:59], "Etc/UTC")
   @token_chars ~c"!#$%&'*+-.^_`|~"
 
@@ -91,23 +95,49 @@ defmodule Crawler.Cookies do
   def header_result(jar, request_url, context \\ %{}) do
     uri = URI.parse(to_string(request_url))
     context = normalize_context(context)
+    now = DateTime.utc_now()
+    {jar, expired} = jar |> Jar.new(%{}) |> Jar.prune(now)
+
+    if map_size(jar.domains) == 0 do
+      {nil, jar, %{expired: expired, examined: 0}}
+    else
+      build_header(jar, uri, context, DateTime.to_unix(now, :microsecond), expired)
+    end
+  end
+
+  defp build_header(jar, uri, context, now_us, expired) do
     document = document_uri(uri, context)
     mode = credential_mode(context)
     navigation = navigating?(context, mode)
-    {jar, expired} = jar |> Jar.new(%{}) |> Jar.prune(DateTime.utc_now())
 
-    candidates =
-      if credential_ok?(uri, document, mode), do: Jar.candidates(jar, uri.host), else: []
+    case request_context(uri, document, navigation, mode, now_us) do
+      nil ->
+        {nil, jar, %{expired: expired, examined: 0}}
 
-    pairs =
-      candidates
-      |> Enum.filter(&send?(&1, uri, document, navigation, mode))
-      |> Enum.sort_by(&{-String.length(&1.path), &1.seq})
-      |> Enum.map(&"#{&1.name}=#{&1.value}")
+      req ->
+        candidates = Jar.candidates_normalized(jar, req.host)
 
-    header = if pairs == [], do: nil, else: Enum.join(pairs, "; ")
-    {header, jar, %{expired: expired, examined: length(candidates)}}
+        matched =
+          candidates
+          |> Enum.filter(&cookie_matches?(&1, req))
+          |> Enum.sort_by(&{-cookie_path_length(&1), &1.seq})
+
+        {join_pairs(matched), jar, %{expired: expired, examined: length(candidates)}}
+    end
   end
+
+  defp join_pairs([]), do: nil
+
+  defp join_pairs([first | rest]) do
+    IO.iodata_to_binary([
+      first.name,
+      ?=,
+      first.value | Enum.map(rest, &["; ", &1.name, ?=, &1.value])
+    ])
+  end
+
+  defp cookie_path_length(%{path_length: length}) when is_integer(length), do: length
+  defp cookie_path_length(%{path: path}), do: String.length(path)
 
   # A page open follows a link or a document redirect. Robots and sitemap
   # fetches inherit the document tags, so those flags are not page opens.
@@ -272,8 +302,8 @@ defmodule Crawler.Cookies do
           # An empty label is not a registrable name. co..uk must not bypass co.uk.
           String.contains?(ascii, "..") -> :reject
           ip?(host) or ip?(ascii) -> :reject
-          not domain_match?(host, stored) -> :reject
-          PublicSuffix.public_suffix?(stored) -> :reject
+          not domain_match_normalized?(host, ascii) -> :reject
+          PublicSuffix.public_suffix?(ascii) -> :reject
           true -> {stored, false}
         end
 
@@ -326,8 +356,47 @@ defmodule Crawler.Cookies do
     credential_ok?(request, document_uri(request, context), mode)
   end
 
-  defp send?(cookie, uri, document, navigation, mode) do
-    credential_ok?(uri, document, mode) and request_ok?(cookie, uri, document, navigation)
+  defp request_context(%URI{host: host}, _document, _navigation, _mode, _now_us)
+       when not is_binary(host),
+       do: nil
+
+  defp request_context(_uri, _document, _navigation, mode, _now_us)
+       when mode not in [:include, :same_site, :same_origin],
+       do: nil
+
+  defp request_context(uri, document, navigation, mode, now_us) do
+    if mode == :same_origin and not Crawler.Site.same_origin?(uri, document) do
+      nil
+    else
+      build_request_context(uri, document, navigation, mode, now_us)
+    end
+  end
+
+  defp build_request_context(uri, document, navigation, mode, now_us) do
+    host = PublicSuffix.normalize(uri.host)
+    request_site = PublicSuffix.registrable_domain_normalized(host)
+
+    document_site =
+      if document.host == uri.host,
+        do: request_site,
+        else: PublicSuffix.registrable_domain(document.host)
+
+    same_site? = request_site != "" and request_site == document_site
+    path = if is_binary(uri.path) and uri.path != "", do: uri.path, else: "/"
+
+    if mode == :same_site and (not is_binary(document.host) or not same_site?) do
+      nil
+    else
+      %{
+        host: host,
+        path: path,
+        secure?: uri.scheme == "https",
+        same_site?: same_site?,
+        document_site: document_site,
+        navigation: navigation,
+        now_us: now_us
+      }
+    end
   end
 
   defp credential_ok?(%URI{host: host}, %URI{host: document_host}, :same_site)
@@ -343,68 +412,61 @@ defmodule Crawler.Cookies do
   defp credential_ok?(_request, _document, :omit), do: false
   defp credential_ok?(_request, _document, _mode), do: false
 
-  defp request_ok?(cookie, %URI{scheme: scheme, host: host, path: path}, document, navigation)
-       when is_binary(host) do
-    host = String.downcase(host)
-    request_path = if is_binary(path) and path != "", do: path, else: "/"
-    secure_ok? = not cookie.secure? or scheme == "https"
-
-    host_ok? =
-      if cookie.host_only?,
-        do: same_host?(host, cookie.domain),
-        else: domain_match?(host, cookie.domain)
-
-    secure_ok? and host_ok? and path_match?(cookie.path, request_path) and fresh?(cookie) and
-      site_ok?(cookie, host, document.host, navigation) and partition_ok?(cookie, document.host)
+  defp cookie_matches?(cookie, req) do
+    (not cookie.secure? or req.secure?) and
+      cookie_host_ok?(cookie, req.host) and
+      path_match?(cookie.path, req.path) and
+      fresh_at?(cookie, req.now_us) and
+      cookie_site_ok?(cookie, req.same_site?, req.navigation) and
+      cookie_partition_ok?(cookie, req.document_site)
   end
 
-  defp request_ok?(_cookie, _uri, _document, _navigation), do: false
+  defp cookie_host_ok?(cookie, request_host) do
+    domain = Map.get(cookie, :normalized_domain) || PublicSuffix.normalize(cookie.domain)
 
-  defp site_ok?(cookie, request_host, document_host, navigation) do
-    same = same_registrable_site?(request_host, document_host)
-
-    case Map.get(cookie, :same_site, :lax) do
-      :none -> true
-      :strict -> same
-      _ -> same or navigation
-    end
+    if cookie.host_only?,
+      do: request_host == domain,
+      else: domain_match_normalized?(request_host, domain)
   end
+
+  defp cookie_site_ok?(%{same_site: :none}, _same_site?, _navigation), do: true
+  defp cookie_site_ok?(%{same_site: :strict}, same_site?, _navigation), do: same_site?
+  defp cookie_site_ok?(_cookie, same_site?, navigation), do: same_site? or navigation
 
   defp same_registrable_site?(left, right) do
     site = PublicSuffix.registrable_domain(left)
     site != "" and site == PublicSuffix.registrable_domain(right)
   end
 
-  defp partition_ok?(cookie, document_host) do
-    case Map.get(cookie, :partition) do
-      nil -> true
-      partition -> partition != "" and partition == PublicSuffix.registrable_domain(document_host)
-    end
+  defp cookie_partition_ok?(%{partition: nil}, _document_site), do: true
+
+  defp cookie_partition_ok?(%{partition: partition}, document_site) do
+    partition != "" and partition == document_site
   end
 
-  defp fresh?(cookie) do
-    case Map.get(cookie, :expires_at) do
-      nil -> true
-      expires_at -> DateTime.compare(expires_at, DateTime.utc_now()) == :gt
-    end
+  defp cookie_partition_ok?(_cookie, _document_site), do: true
+
+  defp fresh_at?(%{expires_at: nil}, _now_us), do: true
+
+  defp fresh_at?(%{expires_at: expires_at}, now_us) do
+    DateTime.to_unix(expires_at, :microsecond) > now_us
   end
+
+  defp fresh_at?(_cookie, _now_us), do: true
+
+  defp path_match?("/", _request_path), do: true
+  defp path_match?(path, path), do: true
 
   defp path_match?(cookie_path, request_path) do
-    cond do
-      cookie_path == "/" ->
-        true
+    cookie_size = byte_size(cookie_path)
+    req_size = byte_size(request_path)
 
-      request_path == cookie_path ->
-        true
-
-      String.ends_with?(cookie_path, "/") and String.starts_with?(request_path, cookie_path) ->
-        true
-
-      String.starts_with?(request_path, cookie_path <> "/") ->
-        true
-
-      true ->
-        false
+    if cookie_size > 0 and req_size > cookie_size and
+         binary_part(request_path, 0, cookie_size) == cookie_path do
+      :binary.at(cookie_path, cookie_size - 1) == ?/ or
+        :binary.at(request_path, cookie_size) == ?/
+    else
+      false
     end
   end
 
@@ -416,15 +478,20 @@ defmodule Crawler.Cookies do
     |> String.downcase()
   end
 
-  defp same_host?(host, domain) do
-    PublicSuffix.normalize(host) == PublicSuffix.normalize(domain)
-  end
+  # The jar keeps the Unicode domain. Matching uses the normalized ASCII form.
+  defp domain_match_normalized?("", _domain), do: false
+  defp domain_match_normalized?(host, host), do: true
 
-  # The jar keeps the Unicode domain. Matching uses the ASCII form.
-  defp domain_match?(host, domain) do
-    host = PublicSuffix.normalize(host)
-    domain = PublicSuffix.normalize(domain)
-    host != "" and (host == domain or String.ends_with?(host, "." <> domain))
+  defp domain_match_normalized?(host, domain) do
+    host_size = byte_size(host)
+    domain_size = byte_size(domain)
+
+    if domain_size > 0 and host_size > domain_size do
+      prefix_size = host_size - domain_size - 1
+      match?(<<_::binary-size(prefix_size), ?., ^domain::binary>>, host)
+    else
+      false
+    end
   end
 
   defp parse_set_cookie(header) do
@@ -528,30 +595,24 @@ defmodule Crawler.Cookies do
   defp date_tokens(value), do: String.split(value, @date_delimiters, trim: true)
 
   defp take_date_token(token, found) do
-    cond do
-      is_nil(found.time) and match?({:ok, _}, time_token(token)) ->
-        {:ok, time} = time_token(token)
-        %{found | time: time}
+    take_field(found, :time, token, &time_token/1) ||
+      take_field(found, :day, token, &day_token/1) ||
+      take_field(found, :month, token, &month_token/1) ||
+      take_field(found, :year, token, &year_token/1) ||
+      found
+  end
 
-      is_nil(found.day) and match?({:ok, _}, day_token(token)) ->
-        {:ok, day} = day_token(token)
-        %{found | day: day}
-
-      is_nil(found.month) and match?({:ok, _}, month_token(token)) ->
-        {:ok, month} = month_token(token)
-        %{found | month: month}
-
-      is_nil(found.year) and match?({:ok, _}, year_token(token)) ->
-        {:ok, year} = year_token(token)
-        %{found | year: year}
-
-      true ->
-        found
+  defp take_field(found, key, token, parser) do
+    if is_nil(Map.fetch!(found, key)) do
+      case parser.(token) do
+        {:ok, value} -> Map.put(found, key, value)
+        :error -> nil
+      end
     end
   end
 
   defp time_token(token) do
-    case Regex.run(~r/^(\d{1,2}):(\d{1,2}):(\d{1,2})(?:\D.*)?$/, token) do
+    case Regex.run(@time_regex, token) do
       [_, hour, minute, second] ->
         {:ok, {String.to_integer(hour), String.to_integer(minute), String.to_integer(second)}}
 
@@ -561,7 +622,7 @@ defmodule Crawler.Cookies do
   end
 
   defp day_token(token) do
-    case Regex.run(~r/^(\d{1,2})(?:\D.*)?$/, token) do
+    case Regex.run(@day_regex, token) do
       [_, digits] -> {:ok, String.to_integer(digits)}
       _ -> :error
     end
@@ -570,13 +631,13 @@ defmodule Crawler.Cookies do
   defp month_token(token) do
     lower = String.downcase(token)
 
-    Enum.find_value(Enum.with_index(@months, 1), fn {name, number} ->
+    Enum.find_value(@months_indexed, fn {name, number} ->
       if String.starts_with?(lower, name), do: {:ok, number}
     end) || :error
   end
 
   defp year_token(token) do
-    case Regex.run(~r/^(\d{2,4})(?:\D.*)?$/, token) do
+    case Regex.run(@year_regex, token) do
       [_, digits] -> normalize_year(String.to_integer(digits))
       _ -> :error
     end

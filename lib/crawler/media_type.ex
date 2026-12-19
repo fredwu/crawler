@@ -20,15 +20,42 @@ defmodule Crawler.MediaType do
     text/x-javascript
   )
 
+  @xml_modes [
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "application/xml",
+    "text/xml",
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/rdf+xml"
+  ]
+
   def normalize(type) when is_binary(type) do
-    type
-    |> String.split(";", parts: 2)
-    |> hd()
-    |> String.trim()
-    |> String.downcase()
+    if normalized_ascii?(type) do
+      type
+    else
+      type
+      |> strip_params()
+      |> String.trim()
+      |> String.downcase()
+    end
   end
 
   def normalize(_type), do: "text/html"
+
+  defp strip_params(type) do
+    case :binary.match(type, ";") do
+      {at, 1} -> binary_part(type, 0, at)
+      :nomatch -> type
+    end
+  end
+
+  defp normalized_ascii?(<<byte, rest::binary>>)
+       when byte in ?!..?~ and byte != ?; and byte not in ?A..?Z,
+       do: normalized_ascii?(rest)
+
+  defp normalized_ascii?(<<>>), do: true
+  defp normalized_ascii?(_type), do: false
 
   def html?(nil), do: false
 
@@ -62,11 +89,13 @@ defmodule Crawler.MediaType do
   def xml?(nil), do: false
   def xml?(type), do: normalize(type) in ["application/xml", "text/xml"]
 
+  def document_mode(nil), do: nil
+
   def document_mode(type) do
-    cond do
-      xhtml?(type) or svg?(type) or xml?(type) or feed?(type) -> :xml
-      html?(type) -> :html
-      true -> nil
+    case normalize(type) do
+      normalized when normalized in @xml_modes -> :xml
+      "text/html" -> :html
+      _other -> nil
     end
   end
 end

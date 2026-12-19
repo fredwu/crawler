@@ -111,13 +111,15 @@ defmodule Crawler.Parser.Callbacks do
   end
 
   defp map_results(entries, fun) do
-    Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, results} ->
-      case fun.(entry) do
-        {:ok, result} -> {:cont, {:ok, [result | results]}}
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
+    result =
+      Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, results} ->
+        case fun.(entry) do
+          {:ok, result} -> {:cont, {:ok, [result | results]}}
+          error -> {:halt, error}
+        end
+      end)
+
+    case result do
       {:ok, results} -> {:ok, Enum.reverse(results)}
       error -> error
     end
@@ -136,13 +138,23 @@ defmodule Crawler.Parser.Callbacks do
     opts = Map.put(opts, :robots_nofollow, Map.fetch!(policies, region.id))
     {own, occurrences} = take_region(occurrences, region.id, region.id, analysis, [])
 
-    {groups, {occurrences, members, budget}} =
-      Regions.walk(
+    {groups, _count, {occurrences, members, budget}} =
+      Regions.walk_lazy(
         analysis,
         region,
-        {[], {occurrences, members, budget}},
-        fn tag, children, result ->
-          {:cont, tag_group(tag, children, region, opts, analysis, policies, result)}
+        {[], 0, {occurrences, members, budget}},
+        fn tag_loader, place_refs, own_children, result ->
+          {:cont,
+           tag_group_lazy(
+             tag_loader,
+             place_refs,
+             own_children,
+             region,
+             opts,
+             analysis,
+             policies,
+             result
+           )}
         end
       )
 
@@ -151,33 +163,128 @@ defmodule Crawler.Parser.Callbacks do
   end
 
   # The occurrences are in the order of the children of their document.
-  defp tag_group(tag, children, region, opts, analysis, policies, {groups, state}) do
+  defp tag_group_lazy(
+         tag_loader,
+         place_refs,
+         own_children,
+         region,
+         opts,
+         analysis,
+         policies,
+         {groups, count, state}
+       ) do
     {found, nested, {occurrences, members, budget}} =
-      Enum.reduce(children, {[], [], state}, fn child, result ->
+      take_lazy_children(place_refs, own_children, region, opts, analysis, policies, state)
+
+    next_count = count + 1
+    if rem(next_count, 32) == 0, do: Budget.collect(budget)
+
+    emit_tag_group(
+      found,
+      nested,
+      tag_loader,
+      place_refs,
+      own_children,
+      opts,
+      analysis,
+      {groups, next_count, {occurrences, members, budget}}
+    )
+  end
+
+  defp emit_tag_group(
+         [],
+         [],
+         tag_loader,
+         _place_refs,
+         _own_children,
+         opts,
+         _analysis,
+         {groups, next_count, {occurrences, members, budget}}
+       ) do
+    tag = tag_loader.()
+
+    if HTMLReferences.reference_element?(tag, HTMLSpans.policy_attributes(tag), opts) do
+      budget = take!(Budget.grow(budget, @group_words))
+      {[{:element, [], []} | groups], next_count, {occurrences, members, budget}}
+    else
+      {groups, next_count, {occurrences, members, budget}}
+    end
+  end
+
+  defp emit_tag_group(
+         found,
+         nested,
+         tag_loader,
+         place_refs,
+         own_children,
+         opts,
+         analysis,
+         {groups, next_count, {occurrences, members, budget}}
+       ) do
+    {plain, refs} = Enum.split_with(found, &plain?(&1, analysis))
+    budget = take!(Budget.grow(budget, @group_words + @id_words * length(found)))
+
+    {plain, members, budget} =
+      plain
+      |> ordered_plain_lazy(tag_loader, opts, place_refs, own_children)
+      |> deduplicate(members, budget, fn _occurrence -> true end)
+
+    group = {:element, Enum.map(plain ++ refs, & &1.id), nested}
+    {[group | groups], next_count, {occurrences, members, budget}}
+  end
+
+  defp take_lazy_children([], [], _region, _opts, _analysis, _policies, state),
+    do: {[], [], state}
+
+  defp take_lazy_children(place_refs, [], region, _opts, analysis, _policies, state) do
+    {found, state} =
+      Enum.reduce(place_refs, {[], state}, fn {id, _attr_idx}, {found, {occ, members, budget}} ->
+        {own, occ} = take_region(occ, id, region.id, analysis, [])
+        found = if own == [], do: found, else: [own | found]
+        {found, {occ, members, budget}}
+      end)
+
+    {flatten_reversed(found), [], state}
+  end
+
+  defp take_lazy_children([], own_children, region, opts, analysis, policies, state) do
+    {found, nested, state} =
+      Enum.reduce(own_children, {[], [], state}, fn child, result ->
         take_child(child, region, opts, analysis, policies, result)
       end)
 
-    Budget.collect(budget)
-    found = Enum.concat(Enum.reverse(found))
-    nested = Enum.concat(Enum.reverse(nested))
-
-    if found != [] or nested != [] or
-         HTMLReferences.reference_element?(tag, HTMLSpans.policy_attributes(tag), opts) do
-      {plain, refs} = Enum.split_with(found, &plain?(&1, analysis))
-      names = Map.new(children, &{&1.id, &1.metadata[:name]})
-      budget = take!(Budget.grow(budget, @group_words + @id_words * length(found)))
-
-      {plain, members, budget} =
-        plain
-        |> ordered_plain(tag, opts, names)
-        |> deduplicate(members, budget, fn _occurrence -> true end)
-
-      group = {:element, Enum.map(plain ++ refs, & &1.id), nested}
-      {[group | groups], {occurrences, members, budget}}
-    else
-      {groups, {occurrences, members, budget}}
-    end
+    {flatten_reversed(found), flatten_reversed(nested), state}
   end
+
+  defp take_lazy_children(place_refs, own_children, region, opts, analysis, policies, state) do
+    merged = merge_lazy_children(place_refs, own_children)
+
+    {found, nested, state} =
+      Enum.reduce(merged, {[], [], state}, fn
+        {:place, id}, {found, nested, {occ, members, budget}} ->
+          {own, occ} = take_region(occ, id, region.id, analysis, [])
+          found = if own == [], do: found, else: [own | found]
+          {found, nested, {occ, members, budget}}
+
+        {:region, child}, result ->
+          take_child(child, region, opts, analysis, policies, result)
+      end)
+
+    {flatten_reversed(found), flatten_reversed(nested), state}
+  end
+
+  defp merge_lazy_children(place_refs, own_children) do
+    tagged_places = Enum.map(place_refs, fn {id, _attr} -> {id, {:place, id}} end)
+    tagged_own = Enum.map(own_children, fn child -> {child.id, {:region, child}} end)
+
+    (tagged_places ++ tagged_own)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  defp flatten_reversed([]), do: []
+  defp flatten_reversed([single]), do: single
+  defp flatten_reversed(lists), do: lists |> Enum.reverse() |> Enum.concat()
 
   defp take_child(child, region, opts, analysis, policies, {found, nested, state}) do
     {occurrences, members, budget} = state
@@ -192,11 +299,16 @@ defmodule Crawler.Parser.Callbacks do
       {groups, _own, members, budget} =
         document(analysis, child, nested_opts, policies, {own, members, budget})
 
-      {found, [groups | nested], {occurrences, members, budget}}
+      nested = if groups == [], do: nested, else: [groups | nested]
+      {found, nested, {occurrences, members, budget}}
     else
-      {[own | found], nested, {occurrences, members, budget}}
+      found = if own == [], do: found, else: [own | found]
+      {found, nested, {occurrences, members, budget}}
     end
   end
+
+  defp take_region([%{region: child} = occurrence | rest], child, parent, analysis, taken),
+    do: take_region(rest, child, parent, analysis, [occurrence | taken])
 
   defp take_region([occurrence | rest] = occurrences, child, parent, analysis, taken) do
     if direct_child(occurrence.region, parent, analysis) == child,
@@ -254,12 +366,45 @@ defmodule Crawler.Parser.Callbacks do
 
   defp plain?(%{encoding: {:source_map, _kind, _note}}, _analysis), do: false
 
-  defp plain?(occurrence, analysis) do
-    {_parent, kind} = Regions.owner(analysis, occurrence.region)
-    kind in [:attribute, :css]
+  defp plain?(%{region: id}, %{regions: regions}) do
+    case regions do
+      %{^id => %{kind: kind}} -> kind in [:attribute, :css]
+      _places -> true
+    end
   end
 
-  defp ordered_plain(occurrences, tag, opts, names_by_region) do
+  defp ordered_plain_lazy([], _tag_loader, _opts, _place_refs, _own_children), do: []
+
+  defp ordered_plain_lazy(
+         [_single] = occurrences,
+         _tag_loader,
+         _opts,
+         _place_refs,
+         _own_children
+       ),
+       do: occurrences
+
+  defp ordered_plain_lazy(
+         [%{element: "src"}, %{element: "srcset"}] = occurrences,
+         _tag_loader,
+         _opts,
+         _place_refs,
+         _own_children
+       ),
+       do: occurrences
+
+  defp ordered_plain_lazy(
+         [%{element: "srcset"} = second, %{element: "src"} = first],
+         _tag_loader,
+         _opts,
+         _place_refs,
+         _own_children
+       ),
+       do: [first, second]
+
+  defp ordered_plain_lazy(occurrences, tag_loader, opts, place_refs, own_children) do
+    tag = tag_loader.()
+    names_by_region = lazy_region_names(tag, place_refs, own_children)
     names = HTMLReferences.tag_attributes(tag, HTMLSpans.policy_attributes(tag), opts)
     positions = names |> Enum.with_index() |> Map.new()
 
@@ -277,8 +422,25 @@ defmodule Crawler.Parser.Callbacks do
     end)
   end
 
+  defp lazy_region_names(_tag, [], own_children),
+    do: Map.new(own_children, &{&1.id, &1.metadata[:name]})
+
+  defp lazy_region_names(tag, place_refs, own_children) do
+    own_names = Map.new(own_children, &{&1.id, &1.metadata[:name]})
+    active = HTMLSpans.active_attributes(tag, :html)
+
+    Enum.reduce(place_refs, own_names, fn {id, attr_idx}, acc ->
+      attr = if attr_idx == 0, do: hd(tag.attributes), else: Enum.at(active, attr_idx)
+      Map.put(acc, id, attr && attr.name)
+    end)
+  end
+
   defp deduplicate([], members, budget, _eligible?), do: {[], members, budget}
   defp deduplicate([occurrence], members, budget, _eligible?), do: {[occurrence], members, budget}
+
+  defp deduplicate([%{url: url_a}, %{url: url_b}] = occurrences, members, budget, _eligible?)
+       when url_a != url_b,
+       do: {occurrences, members, budget}
 
   defp deduplicate(occurrences, members, budget, eligible?) do
     seen = Budget.heap(@seen_words, length(occurrences))

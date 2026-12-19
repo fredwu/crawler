@@ -21,6 +21,7 @@ defmodule Crawler.XMLSpans do
     attributes: 0
   }
   @space ~c" \t\n\r"
+  @name_stop @space ++ ~c"/=>?"
   @entities %{"amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'"}
   # XML 1.0 Fifth Edition, productions 4 and 4a; QName parts exclude colons.
   @name_start ~S|A-Z_a-z\x{C0}-\x{D6}\x{D8}-\x{F6}\x{F8}-\x{2FF}\x{370}-\x{37D}\x{37F}-\x{1FFF}\x{200C}-\x{200D}\x{2070}-\x{218F}\x{2C00}-\x{2FEF}\x{3001}-\x{D7FF}\x{F900}-\x{FDCF}\x{FDF0}-\x{FFFD}\x{10000}-\x{EFFFF}|
@@ -100,6 +101,7 @@ defmodule Crawler.XMLSpans do
         state = %{
           keep: Map.get(opts, :keep, :control),
           stack: [],
+          depth: 0,
           tags: [],
           contents: %{},
           instructions: [],
@@ -215,7 +217,7 @@ defmodule Crawler.XMLSpans do
         state
         | document_summary: %{
             state.document_summary
-            | max_depth: max(state.document_summary.max_depth, length(state.stack) + 1)
+            | max_depth: max(state.document_summary.max_depth, state.depth + 1)
           }
       }
     else
@@ -484,7 +486,9 @@ defmodule Crawler.XMLSpans do
 
         # The name and the spaces of names live until the closing tag.
         budget = grow!(budget, words)
-        {:ok, finish, %{state | stack: [frame | state.stack], budget: budget}}
+
+        {:ok, finish,
+         %{state | stack: [frame | state.stack], depth: state.depth + 1, budget: budget}}
       end
     end
   end
@@ -619,9 +623,10 @@ defmodule Crawler.XMLSpans do
     }
   end
 
-  defp depth_limit(%{stack: stack}, %{depth: limit}) do
-    if length(stack) >= limit, do: {:error, {:limit, :xml_depth}}, else: :ok
-  end
+  defp depth_limit(%{depth: depth}, %{depth: limit}) when depth >= limit,
+    do: {:error, {:limit, :xml_depth}}
+
+  defp depth_limit(_state, _limits), do: :ok
 
   # A declaration makes another map of the spaces of names. A large map shares the
   # parts that did not change.
@@ -684,7 +689,7 @@ defmodule Crawler.XMLSpans do
 
       budget = release_declared(frame.declared, frame.kept_before, state.tag_count, budget)
       {tag, budget} = closing_tag(state.keep, budget)
-      state = %{add_tag(state, tag) | stack: rest, budget: budget}
+      state = %{add_tag(state, tag) | stack: rest, depth: state.depth - 1, budget: budget}
       state = if frame.capture?, do: add_content(state, frame, offset), else: state
 
       {:ok, finish + 1, %{state | budget: shrink_heap!(state.budget, frame.words)}}
@@ -818,23 +823,47 @@ defmodule Crawler.XMLSpans do
   end
 
   defp name(body, offset, budget, pattern \\ @name) do
-    finish = name_end(body, offset)
+    finish = name_end(body, offset, byte_size(body))
     size = finish - offset
     scratch = 512 + size * 8
     budget = reserve!(budget, scratch)
     value = binary_part(body, offset, size)
 
-    if String.valid?(value) and Regex.match?(pattern, value),
+    if valid_name?(value, pattern),
       do: {:ok, value, finish, release!(budget, scratch)},
       else: {:error, :invalid_xml}
   end
 
-  defp name_end(body, offset) when offset >= byte_size(body), do: offset
+  defp valid_name?(value, pattern) do
+    case ascii_name_start(value, pattern == @name) do
+      :non_ascii -> String.valid?(value) and Regex.match?(pattern, value)
+      valid? -> valid?
+    end
+  end
 
-  defp name_end(body, offset) do
-    if :binary.at(body, offset) in (@space ++ ~c"/=>?"),
+  defp ascii_name_start(<<byte, rest::binary>>, allow_colon?)
+       when byte in ?A..?Z or byte in ?a..?z or byte == ?_,
+       do: ascii_name_rest(rest, allow_colon?)
+
+  defp ascii_name_start(<<byte, _rest::binary>>, _allow_colon?) when byte >= 0x80, do: :non_ascii
+  defp ascii_name_start(_value, _allow_colon?), do: false
+
+  defp ascii_name_rest(<<>>, _allow_colon?), do: true
+
+  defp ascii_name_rest(<<byte, rest::binary>>, allow_colon?)
+       when byte in ?A..?Z or byte in ?a..?z or byte in ?0..?9 or byte in [?_, ?-, ?.],
+       do: ascii_name_rest(rest, allow_colon?)
+
+  defp ascii_name_rest(<<?:, rest::binary>>, true), do: ascii_name_start(rest, false)
+  defp ascii_name_rest(<<byte, _rest::binary>>, _allow_colon?) when byte >= 0x80, do: :non_ascii
+  defp ascii_name_rest(_value, _allow_colon?), do: false
+
+  defp name_end(_body, offset, size) when offset >= size, do: offset
+
+  defp name_end(body, offset, size) do
+    if :binary.at(body, offset) in @name_stop,
       do: offset,
-      else: name_end(body, offset + 1)
+      else: name_end(body, offset + 1, size)
   end
 
   defp attributes(body, offset, limit, budget),
@@ -1014,7 +1043,7 @@ defmodule Crawler.XMLSpans do
 
   defp merge_base(value, base) do
     with %URI{} = reference <- URI.parse(value),
-         false <- Regex.match?(~r/[\x00-\x20]/, value) do
+         false <- has_ctl_or_space?(value) do
       if is_binary(base),
         do: {base |> URI.parse() |> URI.merge(reference) |> URI.to_string(), true},
         else: {value, false}
@@ -1024,6 +1053,10 @@ defmodule Crawler.XMLSpans do
   rescue
     ArgumentError -> {base, false}
   end
+
+  defp has_ctl_or_space?(<<byte, _rest::binary>>) when byte <= 0x20, do: true
+  defp has_ctl_or_space?(<<_byte, rest::binary>>), do: has_ctl_or_space?(rest)
+  defp has_ctl_or_space?(<<>>), do: false
 
   # Decodes a value to a new binary only when a reference or a line ending changes
   # it. With `:counted`, the value is checked, and no part of it is kept.
@@ -1156,11 +1189,7 @@ defmodule Crawler.XMLSpans do
   defp entity(name), do: @entities[name]
 
   defp codepoint(digits, base) do
-    valid? =
-      if base == 16,
-        do: Regex.match?(~r/\A[0-9a-fA-F]+\z/, digits),
-        else: Regex.match?(~r/\A[0-9]+\z/, digits)
-
+    valid? = if base == 16, do: hex_digits?(digits), else: dec_digits?(digits)
     significant = String.trim_leading(digits, "0")
     number = if significant == "", do: "0", else: significant
     parsed = if valid? and byte_size(number) <= 7, do: Integer.parse(number, base)
@@ -1175,6 +1204,24 @@ defmodule Crawler.XMLSpans do
         nil
     end
   end
+
+  defp hex_digits?(<<>>), do: false
+  defp hex_digits?(digits), do: hex_digits_rest?(digits)
+
+  defp hex_digits_rest?(<<>>), do: true
+
+  defp hex_digits_rest?(<<byte, rest::binary>>)
+       when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F,
+       do: hex_digits_rest?(rest)
+
+  defp hex_digits_rest?(_rest), do: false
+
+  defp dec_digits?(<<>>), do: false
+  defp dec_digits?(digits), do: dec_digits_rest?(digits)
+
+  defp dec_digits_rest?(<<>>), do: true
+  defp dec_digits_rest?(<<byte, rest::binary>>) when byte in ?0..?9, do: dec_digits_rest?(rest)
+  defp dec_digits_rest?(_rest), do: false
 
   defp skip_space(body, offset) when offset >= byte_size(body), do: offset
 

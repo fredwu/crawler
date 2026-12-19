@@ -36,6 +36,16 @@ defmodule Crawler.SitemapTest do
     assert locations(xml) == {["https://ex.test/a&bc"], []}
   end
 
+  test "entity decoding runs in a single pass and preserves unknown entities" do
+    xml = """
+    <urlset>
+      <url><loc>https://ex.test/a?x=&#38;amp;&amp;y=&#x26;lt;&amp;z=&nbsp;</loc></url>
+    </urlset>
+    """
+
+    assert locations(xml) == {["https://ex.test/a?x=&amp;&y=&lt;&z=&nbsp;"], []}
+  end
+
   test "a prefixed document reads a cdata address and a child sitemap" do
     xml = """
     <ns0:urlset xmlns:ns0="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -90,6 +100,18 @@ defmodule Crawler.SitemapTest do
              {["https://example.com/a", "https://example.com/b", "https://example.com/c"], []}
 
     assert locations(bom) == {["https://example.com/plain"], []}
+  end
+
+  test "a plain list with crlf empty lines counts one token per line" do
+    body = "https://example.com/a\r\n\r\nhttps://example.com/b\r\n"
+
+    assert {:ok, %{kind: :text, entries: entries, stats: stats}} =
+             Document.parse(body, "https://example.test/control.txt", Limits.defaults())
+
+    assert Enum.map(entries, & &1.raw) == ["https://example.com/a", "https://example.com/b"]
+    assert Enum.map(entries, & &1.span) == [{0, 21}, {25, 21}]
+    assert stats.xml_tokens == 3
+    assert stats.consumed_bytes == byte_size(body)
   end
 
   test "an rss item link is a page and the channel link is not" do

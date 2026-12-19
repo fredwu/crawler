@@ -7,6 +7,9 @@ defmodule Crawler.Robots.Rules do
   alias Crawler.Robots.Directives
   alias Crawler.URL.Percent
 
+  @url_regex ~r/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>)]+/
+  @token_regex ~r/[A-Za-z0-9_-]+/
+
   def allow_all, do: %{groups: [], sitemaps: []}
 
   def disallow_all do
@@ -14,14 +17,13 @@ defmodule Crawler.Robots.Rules do
   end
 
   def parse(body) when is_binary(body) do
-    lines =
+    {groups, current, sitemaps} =
       body
       |> strip_bom()
-      |> String.split(~r/\r\n|\n|\r/)
-      |> Enum.map(&strip_comment/1)
-      |> Enum.map(&String.trim/1)
+      |> :binary.split(["\r\n", "\n", "\r"], [:global])
+      |> Enum.reduce({[], nil, []}, &parse_line/2)
 
-    %{groups: group_lines(lines), sitemaps: sitemap_lines(lines)}
+    %{groups: push_group(groups, current), sitemaps: Enum.reverse(sitemaps)}
   end
 
   def parse(_body), do: allow_all()
@@ -58,7 +60,9 @@ defmodule Crawler.Robots.Rules do
     end
   end
 
-  defp product_name?(token), do: String.match?(token, ~r/[a-z]/)
+  defp product_name?(<<byte, _rest::binary>>) when byte in ?a..?z, do: true
+  defp product_name?(<<_byte, rest::binary>>), do: product_name?(rest)
+  defp product_name?(<<>>), do: false
 
   defp longest_token([]), do: nil
 
@@ -166,18 +170,18 @@ defmodule Crawler.Robots.Rules do
   defp agent_name(value) do
     body = String.trim_trailing(value, "*")
 
-    cond do
-      body == "" ->
-        "*"
+    if body == "" do
+      "*"
+    else
+      cleaned =
+        if :binary.match(body, "://") == :nomatch,
+          do: body,
+          else: Regex.replace(@url_regex, body, " ")
 
-      true ->
-        case Regex.run(
-               ~r/[A-Za-z0-9_-]+/,
-               Regex.replace(~r/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>)]+/, body, " ")
-             ) do
-          [token] -> String.downcase(token)
-          nil -> "*"
-        end
+      case Regex.run(@token_regex, cleaned) do
+        [token] -> String.downcase(token)
+        nil -> "*"
+      end
     end
   end
 
@@ -185,41 +189,38 @@ defmodule Crawler.Robots.Rules do
   defp strip_bom(body), do: body
 
   defp strip_comment(line) do
-    case String.split(line, "#", parts: 2) do
-      [head, _] -> head
-      [head] -> head
+    case :binary.match(line, "#") do
+      {at, 1} -> binary_part(line, 0, at)
+      :nomatch -> line
     end
   end
 
-  defp sitemap_lines(lines) do
-    Enum.flat_map(lines, fn line ->
-      case directive(line) do
-        {:sitemap, url} -> [url]
-        _ -> []
-      end
-    end)
+  defp parse_line(raw_line, acc) do
+    case raw_line |> strip_comment() |> String.trim() do
+      "" -> acc
+      line -> apply_directive(directive(line), acc)
+    end
   end
 
-  defp group_lines(lines) do
-    {groups, current} =
-      Enum.reduce(lines, {[], nil}, fn
-        "", acc ->
-          acc
+  defp apply_directive({:sitemap, url}, {groups, current, sitemaps}) do
+    {groups, current, [url | sitemaps]}
+  end
 
-        line, {groups, nil} ->
-          {groups, add_line(new_group(), line)}
+  defp apply_directive(:skip, acc), do: acc
 
-        line, {groups, current} ->
-          case directive(line) do
-            {:agent, _agent} when current.has_rule? ->
-              {push_group(groups, current), add_line(new_group(), line)}
+  defp apply_directive(entry, {groups, nil, sitemaps}) do
+    {groups, add_directive(new_group(), entry), sitemaps}
+  end
 
-            _ ->
-              {groups, add_line(current, line)}
-          end
-      end)
+  defp apply_directive(
+         {:agent, _agent} = entry,
+         {groups, %{has_rule?: true} = current, sitemaps}
+       ) do
+    {push_group(groups, current), add_directive(new_group(), entry), sitemaps}
+  end
 
-    push_group(groups, current)
+  defp apply_directive(entry, {groups, current, sitemaps}) do
+    {groups, add_directive(current, entry), sitemaps}
   end
 
   defp new_group, do: %{agents: [], rules: [], has_rule?: false}
@@ -230,40 +231,35 @@ defmodule Crawler.Robots.Rules do
 
   defp push_group(groups, _current), do: groups
 
-  defp add_line(group, line) do
-    case directive(line) do
-      {:agent, agent} ->
-        %{group | agents: [agent | group.agents]}
+  defp add_directive(group, {:agent, agent}) do
+    %{group | agents: [agent | group.agents]}
+  end
 
-      {:rule, kind, path} ->
-        %{group | rules: [{kind, compile_rule(path)} | group.rules], has_rule?: true}
+  defp add_directive(group, {:rule, kind, path}) do
+    %{group | rules: [{kind, compile_rule(path)} | group.rules], has_rule?: true}
+  end
 
-      :empty_rule ->
-        %{group | has_rule?: true}
-
-      _ ->
-        group
-    end
+  defp add_directive(group, :empty_rule) do
+    %{group | has_rule?: true}
   end
 
   defp directive(line) do
-    case String.split(line, ":", parts: 2) do
-      [name, value] ->
-        name = name |> String.trim() |> String.downcase()
-        value = String.trim(value)
+    case :binary.match(line, ":") do
+      {at, 1} ->
+        name = line |> binary_part(0, at) |> String.trim() |> String.downcase()
+        value = line |> binary_part(at + 1, byte_size(line) - at - 1) |> String.trim()
+        classify_directive(name, value)
 
-        cond do
-          name == "user-agent" and value != "" -> {:agent, agent_name(value)}
-          name == "allow" and value != "" -> {:rule, :allow, value}
-          name == "allow" -> :empty_rule
-          name == "disallow" and value != "" -> {:rule, :disallow, value}
-          name == "disallow" -> :empty_rule
-          name == "sitemap" and value != "" -> {:sitemap, value}
-          true -> :skip
-        end
-
-      _ ->
+      :nomatch ->
         :skip
     end
   end
+
+  defp classify_directive("user-agent", value) when value != "", do: {:agent, agent_name(value)}
+  defp classify_directive("allow", value) when value != "", do: {:rule, :allow, value}
+  defp classify_directive("allow", ""), do: :empty_rule
+  defp classify_directive("disallow", value) when value != "", do: {:rule, :disallow, value}
+  defp classify_directive("disallow", ""), do: :empty_rule
+  defp classify_directive("sitemap", value) when value != "", do: {:sitemap, value}
+  defp classify_directive(_name, _value), do: :skip
 end

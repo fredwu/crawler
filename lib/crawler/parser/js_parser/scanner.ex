@@ -15,7 +15,6 @@ defmodule Crawler.Parser.JsParser.Scanner do
   @statement_heads ~w(if while for with switch catch)
   @block_heads ~w(do else finally try)
   @specifier_keywords ~w(import export from)
-  @number ~r/^(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?)[n]?/
   @line_terminators ["\n", "\r", <<0x2028::utf8>>, <<0x2029::utf8>>]
   @white_space [?\s, ?\t, 0x0B, ?\f, 0xA0, 0x1680, 0x202F, 0x205F, 0x3000, 0xFEFF]
 
@@ -212,6 +211,13 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp scan_token(<<char, rest::binary>>, acc, %{state: :code} = context)
        when char in [?\r, ?\n] do
     mask(rest, <<acc::binary, char>>, line_break_context(context))
+  end
+
+  defp scan_token(<<char, rest::binary>>, acc, %{state: :code} = context)
+       when char in [?\s, ?\t, 0x0B, ?\f] do
+    size = 1 + ascii_space_size(rest, 0)
+    <<_run::binary-size(size - 1), rest::binary>> = rest
+    mask(rest, fill(acc, @blank, size), context)
   end
 
   defp scan_token(<<char::utf8, rest::binary>>, acc, %{state: :code} = context)
@@ -569,35 +575,134 @@ defmodule Crawler.Parser.JsParser.Scanner do
     mask(rest, blank(<<char>>, acc), context)
   end
 
-  defp scan_token(<<char::utf8, rest::binary>> = source, acc, %{state: :code} = context) do
-    case Identifier.span(source) do
-      {:ok, size, escaped?} ->
-        <<raw::binary-size(size), rest::binary>> = source
-        keyword? = not escaped? and not context.body.property?
+  defp scan_token(<<char, rest::binary>> = source, acc, %{state: :code} = context)
+       when char in ?a..?z or char in ?A..?Z or char in [?_, ?$] do
+    case ascii_ident_size(rest, 1) do
+      {:ok, size} ->
+        <<raw::binary-size(size), tail::binary>> = source
+        mask_identifier(raw, tail, size, false, acc, context)
 
-        acc =
-          if keyword? and raw in @specifier_keywords,
-            do: <<acc::binary, raw::binary>>,
-            else: fill(acc, @name, size)
-
-        mask(rest, acc, word_context(context, raw, keyword?, rest))
-
-      :none ->
-        mask(rest, <<acc::binary, char::utf8>>, context)
+      :fallback ->
+        scan_unicode_identifier(source, acc, context)
     end
+  end
+
+  defp scan_token(<<_char::utf8, _rest::binary>> = source, acc, %{state: :code} = context) do
+    scan_unicode_identifier(source, acc, context)
   end
 
   defp scan_token(<<char, rest::binary>>, acc, context) do
     mask(rest, <<acc::binary, char>>, context)
   end
 
+  defp scan_unicode_identifier(<<char::utf8, rest::binary>> = source, acc, context) do
+    case Identifier.span(source) do
+      {:ok, size, escaped?} ->
+        <<raw::binary-size(size), tail::binary>> = source
+        mask_identifier(raw, tail, size, escaped?, acc, context)
+
+      :none ->
+        mask(rest, <<acc::binary, char::utf8>>, context)
+    end
+  end
+
+  defp mask_identifier(raw, rest, size, escaped?, acc, context) do
+    keyword? = not escaped? and not context.body.property?
+
+    acc =
+      if keyword? and raw in @specifier_keywords,
+        do: <<acc::binary, raw::binary>>,
+        else: fill(acc, @name, size)
+
+    mask(rest, acc, word_context(context, raw, keyword?, rest))
+  end
+
+  defp ascii_ident_size(<<char, rest::binary>>, size)
+       when char in ?a..?z or char in ?A..?Z or char in ?0..?9 or char in [?_, ?$],
+       do: ascii_ident_size(rest, size + 1)
+
+  defp ascii_ident_size(<<char, _rest::binary>>, _size) when char >= 0x80 or char == ?\\,
+    do: :fallback
+
+  defp ascii_ident_size(_rest, size), do: {:ok, size}
+
+  defp ascii_space_size(<<char, rest::binary>>, size) when char in [?\s, ?\t, 0x0B, ?\f],
+    do: ascii_space_size(rest, size + 1)
+
+  defp ascii_space_size(_rest, size), do: size
+
   defp mask_number(source, acc, context) do
-    [{0, length}] = Regex.run(@number, source, return: :index)
+    length = number_length(source)
     raw = binary_part(source, 0, length)
     rest = binary_part(source, length, byte_size(source) - length)
     keywords = ContextualKeywords.literal_key(context.keywords, context.body.depth)
     mask(rest, <<acc::binary, raw::binary>>, %{code_context(context, false) | keywords: keywords})
   end
+
+  defp number_length(<<?0, x, d, rest::binary>>)
+       when x in [?x, ?X] and (d in ?0..?9 or d in ?a..?f or d in ?A..?F or d == ?_) do
+    {rest, len} = scan_hex(rest, 3)
+    scan_opt_bigint(rest, len)
+  end
+
+  defp number_length(<<?0, b, d, rest::binary>>) when b in [?b, ?B] and d in [?0, ?1, ?_] do
+    {rest, len} = scan_bin(rest, 3)
+    scan_opt_bigint(rest, len)
+  end
+
+  defp number_length(<<?0, o, d, rest::binary>>)
+       when o in [?o, ?O] and (d in ?0..?7 or d == ?_) do
+    {rest, len} = scan_oct(rest, 3)
+    scan_opt_bigint(rest, len)
+  end
+
+  defp number_length(<<?., d, rest::binary>>) when d in ?0..?9 do
+    {rest, len} = scan_dec(rest, 2)
+    {rest, len} = scan_opt_exp(rest, len)
+    scan_opt_bigint(rest, len)
+  end
+
+  defp number_length(<<d, rest::binary>>) when d in ?0..?9 do
+    {rest, len} = scan_dec(rest, 1)
+    {rest, len} = scan_opt_frac(rest, len)
+    {rest, len} = scan_opt_exp(rest, len)
+    scan_opt_bigint(rest, len)
+  end
+
+  defp scan_hex(<<d, rest::binary>>, len)
+       when d in ?0..?9 or d in ?a..?f or d in ?A..?F or d == ?_,
+       do: scan_hex(rest, len + 1)
+
+  defp scan_hex(rest, len), do: {rest, len}
+
+  defp scan_bin(<<d, rest::binary>>, len) when d in [?0, ?1, ?_], do: scan_bin(rest, len + 1)
+  defp scan_bin(rest, len), do: {rest, len}
+
+  defp scan_oct(<<d, rest::binary>>, len) when d in ?0..?7 or d == ?_,
+    do: scan_oct(rest, len + 1)
+
+  defp scan_oct(rest, len), do: {rest, len}
+
+  defp scan_dec(<<d, rest::binary>>, len) when d in ?0..?9 or d == ?_,
+    do: scan_dec(rest, len + 1)
+
+  defp scan_dec(rest, len), do: {rest, len}
+
+  defp scan_opt_frac(<<?., rest::binary>>, len), do: scan_dec(rest, len + 1)
+  defp scan_opt_frac(rest, len), do: {rest, len}
+
+  defp scan_opt_exp(<<e, sign, d, rest::binary>>, len)
+       when e in [?e, ?E] and sign in [?+, ?-] and (d in ?0..?9 or d == ?_),
+       do: scan_dec(rest, len + 3)
+
+  defp scan_opt_exp(<<e, d, rest::binary>>, len)
+       when e in [?e, ?E] and (d in ?0..?9 or d == ?_),
+       do: scan_dec(rest, len + 2)
+
+  defp scan_opt_exp(rest, len), do: {rest, len}
+
+  defp scan_opt_bigint(<<?n, _rest::binary>>, len), do: len + 1
+  defp scan_opt_bigint(_rest, len), do: len
 
   defp code_context(context, regex_allowed?, block_allowed? \\ false) do
     %{
@@ -753,6 +858,10 @@ defmodule Crawler.Parser.JsParser.Scanner do
   defp regex_unit_size(:escape), do: 2
   defp regex_unit_size(_byte), do: 1
 
+  defp regex_unit(<<byte, rest::binary>>)
+       when byte < 0x80 and byte not in [?\n, ?\r, ?\\],
+       do: {byte, rest}
+
   defp regex_unit(<<char::utf8, _rest::binary>>) when char in [?\n, ?\r, 0x2028, 0x2029], do: nil
   defp regex_unit(<<?\\, _char, rest::binary>>), do: {:escape, rest}
   defp regex_unit(<<?\\>>), do: nil
@@ -765,7 +874,13 @@ defmodule Crawler.Parser.JsParser.Scanner do
 
   defp fill(acc, block, size), do: <<acc::binary, binary_part(block, 0, size)::binary>>
 
-  defp blank(<<char::utf8, rest::binary>>, acc) when char in [0x2028, 0x2029],
+  defp blank(<<byte, rest::binary>>, acc) when byte < 0x80 and byte not in [?\n, ?\r] do
+    size = 1 + blank_ascii_size(rest, 0)
+    <<_run::binary-size(size - 1), rest::binary>> = rest
+    blank(rest, fill(acc, @blank, size))
+  end
+
+  defp blank(<<0xE2, 0x80, byte, rest::binary>>, acc) when byte in [0xA8, 0xA9],
     do: blank(rest, <<acc::binary, "\n  ">>)
 
   defp blank(<<byte, rest::binary>>, acc) when byte in [?\n, ?\r],
@@ -773,6 +888,12 @@ defmodule Crawler.Parser.JsParser.Scanner do
 
   defp blank(<<_byte, rest::binary>>, acc), do: blank(rest, <<acc::binary, ?\s>>)
   defp blank(<<>>, acc), do: acc
+
+  defp blank_ascii_size(<<byte, rest::binary>>, size)
+       when byte < 0x80 and byte not in [?\n, ?\r],
+       do: blank_ascii_size(rest, size + 1)
+
+  defp blank_ascii_size(_rest, size), do: size
 
   # The size of text that cannot end or interpolate a literal.
   defp plain_size(<<byte, rest::binary>>, size)

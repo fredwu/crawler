@@ -46,7 +46,7 @@ defmodule Crawler.URL do
   def resolve_result(link, base, budget) when is_binary(link) do
     scratch = resolution_scratch(link, base)
 
-    with {:ok, _hypothetical} <- Budget.reserve(budget, scratch) do
+    with :ok <- Budget.check_capacity(budget, scratch) do
       case Plain.join(link, base) do
         {:ok, url, parts} -> format(parts, scratch, budget, fn -> url end)
         :error -> with_scratch(budget, scratch, &resolve_reserved(link, base, &1))
@@ -143,16 +143,27 @@ defmodule Crawler.URL do
   defp fold_path(nil), do: nil
 
   defp fold_path(path) do
-    path |> canonicalize_path() |> remove_dot_segments()
+    path
+    |> :binary.replace("\\", "/", [:global])
+    |> Percent.canonicalize(:path)
+    |> fold_canonical_path()
+  end
+
+  defp fold_canonical_path(path) do
+    if :binary.match(path, [".", "%2e"]) == :nomatch,
+      do: path,
+      else: remove_dot_segments(path)
   end
 
   defp canonicalize_path(nil), do: nil
 
   defp canonicalize_path(path) do
-    path
-    |> :binary.replace("\\", "/", [:global])
-    |> Percent.canonicalize(:path)
-    |> decode_dot_segments()
+    path =
+      path
+      |> :binary.replace("\\", "/", [:global])
+      |> Percent.canonicalize(:path)
+
+    if :binary.match(path, "%2e") == :nomatch, do: path, else: decode_dot_segments(path)
   end
 
   # `%2e` stays inside a longer segment. A segment that is only a dot is `.`
@@ -199,39 +210,37 @@ defmodule Crawler.URL do
     trim_optional_slash(base) <> query
   end
 
-  # Drop a segment that is only `.` or `..`. `canonicalize_path/1` already
-  # rewrote a whole-segment `%2e` into those spellings. `...` and `foo%2ehtml`
-  # stay. `%2F` is one segment, not a slash.
+  # Drop a segment that is only `.` or `..` (including percent-encoded forms).
+  # `...` and `foo%2ehtml` stay. `%2F` is one segment, not a slash.
+  defp remove_dot_segments("/" <> rest) do
+    rest
+    |> fold_segments([])
+    |> join_reversed("/")
+  end
+
   defp remove_dot_segments(path) when is_binary(path) do
-    absolute? = String.starts_with?(path, "/")
-
     path
-    |> path_segments(absolute?)
-    |> Enum.reduce([], &push_segment/2)
-    |> finish_dot_segment(final_dot_segment?(path))
-    |> Enum.reverse()
-    |> format_path(absolute?)
+    |> fold_segments([])
+    |> join_reversed("")
   end
 
-  defp path_segments(path, absolute?) do
-    path |> drop_one_leading_slash(absolute?) |> String.split("/")
-  end
+  defp fold_segments(path, acc) do
+    case :binary.split(path, "/") do
+      [segment, rest] ->
+        {acc, _dot?} = push_segment(segment, acc)
+        fold_segments(rest, acc)
 
-  defp finish_dot_segment(segments, true), do: ["" | segments]
-  defp finish_dot_segment(segments, false), do: segments
-
-  defp drop_one_leading_slash("/" <> rest, true), do: rest
-  defp drop_one_leading_slash(path, _absolute?), do: path
-
-  defp final_dot_segment?(path) do
-    path |> String.split("/") |> List.last() |> segment_kind() != :segment
+      [segment] ->
+        {acc, dot?} = push_segment(segment, acc)
+        if dot?, do: ["" | acc], else: acc
+    end
   end
 
   defp push_segment(segment, acc) do
     case segment_kind(segment) do
-      :dot -> acc
-      :dot_dot -> drop_segment(acc)
-      :segment -> [segment | acc]
+      :dot -> {acc, true}
+      :dot_dot -> {drop_segment(acc), true}
+      :segment -> {[segment | acc], false}
     end
   end
 
@@ -239,13 +248,21 @@ defmodule Crawler.URL do
   defp drop_segment([_segment | acc]), do: acc
 
   defp segment_kind("."), do: :dot
+  defp segment_kind("%2e"), do: :dot
   defp segment_kind(".."), do: :dot_dot
+  defp segment_kind("%2e."), do: :dot_dot
+  defp segment_kind(".%2e"), do: :dot_dot
+  defp segment_kind("%2e%2e"), do: :dot_dot
   defp segment_kind(_segment), do: :segment
 
-  defp format_path(segments, absolute?) do
-    body = Enum.join(segments, "/")
-    if absolute?, do: "/" <> body, else: body
-  end
+  defp join_reversed([], prefix), do: prefix
+  defp join_reversed([only], prefix), do: prefix <> only
+  defp join_reversed([last | rest], prefix), do: join_reversed(rest, [last], prefix)
+
+  defp join_reversed([], iodata, prefix), do: IO.iodata_to_binary([prefix | iodata])
+
+  defp join_reversed([head | tail], iodata, prefix),
+    do: join_reversed(tail, [head, "/" | iodata], prefix)
 
   defp reference(link, budget) do
     uri = URI.parse(link)
@@ -329,8 +346,11 @@ defmodule Crawler.URL do
   defp drop_default_port(%URI{scheme: "https", port: 443} = uri), do: %{uri | port: nil}
   defp drop_default_port(uri), do: uri
 
-  defp strip_breaks(url),
-    do: url |> :binary.replace(["\t", "\n", "\r"], "", [:global]) |> :binary.copy()
+  defp strip_breaks(url) do
+    if :binary.match(url, ["\t", "\n", "\r"]) == :nomatch,
+      do: url,
+      else: url |> :binary.replace(["\t", "\n", "\r"], "", [:global]) |> :binary.copy()
+  end
 
   defp trim_c0(url) do
     url
@@ -361,10 +381,14 @@ defmodule Crawler.URL do
   end
 
   defp slash_before_query(url) do
-    {before_hash, hash} = split_piece(url, "#")
-    {before_query, query} = split_piece(before_hash, "?")
-    slashed = :binary.replace(before_query, "\\", "/", [:global])
-    reassemble(slashed, query, hash)
+    if :binary.match(url, "\\") == :nomatch do
+      url
+    else
+      {before_hash, hash} = split_piece(url, "#")
+      {before_query, query} = split_piece(before_hash, "?")
+      slashed = :binary.replace(before_query, "\\", "/", [:global])
+      reassemble(slashed, query, hash)
+    end
   end
 
   defp split_piece(text, separator) do

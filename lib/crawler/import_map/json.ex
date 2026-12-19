@@ -27,7 +27,6 @@ defmodule Crawler.ImportMap.JSON do
   # Of the contents of sources, only the types are read.
   @type_members ~w(sourcesContent)
   @skipped_string {:str, "", 0, 0}
-  @number ~r/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/
 
   @doc """
   Decodes a text. Strings have their spans, and those without escapes are parts of
@@ -287,7 +286,13 @@ defmodule Crawler.ImportMap.JSON do
        when escape in [?", ?\\, ?/, ?b, ?f, ?n, ?r, ?t],
        do: escape(rest, 2, length, remaining, budget)
 
-  defp string(<<"\\u", hex::binary-size(4), rest::binary>>, length, remaining, _escaped?, budget) do
+  defp string(
+         <<"\\u", hex::binary-size(4), rest::binary>>,
+         length,
+         remaining,
+         _escaped?,
+         budget
+       ) do
     case code_unit(hex) do
       {:ok, high} when high in 0xD800..0xDBFF ->
         surrogate_pair(rest, length + 6, remaining - 6, budget)
@@ -338,6 +343,12 @@ defmodule Crawler.ImportMap.JSON do
   defp raw_string(<<char, _::binary>>, length, _remaining) when char in [?", ?\\],
     do: {:ok, length}
 
+  defp raw_string(<<char, rest::binary>>, length, remaining) when char >= 0x20 and char < 0x80 do
+    if remaining == 0,
+      do: {:error, {:limit, :max_string_bytes}},
+      else: raw_string(rest, length + 1, remaining - 1)
+  end
+
   defp raw_string(<<char::utf8, rest::binary>>, length, remaining) when char >= 0x20 do
     bytes = utf8_bytes(char)
 
@@ -382,22 +393,56 @@ defmodule Crawler.ImportMap.JSON do
     with {:ok, budget} <- reserve(budget, Budget.cost(:frame)),
          {:ok, length, budget} <- number_length(input, 0, budget),
          {:ok, budget} <- grow(budget, if(kept?(keep), do: number_words(length), else: 0)) do
-      text = binary_part(input, 0, length)
-
-      case Regex.run(@number, text) do
-        [^text] ->
-          value = if kept?(keep), do: parse_number(text)
-
-          with {:ok, budget} <-
-                 release(budget, Budget.cost(:frame) + length * @number_scratch_per_byte) do
-            {:ok, value, binary_part(input, length, byte_size(input) - length), budget}
-          end
-
-        _ ->
-          {:error, :invalid_json, budget}
-      end
+      finish_number(input, length, budget, keep)
     end
   end
+
+  defp finish_number(input, length, budget, keep) do
+    text = binary_part(input, 0, length)
+
+    if valid_json_number?(text) do
+      value = if kept?(keep), do: parse_number(text)
+
+      with {:ok, budget} <-
+             release(budget, Budget.cost(:frame) + length * @number_scratch_per_byte) do
+        {:ok, value, binary_part(input, length, byte_size(input) - length), budget}
+      end
+    else
+      {:error, :invalid_json, budget}
+    end
+  end
+
+  defp valid_json_number?(<<?-, rest::binary>>), do: json_int(rest)
+  defp valid_json_number?(rest), do: json_int(rest)
+
+  defp json_int(<<?0, rest::binary>>), do: json_frac(rest)
+  defp json_int(<<d, rest::binary>>) when d in ?1..?9, do: json_digits(rest)
+  defp json_int(_rest), do: false
+
+  defp json_digits(<<d, rest::binary>>) when d in ?0..?9, do: json_digits(rest)
+  defp json_digits(rest), do: json_frac(rest)
+
+  defp json_frac(<<?., d, rest::binary>>) when d in ?0..?9, do: json_frac_digits(rest)
+  defp json_frac(<<?., _rest::binary>>), do: false
+  defp json_frac(rest), do: json_exp(rest)
+
+  defp json_frac_digits(<<d, rest::binary>>) when d in ?0..?9, do: json_frac_digits(rest)
+  defp json_frac_digits(rest), do: json_exp(rest)
+
+  defp json_exp(<<>>), do: true
+
+  defp json_exp(<<e, sign, d, rest::binary>>)
+       when e in [?e, ?E] and sign in [?+, ?-] and d in ?0..?9,
+       do: json_exp_digits(rest)
+
+  defp json_exp(<<e, d, rest::binary>>) when e in [?e, ?E] and d in ?0..?9,
+    do: json_exp_digits(rest)
+
+  defp json_exp(_rest), do: false
+
+  defp json_exp_digits(<<>>), do: true
+  defp json_exp_digits(<<d, rest::binary>>) when d in ?0..?9, do: json_exp_digits(rest)
+  defp json_exp_digits(_rest), do: false
 
   # A small integer is in its cell. A digit of a large one takes less than 4 bits.
   defp number_words(length), do: 2 + div(length, 16)
@@ -431,9 +476,23 @@ defmodule Crawler.ImportMap.JSON do
     ArgumentError -> :non_finite
   end
 
-  defp code_unit(hex) do
-    if hex =~ ~r/^[0-9a-fA-F]{4}$/, do: {:ok, String.to_integer(hex, 16)}, else: :error
+  defp code_unit(<<a, b, c, d>>) do
+    with v1 when is_integer(v1) <- hex_nibble(a),
+         v2 when is_integer(v2) <- hex_nibble(b),
+         v3 when is_integer(v3) <- hex_nibble(c),
+         v4 when is_integer(v4) <- hex_nibble(d) do
+      {:ok, v1 * 4096 + v2 * 256 + v3 * 16 + v4}
+    else
+      _error -> :error
+    end
   end
+
+  defp code_unit(_hex), do: :error
+
+  defp hex_nibble(byte) when byte in ?0..?9, do: byte - ?0
+  defp hex_nibble(byte) when byte in ?a..?f, do: byte - ?a + 10
+  defp hex_nibble(byte) when byte in ?A..?F, do: byte - ?A + 10
+  defp hex_nibble(_byte), do: :error
 
   defp skip(<<char, rest::binary>>) when char in [?\s, ?\t, ?\n, ?\r], do: skip(rest)
   defp skip(rest), do: rest

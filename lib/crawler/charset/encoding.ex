@@ -3,7 +3,8 @@ defmodule Crawler.Charset.Encoding do
 
   alias Crawler.Analysis.Budget
 
-  @chunk_bytes 256
+  @min_chunk_bytes 256
+  @max_chunk_bytes 8_192
 
   @utf8_bom <<0xEF, 0xBB, 0xBF>>
   @utf16be_bom <<0xFE, 0xFF>>
@@ -81,27 +82,27 @@ defmodule Crawler.Charset.Encoding do
     decoded
   end
 
-  defp convert(body, offset, _encoding, parts, size, count, owned, budget)
+  defp convert(body, offset, _encoding, [single], size, 1, owned, budget)
        when offset == byte_size(body) do
-    scratch = Budget.cost(:binary) + max(size, owned) + Budget.cost(:list_cell, count)
+    if :binary.referenced_byte_size(single) == size do
+      retained = Budget.cost(:binary) + size
 
-    with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      decoded = parts |> Enum.reverse() |> IO.iodata_to_binary()
-      retained = Budget.cost(:binary) + :binary.referenced_byte_size(decoded)
-
-      with {:ok, budget} <- Budget.settle(budget, scratch, retained),
-           {:ok, budget} <- Budget.refund(budget, owned),
-           do: {:ok, decoded, budget, retained}
+      with {:ok, budget} <- Budget.refund(budget, owned - retained),
+           do: {:ok, single, budget, retained}
+    else
+      finish_chunks([single], size, 1, owned, budget)
     end
   end
 
-  defp convert(body, offset, encoding, parts, size, count, owned, budget) do
-    length = min(@chunk_bytes, byte_size(body) - offset)
-    bound = if match?({:utf16, _}, encoding), do: div(length + 1, 2) * 3 + 3, else: length * 3
+  defp convert(body, offset, _encoding, parts, size, count, owned, budget)
+       when offset == byte_size(body) do
+    finish_chunks(parts, size, count, owned, budget)
+  end
 
-    scratch =
-      Budget.cost(:frame) + Budget.cost(:binary, 3) + bound * 2 +
-        length * (Budget.cost(:binary, 2) + Budget.cost(:list_cell, 2))
+  defp convert(body, offset, encoding, parts, size, count, owned, budget) do
+    remaining = byte_size(body) - offset
+    length = chunk_length(remaining, encoding, budget)
+    scratch = chunk_scratch(length, encoding)
 
     with {:ok, budget} <- Budget.reserve(budget, scratch) do
       chunk = binary_part(body, offset, length)
@@ -126,6 +127,70 @@ defmodule Crawler.Charset.Encoding do
     end
   end
 
+  defp finish_chunks(parts, size, count, owned, budget) do
+    scratch = Budget.cost(:binary) + max(size, owned) + Budget.cost(:list_cell, count)
+
+    with {:ok, budget} <- Budget.reserve(budget, scratch) do
+      decoded =
+        case parts do
+          [single] -> :binary.copy(single)
+          _many -> parts |> Enum.reverse() |> IO.iodata_to_binary()
+        end
+
+      retained = Budget.cost(:binary) + :binary.referenced_byte_size(decoded)
+
+      with {:ok, budget} <- Budget.settle(budget, scratch, retained),
+           {:ok, budget} <- Budget.refund(budget, owned),
+           do: {:ok, decoded, budget, retained}
+    end
+  end
+
+  defp chunk_length(remaining, encoding, budget) do
+    target = min(@max_chunk_bytes, remaining)
+
+    case Budget.available(budget) do
+      :infinity ->
+        align_chunk(target, remaining, encoding)
+
+      available ->
+        bounded = min(target, budgeted_chunk(available, encoding))
+        align_chunk(bounded, remaining, encoding)
+    end
+  end
+
+  defp budgeted_chunk(available, encoding) do
+    overhead = Budget.cost(:frame) + Budget.cost(:binary, 3)
+    room = max(div(available, 2) - overhead, 0)
+    max(div(room, chunk_per_byte(encoding)), @min_chunk_bytes)
+  end
+
+  defp align_chunk(length, remaining, {:utf16, _endian})
+       when length < remaining and length > 2 and rem(length, 2) == 1,
+       do: length - 1
+
+  defp align_chunk(length, _remaining, _encoding), do: length
+
+  defp chunk_per_byte(:windows_1252), do: 12
+
+  defp chunk_per_byte({:utf16, _endian}) do
+    3 + Budget.cost(:binary, 2) + Budget.cost(:list_cell, 2)
+  end
+
+  defp chunk_per_byte(_encoding) do
+    6 + Budget.cost(:binary, 2) + Budget.cost(:list_cell, 2)
+  end
+
+  defp chunk_scratch(length, :windows_1252) do
+    Budget.cost(:frame) + Budget.cost(:binary, 3) + length * 12
+  end
+
+  defp chunk_scratch(length, encoding) do
+    bound = if match?({:utf16, _}, encoding), do: div(length + 1, 2) * 3 + 3, else: length * 3
+
+    Budget.cost(:frame) + Budget.cost(:binary, 3) + bound * 2 +
+      length * (Budget.cost(:binary, 2) + Budget.cost(:list_cell, 2))
+  end
+
   defp convert_chunk(chunk, :windows_1252, _final?) do
     converted = for <<byte <- chunk>>, into: "", do: <<win_codepoint(byte)::utf8>>
     {converted, byte_size(chunk)}
@@ -139,23 +204,36 @@ defmodule Crawler.Charset.Encoding do
   defp replace_invalid(body, encoding, parts, consumed, final?) do
     case :unicode.characters_to_binary(body, encoding, :utf8) do
       utf8 when is_binary(utf8) ->
-        {IO.iodata_to_binary(Enum.reverse([utf8 | parts])), consumed + byte_size(body)}
+        decoded =
+          if parts == [], do: utf8, else: IO.iodata_to_binary(Enum.reverse([utf8 | parts]))
+
+        {decoded, consumed + byte_size(body)}
 
       {:error, good, rest} ->
         tail = drop_bad(rest, encoding)
         next = consumed + byte_size(body) - byte_size(tail)
-        replace_invalid(tail, encoding, [@replacement, good | parts], next, final?)
+        next_parts = [@replacement | prepend_non_empty(good, parts)]
+        replace_invalid(tail, encoding, next_parts, next, final?)
 
       {:incomplete, good, rest} ->
-        if final? do
-          {IO.iodata_to_binary(Enum.reverse([@replacement, good | parts])),
-           consumed + byte_size(body)}
-        else
-          {IO.iodata_to_binary(Enum.reverse([good | parts])),
-           consumed + byte_size(body) - byte_size(rest)}
-        end
+        finish_incomplete(body, good, rest, parts, consumed, final?)
     end
   end
+
+  defp finish_incomplete(body, good, _rest, parts, consumed, true) do
+    next_parts = [@replacement | prepend_non_empty(good, parts)]
+    {IO.iodata_to_binary(Enum.reverse(next_parts)), consumed + byte_size(body)}
+  end
+
+  defp finish_incomplete(body, good, rest, parts, consumed, false) do
+    decoded =
+      if parts == [], do: good, else: IO.iodata_to_binary(Enum.reverse([good | parts]))
+
+    {decoded, consumed + byte_size(body) - byte_size(rest)}
+  end
+
+  defp prepend_non_empty(<<>>, parts), do: parts
+  defp prepend_non_empty(piece, parts), do: [piece | parts]
 
   defp drop_bad(<<_, rest::binary>>, :utf8), do: rest
   defp drop_bad(<<_, _, rest::binary>>, {:utf16, _endian}), do: rest

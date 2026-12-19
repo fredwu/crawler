@@ -28,6 +28,30 @@ defmodule Crawler.Analysis.Regions do
     end
   end
 
+  @doc """
+  Fast value-span lookup for a built attribute region whose decoded size matches
+  `expected_size`, avoiding entity decoding and `SourceRegion` construction.
+  """
+  def attribute_value_span(%{regions: regions} = analysis, id, expected_size) do
+    case record(analysis, id) do
+      {parent, tag_index, attr_index, ^expected_size} ->
+        document = regions[parent]
+
+        case Tags.attribute_value_span(
+               document.facts.tags,
+               document.source,
+               tag_index,
+               attr_index
+             ) do
+          {_at, _len} = span -> {:ok, span}
+          _other -> :fallback
+        end
+
+      _other ->
+        :fallback
+    end
+  end
+
   @doc "The size of the source of a region, or nil. No tag is read."
   def size(%{regions: regions} = analysis, id) do
     case regions[id] do
@@ -74,9 +98,16 @@ defmodule Crawler.Analysis.Regions do
     min(Enum.sum(reads), (analysis.limits.max_depth + 1) * Enum.max(reads, fn -> 0 end))
   end
 
+  defp build(document, id, tag, 0) do
+    build_attribute(document, id, tag, hd(tag.attributes))
+  end
+
   defp build(document, id, tag, number) do
     attribute = tag |> HTMLSpans.active_attributes(:html) |> Enum.at(number)
+    build_attribute(document, id, tag, attribute)
+  end
 
+  defp build_attribute(document, id, tag, attribute) do
     %SourceRegion{
       id: id,
       source: attribute.decoded,
@@ -89,12 +120,8 @@ defmodule Crawler.Analysis.Regions do
     }
   end
 
-  defp facts(name, source) when name in ["srcset", "imagesrcset"] do
-    {:ok, spans, _budget} =
-      Srcset.spans_result(source, Crawler.Analysis.Budget.unlimited())
-
-    spans
-  end
+  defp facts(name, source) when name in ["srcset", "imagesrcset"],
+    do: Srcset.spans_fast(source)
 
   defp facts("content", source) do
     case HTMLRefresh.target(source) do
@@ -125,7 +152,7 @@ defmodule Crawler.Analysis.Regions do
     |> Tags.stream(document.source)
     |> Enum.reduce_while({acc, places, children, -length(tags.headers)}, fn
       tag, {acc, places, children, number} ->
-        {built, places} = take_places(places, document, tag, number, [])
+        {built, places} = take_places(places, document, tag, nil, number, [])
         {own, children} = take_children(children, tag.span, [])
         {step, acc} = fun.(tag, merge(built, own), acc)
         {step, {acc, places, children, number + 1}}
@@ -152,6 +179,112 @@ defmodule Crawler.Analysis.Regions do
     |> elem(0)
   end
 
+  @doc """
+  Lazy variant of `walk/4` for callback grouping: yields `{tag_loader, place_refs, own, acc}`
+  without parsing HTML tags or constructing attribute `SourceRegion` structs unless needed.
+  """
+  def walk_lazy(analysis, %SourceRegion{facts: %{tags: %Tags{} = tags}} = document, acc, fun) do
+    places = document_places(analysis, document)
+    children = Enum.map(document.children, &analysis.regions[&1])
+
+    case walk_lazy_headers(
+           tags.headers,
+           document.id,
+           places,
+           children,
+           -length(tags.headers),
+           acc,
+           fun
+         ) do
+      {:halt, acc} ->
+        acc
+
+      {:cont, acc, places, children} ->
+        walk_lazy_index(tags.index, document, tags, places, children, 0, acc, fun)
+    end
+  end
+
+  def walk_lazy(analysis, %SourceRegion{facts: %{tags: tags}} = document, acc, fun) do
+    children = Enum.map(document.children, &analysis.regions[&1])
+
+    tags
+    |> Enum.reduce_while({acc, children}, fn
+      %{closing?: true}, state ->
+        {:cont, state}
+
+      %{in_template?: true}, state ->
+        {:cont, state}
+
+      tag, {acc, children} ->
+        {own, children} = take_children(children, tag.span, [])
+        {step, acc} = fun.(fn -> tag end, [], own, acc)
+        {step, {acc, children}}
+    end)
+    |> elem(0)
+  end
+
+  defp walk_lazy_headers([], _doc_id, places, children, _number, acc, _fun),
+    do: {:cont, acc, places, children}
+
+  defp walk_lazy_headers([tag | rest], doc_id, places, children, number, acc, fun) do
+    {place_refs, places} = take_place_refs(places, doc_id, number, [])
+    {own, children} = take_children(children, tag.span, [])
+
+    case fun.(fn -> tag end, place_refs, own, acc) do
+      {:cont, acc} ->
+        walk_lazy_headers(rest, doc_id, places, children, number + 1, acc, fun)
+
+      {:halt, acc} ->
+        {:halt, acc}
+    end
+  end
+
+  defp walk_lazy_index(<<>>, _document, _tags, _places, _children, _number, acc, _fun), do: acc
+
+  defp walk_lazy_index(
+         <<start::32, length::32, _content::32, _flags, rest::binary>>,
+         document,
+         tags,
+         places,
+         children,
+         number,
+         acc,
+         fun
+       ) do
+    {place_refs, places} = take_place_refs(places, document.id, number, [])
+    {own, children} = take_children(children, {start, length}, [])
+    tag_loader = fn -> Tags.at(tags, document.source, number) end
+
+    case fun.(tag_loader, place_refs, own, acc) do
+      {:cont, acc} ->
+        walk_lazy_index(rest, document, tags, places, children, number + 1, acc, fun)
+
+      {:halt, acc} ->
+        acc
+    end
+  end
+
+  defp take_place_refs(
+         <<id::32, parent::32, tag::32, attribute::32, _size::32, rest::binary>> = places,
+         parent,
+         number,
+         taken
+       ) do
+    if tag == number,
+      do: take_place_refs(rest, parent, number, [{id, attribute} | taken]),
+      else: {Enum.reverse(taken), places}
+  end
+
+  defp take_place_refs(
+         <<_place::binary-size(@record), rest::binary>>,
+         parent,
+         number,
+         taken
+       ),
+       do: take_place_refs(rest, parent, number, taken)
+
+  defp take_place_refs(<<>>, _parent, _number, taken), do: {Enum.reverse(taken), <<>>}
+
   # A document and what is in it have numbers that follow each other, up to `last`.
   defp document_places(%{places: places}, %{id: id, facts: %{tags: %Tags{last: last}}}) do
     from = first(places, id)
@@ -163,21 +296,41 @@ defmodule Crawler.Analysis.Regions do
          <<id::32, parent::32, tag::32, attribute::32, _size::32, rest::binary>> = places,
          %{id: parent} = document,
          found,
+         active,
          number,
          taken
        ) do
     if tag == number do
-      taken = [build(document, id, found, attribute) | taken]
-      take_places(rest, document, found, number, taken)
+      {region, active} = build_place(document, id, found, active, attribute)
+      take_places(rest, document, found, active, number, [region | taken])
     else
       {Enum.reverse(taken), places}
     end
   end
 
-  defp take_places(<<_place::binary-size(@record), rest::binary>>, document, tag, number, taken),
-    do: take_places(rest, document, tag, number, taken)
+  defp take_places(
+         <<_place::binary-size(@record), rest::binary>>,
+         document,
+         tag,
+         active,
+         number,
+         taken
+       ),
+       do: take_places(rest, document, tag, active, number, taken)
 
-  defp take_places(<<>>, _document, _tag, _number, taken), do: {Enum.reverse(taken), <<>>}
+  defp take_places(<<>>, _document, _tag, _active, _number, taken),
+    do: {Enum.reverse(taken), <<>>}
+
+  defp build_place(document, id, tag, active, 0),
+    do: {build_attribute(document, id, tag, hd(tag.attributes)), active}
+
+  defp build_place(document, id, tag, nil, attribute) do
+    active = HTMLSpans.active_attributes(tag, :html)
+    {build_attribute(document, id, tag, Enum.at(active, attribute)), active}
+  end
+
+  defp build_place(document, id, tag, active, attribute),
+    do: {build_attribute(document, id, tag, Enum.at(active, attribute)), active}
 
   defp take_children([%{metadata: %{tag: %{span: span}}} = child | rest], span, taken),
     do: take_children(rest, span, [child | taken])

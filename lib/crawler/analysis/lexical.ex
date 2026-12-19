@@ -86,64 +86,179 @@ defmodule Crawler.Analysis.Lexical do
     end
   end
 
+  defp region(source, :html, parent, span, mapping, metadata, depth, state) do
+    with :ok <- Limits.check(byte_size(source), state.limits.max_bytes, :source_bytes),
+         {:ok, budget} <- Budget.grow(state.budget, @region_words, 0, regions: 1),
+         :ok <- Limits.check(state.next + 1, state.limits.max_regions, :source_regions),
+         :ok <- Limits.check(depth, state.limits.max_depth, :source_depth) do
+      html_region(source, parent, span, mapping, metadata, depth, %{state | budget: budget})
+    end
+  end
+
   defp region(source, kind, parent, span, mapping, metadata, depth, state) do
     with :ok <- Limits.check(byte_size(source), state.limits.max_bytes, :source_bytes),
          {:ok, budget} <- Budget.grow(state.budget, @region_words, 0, regions: 1),
          :ok <- Limits.check(state.next + 1, state.limits.max_regions, :source_regions),
          :ok <- Limits.check(depth, state.limits.max_depth, :source_depth),
          {:ok, facts, budget} <-
-           scan(source, kind, Map.put(metadata, :root?, parent == nil), %{state | budget: budget}) do
-      id = state.next
-
-      item = %SourceRegion{
-        id: id,
-        source: source,
-        kind: kind,
-        parent: parent,
-        span: span,
-        mapping: mapping,
-        metadata: metadata,
-        facts: facts
-      }
-
-      scans = Map.update(state.scans, kind, 1, &(&1 + 1))
-
-      state = %{
+           scan(source, kind, Map.put(metadata, :root?, parent == nil), %{
+             state
+             | budget: budget
+           }) do
+      finish_region(source, kind, parent, span, mapping, metadata, facts, depth, %{
         state
-        | budget: budget,
-          next: id + 1,
-          bytes: state.bytes + byte_size(source),
-          scans: scans,
-          regions: Map.put(state.regions, id, item)
-      }
-
-      with {:ok, item, state} <- children(item, depth, state) do
-        {:ok, id, %{state | regions: Map.put(state.regions, id, item)}}
-      end
+        | budget: budget
+      })
     else
       {:error, :invalid_json, budget} ->
         with {:ok, budget} <- Budget.shrink(budget, Budget.growth(budget, state.budget)),
              do: {:error, :invalid_json, budget}
-
-      {:error, reason, _budget} ->
-        {:error, reason}
 
       error ->
         error
     end
   end
 
-  defp scan(source, :html, metadata, state) do
-    with {:ok, headers, budget} <- header_tags(metadata, state),
-         {:ok, tags, budget} <- HTMLSpans.reference_tags_result(source, budget),
-         {:ok, budget} <- Budget.grow(budget, @tags_words) do
+  defp finish_region(source, kind, parent, span, mapping, metadata, facts, depth, state) do
+    id = state.next
+
+    item = %SourceRegion{
+      id: id,
+      source: source,
+      kind: kind,
+      parent: parent,
+      span: span,
+      mapping: mapping,
+      metadata: metadata,
+      facts: facts
+    }
+
+    scans = Map.update(state.scans, kind, 1, &(&1 + 1))
+
+    state = %{
+      state
+      | next: id + 1,
+        bytes: state.bytes + byte_size(source),
+        scans: scans,
+        regions: Map.put(state.regions, id, item)
+    }
+
+    with {:ok, item, state} <- children(item, depth, state) do
+      {:ok, id, %{state | regions: Map.put(state.regions, id, item)}}
+    end
+  end
+
+  # Scans an HTML document and creates its places and child regions in a single tag pass.
+  defp html_region(source, parent, span, mapping, metadata, depth, state) do
+    id = state.next
+
+    item = %SourceRegion{
+      id: id,
+      source: source,
+      kind: :html,
+      parent: parent,
+      span: span,
+      mapping: mapping,
+      metadata: metadata,
+      facts: nil
+    }
+
+    state = %{
+      state
+      | next: id + 1,
+        bytes: state.bytes + byte_size(source),
+        scans: Map.update(state.scans, :html, 1, &(&1 + 1)),
+        regions: Map.put(state.regions, id, item)
+    }
+
+    with {:ok, headers, budget} <- header_tags(Map.put(metadata, :root?, parent == nil), state),
+         {:ok, budget} <- Budget.grow(budget, @tags_words),
+         {:ok, children, state, _number, most} <-
+           reduce_header_tags(headers, item, depth, %{state | budget: budget}),
+         tags = initial_html_tags(headers),
+         {:ok, {tags, children, state, _number, most}, budget} <-
+           HTMLSpans.reduce_tags_result(
+             source,
+             [],
+             state.budget,
+             {tags, children, state, 0, most},
+             &html_tag(&1, &2, &3, item, depth)
+           ) do
       tags = %{
         tags
-        | headers: headers,
-          policy: Enum.reduce(headers, tags.policy, &max(Core.policy_scratch(&1), &2))
+        | index: :binary.copy(tags.index),
+          read: tags.read + most,
+          last: state.next - 1
       }
 
-      {:ok, %{tags: tags, instructions: []}, budget}
+      item = %{item | facts: %{tags: tags, instructions: []}, children: Enum.reverse(children)}
+      {:ok, id, %{state | budget: budget, regions: Map.put(state.regions, id, item)}}
+    end
+  end
+
+  defp initial_html_tags(headers) do
+    %Tags{
+      headers: headers,
+      policy: Enum.reduce(headers, 0, &max(Core.policy_scratch(&1), &2))
+    }
+  end
+
+  defp reduce_header_tags(headers, item, depth, state) do
+    start = {:ok, [], state, -length(headers), 0}
+    Enum.reduce_while(headers, start, &numbered_tag(&1, &2, item, depth))
+  end
+
+  defp html_tag(tag, {tags, children, state, number, most}, budget, item, depth) do
+    case HTMLSpans.reference_attributes(tag) do
+      nil ->
+        {:cont, {tags, children, %{state | budget: budget}, number, most}, budget}
+
+      attributes ->
+        html_reference_tag(
+          tag,
+          attributes,
+          tags,
+          children,
+          state,
+          number,
+          most,
+          budget,
+          item,
+          depth
+        )
+    end
+  end
+
+  defp html_reference_tag(
+         tag,
+         attributes,
+         tags,
+         children,
+         state,
+         number,
+         most,
+         budget,
+         item,
+         depth
+       ) do
+    with {:ok, budget} <- Budget.grow(budget, 0, Tags.record_bytes()) do
+      tags = %{
+        tags
+        | index: Tags.put(tags.index, tag),
+          policy: max(tags.policy, HTMLSpans.policy_scratch(attributes)),
+          read: max(tags.read, HTMLSpans.read_scratch(tag, attributes))
+      }
+
+      kept = HTMLSpans.kept_tag(tag, attributes)
+
+      case tag_children(item, kept, number, depth, %{state | budget: budget, read: 0}) do
+        {:ok, ids, state} ->
+          acc = {tags, Enum.reverse(ids, children), state, number + 1, max(most, state.read)}
+          {:cont, acc, state.budget}
+
+        error ->
+          error
+      end
     end
   end
 
@@ -166,9 +281,7 @@ defmodule Crawler.Analysis.Lexical do
              state.budget
            ) do
       if MediaType.xhtml?(state.opts[:content_type]) do
-        with {:ok, headers, budget} <- header_tags(metadata, %{state | budget: budget}),
-             {:ok, budget} <- Budget.charge(budget, Budget.cost(:list_cell, length(headers))),
-             do: {:ok, %{facts | tags: headers ++ facts.tags}, budget}
+        prepend_xhtml_headers(facts, metadata, %{state | budget: budget})
       else
         {:ok, facts, budget}
       end
@@ -199,7 +312,13 @@ defmodule Crawler.Analysis.Lexical do
     keep = if kind == :import_map, do: :all, else: :read
 
     case JSON.decode_located_result(source, state.budget, keep) do
-      {:error, {:limit, key}, budget}
+      {:ok, decoded, budget} ->
+        {:ok, decoded, budget}
+
+      {:error, :invalid_json, budget} ->
+        {:error, :invalid_json, budget}
+
+      {:error, {:limit, key}, _budget}
       when key in [
              :max_input_bytes,
              :max_depth,
@@ -207,10 +326,10 @@ defmodule Crawler.Analysis.Lexical do
              :max_string_bytes,
              :max_number_bytes
            ] ->
-        {:error, {:limit, {:json, key}}, budget}
+        {:error, {:limit, {:json, key}}}
 
-      result ->
-        result
+      {:error, reason, _budget} ->
+        {:error, reason}
     end
   end
 
@@ -220,23 +339,33 @@ defmodule Crawler.Analysis.Lexical do
         Srcset.spans_result(source, state.budget)
 
       "content" ->
-        scratch = byte_size(source) + Budget.cost(:token)
-
-        with {:ok, budget} <- Budget.reserve(state.budget, scratch) do
-          facts =
-            case HTMLRefresh.target(source) do
-              nil -> []
-              %{url: url, span: {at, len}} -> [{at, len, url}]
-            end
-
-          with {:ok, budget} <-
-                 Budget.grow(budget, @fact_words * length(facts), 0, facts: length(facts)),
-               {:ok, budget} <- Budget.release(budget, scratch),
-               do: {:ok, facts, budget}
-        end
+        scan_refresh_attribute(source, state.budget)
 
       _name ->
         with {:ok, budget} <- Budget.count(state.budget, :facts), do: {:ok, :value, budget}
+    end
+  end
+
+  defp prepend_xhtml_headers(facts, metadata, state) do
+    with {:ok, headers, budget} <- header_tags(metadata, state),
+         {:ok, budget} <- Budget.charge(budget, Budget.cost(:list_cell, length(headers))),
+         do: {:ok, %{facts | tags: headers ++ facts.tags}, budget}
+  end
+
+  defp scan_refresh_attribute(source, budget) do
+    scratch = byte_size(source) + Budget.cost(:token)
+
+    with {:ok, budget} <- Budget.reserve(budget, scratch) do
+      facts =
+        case HTMLRefresh.target(source) do
+          nil -> []
+          %{url: url, span: {at, len}} -> [{at, len, url}]
+        end
+
+      with {:ok, budget} <-
+             Budget.grow(budget, @fact_words * length(facts), 0, facts: length(facts)),
+           {:ok, budget} <- Budget.release(budget, scratch),
+           do: {:ok, facts, budget}
     end
   end
 
@@ -261,88 +390,81 @@ defmodule Crawler.Analysis.Lexical do
         elements ++
           Enum.map(rules, &{"link", [{"href", &1}, {"crawler-speculation-rules", "true"}], []})
 
-      elements
-      |> Enum.reduce_while({:ok, [], budget, 0}, fn {name, attrs, _children},
-                                                    {:ok, tags, budget, index} ->
-        with {:ok, budget} <-
-               Budget.charge(
-                 budget,
-                 Budget.cost(:tag) + Budget.cost(:attribute, length(attrs) + 1) +
-                   Budget.cost(:list_cell, 3 * (length(attrs) + 1)),
-                 facts: length(attrs) + 2
-               ) do
-          attrs =
-            Enum.map(attrs ++ [{"crawler-from-header", "true"}], fn {name, value} ->
-              %{
-                name: name,
-                decoded: value,
-                segments: nil,
-                span: nil,
-                value_span: nil,
-                value: value,
-                namespace_uri: nil
-              }
-            end)
-
-          tag = %{
-            name: name,
-            attributes: attrs,
-            active_attributes: HTMLSpans.attribute_projection(attrs, :html),
-            span: {-index - 1, 0},
-            namespace: :html,
-            closing?: false,
-            in_template?: false,
-            in_shadow_root?: false,
-            self_closing?: true,
-            content_span: nil,
-            xml_base: nil,
-            header?: true
-          }
-
-          {:cont, {:ok, [tag | tags], budget, index + 1}}
-        else
-          error -> {:halt, error}
-        end
-      end)
-      |> case do
-        {:ok, tags, budget, _index} -> {:ok, Enum.reverse(tags), budget}
-        error -> error
-      end
+      build_header_tags(elements, budget)
     end
   end
 
   defp header_tags(_metadata, state), do: {:ok, [], state.budget}
 
-  defp children(%{kind: :html, facts: %{tags: tags}} = item, depth, state) do
-    with {:ok, budget} <- Budget.reserve(state.budget, tags.read),
-         start = {:ok, [], %{state | budget: budget}, -length(tags.headers), 0},
-         {:ok, children, state, _number, facts} <-
-           tags
-           |> Tags.stream(item.source)
-           |> Enum.reduce_while(start, &numbered_tag(&1, &2, item, depth)),
-         {:ok, budget} <- Budget.release(state.budget, tags.read) do
-      tags = %{tags | read: tags.read + facts, last: state.next - 1}
-      facts = %{item.facts | tags: tags}
+  defp build_header_tags(elements, budget) do
+    elements
+    |> Enum.reduce_while({:ok, [], budget, 0}, &build_header_tag/2)
+    |> case do
+      {:ok, tags, budget, _index} -> {:ok, Enum.reverse(tags), budget}
+      error -> error
+    end
+  end
 
-      {:ok, %{item | facts: facts, children: Enum.reverse(children)}, %{state | budget: budget}}
+  defp build_header_tag({name, attrs, _children}, {:ok, tags, budget, index}) do
+    count = length(attrs) + 1
+
+    bytes =
+      Budget.cost(:tag) + Budget.cost(:attribute, count) + Budget.cost(:list_cell, 3 * count)
+
+    case Budget.charge(budget, bytes, facts: count + 1) do
+      {:ok, budget} ->
+        attrs =
+          Enum.map(attrs ++ [{"crawler-from-header", "true"}], fn {attr_name, value} ->
+            %{
+              name: attr_name,
+              decoded: value,
+              segments: nil,
+              span: nil,
+              value_span: nil,
+              value: value,
+              namespace_uri: nil
+            }
+          end)
+
+        tag = %{
+          name: name,
+          attributes: attrs,
+          active_attributes: HTMLSpans.attribute_projection(attrs, :html),
+          span: {-index - 1, 0},
+          namespace: :html,
+          closing?: false,
+          in_template?: false,
+          in_shadow_root?: false,
+          self_closing?: true,
+          content_span: nil,
+          xml_base: nil,
+          header?: true
+        }
+
+        {:cont, {:ok, [tag | tags], budget, index + 1}}
+
+      error ->
+        {:halt, error}
     end
   end
 
   defp children(%{kind: :xml} = item, depth, state) do
-    Enum.reduce_while(item.facts.tags, {:ok, [], state}, fn
-      %{closing?: true}, result ->
-        {:cont, result}
+    result =
+      Enum.reduce_while(item.facts.tags, {:ok, [], state}, fn
+        %{closing?: true}, result ->
+          {:cont, result}
 
-      %{in_template?: true}, result ->
-        {:cont, result}
+        %{in_template?: true}, result ->
+          {:cont, result}
 
-      tag, {:ok, children, state} ->
-        case tag_children(item, tag, nil, depth, state) do
-          {:ok, ids, state} -> {:cont, {:ok, Enum.reverse(ids, children), state}}
-          {:error, _reason} = error -> {:halt, error}
-        end
-    end)
-    |> case do
+        tag, {:ok, children, state} ->
+          case tag_children(item, tag, nil, depth, state) do
+            {:ok, ids, state} -> {:cont, {:ok, Enum.reverse(ids, children), state}}
+            {:error, _reason} = error -> {:halt, error}
+          end
+      end)
+
+    case result do
       {:ok, children, state} -> {:ok, %{item | children: Enum.reverse(children)}, state}
       error -> error
     end
@@ -365,43 +487,51 @@ defmodule Crawler.Analysis.Lexical do
   defp children(item, _depth, state), do: {:ok, item, state}
 
   defp source_map_children(item, depth, state, notes, header) do
-    notes =
-      if is_binary(header) do
-        note = List.last(notes)
-
-        [
-          %{
-            raw: header,
-            at: if(note, do: note.at, else: byte_size(item.source)),
-            len: if(note, do: note.len, else: 0),
-            header?: note == nil
-          }
-        ]
-      else
-        Enum.map(notes, &Map.put(&1, :header?, false))
-      end
-
+    notes = source_map_notes(item, notes, header)
     item = %{item | facts: Map.put(item.facts, :source_map_urls, Enum.map(notes, & &1.raw))}
 
     Enum.reduce_while(notes, {:ok, item, state}, fn note, {:ok, item, state} ->
-      case source_map_child(note, item, depth, state) do
-        {:ok, id, state} ->
-          {:cont, {:ok, %{item | children: item.children ++ [id]}, state}}
-
-        {:error, :invalid_json, budget} ->
-          with {:ok, budget} <- Budget.shrink(budget, Budget.growth(budget, state.budget)) do
-            {:cont, {:ok, item, %{state | budget: budget}}}
-          else
-            error -> {:halt, error}
-          end
-
-        {:skip, budget} ->
-          {:cont, {:ok, item, %{state | budget: budget}}}
-
-        error ->
-          {:halt, error}
-      end
+      add_source_map_child(note, item, depth, state)
     end)
+  end
+
+  defp source_map_notes(item, notes, header) when is_binary(header) do
+    note = List.last(notes)
+
+    [
+      %{
+        raw: header,
+        at: if(note, do: note.at, else: byte_size(item.source)),
+        len: if(note, do: note.len, else: 0),
+        header?: note == nil
+      }
+    ]
+  end
+
+  defp source_map_notes(_item, notes, _header),
+    do: Enum.map(notes, &Map.put(&1, :header?, false))
+
+  defp add_source_map_child(note, item, depth, state) do
+    case source_map_child(note, item, depth, state) do
+      {:ok, id, state} ->
+        {:cont, {:ok, %{item | children: item.children ++ [id]}, state}}
+
+      {:error, :invalid_json, budget} ->
+        recover_invalid_json(item, state, budget)
+
+      {:skip, budget} ->
+        {:cont, {:ok, item, %{state | budget: budget}}}
+
+      error ->
+        {:halt, error}
+    end
+  end
+
+  defp recover_invalid_json(item, state, budget) do
+    case Budget.shrink(budget, Budget.growth(budget, state.budget)) do
+      {:ok, budget} -> {:cont, {:ok, item, %{state | budget: budget}}}
+      error -> {:halt, error}
+    end
   end
 
   defp source_map_child(note, item, depth, state) do
@@ -467,14 +597,16 @@ defmodule Crawler.Analysis.Lexical do
   end
 
   defp attr_children(item, tag, number, attrs, depth, state) do
-    Enum.reduce_while(attrs, {:ok, [], state, 0}, fn attr, {:ok, ids, state, place} ->
-      case attr_child(item, tag, number, attr, place, depth, state) do
-        {:ok, id, state} -> {:cont, {:ok, [id | ids], state, place + 1}}
-        {:ok, state} -> {:cont, {:ok, ids, state, place + 1}}
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
+    result =
+      Enum.reduce_while(attrs, {:ok, [], state, 0}, fn attr, {:ok, ids, state, place} ->
+        case attr_child(item, tag, number, attr, place, depth, state) do
+          {:ok, id, state} -> {:cont, {:ok, [id | ids], state, place + 1}}
+          {:ok, state} -> {:cont, {:ok, ids, state, place + 1}}
+          error -> {:halt, error}
+        end
+      end)
+
+    case result do
       {:ok, ids, state, _place} -> {:ok, Enum.reverse(ids), state}
       error -> error
     end

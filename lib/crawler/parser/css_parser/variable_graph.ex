@@ -4,6 +4,7 @@ defmodule Crawler.Parser.CssParser.VariableGraph do
   alias Crawler.Analysis.Budget
 
   @defaults [max_work: 100_000, max_pictures: 10_000, max_depth: 256]
+  @max_adopt_depth 256
 
   def run_result(sheets, fallbacks?, opts, budget) do
     state = initial(fallbacks?, opts, budget)
@@ -385,48 +386,118 @@ defmodule Crawler.Parser.CssParser.VariableGraph do
   end
 
   # Inputs can arrive from a cache snapshot rather than a lexical ledger. Adopt
-  # their complete backing conservatively; repeated references are overcharged.
+  # their backing conservatively while avoiding repeated charges for shared terms
+  # or sub-binaries from the same backing within a sheet field.
   defp adopt(_term, %{limit: :infinity} = budget), do: budget
 
-  defp adopt(term, budget) when is_binary(term),
-    do: take!(Budget.charge(budget, Budget.cost(:binary) + :binary.referenced_byte_size(term)))
+  defp adopt(sheets, budget) when is_list(sheets) do
+    {budget, _terms} =
+      Enum.reduce(sheets, {budget, MapSet.new()}, fn sheet, {budget, terms} ->
+        budget = take!(Budget.charge(budget, Budget.cost(:list_cell) + Budget.cost(:frame)))
+        adopt_sheet(sheet, budget, terms)
+      end)
 
-  defp adopt([], budget), do: budget
-
-  defp adopt([head | tail], budget) do
-    budget = take!(Budget.charge(budget, Budget.cost(:list_cell) + Budget.cost(:frame)))
-    budget = adopt(head, budget)
-    adopt(tail, budget)
+    budget
   end
 
-  defp adopt(term, budget) when is_map(term) do
-    budget = take!(Budget.charge(budget, 128 + Budget.cost(:map_entry, map_size(term))))
-    adopt_map(:maps.iterator(term), budget)
+  defp adopt(term, budget) do
+    {budget, _terms, _backings} = adopt_term(term, 0, budget, MapSet.new(), MapSet.new())
+    budget
   end
 
-  defp adopt(term, budget) when is_tuple(term) do
-    budget = take!(Budget.charge(budget, 32 + 8 * tuple_size(term)))
-    adopt_tuple(term, 0, budget)
+  defp adopt_sheet(sheet, budget, terms) when is_map(sheet) do
+    budget = take!(Budget.charge(budget, 128 + Budget.cost(:map_entry, map_size(sheet))))
+    adopt_sheet_fields(:maps.iterator(sheet), budget, terms)
   end
 
-  defp adopt(_term, budget), do: budget
+  defp adopt_sheet(other, budget, terms) do
+    {budget, terms, _backings} = adopt_term(other, 1, budget, terms, MapSet.new())
+    {budget, terms}
+  end
 
-  defp adopt_map(iterator, budget) do
+  defp adopt_sheet_fields(iterator, budget, terms) do
     case :maps.next(iterator) do
       :none ->
-        budget
+        {budget, terms}
 
       {key, value, next} ->
-        budget = adopt(key, budget)
-        budget = adopt(value, budget)
-        adopt_map(next, budget)
+        {budget, terms, _backings} = adopt_term(key, 1, budget, terms, MapSet.new())
+        {budget, terms, _backings} = adopt_term(value, 1, budget, terms, MapSet.new())
+        adopt_sheet_fields(next, budget, terms)
     end
   end
 
-  defp adopt_tuple(tuple, index, budget) when index == tuple_size(tuple), do: budget
+  defp adopt_term(_term, depth, _budget, _terms, _backings) when depth > @max_adopt_depth,
+    do: throw({:css_graph_budget, {:limit, :analysis_depth}})
 
-  defp adopt_tuple(tuple, index, budget),
-    do: adopt_tuple(tuple, index + 1, adopt(elem(tuple, index), budget))
+  defp adopt_term(term, _depth, budget, terms, backings) when is_binary(term) do
+    adopt_binary(term, budget, terms, backings)
+  end
+
+  defp adopt_term([], _depth, budget, terms, backings), do: {budget, terms, backings}
+
+  defp adopt_term([head | tail], depth, budget, terms, backings) do
+    budget = take!(Budget.charge(budget, Budget.cost(:list_cell) + Budget.cost(:frame)))
+    {budget, terms, backings} = adopt_term(head, depth + 1, budget, terms, backings)
+    adopt_term(tail, depth, budget, terms, backings)
+  end
+
+  defp adopt_term(term, depth, budget, terms, backings) when is_map(term) do
+    budget = take!(Budget.charge(budget, 128 + Budget.cost(:map_entry, map_size(term))))
+    adopt_map(:maps.iterator(term), depth, budget, terms, backings)
+  end
+
+  defp adopt_term(term, depth, budget, terms, backings) when is_tuple(term) do
+    budget = take!(Budget.charge(budget, 32 + 8 * tuple_size(term)))
+    adopt_tuple(term, 0, depth, budget, terms, backings)
+  end
+
+  defp adopt_term(_term, _depth, budget, terms, backings), do: {budget, terms, backings}
+
+  defp adopt_binary(term, budget, terms, backings) do
+    size = byte_size(term)
+    ref_size = :binary.referenced_byte_size(term)
+
+    cond do
+      ref_size <= 64 ->
+        {take!(Budget.charge(budget, Budget.cost(:binary) + size)), terms, backings}
+
+      MapSet.member?(terms, term) ->
+        {take!(Budget.charge(budget, Budget.cost(:binary))), terms, backings}
+
+      ref_size > size and MapSet.member?(backings, ref_size) ->
+        {take!(Budget.charge(budget, Budget.cost(:binary) + size)), MapSet.put(terms, term),
+         backings}
+
+      true ->
+        budget = take!(Budget.charge(budget, Budget.cost(:binary) + ref_size))
+        backings = if ref_size > size, do: MapSet.put(backings, ref_size), else: backings
+        {budget, MapSet.put(terms, term), backings}
+    end
+  end
+
+  defp adopt_map(iterator, depth, budget, terms, backings) do
+    case :maps.next(iterator) do
+      :none ->
+        {budget, terms, backings}
+
+      {key, value, next} ->
+        {budget, terms, backings} = adopt_term(key, depth + 1, budget, terms, backings)
+        {budget, terms, backings} = adopt_term(value, depth + 1, budget, terms, backings)
+        adopt_map(next, depth, budget, terms, backings)
+    end
+  end
+
+  defp adopt_tuple(tuple, index, _depth, budget, terms, backings)
+       when index == tuple_size(tuple),
+       do: {budget, terms, backings}
+
+  defp adopt_tuple(tuple, index, depth, budget, terms, backings) do
+    {budget, terms, backings} =
+      adopt_term(elem(tuple, index), depth + 1, budget, terms, backings)
+
+    adopt_tuple(tuple, index + 1, depth, budget, terms, backings)
+  end
 
   defp take!({:ok, budget}), do: budget
   defp take!({:error, reason}), do: throw({:css_graph_budget, reason})

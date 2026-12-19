@@ -409,6 +409,13 @@ defmodule Crawler.Charset do
   defp utf16_endian(_body), do: nil
 
   @doc "Whether a body of this type is text, and is converted to UTF-8."
+  def textual?(nil), do: false
+
+  def textual?(type) when is_binary(type) do
+    normalized = MediaType.normalize(type)
+    MediaType.text?(normalized) or MediaType.javascript?(normalized) or xml_document?(normalized)
+  end
+
   def textual?(type) do
     MediaType.text?(type) or MediaType.javascript?(type) or xml_document?(type)
   end
@@ -427,26 +434,26 @@ defmodule Crawler.Charset do
                do: convert(body, recipe, budget, 0, :borrowed)
       end
 
-    with {:ok, converted, budget, owned, ownership} <- converted do
-      declaration =
-        cond do
-          xml_document?(opts[:content_type]) ->
-            HTML.declare_xml_result(converted, budget, cap, owned)
+    with {:ok, converted, budget, owned, ownership} <- converted,
+         {:ok, decoded, budget, owned} <-
+           declare_document(converted, opts[:content_type], budget, cap, owned) do
+      ownership = if :erts_debug.same(decoded, converted), do: ownership, else: :retained
+      {:ok, decoded, budget, owned, ownership}
+    end
+  end
 
-          MediaType.html?(opts[:content_type]) ->
-            HTML.declare_result(converted, budget, cap, owned)
+  defp declare_document(converted, type, budget, cap, owned) do
+    case MediaType.document_mode(type) do
+      :xml ->
+        HTML.declare_xml_result(converted, budget, cap, owned)
 
-          MediaType.css?(opts[:content_type]) ->
-            CSS.declare_result(converted, budget, cap, owned)
+      :html ->
+        HTML.declare_result(converted, budget, cap, owned)
 
-          true ->
-            {:ok, converted, budget, owned}
-        end
-
-      with {:ok, decoded, budget, owned} <- declaration do
-        ownership = if :erts_debug.same(decoded, converted), do: ownership, else: :retained
-        {:ok, decoded, budget, owned, ownership}
-      end
+      nil ->
+        if MediaType.css?(type),
+          do: CSS.declare_result(converted, budget, cap, owned),
+          else: {:ok, converted, budget, owned}
     end
   end
 

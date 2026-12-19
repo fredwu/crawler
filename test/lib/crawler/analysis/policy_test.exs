@@ -1417,8 +1417,8 @@ defmodule Crawler.Analysis.RenderDocumentScopeTraceTest do
   defp escape(source), do: source |> String.replace("<", "&lt;") |> String.replace(">", "&gt;")
 
   defp inspect_bases(expected, fun) do
-    Code.ensure_loaded!(Render)
-    call = {Render, :document_base?, 2}
+    Code.ensure_loaded!(Render.Structural)
+    call = {Render.Structural, :document_base?, 3}
     TraceHelpers.count_calls(call)
 
     try do
@@ -1633,11 +1633,13 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
       source = @base <> @local <> frame(inherited) <> frame(relative) <> frame(independent)
       {analysis, bound, _opts} = prepare(source)
 
+      Code.ensure_loaded!(Render.Structural)
+
       calls = [
-        {{Render, :document_graph, 5}, map_size(analysis.regions)},
-        {{Render, :document_base?, 2}, 1},
-        {{Render, :document_dependency, 5}, 5},
-        {{Render, :inherited_document, 2}, 4},
+        {{Render.Structural, :document_graph, 5}, map_size(analysis.regions)},
+        {{Render.Structural, :document_base?, 3}, 1},
+        {{Render.Structural, :document_dependency, 6}, 5},
+        {{Render.Structural, :inherited_document, 3}, 4},
         {{URL, :resolve_result, 3}, 3},
         {{Budget, :new, 1}, 0}
       ]
@@ -1675,9 +1677,11 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
     assert {:ok, full} = Budget.charge(bound.budget, Budget.available(bound.budget))
     blocked = %{bound | budget: full}
 
+    Code.ensure_loaded!(Render.Structural)
+
     calls = [
-      {Render, :document_graph, 5},
-      {Render, :inherited_document, 2},
+      {Render.Structural, :document_graph, 5},
+      {Render.Structural, :inherited_document, 3},
       {URL, :resolve_result, 3},
       {Budget, :new, 1}
     ]

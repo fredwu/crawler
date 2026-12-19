@@ -8,6 +8,7 @@ defmodule Crawler.HTMLSpans.Tags do
 
   import Bitwise
 
+  alias Crawler.HTMLSpans.Markup
   alias Crawler.HTMLSpans.Util
 
   defstruct index: <<>>, headers: [], policy: 0, read: 0, last: 0
@@ -73,6 +74,14 @@ defmodule Crawler.HTMLSpans.Tags do
       index
 
     tag(source, start, length, content, flags)
+  end
+
+  @doc "Raw value_span of the `attr_index`-th active HTML attribute of tag `number`."
+  def attribute_value_span(%__MODULE__{index: index}, source, number, attr_index) do
+    <<_::binary-size(@record * number), start::32, _length::32, _content::32, _flags, _::binary>> =
+      index
+
+    Markup.attribute_value_span_fast(source, start, attr_index, &Util.reference_attribute_name?/1)
   end
 
   defp tag(source, start, length, content, flags) do
