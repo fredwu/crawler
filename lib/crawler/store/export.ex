@@ -1,27 +1,25 @@
 defmodule Crawler.Store.Export do
-  @moduledoc """
-  Pure export state embedded in the Store owner's export record. It owns the
-  Manifest, the pending and staged write descriptors, and per-target discovery.
-
-  The owner supplies canonical Jobs, outcomes, ordered CSS versions and close
-  proofs. This module validates local consistency. It creates no authority and
-  does not establish scheduler quiescence or authorize filesystem promotion.
-  `seal/2` is called only after the owner proves quiescence and excludes
-  admission; `promoted/2` records an already successful promotion.
-
-  Source and metadata payloads stay on disk. Descriptors, helper records and the
-  Manifest share the caller's manifest metadata cap. Pending writes share the
-  existing file and staged-byte caps. A superseded bound version is released
-  when a newer one replaces it. A target that has settled and that no stylesheet
-  can change keeps only what its preparation needs, and one that did not succeed
-  keeps its Manifest record alone. Record tariffs are the structural walk of
-  the export plan measure (Crawler.Export.Plan) without the terms that a record
-  shares with another one of this state, which overcharges the measured heap of
-  these records; they include prepaid ordered-index and optional ring slots.
-  Counters are charged
-  at a fixed width, so a transition that only counts, settles, requeues, or
-  refunds never grows the charge.
-  """
+  @moduledoc false
+  # Pure export state embedded in the Store owner's export record. It owns the
+  # Manifest, the pending and staged write descriptors, and per-target discovery.
+  #
+  # The owner supplies canonical Jobs, outcomes, ordered CSS versions and close
+  # proofs. This module validates local consistency. It creates no authority and
+  # does not establish scheduler quiescence or authorize filesystem promotion.
+  # `seal/2` is called only after the owner proves quiescence and excludes
+  # admission; `promoted/2` records an already successful promotion.
+  #
+  # Source and metadata payloads stay on disk. Descriptors, helper records and
+  # the Manifest share the caller's manifest metadata cap. Pending writes share
+  # the existing file and staged-byte caps. A superseded bound version is
+  # released when a newer one replaces it. A target that has settled and that no
+  # stylesheet can change keeps only what its preparation needs, and one that did
+  # not succeed keeps its Manifest record alone. Record tariffs are the
+  # structural walk of the export plan measure (Crawler.Export.Plan) without the
+  # terms that a record shares with another one of this state, which overcharges
+  # the measured heap of these records; they include prepaid ordered-index and
+  # optional ring slots. Counters are charged at a fixed width, so a transition
+  # that only counts, settles, requeues, or refunds never grows the charge.
 
   alias Crawler.Export.Manifest
   alias Crawler.Export.Plan

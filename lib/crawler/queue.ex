@@ -1,13 +1,12 @@
 defmodule Crawler.Queue do
-  @moduledoc """
-  Owns the queue processes a crawl starts.
-
-  The crawl supervisor starts this process. It starts the queue and shuts those
-  processes down when the crawl stops, including the worker pool and the rate
-  limiter. A queue created outside Crawler has no owner, and `Crawler.stop/1`
-  leaves it running. Stopping the scope that started a queue still shuts that
-  queue down.
-  """
+  @moduledoc false
+  # Owns the queue processes a crawl starts.
+  #
+  # The crawl supervisor starts this process. It starts the queue and shuts those
+  # processes down when the crawl stops, including the worker pool and the rate
+  # limiter. A queue created outside Crawler has no owner, and `Crawler.stop/1`
+  # leaves it running. Stopping the scope that started a queue still shuts that
+  # queue down.
 
   use GenServer
 

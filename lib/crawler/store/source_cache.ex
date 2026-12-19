@@ -1,53 +1,57 @@
 defmodule Crawler.Store.SourceCache do
-  @moduledoc """
-  Pure, owner-funded lexical slots for one existing physical source slot.
-
-  The host fences source/proof/lease liveness and all grants before each call.
-  A candidate is borrowed locally, not permission to transfer or replay it.
-  Payload checks establish bounded shape only. The host supplies a trusted ending
-  certificate and validates the continuing seed floor with Analysis.cached_result/3.
-  The exact private Analysis, including its original allocation seed and headers,
-  is kept unchanged. This module neither validates funding nor constructs seeds.
-
-  `prepaid` asserts host-owned credit for this call only. Retained metadata and
-  workspace are separate from complete entry-copy and binary/semantic receipts.
-  Effects request release of this capsule's ownership; the host must preserve
-  other live ownership of shared receipts and enforce one-shot incoming transfers.
-  No effect directly revokes a Resources grant. Main drops replaced state and
-  consumed effects before reusing workspace or refunding released metadata.
-
-  `caps` contains only `slots`, `waiters`, and complete `key_bytes`. Their sum of
-  counts is at most 134217727; the full metadata tariff must fit a small integer.
-  `bounds` contains only `max_visits` and `max_effects`. A visit handles one slot
-  or indexed obligation; it is not a claim about native tree node visits.
-  `prepaid` contains only `retained_bytes` and `workspace_bytes`, each numeric and
-  scoped to the current call. No field proves a live grant or rolls credit forward.
-
-  Quote workspace is 4096 + 256H, plus 69632 for acquire/evict/publish key measurement.
-  The key walk finishes before index access and structural growth. Transition
-  workspace is the maximum of that quote and 4096 + 256H +
-  256(2H+1)*32V + 1024*32V + 256R + 1024E. H uses live
-  counts plus command growth, capped by the configured historical height bound.
-  R sums current sizes plus one of indexes that can receive an insertion,
-  including nested owner rings; cleanup has R=0. V and E are command-specific
-  visit/effect bounds. Retained metadata M and entry/key backing are not copied
-  into this workspace tariff. The implementation bounds local mutation count
-  by 32 per visit and reports a separate conservative native node work bound.
-  Key comparisons use only bounded keys; twice `key_bytes` per native node is a
-  coarse byte-comparison bound, distinct from logical visits and walker steps.
-
-  Each slot costs 8192 plus twice its bounded complete key measurement; each
-  waiter costs 8192; the fixed root costs 4096. These allowances include request,
-  lease, nested reference-ring and native tree nodes. Records have at most twelve
-  fixed fields; no variable metadata other than the key and bounded receipt lists
-  is retained. Key backing is conservatively charged even when already shared.
-
-  Native indexes use OTP gb_trees. Cleanup deletes or updates existing nodes and
-  cannot rebalance. An acquire also reserves rebalance workspace from the current
-  sizes of only the indexes it may insert into. No old key or payload is copied by
-  owner-local updates. Main must prepay and keep a one-visit cleanup reserve apart
-  from metadata capacity; `cleanup_workspace/1` returns its bound without a walk.
-  """
+  @moduledoc false
+  # Pure, owner-funded lexical slots for one existing physical source slot.
+  #
+  # The host fences source/proof/lease liveness and all grants before each call.
+  # A candidate is borrowed locally, not permission to transfer or replay it.
+  # Payload checks establish bounded shape only. The host supplies a trusted
+  # ending certificate and validates the continuing seed floor with
+  # Analysis.cached_result/3. The exact private Analysis, including its original
+  # allocation seed and headers, is kept unchanged. This module neither validates
+  # funding nor constructs seeds.
+  #
+  # `prepaid` asserts host-owned credit for this call only. Retained metadata and
+  # workspace are separate from complete entry-copy and binary/semantic receipts.
+  # Effects request release of this capsule's ownership; the host must preserve
+  # other live ownership of shared receipts and enforce one-shot incoming
+  # transfers. No effect directly revokes a Resources grant. Main drops replaced
+  # state and consumed effects before reusing workspace or refunding released
+  # metadata.
+  #
+  # `caps` contains only `slots`, `waiters`, and complete `key_bytes`. Their sum
+  # of counts is at most 134217727; the full metadata tariff must fit a small
+  # integer. `bounds` contains only `max_visits` and `max_effects`. A visit
+  # handles one slot or indexed obligation; it is not a claim about native tree
+  # node visits. `prepaid` contains only `retained_bytes` and `workspace_bytes`,
+  # each numeric and scoped to the current call. No field proves a live grant or
+  # rolls credit forward.
+  #
+  # Quote workspace is 4096 + 256H, plus 69632 for acquire/evict/publish key
+  # measurement. The key walk finishes before index access and structural growth.
+  # Transition workspace is the maximum of that quote and 4096 + 256H +
+  # 256(2H+1)*32V + 1024*32V + 256R + 1024E. H uses live counts plus command
+  # growth, capped by the configured historical height bound. R sums current
+  # sizes plus one of indexes that can receive an insertion, including nested
+  # owner rings; cleanup has R=0. V and E are command-specific visit/effect
+  # bounds. Retained metadata M and entry/key backing are not copied into this
+  # workspace tariff. The implementation bounds local mutation count by 32 per
+  # visit and reports a separate conservative native node work bound. Key
+  # comparisons use only bounded keys; twice `key_bytes` per native node is a
+  # coarse byte-comparison bound, distinct from logical visits and walker steps.
+  #
+  # Each slot costs 8192 plus twice its bounded complete key measurement; each
+  # waiter costs 8192; the fixed root costs 4096. These allowances include
+  # request, lease, nested reference-ring and native tree nodes. Records have at
+  # most twelve fixed fields; no variable metadata other than the key and bounded
+  # receipt lists is retained. Key backing is conservatively charged even when
+  # already shared.
+  #
+  # Native indexes use OTP gb_trees. Cleanup deletes or updates existing nodes
+  # and cannot rebalance. An acquire also reserves rebalance workspace from the
+  # current sizes of only the indexes it may insert into. No old key or payload
+  # is copied by owner-local updates. Main must prepay and keep a one-visit
+  # cleanup reserve apart from metadata capacity; `cleanup_workspace/1` returns
+  # its bound without a walk.
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget

@@ -1,10 +1,9 @@
 defmodule Crawler.Parser.ScriptReferences do
-  @moduledoc """
-  Discovers script references from shared lexical facts.
-
-  The former rewrite/2 API has been removed. Bind occurrences and render through
-  Crawler.Analysis to select explicit local targets or safe online destinations.
-  """
+  @moduledoc false
+  # Discovers script references from shared lexical facts.
+  #
+  # Bind occurrences and render through Crawler.Analysis to select explicit local
+  # targets or safe online destinations.
 
   alias Crawler.Analysis.Budget
   alias Crawler.ImportMap

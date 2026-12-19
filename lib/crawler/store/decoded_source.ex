@@ -1,50 +1,53 @@
 defmodule Crawler.Store.DecodedSource do
-  @moduledoc """
-  Pure custody of one physical decoded source. Candidates are borrowed, host-local
-  values, never authority to send or adopt a body or its decoder checkpoint.
-
-  The host prepays the COMPLETE immutable capsule copy and backing, retains live
-  current-holder receipts before transfer, and checks current eleven limits and
-  the complete original decoder floor before reuse. Receipt capacity is not a
-  decoder certificate. This module never resets or reconstructs a Budget.
-
-  `caps.pending` bounds waiters only. One producer is included in fixed root cost.
-  `caps.context_bytes` is an explicit host metadata bound, with no default.
-  Both are positive integers at most 134217727. Metadata is 4096 root bytes plus
-  complete measured context bytes, plus 1024 per waiter. Payload funding is
-  separate; the capsule pointer is retained exactly once without copying it.
-
-  Each quote needs funded workspace BEFORE walking/comparing supplied context.
-  Context workspace is 201216: 65536 continuation bytes, 512*(256+1) bounded
-  pending/native frames, and 4096 fixed call/result bytes. A structural safety
-  walk rejects functions before Retained can materialize an unbounded environment
-  list, returning {:limit, :decoded_source_context_term}. This internal resource
-  boundary does not validate header semantics or transform supported nested terms.
-  Both walks cap depth/work and run
-  separately. Complete real Retained measurement precedes exact comparison.
-
-  For H=min(current waiters+growth,2*bits(pending cap)+2), structural workspace is
-  4096+256*A+1024*L+256*E+256*R. Insert plus tail update uses A=2H+1,L=2,R=n+1;
-  removal plus neighbour updates uses A=4H+1,L=2,R=0. Other commands have no
-  native-node or waiter-record allocations. E<=1. Context and structural phases
-  use their maximum, never a whole-cache/key/payload copy. OTP nodes are 40 bytes;
-  256/node includes stack, rebalance borrowed pairs/list cells and node overlap.
-  Rebalance uses current n+1, never future capacity. Cleanup needs no context
-  walk, insertion or new retained credit. The host keeps cleanup_workspace/1
-  prepaid separately and defers refunds/releases until obsolete frames end.
-
-  A waiter record plus native node is at most 96 structural bytes and six
-  conservatively charged 64-byte references, below 1024. Fixed root structures
-  are at most 1024 bytes plus 32 such references and nine receipt-list cells,
-  below 4096. All index keys/links are scalar references, not contexts or URLs.
-
-  `requirements*` only quotes; numeric prepaid fields are host assertions, not
-  Resources proofs. Refusals preserve exact state and produce no effects/debit.
-  Stale/rejected incoming capsules remain host-owned, with no release effects.
-  Publication accepts once; later publication returns :already_published.
-  Recorded producer/waiter lease conflicts are rejected. The host retains the
-  canonical execution binding after an obligation leaves this helper.
-  """
+  @moduledoc false
+  # Pure custody of one physical decoded source. Candidates are borrowed,
+  # host-local values, never authority to send or adopt a body or its decoder
+  # checkpoint.
+  #
+  # The host prepays the COMPLETE immutable capsule copy and backing, retains
+  # live current-holder receipts before transfer, and checks current eleven
+  # limits and the complete original decoder floor before reuse. Receipt capacity
+  # is not a decoder certificate. This module never resets or reconstructs a
+  # Budget.
+  #
+  # `caps.pending` bounds waiters only. One producer is included in fixed root
+  # cost. `caps.context_bytes` is an explicit host metadata bound, with no
+  # default. Both are positive integers at most 134217727. Metadata is 4096 root
+  # bytes plus complete measured context bytes, plus 1024 per waiter. Payload
+  # funding is separate; the capsule pointer is retained exactly once without
+  # copying it.
+  #
+  # Each quote needs funded workspace BEFORE walking/comparing supplied context.
+  # Context workspace is 201216: 65536 continuation bytes, 512*(256+1) bounded
+  # pending/native frames, and 4096 fixed call/result bytes. A structural safety
+  # walk rejects functions before Retained can materialize an unbounded
+  # environment list, returning {:limit, :decoded_source_context_term}. This
+  # internal resource boundary does not validate header semantics or transform
+  # supported nested terms. Both walks cap depth/work and run separately.
+  # Complete real Retained measurement precedes exact comparison.
+  #
+  # For H=min(current waiters+growth,2*bits(pending cap)+2), structural workspace
+  # is 4096+256*A+1024*L+256*E+256*R. Insert plus tail update uses A=2H+1,L=2,
+  # R=n+1; removal plus neighbour updates uses A=4H+1,L=2,R=0. Other commands
+  # have no native-node or waiter-record allocations. E<=1. Context and
+  # structural phases use their maximum, never a whole-cache/key/payload copy.
+  # OTP nodes are 40 bytes; 256/node includes stack, rebalance borrowed
+  # pairs/list cells and node overlap. Rebalance uses current n+1, never future
+  # capacity. Cleanup needs no context walk, insertion or new retained credit.
+  # The host keeps cleanup_workspace/1 prepaid separately and defers
+  # refunds/releases until obsolete frames end.
+  #
+  # A waiter record plus native node is at most 96 structural bytes and six
+  # conservatively charged 64-byte references, below 1024. Fixed root structures
+  # are at most 1024 bytes plus 32 such references and nine receipt-list cells,
+  # below 4096. All index keys/links are scalar references, not contexts or URLs.
+  #
+  # `requirements*` only quotes; numeric prepaid fields are host assertions, not
+  # Resources proofs. Refusals preserve exact state and produce no effects/debit.
+  # Stale/rejected incoming capsules remain host-owned, with no release effects.
+  # Publication accepts once; later publication returns :already_published.
+  # Recorded producer/waiter lease conflicts are rejected. The host retains the
+  # canonical execution binding after an obligation leaves this helper.
 
   alias Crawler.Analysis.Budget
   alias Crawler.Store.Retained

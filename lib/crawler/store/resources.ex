@@ -1,46 +1,51 @@
 defmodule Crawler.Store.Resources do
-  @moduledoc """
-  Pure retained-resource accounting. Store must fence run/lease admission, validate live
-  PIDs, and apply the returned effects before it replies or dispatches another job.
-
-  An arena starts with the credit it is acquired with and may grow, before each
-  reservation that needs more, up to its `:arena_cap` (the execution's worst-case
-  envelope, including all pipeline backing bytes and receipt/holder metadata).
-  Growth draws global and run credit at that moment against `budget`: the
-  external bytes that Store charges outside this ledger, which Store reads
-  live for each transition that can grow an arena. Without a budget an arena
-  does not grow. Growth that exceeds the cap
-  fails with `{:limit, :arena_capacity}`; growth that the budget cannot pay fails
-  with `{:limit, :max_retained_bytes}`. Close refunds unused credit, but does not
-  assert that an executor dropped its references. Release is an explicit
-  assertion that a holder dropped all references for that receipt.
-  Callers must budget complete binary backing (including sub-binary parents), copied
-  analysis structures, and concurrent scratch/snapshots before materializing them.
-
-  External grants are issued before sending backing references. The target checks the
-  protected grant view and execution lease at its mutation boundary, then reports
-  `adopt/3` asynchronously. On abandonment Store revokes the grant before sending the
-  probe. A target must reject a late registration and answer `settle/4` after checking
-  both its retained state and queued registration protocol. No synchronous cache to
-  Store call is needed. Holder DOWN is authoritative even if run authority is gone.
-
-  Effects are `{:monitor, pid}`, `{:demonitor, pid}`,
-  `{:put_arena, arena, lease, executor, run}`, `{:put_grant, ref, lease, pid,
-  run, arena}`, `{:delete_grant, ref, pid}`, `{:revoke_run, run}`,
-  `{:revoke_arena, arena, run}`, `{:abandon, pid, ref, lease}`, and `:credit`.
-  Store coalesces credit wakes and maintains its fitting pending-handle index outside
-  the executor pool. `admission/5` must also guard frontier metadata admission with
-  the bookkeeping of the empty arena an execution starts with (`initial_arena/1`);
-  arenas then grow on demand, so admission does not hold a worst-case envelope.
-  `arena_cost/4` supplies a conservative complete cost (including a new run root). Unknown external bytes
-  are not assumed reclaimable. Admission options must contain normalized numeric
-  limits and non-negative external byte counts. Absent run records are not a stale
-  capability check: Store must reject retired leases before acquiring an arena.
-
-  Every successful transition returns `{result, ledger, effects}`. Errors use
-  `{{:error, reason}, ledger, []}`. Batches return `{{:done | :more, visited}, ...}`.
-  Byte estimates deliberately overcharge map/index/monitor/grant bookkeeping.
-  """
+  @moduledoc false
+  # Pure retained-resource accounting. Store must fence run/lease admission,
+  # validate live PIDs, and apply the returned effects before it replies or
+  # dispatches another job.
+  #
+  # An arena starts with the credit it is acquired with and may grow, before each
+  # reservation that needs more, up to its `:arena_cap` (the execution's
+  # worst-case envelope, including all pipeline backing bytes and receipt/holder
+  # metadata). Growth draws global and run credit at that moment against
+  # `budget`: the external bytes that Store charges outside this ledger, which
+  # Store reads live for each transition that can grow an arena. Without a budget
+  # an arena does not grow. Growth that exceeds the cap fails with
+  # `{:limit, :arena_capacity}`; growth that the budget cannot pay fails with
+  # `{:limit, :max_retained_bytes}`. Close refunds unused credit, but does not
+  # assert that an executor dropped its references. Release is an explicit
+  # assertion that a holder dropped all references for that receipt. Callers must
+  # budget complete binary backing (including sub-binary parents), copied
+  # analysis structures, and concurrent scratch/snapshots before materializing
+  # them.
+  #
+  # External grants are issued before sending backing references. The target
+  # checks the protected grant view and execution lease at its mutation boundary,
+  # then reports `adopt/3` asynchronously. On abandonment Store revokes the grant
+  # before sending the probe. A target must reject a late registration and answer
+  # `settle/4` after checking both its retained state and queued registration
+  # protocol. No synchronous cache to Store call is needed. Holder DOWN is
+  # authoritative even if run authority is gone.
+  #
+  # Effects are `{:monitor, pid}`, `{:demonitor, pid}`,
+  # `{:put_arena, arena, lease, executor, run}`,
+  # `{:put_grant, ref, lease, pid, run, arena}`, `{:delete_grant, ref, pid}`,
+  # `{:revoke_run, run}`, `{:revoke_arena, arena, run}`,
+  # `{:abandon, pid, ref, lease}`, and `:credit`. Store coalesces credit wakes
+  # and maintains its fitting pending-handle index outside the executor pool.
+  # `admission/5` must also guard frontier metadata admission with the
+  # bookkeeping of the empty arena an execution starts with (`initial_arena/1`);
+  # arenas then grow on demand, so admission does not hold a worst-case envelope.
+  # `arena_cost/4` supplies a conservative complete cost (including a new run
+  # root). Unknown external bytes are not assumed reclaimable. Admission options
+  # must contain normalized numeric limits and non-negative external byte counts.
+  # Absent run records are not a stale capability check: Store must reject
+  # retired leases before acquiring an arena.
+  #
+  # Every successful transition returns `{result, ledger, effects}`. Errors use
+  # `{{:error, reason}, ledger, []}`. Batches return `{{:done | :more, visited},
+  # ...}`. Byte estimates deliberately overcharge map/index/monitor/grant
+  # bookkeeping.
 
   @kinds [
     :response,

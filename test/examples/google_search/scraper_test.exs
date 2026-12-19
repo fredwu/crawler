@@ -1,7 +1,6 @@
 defmodule Crawler.Example.GoogleSearch.ScraperTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Example.GoogleSearch.Data
   alias Crawler.Example.GoogleSearch.Scraper
   alias Crawler.Store.Page
 
@@ -12,12 +11,7 @@ defmodule Crawler.Example.GoogleSearch.ScraperTest do
 
   setup do
     initial = %{"kept" => %{url: "https://github.com/kept/project", desc: "Existing project."}}
-
-    data =
-      start_supervised!(%{
-        id: Data,
-        start: {Agent, :start_link, [fn -> initial end, [name: Data]]}
-      })
+    data = start_supervised!({Agent, fn -> initial end})
 
     %{data: data, initial: initial}
   end
@@ -30,7 +24,7 @@ defmodule Crawler.Example.GoogleSearch.ScraperTest do
           "https://github.com/fredwu/crawler",
           "https://github.com:8443/fredwu/crawler"
         ] do
-      page = %Page{url: url, body: @body}
+      page = %Page{url: url, body: @body, opts: %{results_agent: data}}
 
       assert {:ok, ^page} = Scraper.scrape(page)
 
@@ -56,7 +50,7 @@ defmodule Crawler.Example.GoogleSearch.ScraperTest do
           "/github.com/project",
           nil
         ] do
-      page = %Page{url: url, body: @body}
+      page = %Page{url: url, body: @body, opts: %{results_agent: data}}
 
       assert {:ok, ^page} = Scraper.scrape(page)
       assert Agent.get(data, & &1) == initial
@@ -64,7 +58,11 @@ defmodule Crawler.Example.GoogleSearch.ScraperTest do
   end
 
   test "does not parse the body of a rejected host", %{data: data, initial: initial} do
-    page = %Page{url: "https://github.com.evil.test/project", body: :not_html}
+    page = %Page{
+      url: "https://github.com.evil.test/project",
+      body: :not_html,
+      opts: %{results_agent: data}
+    }
 
     assert {:ok, ^page} = Scraper.scrape(page)
     assert Agent.get(data, & &1) == initial

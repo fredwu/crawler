@@ -1,23 +1,23 @@
 defmodule Crawler.Export.Runtime do
-  @moduledoc """
-  Funded staging steps inside one existing canonical Job execution.
-
-  Every write has three steps. `Client.write/6` reserves the Manifest slot and,
-  for an artifact's output, its rendered record. It gives the Store custody of
-  the payload credit before any byte reaches the filesystem. The executor then
-  calls the per-export filesystem directly, bounded by its deadline; the filesystem reports the result to the Store itself before
-  it replies. `Client.written/5` confirms the result. The Store settles the
-  credit on that completion or after verified filesystem shutdown, never on a
-  caller timeout or exit, so no credit is refunded while queued work can run.
-  A write waits for the credit it needs. In the credit mode `:try` it answers
-  `{:unapplied, error}` at once instead, so a caller that holds credit can
-  release some before it sends the write again.
-
-  Render and preparation require a finalizer Job; the Store proves the current
-  claim, closed admission and sealed immutable snapshot. `render_output/5` makes
-  no Store call, so a render helper can run it under its own hold;
-  `stage_output/6` stages that output from the executor.
-  """
+  @moduledoc false
+  # Funded staging steps inside one existing canonical Job execution.
+  #
+  # Every write has three steps. `Client.write/6` reserves the Manifest slot and,
+  # for an artifact's output, its rendered record. It gives the Store custody of
+  # the payload credit before any byte reaches the filesystem. The executor then
+  # calls the per-export filesystem directly, bounded by its deadline; the
+  # filesystem reports the result to the Store itself before it replies.
+  # `Client.written/5` confirms the result. The Store settles the credit on that
+  # completion or after verified filesystem shutdown, never on a caller timeout or
+  # exit, so no credit is refunded while queued work can run. A write waits for
+  # the credit it needs. In the credit mode `:try` it answers `{:unapplied, error}`
+  # at once instead, so a caller that holds credit can release some before it
+  # sends the write again.
+  #
+  # Render and preparation require a finalizer Job; the Store proves the current
+  # claim, closed admission and sealed immutable snapshot. `render_output/5` makes
+  # no Store call, so a render helper can run it under its own hold;
+  # `stage_output/6` stages that output from the executor.
 
   alias Crawler.Deadline
   alias Crawler.Export.Client

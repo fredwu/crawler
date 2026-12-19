@@ -1,12 +1,11 @@
 defmodule Crawler.Fetcher.StagedSource do
-  @moduledoc """
-  Reads a response that the Store gave up from the stage of the run's archive.
-
-  An archive has one version of a response. A job that interprets a response again
-  therefore reads the staged bytes, whose size and digest the plan pins, and goes on
-  with the revision that the archive has. The execution owns what it reads, as it
-  owns a response that nothing else can reuse.
-  """
+  @moduledoc false
+  # Reads a response that the Store gave up from the stage of the run's archive.
+  #
+  # An archive has one version of a response. A job that interprets a response
+  # again therefore reads the staged bytes, whose size and digest the plan pins,
+  # and goes on with the revision that the archive has. The execution owns what it
+  # reads, as it owns a response that nothing else can reuse.
 
   alias Crawler.Export.Client
   alias Crawler.Export.StagedIO

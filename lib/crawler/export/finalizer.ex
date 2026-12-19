@@ -1,13 +1,12 @@
 defmodule Crawler.Export.Finalizer do
-  @moduledoc """
-  One-artifact funded rendering steps over the sealed Manifest eligible set.
-  Copied artifacts are not rendered; the filesystem links them to their sources.
-
-  Execute outside Store. The owner schedules the existing canonical :finalize
-  Job, records exact IO acknowledgements and prepares publication after complete
-  coverage. This module cannot promote, cancel a prepared gate or mark ready.
-  It creates no processes, scheduler or authority checks that replace Store.
-  """
+  @moduledoc false
+  # One-artifact funded rendering steps over the sealed Manifest eligible set.
+  # Copied artifacts are not rendered; the filesystem links them to their sources.
+  #
+  # Execute outside Store. The owner schedules the existing canonical :finalize
+  # Job, records exact IO acknowledgements and prepares publication after complete
+  # coverage. This module cannot promote, cancel a prepared gate or mark ready.
+  # It creates no processes, scheduler or authority checks that replace Store.
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget

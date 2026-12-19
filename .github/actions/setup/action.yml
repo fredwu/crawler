@@ -9,6 +9,14 @@ inputs:
     description: Whether this job saves the dependency build that it made.
     default: 'true'
 
+outputs:
+  otp-version:
+    description: Installed Erlang/OTP version.
+    value: ${{ steps.beam.outputs.otp-version }}
+  elixir-version:
+    description: Installed Elixir version.
+    value: ${{ steps.beam.outputs.elixir-version }}
+
 runs:
   using: composite
   steps:
@@ -31,6 +39,7 @@ runs:
           !_build/*/lib/crawler
         key: ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ steps.beam.outputs.elixir-version }}-build-${{ inputs.environments }}-${{ hashFiles('.tool-versions', 'mix.exs', 'mix.lock', 'config/*.exs') }}
     - name: Install and compile dependencies
+      if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         ENVIRONMENTS: ${{ inputs.environments }}

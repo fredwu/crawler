@@ -1,7 +1,5 @@
 defmodule Crawler.Dispatcher do
-  @moduledoc """
-  Dispatches requests to a queue for crawling.
-  """
+  @moduledoc false
 
   alias Crawler.DispatchPort
   alias Crawler.Options

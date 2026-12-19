@@ -1,15 +1,14 @@
 defmodule Crawler.Store.DB do
-  @moduledoc """
-  The page table: one ETS row per `{url, scope}` page.
-
-  The Store owns and writes the table; any process reads it. Rows are keyed by a
-  number for the scope first, so dropping a scope deletes one key range. A
-  second table gives each scope its number. Its keys compare by exact term
-  equality, as in the Store's maps, so the two agree for every scope on every
-  OTP version: `1` and `1.0` are two scopes, and `0.0` and `-0.0` are one where
-  that OTP version says so. A scope never takes part in a match pattern or an
-  ordered comparison.
-  """
+  @moduledoc false
+  # The page table: one ETS row per `{url, scope}` page.
+  #
+  # The Store owns and writes the table; any process reads it. Rows are keyed by
+  # a number for the scope first, so dropping a scope deletes one key range. A
+  # second table gives each scope its number. Its keys compare by exact term
+  # equality, as in the Store's maps, so the two agree for every scope on every
+  # OTP version: `1` and `1.0` are two scopes, and `0.0` and `-0.0` are one where
+  # that OTP version says so. A scope never takes part in a match pattern or an
+  # ordered comparison.
 
   alias Crawler.Store.Page
 

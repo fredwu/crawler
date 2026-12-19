@@ -1,7 +1,5 @@
 defmodule Crawler.Fetcher.Recorder do
-  @moduledoc """
-  Records information about each crawl for internal use.
-  """
+  @moduledoc false
 
   alias Crawler.Store
 

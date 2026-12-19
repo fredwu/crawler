@@ -1,7 +1,5 @@
 defmodule Crawler.Worker do
-  @moduledoc """
-  Handles the crawl tasks.
-  """
+  @moduledoc false
 
   require Logger
 

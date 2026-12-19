@@ -1,14 +1,10 @@
 defmodule Crawler.Linker do
   @moduledoc """
-  Resolves online HTTP and HTTPS URLs with url/2.
+  Resolves online HTTP and HTTPS URLs with `url/2`.
 
   Managed exports allocate response-aware artifact paths from successful resource
   records. Standalone saves return their acknowledged artifact path. A URL alone
   does not identify a saved artifact.
-
-  The URL-derived offline_url/2 and offline_link/2 APIs and the Snapshot,
-  PathOffliner, and PathFinder helpers have been removed. There is no legacy
-  naming mode.
   """
 
   alias Crawler.URL

@@ -1,10 +1,9 @@
 defmodule Crawler.Parser.JsParser do
-  @moduledoc """
-  Finds literal JavaScript module specifiers in imports and re-exports.
-
-  Decodes string escapes for URL resolution and keeps original byte spans for rewriting.
-  The source goal is `:module`, or `:script` for classic JavaScript.
-  """
+  @moduledoc false
+  # Finds literal JavaScript module specifiers in imports and re-exports.
+  #
+  # Decodes string escapes for URL resolution and keeps original byte spans for
+  # rewriting. The source goal is `:module`, or `:script` for classic JavaScript.
 
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser.Specifiers

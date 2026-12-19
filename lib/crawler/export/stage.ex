@@ -1,36 +1,35 @@
 defmodule Crawler.Export.Stage do
-  @moduledoc """
-  Producer staging under one existing canonical Job and Runtime.
-
-  Call `source/4`, obtain a fresh funded export context, then call `emit_bound`
-  once with the owner's dispatch context. Pass its prepaid occurrence-ID to
-  canonical-target index to `stage/5`. Missing or rejected observations have
-  no target. This module never repeats callbacks or associates targets by URL.
-  The caller retains Prepared, binding-index and Page credit through these calls.
-
-  `refresh/3` consumes one prepaid owner batch. Its producer-local callback
-  receives `(row, replay, credit, consume)`. It calls
-  `consume.(prepared, current_credit, bindings)` synchronously inside its funded
-  frames and returns the Stage scalar result. It releases additional credit only
-  after `consume` ends. It continues the replay capsule's Analysis and
-  Budget when obtaining the current CSS snapshot; it must not analyze again.
-  The caller retains the batch receipt until this consumer frame has ended.
-  The projection grant covers the complete retained-copy quote and an additional
-  structural bound for CSS memberships: eight list cells and two map-entry tariffs
-  per group, plus a frame per query batch and final map. These pay the reverse,
-  split, ID and pair lists and one final membership map. Query replies retain
-  their own grants through consumption. Pair-list accumulation shares its tails;
-  it does not retain successive growing map copies. These are spending quotes
-  against current Resources credit, not a new envelope or Analysis budget seed.
-
-  Each staging writes one metadata ETF. A target's first staging serves as both
-  its lexical and its bound version; a CSS refresh stages only a new bound
-  version, and the Store releases the version it replaces. Discovery records
-  the compact edges with the bound version, so finalization needs no replay to
-  register them.
-
-  Staging acknowledges private metadata, never archive readiness or local paths.
-  """
+  @moduledoc false
+  # Producer staging under one existing canonical Job and Runtime.
+  #
+  # Call `source/4`, obtain a fresh funded export context, then call `emit_bound`
+  # once with the owner's dispatch context. Pass its prepaid occurrence-ID to
+  # canonical-target index to `stage/5`. Missing or rejected observations have
+  # no target. This module never repeats callbacks or associates targets by URL.
+  # The caller retains Prepared, binding-index and Page credit through these calls.
+  #
+  # `refresh/3` consumes one prepaid owner batch. Its producer-local callback
+  # receives `(row, replay, credit, consume)`. It calls
+  # `consume.(prepared, current_credit, bindings)` synchronously inside its funded
+  # frames and returns the Stage scalar result. It releases additional credit only
+  # after `consume` ends. It continues the replay capsule's Analysis and Budget
+  # when obtaining the current CSS snapshot; it must not analyze again. The caller
+  # retains the batch receipt until this consumer frame has ended. The projection
+  # grant covers the complete retained-copy quote and an additional structural
+  # bound for CSS memberships: eight list cells and two map-entry tariffs per
+  # group, plus a frame per query batch and final map. These pay the reverse,
+  # split, ID and pair lists and one final membership map. Query replies retain
+  # their own grants through consumption. Pair-list accumulation shares its tails;
+  # it does not retain successive growing map copies. These are spending quotes
+  # against current Resources credit, not a new envelope or Analysis budget seed.
+  #
+  # Each staging writes one metadata ETF. A target's first staging serves as both
+  # its lexical and its bound version; a CSS refresh stages only a new bound
+  # version, and the Store releases the version it replaces. Discovery records the
+  # compact edges with the bound version, so finalization needs no replay to
+  # register them.
+  #
+  # Staging acknowledges private metadata, never archive readiness or local paths.
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget

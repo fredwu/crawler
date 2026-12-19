@@ -1,34 +1,34 @@
 defmodule Crawler.Export.StagedIO do
-  @moduledoc """
-  Bounded private staging plans, encodings and verified reads. Call from a funded
-  producer or finalizer.
-
-  Plans contain descriptors and the digest of their file, never payloads. A
-  metadata file has its trusted budget capsules, which the digest pins. The
-  owner must reserve Resources credit before sending any backing to a worker.
-  `Funding.validate/4` validates that reservation against the real ledger. At use time,
-  the worker checks the existing protected Authority grant and execution lease.
-  Plans and funding tokens are trusted internal capabilities, not public input.
-  The owner freezes receipt capacities while a Funding token is live. A receipt
-  commit or role change requires a new token; Authority fences grants and leases,
-  not capacity changes. Funding never claims a fresh ledger read at use time.
-
-  Metadata is one uncompressed ETF per staging. It omits the root source binary,
-  which replay re-attaches from the staged source file after verifying its size
-  and digest. The plan is computed once; `encode/5` checks the encoded size
-  against it. The expanded structural tariff of the complete bundle (including
-  the re-attached source) is calculated before encoding, without assuming term
-  sharing. Replay replaces the ended
-  producer's retained allocation charge; it preserves counts, caps, and peak
-  history. Encoded backing and the expanded replacement overlap in one prepaid
-  reservation. These are conservative accounting tariffs, not VM heap measures.
-  The owner must end the producer lifetime before using `replay/3`. A replay
-  capsule needs fresh overlap credit, not the historical producer receipts.
-  Retained credit pays existing structures, backing credit proves borrowed root
-  bytes, and overlap credit pays incremental allocations; the roles never pool.
-  Replay validates both collections, then drops the decoded original collection
-  before render. Its immutable disk copy remains.
-  """
+  @moduledoc false
+  # Bounded private staging plans, encodings and verified reads. Call from a
+  # funded producer or finalizer.
+  #
+  # Plans contain descriptors and the digest of their file, never payloads. A
+  # metadata file has its trusted budget capsules, which the digest pins. The
+  # owner must reserve Resources credit before sending any backing to a worker.
+  # `Funding.validate/4` validates that reservation against the real ledger. At
+  # use time, the worker checks the existing protected Authority grant and
+  # execution lease. Plans and funding tokens are trusted internal capabilities,
+  # not public input. The owner freezes receipt capacities while a Funding token
+  # is live. A receipt commit or role change requires a new token; Authority
+  # fences grants and leases, not capacity changes. Funding never claims a fresh
+  # ledger read at use time.
+  #
+  # Metadata is one uncompressed ETF per staging. It omits the root source binary,
+  # which replay re-attaches from the staged source file after verifying its size
+  # and digest. The plan is computed once; `encode/5` checks the encoded size
+  # against it. The expanded structural tariff of the complete bundle (including
+  # the re-attached source) is calculated before encoding, without assuming term
+  # sharing. Replay replaces the ended producer's retained allocation charge; it
+  # preserves counts, caps, and peak history. Encoded backing and the expanded
+  # replacement overlap in one prepaid reservation. These are conservative
+  # accounting tariffs, not VM heap measures. The owner must end the producer
+  # lifetime before using `replay/3`. A replay capsule needs fresh overlap credit,
+  # not the historical producer receipts. Retained credit pays existing
+  # structures, backing credit proves borrowed root bytes, and overlap credit pays
+  # incremental allocations; the roles never pool. Replay validates both
+  # collections, then drops the decoded original collection before render. Its
+  # immutable disk copy remains.
 
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget

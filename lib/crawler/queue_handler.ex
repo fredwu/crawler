@@ -1,7 +1,5 @@
 defmodule Crawler.QueueHandler do
-  @moduledoc """
-  Handles the queueing of crawl requests.
-  """
+  @moduledoc false
 
   alias Crawler.Queue
   alias Crawler.Store

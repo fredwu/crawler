@@ -2,21 +2,20 @@ defmodule Crawler.HTTP do
   import Kernel, except: [send: 2]
 
   @moduledoc """
-  Project-owned HTTP boundary.
+  Project-owned HTTP boundary used by `Crawler.Fetcher`.
 
   The effective initial request is prepared once. Redirects keep its transport
   settings and rebuild only hop credentials and cookies. Caller headers,
-  authentication, and the caller `Cookie` stay only while the scheme, host, and
-  effective port match the credential origin. Leaving that origin permanently
-  removes caller credentials for this chain, including on an HTTPS downgrade.
+  authentication, and the caller `Cookie` header stay only while the scheme,
+  host, and effective port match the credential origin. Leaving that origin
+  permanently removes caller credentials for the chain, including on an HTTPS
+  downgrade.
 
-  Req's retry step is removed from every prepared request. Retries belong to
-  the fetch layer (`:retries` and `:retrier`).
+  Req's built-in retry step is removed from every prepared request. Retries
+  belong to the fetch layer (`:retries` and `:retrier`).
 
-  `Crawler.Fetcher.Requester` is the only caller. Crawl state is reached only
-  through the port module named in the prepared context. `send_traced/2` also
-  tells whether the adapter produced the last hop's outcome. `send/2` returns
-  `{:ok, response}` or `{:error, reason}`, where `reason` is one of:
+  HTTP operations return `{:ok, response}` or `{:error, reason}`, where
+  `reason` is one of:
 
     * `:stale` - the execution authority was revoked
     * `{:deadline, kind}` - an attempt or run deadline passed

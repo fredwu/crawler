@@ -1,14 +1,13 @@
 defmodule Crawler.Export.Runner do
-  @moduledoc """
-  Finalizes one closed managed export through its admitted canonical Job.
-
-  The caller supplies the original normalized options and the Store export closure
-  result. Preparation registers each target's recorded discovery in bounded
-  Store batches; it does not discover new targets or change bindings. Rendering
-  takes the sealed artifacts in batches too. It links copied artifacts to their staged sources and renders rewritten ones, at
-  most the run's `:workers` at once. Store retains publication and readiness
-  authority.
-  """
+  @moduledoc false
+  # Finalizes one closed managed export through its admitted canonical Job.
+  #
+  # The caller supplies the original normalized options and the Store export
+  # closure result. Preparation registers each target's recorded discovery in
+  # bounded Store batches; it does not discover new targets or change bindings.
+  # Rendering takes the sealed artifacts in batches too. It links copied artifacts
+  # to their staged sources and renders rewritten ones, at most the run's
+  # `:workers` at once. Store retains publication and readiness authority.
 
   alias Crawler.Execution
   alias Crawler.Export.Client

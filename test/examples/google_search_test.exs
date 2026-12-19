@@ -4,8 +4,9 @@ defmodule Crawler.Example.GoogleSearchTest do
   import ExUnit.CaptureIO
 
   alias Crawler.Example.GoogleSearch
-  alias Crawler.Example.GoogleSearch.Data
+  alias Crawler.Example.GoogleSearch.Scraper
   alias Crawler.Store
+  alias Crawler.Store.Page
 
   setup do
     scope = make_ref()
@@ -17,6 +18,7 @@ defmodule Crawler.Example.GoogleSearchTest do
       )
 
     existing_queues = queue_owners()
+    existing_links = linked_pids(self())
 
     Application.put_env(:crawler, :scope, scope)
     Application.put_env(:crawler, :queue, nil)
@@ -26,7 +28,6 @@ defmodule Crawler.Example.GoogleSearchTest do
     on_exit(fn ->
       Enum.each(queue_owners() -- existing_queues, &Crawler.Queue.stop/1)
       Store.drop_scope(scope)
-      if data = Process.whereis(Data), do: Agent.stop(data)
 
       Enum.each(original, fn
         {key, {:ok, value}} -> Application.put_env(:crawler, key, value)
@@ -34,7 +35,7 @@ defmodule Crawler.Example.GoogleSearchTest do
       end)
     end)
 
-    %{scope: scope, existing_queues: existing_queues}
+    %{scope: scope, existing_queues: existing_queues, existing_links: existing_links}
   end
 
   test "returns and prints scraped results, then releases owned resources", context do
@@ -43,6 +44,7 @@ defmodule Crawler.Example.GoogleSearchTest do
     Application.put_env(:crawler, :req_options,
       adapter: fn request ->
         send(parent, {:requested_host, request.url.host})
+        refute Enum.any?(Req.Request.get_header(request, "user-agent"), &(&1 =~ "Firefox"))
 
         body =
           case {request.url.host, request.url.path} do
@@ -57,10 +59,7 @@ defmodule Crawler.Example.GoogleSearchTest do
               """
 
             {"github.com", "/fredwu/crawler"} ->
-              """
-              <div id="repository-container-header"><strong><a>crawler</a></strong></div>
-              <div class="Layout-sidebar"><p class="f4"> A web crawler. </p></div>
-              """
+              project_html("crawler", "A web crawler.")
           end
 
         response(request, body)
@@ -77,6 +76,114 @@ defmodule Crawler.Example.GoogleSearchTest do
     assert_receive {:requested_host, "www.google.com"}
     assert_receive {:requested_host, "github.com"}
     refute_received {:requested_host, _host}
+    assert_cleaned_up(context)
+  end
+
+  test "skips non-HTML and non-binary bodies cleanly", context do
+    {:ok, agent} = Agent.start_link(fn -> %{} end)
+    on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
+
+    html = project_html("crawler", "A web crawler.")
+    url = "https://github.com/fredwu/crawler"
+
+    for {body, content_type} <- [
+          {nil, "text/html"},
+          {{:binary, <<1, 2, 3>>}, "text/html"},
+          {html, "application/json"},
+          {<<0x89, 0x50, 0x4E, 0x47>>, "image/png"}
+        ] do
+      page = %Page{
+        url: url,
+        body: body,
+        opts: %{results_agent: agent, content_type: content_type}
+      }
+
+      assert {:ok, ^page} = Scraper.scrape(page)
+    end
+
+    assert Agent.get(agent, & &1) == %{}
+
+    html_page = %Page{
+      url: url,
+      body: html,
+      opts: %{results_agent: agent, content_type: "text/html; charset=utf-8"}
+    }
+
+    assert {:ok, ^html_page} = Scraper.scrape(html_page)
+
+    assert Agent.get(agent, & &1) == %{
+             "crawler" => %{url: url, desc: "A web crawler."}
+           }
+
+    Agent.stop(agent)
+
+    Application.put_env(:crawler, :req_options, adapter: &non_html_crawl_response/1)
+
+    expected = %{
+      "crawler" => %{url: url, desc: "A web crawler."}
+    }
+
+    capture_io(fn -> assert GoogleSearch.run() == expected end)
+    assert_cleaned_up(context)
+  end
+
+  test "concurrent runs use isolated Agents without global name collisions", context do
+    parent = self()
+    scope_1 = make_ref()
+    scope_2 = make_ref()
+
+    on_exit(fn ->
+      Store.drop_scope(scope_1)
+      Store.drop_scope(scope_2)
+    end)
+
+    task_1 =
+      start_concurrent_run(
+        parent,
+        :run_1,
+        scope_1,
+        "https://search-one.example/results",
+        "https://github.com/fredwu/crawler",
+        "crawler",
+        "First project."
+      )
+
+    task_2 =
+      start_concurrent_run(
+        parent,
+        :run_2,
+        scope_2,
+        "https://search-two.example/results",
+        "https://github.com/elixir-crawly/crawly",
+        "crawly",
+        "Second project."
+      )
+
+    on_exit(fn ->
+      Process.exit(task_1.pid, :kill)
+      Process.exit(task_2.pid, :kill)
+    end)
+
+    assert_receive {:concurrent_waiting, :run_1, handler_1}
+    assert_receive {:concurrent_waiting, :run_2, handler_2}
+    send(handler_1, :release)
+    send(handler_2, :release)
+
+    assert await_task(task_1) == %{
+             "crawler" => %{url: "https://github.com/fredwu/crawler", desc: "First project."}
+           }
+
+    assert await_task(task_2) == %{
+             "crawly" => %{
+               url: "https://github.com/elixir-crawly/crawly",
+               desc: "Second project."
+             }
+           }
+
+    assert Store.pending_count(scope_1) == 0
+    assert Store.inflight_count(scope_1) == 0
+    assert Store.pending_count(scope_2) == 0
+    assert Store.inflight_count(scope_2) == 0
     assert_cleaned_up(context)
   end
 
@@ -108,11 +215,15 @@ defmodule Crawler.Example.GoogleSearchTest do
       if Process.alive?(output), do: StringIO.close(output)
     end)
 
-    assert_receive {:request_waiting, handler, _data, _owners}
+    assert_receive {:request_waiting, handler, _owners}
+    [data] = linked_pids(task.pid) -- [self()]
+    data_ref = Process.monitor(data)
     StringIO.close(output)
     send(handler, :release)
 
-    assert {:error, %ErlangError{}} = Task.await(task, 5_000)
+    assert {:error, %ErlangError{}} = await_task(task)
+    assert_receive {:DOWN, ^data_ref, :process, ^data, _reason}
+    refute Process.alive?(data)
     assert_cleaned_up(context)
   end
 
@@ -134,13 +245,14 @@ defmodule Crawler.Example.GoogleSearchTest do
     # does not wait for.
     hold_at_admission(task.pid)
     send(task.pid, :run)
-    assert_receive {:request_waiting, handler, data, owners}
+    assert_receive {:request_waiting, handler, owners}
     on_exit(fn -> send(handler, :release) end)
+    [data] = linked_pids(task.pid) -- [self()]
     :sys.replace_state(Store, &resume(&1, task.pid))
     [owner] = owners -- context.existing_queues
     monitors = Enum.map([data, owner, handler], &{&1, Process.monitor(&1)})
 
-    Task.await(task, 12_000)
+    await_task(task, 12_000)
 
     Enum.each(monitors, fn {pid, ref} ->
       assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
@@ -175,7 +287,7 @@ defmodule Crawler.Example.GoogleSearchTest do
 
     Application.put_env(:crawler, :req_options,
       adapter: fn request ->
-        send(parent, {:request_waiting, self(), Process.whereis(Data), queue_owners()})
+        send(parent, {:request_waiting, self(), queue_owners()})
 
         receive do
           :release -> response(request, "done")
@@ -184,15 +296,96 @@ defmodule Crawler.Example.GoogleSearchTest do
     )
   end
 
-  defp response(request, body) do
-    {request, Req.Response.new(status: 200, headers: [{"content-type", "text/html"}], body: body)}
+  defp start_concurrent_run(parent, tag, scope, search_url, project_url, name, desc) do
+    adapter = concurrent_adapter(parent, tag, project_url, name, desc)
+
+    Task.async(fn ->
+      {:ok, output} = StringIO.open("")
+      Process.group_leader(self(), output)
+
+      try do
+        GoogleSearch.run(
+          scope: scope,
+          url: search_url,
+          respect_robots: false,
+          req_options: [adapter: adapter]
+        )
+      after
+        StringIO.close(output)
+      end
+    end)
+  end
+
+  defp concurrent_adapter(parent, tag, project_url, name, desc) do
+    project_path = URI.parse(project_url).path
+
+    fn request ->
+      case {request.url.host, request.url.path} do
+        {"github.com", ^project_path} ->
+          response(request, project_html(name, desc))
+
+        _ ->
+          send(parent, {:concurrent_waiting, tag, self()})
+          receive(do: (:release -> :ok))
+          response(request, ~s(<a href="#{project_url}">#{name}</a>))
+      end
+    end
+  end
+
+  defp non_html_crawl_response(request) do
+    case {request.url.host, request.url.path} do
+      {"www.google.com", "/search"} ->
+        response(
+          request,
+          """
+          <a href="https://github.com/fredwu/crawler">crawler</a>
+          <a href="https://github.com/fredwu/crawler.json">json</a>
+          <a href="https://github.com/fredwu/crawler.png">png</a>
+          """
+        )
+
+      {"github.com", "/fredwu/crawler"} ->
+        response(request, project_html("crawler", "A web crawler."))
+
+      {"github.com", "/fredwu/crawler.json"} ->
+        response(request, ~s({"name":"crawler"}), "application/json")
+
+      {"github.com", "/fredwu/crawler.png"} ->
+        response(request, <<0x89, 0x50, 0x4E, 0x47>>, "image/png")
+    end
+  end
+
+  defp project_html(name, desc) do
+    """
+    <div id="repository-container-header"><strong><a>#{name}</a></strong></div>
+    <div class="Layout-sidebar"><p class="f4"> #{desc} </p></div>
+    """
+  end
+
+  defp response(request, body, content_type \\ "text/html") do
+    {request,
+     Req.Response.new(status: 200, headers: [{"content-type", content_type}], body: body)}
+  end
+
+  defp await_task(task, timeout \\ 5_000) do
+    ref = Process.monitor(task.pid)
+    result = Task.await(task, timeout)
+    assert_receive {:DOWN, ^ref, :process, _, _}, 5_000
+    result
   end
 
   defp assert_cleaned_up(context) do
-    refute Process.whereis(Data)
+    assert linked_pids(self()) -- context.existing_links == []
     assert queue_owners() -- context.existing_queues == []
     assert Store.pending_count(context.scope) == 0
     assert Store.inflight_count(context.scope) == 0
+  end
+
+  defp linked_pids(pid) do
+    case Process.info(pid, :links) do
+      {:links, links} -> for link <- links, is_pid(link), do: link
+      nil -> []
+    end
   end
 
   defp queue_owners do

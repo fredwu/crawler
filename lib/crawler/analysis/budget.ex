@@ -1,14 +1,13 @@
 defmodule Crawler.Analysis.Budget do
-  @moduledoc """
-  Pure allocation authority for one analysis pipeline. The input body backing is
-  owned by the caller; additional retained values and overlapping scratch share
-  `max_total_bytes`. Counters are cumulative and are never refunded.
-
-  Data on the process heap is charged by `grow/4`, in words, with the garbage and
-  the room that the heap has while work runs. `begin_work/2` and
-  `finish_work/1` enclose the work of one phase. After it, the retained bytes are
-  only those of the data, and the next phase pays the rest again.
-  """
+  @moduledoc false
+  # Pure allocation authority for one analysis pipeline. The input body backing
+  # is owned by the caller; additional retained values and overlapping scratch
+  # share `max_total_bytes`. Counters are cumulative and are never refunded.
+  #
+  # Data on the process heap is charged by `grow/4`, in words, with the garbage
+  # and the room that the heap has while work runs. `begin_work/2` and
+  # `finish_work/1` enclose the work of one phase. After it, the retained bytes
+  # are only those of the data, and the next phase pays the rest again.
 
   @enforce_keys [:limit, :caps]
   defstruct [

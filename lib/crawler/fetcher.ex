@@ -1,6 +1,6 @@
 defmodule Crawler.Fetcher do
   @moduledoc """
-  Fetches pages and perform tasks on them.
+  Fetches pages and performs crawl fetch-stage tasks on them.
   """
 
   require Logger
@@ -29,13 +29,12 @@ defmodule Crawler.Fetcher do
   @doc """
   Fetches a URL by:
 
-  - checking the depth, URI scheme, and `:url_filter` through `Crawler.Fetcher.Policer`
+  - checking the depth, URI scheme, and `:url_filter` policy
   - honouring `robots.txt` when `:respect_robots` is enabled
-  - recording the URL and its depth through `Crawler.Fetcher.Recorder`
-  - fetching the URL
-  - performing retries upon transient failures through the `:retrier`
-    (`Crawler.Fetcher.Retrier` by default), which receives
-    `Crawler.Fetcher.Retryable` evidence
+  - recording the URL and its depth in `Crawler.Store`
+  - fetching the URL and recording response headers and aliases
+  - retrying transient failures through `:retrier` (`Crawler.Fetcher.Retrier`
+    by default), which receives `Crawler.Fetcher.Retryable` evidence
 
   A direct call acquires one generation when none is supplied and preserves
   the caller's scope, including `nil`. A supplied stale generation is rejected.
@@ -153,6 +152,7 @@ defmodule Crawler.Fetcher do
     end
   end
 
+  @doc false
   def control_request(%{scheduler_mode: :interpret} = opts) do
     with {:ok, response} <- make_request(opts) do
       {:ok, %{response | private: Map.delete(response.private, :crawler_control_sequence)}}

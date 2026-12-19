@@ -4,6 +4,10 @@ defmodule Crawler.Fetcher.Modifier do
   """
 
   defmodule Spec do
+    @moduledoc """
+    Behaviour for modifying request headers and Req options before dispatch.
+    """
+
     @type url :: String.t()
     @type header :: {String.t(), String.t()}
     @type opts :: map

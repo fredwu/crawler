@@ -1,5 +1,12 @@
 defmodule Crawler.Charset do
-  @moduledoc false
+  @moduledoc """
+  Decodes textual response and control-document bytes to UTF-8.
+
+  Encoding selection checks byte-order marks (UTF-8 and UTF-16) first, then the
+  HTTP `Content-Type` charset parameter, and finally in-document declarations
+  (HTML `<meta charset>`, XML encoding declarations, and CSS `@charset`).
+  Non-textual bodies are returned unchanged.
+  """
 
   alias Crawler.Analysis.Budget
   alias Crawler.Charset.CSS
@@ -12,16 +19,29 @@ defmodule Crawler.Charset do
   # Even chunk size so UTF-16 code units align on 2-byte boundaries.
   @control_chunk_bytes 16_384
 
+  @doc """
+  Decodes a textual `body` to UTF-8 using BOM, HTTP headers, or document
+  encoding declarations, returning non-textual bodies unchanged.
+
+  Relevant `opts` keys: `:content_type` and `:headers`.
+  """
   def decode(body, opts) do
     {:ok, decoded, _budget, _ownership} = decode_owned(body, opts, Budget.unlimited(), :infinity)
     decoded
   end
 
+  @doc """
+  Budgeted variant of `decode/2` that enforces `opts[:max_body]` and charges
+  allocations against `budget`.
+
+  Returns `{:ok, decoded, budget}` or `{:error, reason}`.
+  """
   def decode_result(body, opts, budget) do
     with {:ok, decoded, budget, _ownership} <- decode_owned_result(body, opts, budget),
          do: {:ok, decoded, budget}
   end
 
+  @doc false
   def decode_owned_result(body, opts, budget) do
     cap =
       case opts[:max_body] do
@@ -72,7 +92,7 @@ defmodule Crawler.Charset do
 
   @doc """
   Budgeted variant of `control_document/2` enforcing `:max_body`, `:deadline`,
-  and analysis `budget` through `Charset.Encoding.decode_result/3`.
+  and analysis `budget`.
   """
   def control_document_result(body, opts \\ %{}, budget \\ Budget.unlimited())
 

@@ -1,12 +1,12 @@
 defmodule Crawler.Store.Page do
   @moduledoc """
-  An internal struct for keeping the url and content of a crawled page.
+  Struct representing a crawled page's URL, body, options, and metadata.
 
   `fetch_tag` is the reference role of the fetch that first registered the URL.
-  Registrations that are not fetches leave it empty.
+  Registrations that are not fetches leave it `nil`.
 
   `picture_type` is the content type of a fetch that is not a document. It stays
-  empty until that response identifies itself. Document fetches leave it empty.
+  `nil` until that response identifies itself. Document fetches leave it `nil`.
   """
 
   defstruct [

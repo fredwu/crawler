@@ -1,7 +1,5 @@
 defmodule Crawler.Fetcher.Policer do
-  @moduledoc """
-  Checks a series of conditions to determine whether it is okay to continue.
-  """
+  @moduledoc false
 
   alias Crawler.Diagnostics
 

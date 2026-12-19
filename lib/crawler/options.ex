@@ -1,6 +1,25 @@
 defmodule Crawler.Options do
   @moduledoc """
-  Options for the crawler.
+  Default option resolution and normalization for `Crawler.crawl/2`.
+
+  Options may be passed per crawl or configured under the `:crawler`
+  application environment. Core options include:
+
+  - `:workers` (`10`), `:interval` (`0`), `:queue` (`nil`) — concurrency and
+    rate limiting
+  - `:max_depths` (`3`), `:max_pages` (`:infinity`), `:assets` (`[]`),
+    `:javascript_goal` (`:module`), `:encode_uri` (`false`) — discovery scope
+  - `:timeout` (`5_000`), `:retries` (`2`), `:retry_base_delay` (`1_000`),
+    `:max_body` (`10_485_760`), `:respect_robots` (`true`), `:user_agent`,
+    `:req_options` (`[]`) — HTTP fetching and limits
+  - `:allow_private_hosts` (`false`) — allow fetching loopback, link-local, and
+    private network addresses (disabled by default for SSRF protection)
+  - `:allow_unpinned_transport` (`false`) — allow custom Req adapters or
+    options that bypass Crawler's DNS-pinned transport
+  - `:store` (`nil`), `:save_to` (`nil`), `:scope` (`nil`), `:force` (`false`)
+    — storage, archiving, and run isolation
+  - `:url_filter`, `:retrier`, `:modifier`, `:parser`, `:scraper` —
+    customizable behaviour modules
   """
 
   alias Crawler.DispatchPort

@@ -1,0 +1,90 @@
+# Crawl Policy
+
+## SSRF and network safety
+
+Crawler enforces network safety by default across pages, redirects, subresources, `robots.txt`, and sitemaps. These checks cannot be bypassed by a custom `:url_filter`.
+
+### Private-host blocking (`:allow_private_hosts`)
+
+`:allow_private_hosts` defaults to `false`. Unless explicitly enabled, Crawler rejects any URL or resolved address targeting a non-global host with `{:error, {:ssrf_blocked, target}}`:
+
+- Local hostnames: `localhost`, `*.localhost`, and `*.local`
+- Loopback: `127.0.0.0/8` and `::1`
+- RFC 1918 private networks: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+- Link-local and cloud metadata ranges: `169.254.0.0/16` and `fe80::/10`
+- Unspecified addresses: `0.0.0.0/8` and `::`
+- CGNAT: `100.64.0.0/10`
+- IPv6 unique-local addresses (`fc00::/7`, including AWS IPv6 metadata `fd00:ec2::254`)
+- Multicast, reserved, documentation, and benchmarking ranges
+- IPv4-mapped IPv6 (`::ffff:0:0/96`), deprecated IPv4-compatible IPv6, and NAT64 (`64:ff9b::/96`) addresses wrapping any non-global IPv4 address
+
+Set `allow_private_hosts: true` only when intentionally crawling local or private-network targets.
+
+### DNS IP pinning
+
+When both `:allow_private_hosts` and `:allow_unpinned_transport` are `false`, Crawler resolves DNS at the Finch transport boundary before opening a socket:
+
+- If DNS returns no addresses or if **any** returned address is non-global, the request is rejected with `{:error, {:ssrf_blocked, host}}`.
+- Otherwise, Crawler pins the socket connection directly to the validated IP address while preserving the original `Host` header and TLS SNI `hostname`. This prevents DNS rebinding between validation and connection.
+
+### Unpinned transports (`:allow_unpinned_transport`)
+
+`:allow_unpinned_transport` defaults to `false`. Transports that bypass Crawler's socket-level IP pinning are refused with `{:error, {:unpinned_transport, kind}}`:
+
+- Caller-owned `:finch` named pools (`:finch`)
+- Custom `:finch_request` callbacks (`:finch_request`)
+- HTTP proxies configured via `connect_options: [proxy: ...]` (`:proxy`)
+- Custom `:adapter` functions or modules (`:adapter`)
+- Unix domain sockets via `:unix_socket` (`:unix_socket`)
+
+Set `allow_unpinned_transport: true` to opt in to those transports. Doing so delegates connect-time IP pinning to the caller, while URL, redirect-hop, and literal-IP checks remain active unless `allow_private_hosts: true` is also set.
+
+In-memory `plug:` adapters (such as `Req.Test`) do not open network sockets and are exempt from `:allow_unpinned_transport`.
+
+## Robots
+
+With `respect_robots: true` (the default):
+
+- Crawler fetches `robots.txt` once per origin and scope. The product token of `:user_agent` selects the matching rule group.
+- A `4xx` response allows crawling that origin.
+- A `5xx` response or transport failure disallows that origin for `:robots_failure_ttl` milliseconds, after which the next check re-fetches `robots.txt`.
+- Redirects to disallowed URLs are refused.
+- Crawler discovers and crawls sitemaps listed in the seed site's `robots.txt` (sitemap indexes, text lists, and RSS/Atom feeds). Sitemap files do not consume `:max_pages` slots.
+- Page-level `nofollow`, meta robots directives, and `X-Robots-Tag` headers are honoured.
+
+Set `respect_robots: false` to skip robots checks and avoid fetching `robots.txt`.
+
+## Responses
+
+- **Media-type gating**: Crawler interprets each response by its declared media type—stylesheets only for CSS, scripts only for JavaScript, and HTML only when declared as HTML. A response without a `Content-Type` header is not treated as HTML.
+- **Compression**: `gzip` and `deflate` response bodies are decompressed up to `:max_body`.
+- **Character encoding**: Text responses are transcoded to UTF-8 from their BOM, HTTP `charset` parameter, or document declaration before parsing and saving.
+
+## Cookies and credentials
+
+Each crawl scope maintains an isolated cookie jar governed by browser rules:
+
+- Enforces `SameSite` (`Lax` by default), `Secure`, `__Host-` and `__Secure-` cookie prefixes, `Partitioned`, and the request's credentials mode (for example from HTML `crossorigin`).
+- Rebuilds the `Cookie` header from the live jar on every redirect hop.
+- Resetting a scope with `force: true` clears its cookie jar.
+
+### Seed-origin credential isolation
+
+Caller-supplied `Authorization`, custom request headers, and caller `Cookie` headers are sent only while the scheme, host, and effective port match the seed origin. Leaving that origin—including an HTTPS-to-HTTP downgrade or port change—drops those credentials for the remainder of the redirect chain. Crawler does not enable Req's `:redirect_trusted`, and setting it does not widen this policy.
+
+### Inspecting cookie outcomes
+
+Call `Crawler.cookie_outcome(opts)` to inspect cookie-jar activity:
+
+- `{:ok, nil}` before the first cookie save
+- `{:ok, outcome}` for the latest save
+- `{:error, :stale}` for a stopped or replaced run
+
+The redacted `outcome` map contains `:status` (`:ok` or `:limited`), `:processed`, `:expired`, `:evicted`, `:rejected`, `:unprocessed?`, and `:limits`. Cookie values and domains are omitted.
+
+## Redirects
+
+Crawler follows up to 5 redirects per request. Every redirect hop must pass the URL filter, robots policy, and network safety checks before being fetched.
+
+- Pass `req_options: [redirect: false]` to return redirect responses instead of following them.
+- Passing `:follow_redirects` raises `ArgumentError`; use `:redirect`.

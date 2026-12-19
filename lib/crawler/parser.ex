@@ -3,11 +3,11 @@ defmodule Crawler.Parser do
   Parses pages and calls a link handler to handle the detected links.
 
   Text input must be decoded UTF-8. For standalone calls, decode raw response
-  bytes with [`Crawler.Charset.decode/2`](https://github.com/fredwu/crawler/blob/master/lib/crawler/charset.ex#L11) first. Managed callers must use
-  [`Crawler.Charset.decode_result/3`](https://github.com/fredwu/crawler/blob/master/lib/crawler/charset.ex#L16), then pass the decoded source and its returned
-  continuing allocation budget to `Crawler.Analysis.analyze/3`. Keep the same
-  ledger through preparation, binding, and rendering. These facades do not
-  implicitly decode input or reset the managed budget.
+  bytes with `Crawler.Charset.decode/2` first. Managed callers must use
+  `Crawler.Charset.decode_result/3`, then pass the decoded source and its
+  returned continuing allocation budget to `Crawler.Analysis.analyze/3`. Keep
+  the same ledger through preparation, binding, and rendering. These facades do
+  not implicitly decode input or reset the managed budget.
   """
 
   alias Crawler.Analysis
@@ -40,10 +40,10 @@ defmodule Crawler.Parser do
   @doc """
   Parses the links and returns the page.
 
-  Discovered links are sent to `Crawler.Dispatcher`. The scraper module in
-  `page.opts[:scraper]` receives the page after link discovery. Its
-  `scrape/1` result is returned. A tagged Sitemap ingestion error is returned
-  without calling the scraper.
+  Discovered links are dispatched to the crawl queue. The scraper module in
+  `page.opts[:scraper]` receives the page after link discovery, and its
+  `c:Crawler.Scraper.Spec.scrape/1` result is returned. A tagged Sitemap
+  ingestion error is returned without calling the scraper.
 
   A custom parser can use `parse_links/3` with its own link handler. Crawled
   data is also available asynchronously; see the

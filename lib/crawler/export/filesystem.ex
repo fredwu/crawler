@@ -6,78 +6,82 @@ if is_nil(Process.whereis(Mix.State)) do
 end
 
 defmodule Crawler.Export.Filesystem do
-  @moduledoc """
-  Bounded, exclusive filesystem staging under an isolated directory.
-
-  The caller supplies an existing, user-owned root directory without group/other
-  write access. Read access, such as mode 0755, is allowed. Every ancestor must
-  be a real directory owned by the current user or root. Shared writable ancestors
-  require the sticky bit. The caller must ensure no ACL grants extra write access
-  to parents or inherited access to private stage and claim directories.
-  This isolated-ownership policy excludes hostile concurrent local modification;
-  pathname checks do not provide directory-handle or no-follow guarantees.
-
-  `spawn_acquisition/4` claims a fresh managed destination across OS VMs. Keep the
-  reported receipt privately for `recover/1` after the entire owning VM has stopped.
-  Recovery is an explicit capability operation, never a PID/age-based takeover.
-  It only cleans up; it cannot resume writing. Unknown, incomplete, or changed
-  ownership records fail closed and can require manual inspection.
-
-  `reserve/4` reserves bytes and a file slot before a producer materializes data.
-  `write/3` consumes that reservation exactly once. `stage/6` reserves and writes
-  in one deadline-bounded call and reports the result to the acquiring owner
-  before it replies, so completion reaches the owner even if the caller is gone.
-  `link/6` stages an archive file as a hard link to an already staged file whose
-  identity, size, and SHA-256 digest are unchanged, and falls back to a copy when
-  the filesystem refuses the link. `discard/3` removes a staged, unpublished file and refunds its budget.
-  Original sources, metadata, and archive files all count against the disk budget.
-  Reservations are not filesystem preallocation; IO failures (including ENOSPC)
-  remain explicit errors. Journal bytes have their own fixed bound. A failed write
-  poisons publication until the owner aborts.
-
-  The current user ID is cached once per VM and recorded in the receipt;
-  writes and preparation reuse it.
-
-  `prepare/2` seals reservations and writes, validates paths, and journals rename
-  intent in the filesystem worker. Run preparation outside Store. The returned
-  opaque immutable handle captures the selected owner, paths, identities, and a
-  single-use atomic gate. `:owner` defaults to the acquiring process. IO workers
-  may call `abort/1` to abandon staging; only the selected owner may promote or
-  cancel a prepared handle. These handles are capabilities within a trusted VM.
-  `prepared_for?/2` checks the exact recovery receipt and an unused sealed gate
-  locally in that owner, without IO or changing the gate. It does not validate
-  current paths; promotion still performs the fixed final path checks.
-
-  `promote/1` executes in that selected owner, with no filesystem-worker call.
-  Its fixed raw identity checks and direct OTP `:prim_file.rename/2` do not queue
-  work in the file server. Store must call it inside the authoritative commit
-  callback that checks revocation and transitions to ready. `cancel/1` locally
-  closes a prepared handle without IO; the owner then calls `terminate_owned/3`.
-  No process other than the selected owner can use a prepared handle, including
-  after owner death. An OS rename syscall already issued cannot be cancelled.
-  Owner death during that syscall leaves bounded recovery state instead of racing
-  cleanup against the syscall. Recovery after VM termination resolves placement;
-  a `:promoted` recovery result never establishes Store readiness.
-
-  Completed managed claims remain outside the archive and prevent both managed
-  overwrite and standalone intrusion, including nested roots. The private claim
-  registry uses native filesystem names so aliases on case-insensitive and
-  Unicode-normalizing filesystems contend on the same directory entry. The empty
-  registry stays in place to avoid races removing a registry used by another VM.
-
-  `acquire_file/3` claims one standalone file, so its receipt can be retained
-  before publication. It uses the same claim, exclusive staging, budgets, and
-  cleanup for atomic standalone file replacement, and its promotion is a per-file
-  result, never archive readiness. Caller-supplied artifact paths must already exclude credentials;
-  generated staging and recovery IDs are random. This module accepts no URL identity.
-
-  The guarantees cover process/VM failure, not power-loss durability, so no write
-  is fsynced. Exclusive creates, journaled identities, and generated staging names
-  provide the process/VM-failure atomicity. Cleanup
-  never recursively scans a root: it reads at most the bounded journal and visits
-  recorded entries. A crash before an entry is journaled can leave a private
-  orphan; the claim stays locked rather than deleting an unidentified file.
-  """
+  @moduledoc false
+  # Bounded, exclusive filesystem staging under an isolated directory.
+  #
+  # The caller supplies an existing, user-owned root directory without group/other
+  # write access. Read access, such as mode 0755, is allowed. Every ancestor must
+  # be a real directory owned by the current user or root. Shared writable
+  # ancestors require the sticky bit. The caller must ensure no ACL grants extra
+  # write access to parents or inherited access to private stage and claim
+  # directories. This isolated-ownership policy excludes hostile concurrent local
+  # modification; pathname checks do not provide directory-handle or no-follow
+  # guarantees.
+  #
+  # `spawn_acquisition/4` claims a fresh managed destination across OS VMs. Keep
+  # the reported receipt privately for `recover/1` after the entire owning VM has
+  # stopped. Recovery is an explicit capability operation, never a PID/age-based
+  # takeover. It only cleans up; it cannot resume writing. Unknown, incomplete, or
+  # changed ownership records fail closed and can require manual inspection.
+  #
+  # `reserve/4` reserves bytes and a file slot before a producer materializes
+  # data. `write/3` consumes that reservation exactly once. `stage/6` reserves and
+  # writes in one deadline-bounded call and reports the result to the acquiring
+  # owner before it replies, so completion reaches the owner even if the caller is
+  # gone. `link/6` stages an archive file as a hard link to an already staged file
+  # whose identity, size, and SHA-256 digest are unchanged, and falls back to a
+  # copy when the filesystem refuses the link. `discard/3` removes a staged,
+  # unpublished file and refunds its budget. Original sources, metadata, and
+  # archive files all count against the disk budget. Reservations are not
+  # filesystem preallocation; IO failures (including ENOSPC) remain explicit
+  # errors. Journal bytes have their own fixed bound. A failed write poisons
+  # publication until the owner aborts.
+  #
+  # The current user ID is cached once per VM and recorded in the receipt; writes
+  # and preparation reuse it.
+  #
+  # `prepare/2` seals reservations and writes, validates paths, and journals
+  # rename intent in the filesystem worker. Run preparation outside Store. The
+  # returned opaque immutable handle captures the selected owner, paths,
+  # identities, and a single-use atomic gate. `:owner` defaults to the acquiring
+  # process. IO workers may call `abort/1` to abandon staging; only the selected
+  # owner may promote or cancel a prepared handle. These handles are capabilities
+  # within a trusted VM. `prepared_for?/2` checks the exact recovery receipt and
+  # an unused sealed gate locally in that owner, without IO or changing the gate.
+  # It does not validate current paths; promotion still performs the fixed final
+  # path checks.
+  #
+  # `promote/1` executes in that selected owner, with no filesystem-worker call.
+  # Its fixed raw identity checks and direct OTP `:prim_file.rename/2` do not
+  # queue work in the file server. Store must call it inside the authoritative
+  # commit callback that checks revocation and transitions to ready. `cancel/1`
+  # locally closes a prepared handle without IO; the owner then calls
+  # `terminate_owned/3`. No process other than the selected owner can use a
+  # prepared handle, including after owner death. An OS rename syscall already
+  # issued cannot be cancelled. Owner death during that syscall leaves bounded
+  # recovery state instead of racing cleanup against the syscall. Recovery after
+  # VM termination resolves placement; a `:promoted` recovery result never
+  # establishes Store readiness.
+  #
+  # Completed managed claims remain outside the archive and prevent both managed
+  # overwrite and standalone intrusion, including nested roots. The private claim
+  # registry uses native filesystem names so aliases on case-insensitive and
+  # Unicode-normalizing filesystems contend on the same directory entry. The empty
+  # registry stays in place to avoid races removing a registry used by another VM.
+  #
+  # `acquire_file/3` claims one standalone file, so its receipt can be retained
+  # before publication. It uses the same claim, exclusive staging, budgets, and
+  # cleanup for atomic standalone file replacement, and its promotion is a
+  # per-file result, never archive readiness. Caller-supplied artifact paths must
+  # already exclude credentials; generated staging and recovery IDs are random.
+  # This module accepts no URL identity.
+  #
+  # The guarantees cover process/VM failure, not power-loss durability, so no
+  # write is fsynced. Exclusive creates, journaled identities, and generated
+  # staging names provide the process/VM-failure atomicity. Cleanup never
+  # recursively scans a root: it reads at most the bounded journal and visits
+  # recorded entries. A crash before an entry is journaled can leave a private
+  # orphan; the claim stays locked rather than deleting an unidentified file.
 
   use GenServer
 

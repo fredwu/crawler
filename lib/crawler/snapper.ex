@@ -3,7 +3,7 @@ defmodule Crawler.Snapper do
   Publishes one standalone snapshot through the export filesystem boundary.
 
   Text input must be decoded UTF-8. Decode response bytes with
-  [`Crawler.Charset.decode/2`](https://github.com/fredwu/crawler/blob/master/lib/crawler/charset.ex#L11) before calling this module. Opaque binary input is
+  `Crawler.Charset.decode/2` before calling this module. Opaque binary input is
   stored unchanged. HTML output has one UTF-8 byte-order mark; XHTML does not.
 
   Standalone references use resolved online destinations without URL userinfo.
@@ -35,9 +35,9 @@ defmodule Crawler.Snapper do
   @doc """
   Atomically publishes one file below an existing isolated `:save_to` root.
 
-  The caller must supply an opaque `:public_id` accepted by
-  [`Crawler.Export.Paths.artifact/2`](https://github.com/fredwu/crawler/blob/master/lib/crawler/export/paths.ex#L43). The response content type selects the suffix,
-  including `.bin` for an unknown type. Use a distinct ID for each response or
+  The caller must supply an opaque `:public_id` (24 to 64 lowercase ASCII
+  letters and digits). The response content type selects the suffix, including
+  `.bin` for an unknown type. Use a distinct ID for each response or
   interpretation variant. Reusing an ID and content type replaces that file.
 
   Returns `{:ok, %{public_id: id, path: relative_path}}` after publication and
@@ -52,7 +52,8 @@ defmodule Crawler.Snapper do
 
   Managed or stale managed calls return
   `{:error, {:snapshot, :managed_export_required}}` before parsing or writing.
-  A `Prepared` value reuses its authoritative analysis and occurrence collection.
+  A prepared parse value reuses its authoritative analysis and occurrence
+  collection.
 
   An optional `:before_publish` callback runs after staging and before final
   validation and rename. Its return is ignored. Exceptions propagate after

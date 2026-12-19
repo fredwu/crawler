@@ -1,24 +1,25 @@
 defmodule Crawler.Export.Manifest do
-  @moduledoc """
-  Pure, bounded export records. The caller owns run authority and scheduler sealing.
-
-  Target handles are caller-supplied canonical outcomes, never URLs or interpretation
-  IDs inferred here. Source, analysis, and occurrence payloads remain opaque handles.
-  All limits and random public IDs come from the caller; this module has no defaults,
-  processes, filesystem operations, hidden identity generation, or request identity.
-
-  `seal/3` only checks this manifest's records. Its epoch and seal token must be
-  supplied inside the same owner transition that excludes further admission and
-  proves scheduler/CSS/control/producer quiescence. It does not infer that proof.
-
-  The staging envelope accounts for every reserved file, including sources,
-  analysis, archive outputs, and the public manifest. The filesystem owner separately
-  enforces actual writes. Reservations stay charged until `release/2` drops an
-  unpublished staged file that no record references, or the export ends.
-  A record charges what it takes beside the terms that other records have
-  (`Plan.entry`). A write also pays its entry in the filesystem
-  owner. A rendered output is remembered by its target alone.
-  """
+  @moduledoc false
+  # Pure, bounded export records. The caller owns run authority and scheduler
+  # sealing.
+  #
+  # Target handles are caller-supplied canonical outcomes, never URLs or
+  # interpretation IDs inferred here. Source, analysis, and occurrence payloads
+  # remain opaque handles. All limits and random public IDs come from the caller;
+  # this module has no defaults, processes, filesystem operations, hidden identity
+  # generation, or request identity.
+  #
+  # `seal/3` only checks this manifest's records. Its epoch and seal token must be
+  # supplied inside the same owner transition that excludes further admission and
+  # proves scheduler/CSS/control/producer quiescence. It does not infer that proof.
+  #
+  # The staging envelope accounts for every reserved file, including sources,
+  # analysis, archive outputs, and the public manifest. The filesystem owner
+  # separately enforces actual writes. Reservations stay charged until `release/2`
+  # drops an unpublished staged file that no record references, or the export
+  # ends. A record charges what it takes beside the terms that other records have
+  # (`Plan.entry`). A write also pays its entry in the filesystem owner. A
+  # rendered output is remembered by its target alone.
 
   alias Crawler.Export.Paths
   alias Crawler.Export.Plan

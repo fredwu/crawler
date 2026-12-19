@@ -14,14 +14,17 @@ defmodule Crawler do
   use Application
 
   @doc """
-  Crawler is an application that gets started automatically with:
+  Starts the Crawler application supervision tree (`:rest_for_one`):
 
-  - a `Crawler.Store` that owns the page table and other internal data
-  - a supervisor for queues started by the crawler
-  - a task supervisor for the Store's CSS settlement runners
+  - Crawler.QueueTickets: queue ticket broker and worker roster
+  - Crawler.CssRunners: task supervisor for CSS settlement runners
+  - Crawler.ExportDrivers: task supervisor for export finalization drivers
+  - `Crawler.Store`: owns the page table, run authority, and crawl state
+  - Crawler.QueueSupervisor: dynamic supervisor for crawler-managed queues
+  - Crawler.Parser.CssSheets: stylesheet graph and settlement cache
 
-  Queues started by Crawler stop when the Store restarts. CSS runners are
-  temporary tasks that the Store monitors.
+  Queues started by Crawler stop when `Crawler.Store` restarts. CSS runners and
+  export drivers are temporary tasks monitored by the store.
   """
   def start(_type, _args) do
     # OTP 26 code_server crashes the VM when a process is killed while it loads
@@ -83,12 +86,11 @@ defmodule Crawler do
     ]
 
   @doc """
-  Enqueues a crawl, via `Crawler.QueueHandler.enqueue/1`.
+  Enqueues a crawl for `url` with `opts`.
 
-  This is the default crawl behaviour as the queue determines when an actual
-  crawl should happen based on the available workers and the rate limit. The
-  queue kicks off `Crawler.Dispatcher.Worker` which in turn calls
-  `Crawler.crawl_now/1`.
+  This is the default crawl entry point. The queue schedules work according to
+  the configured worker count and rate limit, launching
+  `Crawler.Dispatcher.Worker` which calls `Crawler.crawl_now/1`.
 
   Copying crawl options into a different scope acquires authority for that
   scope. A stale token for the same scope stays stale unless `:force` resets it.
@@ -149,7 +151,7 @@ defmodule Crawler do
   URLs, counters, and in-flight page slots. When the crawl started the queue,
   the queue and the processes it started are shut down. A queue created
   outside Crawler keeps running. Stopping the scope that started a queue
-  shuts that queue down when these options contain its `queue:` and `scope:`.
+  shuts that queue down when these options contain its `:queue` and `:scope`.
   This does not change the caller's exit trapping. Direct fetch options with
   a generation can also stop their run when the scope is `nil`.
   Options from an older generation leave the current run and queue unchanged.

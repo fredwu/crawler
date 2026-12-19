@@ -25,4 +25,4 @@ runs:
       env:
         MIX_TEST_PARTITION: ${{ inputs.partition }}
         PARTITIONS: ${{ inputs.partitions }}
-      run: mix test --partitions "$PARTITIONS"
+      run: mix test --partitions "$PARTITIONS" --no-compile

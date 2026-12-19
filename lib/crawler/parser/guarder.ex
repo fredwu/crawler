@@ -1,7 +1,5 @@
 defmodule Crawler.Parser.Guarder do
-  @moduledoc """
-  Detects whether a page is parsable.
-  """
+  @moduledoc false
 
   alias Crawler.MediaType
 

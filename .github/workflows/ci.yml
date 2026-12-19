@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 defaults:
   run:
     shell: bash
@@ -28,6 +32,10 @@ jobs:
           environments: dev
       - name: Compile development code with warnings as errors
         run: mix compile --force --warnings-as-errors
+      - name: Check module cross-references
+        run: |
+          test "$(mix xref graph --no-compile --format cycles)" = "No cycles found"
+          mix xref graph --no-compile --label compile-connected --fail-above 0
       - name: Check formatting
         run: mix format --check-formatted
       - name: Check Recode
@@ -102,11 +110,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Set up Elixir and dependencies
+        id: setup
         uses: ./.github/actions/setup
         with:
           environments: dev test
+      - name: Restore Dialyzer PLTs
+        id: plt-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: _build/dev/dialyxir_*.plt*
+          key: ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.setup.outputs.otp-version }}-elixir-${{ steps.setup.outputs.elixir-version }}-plt-${{ hashFiles('.tool-versions', 'mix.exs', 'mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.setup.outputs.otp-version }}-elixir-${{ steps.setup.outputs.elixir-version }}-plt-
       - name: Run Dialyzer
         run: mix dialyzer
+      - name: Save Dialyzer PLTs
+        if: steps.plt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: _build/dev/dialyxir_*.plt*
+          key: ${{ steps.plt-cache.outputs.cache-primary-key }}
       - name: Run ten fresh seeded suites
         env:
           MIX_ENV: test

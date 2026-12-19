@@ -2,10 +2,11 @@ defmodule Crawler.Analysis do
   @moduledoc """
   Immutable source facts shared by discovery and rendering.
 
-  `analyze/2` accepts decoded source bytes. Call [`Crawler.Charset.decode/2`](https://github.com/fredwu/crawler/blob/master/lib/crawler/charset.ex#L11) at the
-  response boundary first. `analyze/3` accepts the explicit continuing Budget from
-  a managed decoder; converted root backing remains charged through later phases.
-  Analysis does not acquire crawl authority or admit work.
+  `analyze/2` accepts decoded source bytes. Call `Crawler.Charset.decode/2` at
+  the response boundary first. `analyze/3` accepts the explicit continuing
+  allocation budget from `Crawler.Charset.decode_result/3`; converted root
+  backing remains charged through later phases. Analysis does not acquire crawl
+  authority or admit work.
   Interpretation uses a bounded pure document stylesheet context. Managed callers
   supply already-settled `css_tokens`, optional `css_references`, and `css_revision`
   to bypass local graph resolution. `max_total_bytes` bounds additional retained
@@ -73,6 +74,13 @@ defmodule Crawler.Analysis do
     source_options: %{}
   ]
 
+  @doc """
+  Analyzes decoded UTF-8 `source` bytes into immutable lexical facts.
+
+  Accepts document metadata (`:content_type`, `:headers`, `:fetch_kind`,
+  `:javascript_goal`) and optional analysis or XML limit overrides in `opts`.
+  Returns `{:ok, analysis}` or `{:error, reason}`.
+  """
   def analyze(source, opts \\ [])
 
   def analyze(source, opts) when is_binary(source) do
@@ -84,6 +92,12 @@ defmodule Crawler.Analysis do
 
   def analyze(_source, _opts), do: {:error, :invalid_source}
 
+  @doc """
+  Analyzes decoded UTF-8 `source` bytes on an existing allocation budget `seed`
+  returned by `Crawler.Charset.decode_result/3`.
+
+  Returns `{:ok, analysis}` or `{:error, reason}`.
+  """
   def analyze(source, opts, seed) when is_binary(source) do
     opts = Map.new(opts)
 
@@ -124,7 +138,8 @@ defmodule Crawler.Analysis do
     end
   end
 
-  @doc "Returns the canonical source-mode key on the continuing allocation budget."
+  @doc false
+  # Returns the canonical source-mode key on the continuing allocation budget.
   def lexical_key_result(opts, %Budget{} = budget) do
     opts = Map.new(opts)
     headers = opts[:headers] || []
@@ -153,15 +168,15 @@ defmodule Crawler.Analysis do
 
   def lexical_key_result(_opts, _budget), do: {:error, :invalid_budget_continuation}
 
-  @doc """
-  Adopts a trusted cached analysis into a consumer's continuing seed.
-
-  Supply every normalized numeric Analysis and XML reader limit in `opts`. Any stricter limit
-  fails explicitly; the cached computational proof is not rerun. The cache owner
-  must establish the same physical decoded source and own its backing throughout
-  adoption. Its slot/receipt controls one transfer per consumer. This function
-  charges only the recorded lexical allocation, never the caller-owned root body.
-  """
+  @doc false
+  # Adopts a trusted cached analysis into a consumer's continuing seed.
+  #
+  # Supply every normalized numeric Analysis and XML reader limit in `opts`. Any
+  # stricter limit fails explicitly; the cached computational proof is not rerun.
+  # The cache owner must establish the same physical decoded source and own its
+  # backing throughout adoption. Its slot/receipt controls one transfer per
+  # consumer. This function charges only the recorded lexical allocation, never
+  # the caller-owned root body.
   def cached_result(%__MODULE__{} = analysis, opts, seed) do
     opts = Map.new(opts)
 
@@ -240,11 +255,22 @@ defmodule Crawler.Analysis do
 
   defp cached_allocation(_analysis), do: {:error, :invalid_cached_analysis}
 
+  @doc """
+  Returns the interpreted reference occurrences list for `analysis` under
+  `context`.
+
+  See `occurrences_result/2` for the budgeted collection API used with `bind/2`
+  and `render/4`.
+  """
   def occurrences(%__MODULE__{} = analysis, context \\ %{}) do
     with {:ok, collection} <- occurrences_result(analysis, context),
          do: {:ok, collection.occurrences}
   end
 
+  @doc """
+  Interprets `analysis` under `context` and returns `{:ok, collection}` with its
+  continuing allocation budget, or `{:error, reason}`.
+  """
   def occurrences_result(%__MODULE__{} = analysis, context \\ %{}),
     do:
       occurrences_result(analysis, context, %{
@@ -252,6 +278,10 @@ defmodule Crawler.Analysis do
         budget: analysis.budget
       })
 
+  @doc """
+  Interprets `analysis` under `context`, continuing the budget from
+  `continuation` (such as the collection returned by `css_groups_result/2`).
+  """
   def occurrences_result(%__MODULE__{} = analysis, context, continuation),
     do: Budget.sweeping(fn -> interpret(analysis, context, continuation) end)
 
@@ -267,10 +297,18 @@ defmodule Crawler.Analysis do
     end
   end
 
+  @doc """
+  Returns the stylesheet groups discovered in `analysis` under `context`.
+  """
   def css_groups(%__MODULE__{} = analysis, context \\ %{}) do
     with {:ok, collection} <- css_groups_result(analysis, context), do: {:ok, collection.groups}
   end
 
+  @doc """
+  Extracts stylesheet groups from `analysis` under `context` and returns
+  `{:ok, collection}` with its continuing allocation budget for
+  `occurrences_result/3`.
+  """
   def css_groups_result(%__MODULE__{} = analysis, context \\ %{}) do
     with {:ok, context} <- context_options(analysis, context),
          do: Budget.sweeping(fn -> css_groups_result(analysis, context, analysis.budget) end)
@@ -284,10 +322,18 @@ defmodule Crawler.Analysis do
     end
   end
 
-  @doc "The words of live heap data that work on a collection begins with."
+  @doc false
+  # The words of live heap data that work on a collection begins with.
   def live_heap(_analysis, %{heap: heap}), do: heap
   def live_heap(%__MODULE__{} = analysis, collection), do: Core.live_heap(analysis, collection)
 
+  @doc """
+  Binds each occurrence in `collection` to the target handle returned by
+  `resolver.(occurrence)`.
+
+  Returns `{:ok, bound_collection}` preserving the continuing allocation budget,
+  or `{:error, reason}`.
+  """
   def bind(%{occurrences: refs, budget: budget} = collection, resolver)
       when is_function(resolver, 1) do
     resolver = Budget.unswept(resolver)
@@ -321,6 +367,7 @@ defmodule Crawler.Analysis do
     end
   end
 
+  @doc false
   def continuation_budget(%__MODULE__{} = analysis, continuation),
     do: Core.continuation_budget(analysis, continuation)
 
@@ -371,12 +418,21 @@ defmodule Crawler.Analysis do
     end
   end
 
+  @doc false
   def context_key(context), do: Interpretation.context_key(Map.new(context))
 
+  @doc false
   def css_facts(%__MODULE__{} = analysis) do
     for {id, %{kind: :css, facts: facts}} <- analysis.regions, into: %{}, do: {id, facts}
   end
 
+  @doc """
+  Renders `analysis` by applying `resolver.(occurrence)` to each occurrence in
+  `occurrences`.
+
+  `resolver` returns `{:local, path}`, `{:online, url}`, `:keep`, or
+  `{:error, reason}`. Returns `{:ok, rendered}` or `{:error, reason}`.
+  """
   def render(analysis, occurrences, resolver, opts \\ []) do
     case render_with_stats(analysis, occurrences, resolver, opts) do
       {:ok, source, _stats} -> {:ok, source}
@@ -384,11 +440,18 @@ defmodule Crawler.Analysis do
     end
   end
 
+  @doc """
+  Renders `analysis` like `render/4` and returns `{:ok, rendered, stats}` with
+  render and budget statistics, or `{:error, reason}`.
+  """
   def render_with_stats(%__MODULE__{} = analysis, occurrences, resolver, opts \\ []) do
     resolver = Budget.unswept(resolver)
     Budget.sweeping(fn -> Render.run(analysis, occurrences, resolver, opts) end)
   end
 
+  @doc """
+  Default render resolver that rewrites `occurrence` to `{:online, occurrence.url}`.
+  """
   def online_fallback(occurrence), do: {:online, occurrence.url}
 
   defp source_options(opts) do

@@ -1,32 +1,33 @@
 defmodule Crawler.Store.CreditWaits do
-  @moduledoc """
-  The executions that wait for credit, and the decision that a wait cannot end.
-
-  An execution whose request the ledger refused registers its wait, and asks
-  again from time to time while other work goes on. The Store decides from its
-  state alone when nothing else can help: every open arena of a domain waits, for
-  credit or for the result of another one, and nothing that the Store knows of
-  can still release credit (`quiet?/2`). A domain is the whole Store, or one run
-  that waits for room under its own cap.
-
-  A domain that stalls goes through these steps. Each follows a pass through the
-  Store's mailbox that changed nothing, so what was sent before it has arrived:
-
-    1. The waits may draw into the margin that large growth otherwise leaves.
-    2. Every wait asks again, until all have been refused at this level. A refusal
-       does not count when another execution changed the level meanwhile; the wait
-       then asks alone.
-    3. The caches that no execution uses are given up, and the sources that no job
-       needs. Each turn looks at some of them.
-    4. The oldest wait has its turn: the jobs of younger ones that can run again give
-       way to it. For a time, fewer executions begin (`begins/2`).
-    5. When no job can give way, the oldest wait may draw all that is left.
-    6. Its own job gives way, if it can run again and it does not wait alone.
-    7. The waits that `Crawler.Store.Resources.yields/2` names get the limit.
-
-  Whatever changes the level starts the steps again, so a wait only gets the limit
-  when its request was refused with all that can be released already released.
-  """
+  @moduledoc false
+  # The executions that wait for credit, and the decision that a wait cannot end.
+  #
+  # An execution whose request the ledger refused registers its wait, and asks
+  # again from time to time while other work goes on. The Store decides from its
+  # state alone when nothing else can help: every open arena of a domain waits,
+  # for credit or for the result of another one, and nothing that the Store knows
+  # of can still release credit (`quiet?/2`). A domain is the whole Store, or one
+  # run that waits for room under its own cap.
+  #
+  # A domain that stalls goes through these steps. Each follows a pass through
+  # the Store's mailbox that changed nothing, so what was sent before it has
+  # arrived:
+  #
+  #   1. The waits may draw into the margin that large growth otherwise leaves.
+  #   2. Every wait asks again, until all have been refused at this level. A
+  #      refusal does not count when another execution changed the level
+  #      meanwhile; the wait then asks alone.
+  #   3. The caches that no execution uses are given up, and the sources that no
+  #      job needs. Each turn looks at some of them.
+  #   4. The oldest wait has its turn: the jobs of younger ones that can run
+  #      again give way to it. For a time, fewer executions begin (`begins/2`).
+  #   5. When no job can give way, the oldest wait may draw all that is left.
+  #   6. Its own job gives way, if it can run again and it does not wait alone.
+  #   7. The waits that `Crawler.Store.Resources.yields/2` names get the limit.
+  #
+  # Whatever changes the level starts the steps again, so a wait only gets the
+  # limit when its request was refused with all that can be released already
+  # released.
 
   alias Crawler.Store.Authority
   alias Crawler.Store.CreditLedger

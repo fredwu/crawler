@@ -1,7 +1,5 @@
 defmodule Crawler.Fetcher.HeaderPreparer do
-  @moduledoc """
-  Captures and prepares HTTP response headers.
-  """
+  @moduledoc false
 
   alias Crawler.MediaType
 

@@ -1,11 +1,11 @@
 defmodule Crawler.Scraper do
   @moduledoc """
-  A placeholder module that demonstrates the scraping interface.
+  Default no-op scraper implementing `Crawler.Scraper.Spec`.
   """
 
   defmodule Spec do
     @moduledoc """
-    Spec for defining a scraper.
+    Behaviour for defining a page scraper.
     """
 
     alias Crawler.Store.Page
@@ -23,6 +23,7 @@ defmodule Crawler.Scraper do
   @behaviour __MODULE__.Spec
 
   @doc """
+  Returns `{:ok, page}` unchanged.
   """
   def scrape(%Page{url: _url, body: _body, opts: _opts} = page), do: {:ok, page}
 end

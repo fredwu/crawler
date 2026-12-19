@@ -1,9 +1,7 @@
 defmodule Crawler.Fetcher.Requester do
   import Kernel, except: [send: 2]
 
-  @moduledoc """
-  Makes HTTP requests.
-  """
+  @moduledoc false
 
   alias Crawler.Cookies
   alias Crawler.DispatchPort

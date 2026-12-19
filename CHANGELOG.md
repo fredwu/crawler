@@ -1,5 +1,35 @@
 # Crawler Changelog
 
+## Unreleased
+
+### Breaking
+
+- `:allow_private_hosts` now defaults to `false`. Crawler blocks requests to non-global addresses (loopback, RFC 1918 private networks, link-local and cloud metadata ranges, unspecified, CGNAT, IPv6 unique-local, multicast, and wrapped IPv4-mapped/NAT64 addresses) across pages, redirects, subresources, `robots.txt`, and sitemaps, and pins Finch socket connections to the DNS-validated IP.
+- `:allow_unpinned_transport` now defaults to `false`. Caller-owned `:finch` pools, `:finch_request` callbacks, HTTP proxies, custom `:adapter` functions/modules, and `:unix_socket` transports require explicit opt-in (`plug:` test adapters remain exempt).
+- Remove unused `Crawler.Parser.HtmlParser`, `Crawler.HTMLSpans.parser_source/1`, `Crawler.URL.Host.fold/1`, `Crawler.URL.Host.domain/1`, and `Crawler.Robots.Rules.product_token/1`.
+- Move `:floki` out of production runtime dependencies (`only: [:dev, :test]`).
+
+### Security
+
+- Enforce non-bypassable SSRF protection and DNS IP pinning (preserving the original `Host` header and TLS SNI `hostname`) independent of custom `:url_filter` modules.
+- Harden DoS resource bounds, HTTP protocol compliance, and resource-leak cleanup paths.
+
+### Performance
+
+- Replace Store/Queue contention points with an ETS-backed queue roster and a decoupled Store architecture.
+- Optimize HTML, CSS, JavaScript, sitemap, cookie jar, analysis, and fetcher hot paths.
+- Optimize the managed export pipeline, raw filesystem I/O, and `Crawler.Snapper` budget sharing.
+
+### Changed
+
+- Break all module dependency cycles and eliminate `compile-connected` dependency edges.
+- Restructure `README.md` into a concise landing page and split detailed reference and policy documentation into six guides under `guides/`.
+- Eliminate test sleeps, isolate temporary test directories, retire Store test-only routes, and increase test suite parallelism.
+
+### Fixed
+
+- Align managed archive publication documentation with runtime behaviour (`:attempt` deadlines and oversized non-document assets do not block publishing an archive with at least one page).
+
 ## v1.6.0 [2026-12-01]
 
 ### Breaking
@@ -18,8 +48,8 @@
 - Remove Crawler.Parser.LinkParser.parse/3, Crawler.Parser.LinkParser.LinkExpander.expand/2, and Crawler.Parser.CssParser.parse/1. Use `Crawler.Parser.parse_links/3` or the `Crawler.Analysis` occurrence API.
 - Remove Crawler.Snapper.LinkReplacer.replace_links/2. Use `Crawler.Snapper.snap/2`, or bind and render through `Crawler.Analysis`.
 - Remove Crawler.Fetcher.Policer.police/1 and Crawler.Fetcher.Recorder.record/1; `Crawler.Fetcher.fetch/1` runs these checks itself.
-- `Crawler.Store.DB` is an ETS page table that the Store owns, not a `Registry`. Read pages with `Crawler.Store.find/1`, `find_processed/1`, and `all_urls/0`. Store calls report a revoked run as `{:error, :stale}`.
-- `Crawler.Fetcher.Requester.make/1` returns a tagged error, such as `{:error, {:transport, exception}}`, `{:error, {:limit, key}}`, `{:error, {:encoding, name}}`, or `{:error, {:redirect_rejected, url}}`, instead of a bare exception.
+- Crawler.Store.DB is an ETS page table that the Store owns, not a `Registry`. Read pages with `Crawler.Store.find/1`, `find_processed/1`, and `all_urls/0`. Store calls report a revoked run as `{:error, :stale}`.
+- Crawler.Fetcher.Requester.make/1 returns a tagged error, such as `{:error, {:transport, exception}}`, `{:error, {:limit, key}}`, `{:error, {:encoding, name}}`, or `{:error, {:redirect_rejected, url}}`, instead of a bare exception.
 
 ### Added
 
@@ -168,7 +198,7 @@
 
 ## v0.3.1 [2017-08-28]
 
-- [Improved] `Crawler.Store.DB` now stores the `opts` meta data
+- [Improved] Crawler.Store.DB now stores the `opts` meta data
 - [Improved] Code documentation
 - [Improved] Varies small fixes and improvements
 

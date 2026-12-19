@@ -1,30 +1,30 @@
 defmodule Crawler.Store.ResourceOps do
-  @moduledoc """
-  Applies one execution's adjacent resource transitions in a single Store turn.
-
-  A batch is a list of operations. Each operation sees the ledger that the
-  operations before it produced, and `{:op, index}` names the receipt that an
-  earlier `:reserve` or `:reserve_up_to` produced. `{:funding, credit}` validates
-  a funding token for the worker; `{:funding, credit, holder}` validates one for
-  another holder of every receipt in `credit`, such as a process that a
-  `:reserve` with that holder gave its own hold. When an operation fails, the
-  receipts that the batch reserved are released before the error is returned, so
-  a failed batch leaves no charge. A malformed operation fails the batch before
-  any of it is applied. A commit states the final size of a payload, so one that
-  came before the operation that failed stays: a caller that waits for credit
-  holds no more than that size, and sends the commit again.
-
-  The release list is applied after the operations whether they succeed or not.
-  It holds only assertions that the caller has dropped its references, so a
-  caller that sends a batch never releases those receipts again. Releases may
-  only follow, never precede, the allocations the batch funds: a batch
-  reserves credit before the payload it pays for, and holds every charge until
-  each payload holder releases it.
-
-  A size that is not a non-negative integer fails its operation with
-  `{:error, :invalid_size}`: a caller's mistake must not end the Store, which
-  every crawl shares.
-  """
+  @moduledoc false
+  # Applies one execution's adjacent resource transitions in a single Store turn.
+  #
+  # A batch is a list of operations. Each operation sees the ledger that the
+  # operations before it produced, and `{:op, index}` names the receipt that an
+  # earlier `:reserve` or `:reserve_up_to` produced. `{:funding, credit}`
+  # validates a funding token for the worker; `{:funding, credit, holder}`
+  # validates one for another holder of every receipt in `credit`, such as a
+  # process that a `:reserve` with that holder gave its own hold. When an
+  # operation fails, the receipts that the batch reserved are released before the
+  # error is returned, so a failed batch leaves no charge. A malformed operation
+  # fails the batch before any of it is applied. A commit states the final size
+  # of a payload, so one that came before the operation that failed stays: a
+  # caller that waits for credit holds no more than that size, and sends the
+  # commit again.
+  #
+  # The release list is applied after the operations whether they succeed or not.
+  # It holds only assertions that the caller has dropped its references, so a
+  # caller that sends a batch never releases those receipts again. Releases may
+  # only follow, never precede, the allocations the batch funds: a batch reserves
+  # credit before the payload it pays for, and holds every charge until each
+  # payload holder releases it.
+  #
+  # A size that is not a non-negative integer fails its operation with
+  # `{:error, :invalid_size}`: a caller's mistake must not end the Store, which
+  # every crawl shares.
 
   alias Crawler.Store.Authority
   alias Crawler.Store.Funding

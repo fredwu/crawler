@@ -18,7 +18,6 @@ defmodule Crawler.Mixfile do
       docs: docs(),
       aliases: [publish: ["hex.publish", &git_tag/1]],
       dialyzer: [
-        plt_add_apps: [:crawler],
         flags: [:error_handling, :underspecs]
       ]
     ]
@@ -51,8 +50,8 @@ defmodule Crawler.Mixfile do
       {:unicode_idna, "~> 0.2.0"},
       {:opq, "~> 4.0 and >= 4.0.5"},
       {:jason, "~> 1.4"},
-      {:recode, "~> 0.9", only: :dev},
-      {:ex_doc, ">= 0.0.0", only: :dev},
+      {:recode, "~> 0.9", only: :dev, runtime: false},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:plug, "~> 1.20.4", only: :test}
     ]
@@ -67,14 +66,59 @@ defmodule Crawler.Mixfile do
   end
 
   defp git_tag(_args) do
-    System.cmd("git", ["tag", "v" <> Mix.Project.config()[:version]])
-    System.cmd("git", ["push"])
-    System.cmd("git", ["push", "--tags"])
+    {_, 0} = System.cmd("git", ["tag", "v" <> Mix.Project.config()[:version]])
+    {_, 0} = System.cmd("git", ["push"])
+    {_, 0} = System.cmd("git", ["push", "--tags"])
   end
 
   defp docs do
     [
-      extras: ["CHANGELOG.md": [title: "Changelog"], "README.md": [title: "Overview"]],
+      extras: [
+        "README.md": [title: "Overview"],
+        "guides/running-crawls.md": [title: "Running Crawls"],
+        "guides/options-and-limits.md": [title: "Options and Limits"],
+        "guides/archives-and-snapshots.md": [title: "Archives and Snapshots"],
+        "guides/crawl-policy.md": [title: "Crawl Policy and Security"],
+        "guides/custom-modules.md": [title: "Custom Modules"],
+        "guides/development.md": [title: "Development"],
+        "CHANGELOG.md": [title: "Changelog"],
+        "LICENSE.md": [title: "License"]
+      ],
+      groups_for_extras: [
+        Guides: ~r/guides\/.*/
+      ],
+      groups_for_modules: [
+        Core: [
+          Crawler,
+          Crawler.Options,
+          Crawler.Store,
+          Crawler.Store.Page,
+          Crawler.Dispatcher.Worker
+        ],
+        "HTTP and Fetching": [
+          Crawler.HTTP,
+          Crawler.Fetcher,
+          Crawler.Fetcher.UrlFilter,
+          Crawler.Fetcher.UrlFilter.Spec,
+          Crawler.Fetcher.Retrier,
+          Crawler.Fetcher.Retrier.Spec,
+          Crawler.Fetcher.Retryable,
+          Crawler.Fetcher.Modifier,
+          Crawler.Fetcher.Modifier.Spec
+        ],
+        "Parsing and Analysis": [
+          Crawler.Parser,
+          Crawler.Parser.Spec,
+          Crawler.Scraper,
+          Crawler.Scraper.Spec,
+          Crawler.Analysis,
+          Crawler.Charset
+        ],
+        "Archives and Links": [
+          Crawler.Snapper,
+          Crawler.Linker
+        ]
+      ],
       main: "readme",
       source_url: @source_url,
       source_ref: "v#{@version}",

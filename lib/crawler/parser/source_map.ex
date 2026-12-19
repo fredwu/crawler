@@ -1,10 +1,9 @@
 defmodule Crawler.Parser.SourceMap do
-  @moduledoc """
-  Discovers and interprets source-map references and located source entries.
-
-  The former rewrite_css/2 and rewrite_text/5 APIs have been removed. Bind
-  occurrences and render through Crawler.Analysis to preserve source contexts.
-  """
+  @moduledoc false
+  # Discovers and interprets source-map references and located source entries.
+  #
+  # Bind occurrences and render through Crawler.Analysis to preserve source
+  # contexts.
 
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.DocumentHeaders

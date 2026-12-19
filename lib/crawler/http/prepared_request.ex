@@ -1,26 +1,26 @@
 defmodule Crawler.HTTP.PreparedRequest do
-  @moduledoc """
-  Internal frozen request snapshot.
-
-  `equivalence` describes the frozen initial request. Response reuse also needs
-  the scheduler run keyed by `{scope, generation}` and the response disposition.
-  Redirects that consult a live jar require a current Store cookie proof.
-  Comparing initial equivalence alone never establishes response reuse.
-  Send may bind execution authority without rebuilding the initial request.
-
-  Request authority metadata is limited to scope, generation, queue, execution lease
-  and the absolute deadline. Binding a Store cookie proof changes only context
-  metadata. Initial URL, body, headers and credentials stay frozen. The context's
-  cookie partition records the preparation scope for private auditing; it cannot
-  replace the enclosing scheduler run key.
-
-  Cookie limits are one canonical validated policy, frozen for initial and
-  redirect response storage. Deferred callbacks cannot select a different policy.
-
-  Control accounting uses trusted execution context. It does not alter frozen
-  options or initial equivalence. `port` is the HTTP port module that answers
-  authority, cookie, and control-accounting calls.
-  """
+  @moduledoc false
+  # Internal frozen request snapshot.
+  #
+  # `equivalence` describes the frozen initial request. Response reuse also needs
+  # the scheduler run keyed by `{scope, generation}` and the response disposition.
+  # Redirects that consult a live jar require a current Store cookie proof.
+  # Comparing initial equivalence alone never establishes response reuse.
+  # Send may bind execution authority without rebuilding the initial request.
+  #
+  # Request authority metadata is limited to scope, generation, queue, execution
+  # lease and the absolute deadline. Binding a Store cookie proof changes only
+  # context metadata. Initial URL, body, headers and credentials stay frozen. The
+  # context's cookie partition records the preparation scope for private auditing;
+  # it cannot replace the enclosing scheduler run key.
+  #
+  # Cookie limits are one canonical validated policy, frozen for initial and
+  # redirect response storage. Deferred callbacks cannot select a different
+  # policy.
+  #
+  # Control accounting uses trusted execution context. It does not alter frozen
+  # options or initial equivalence. `port` is the HTTP port module that answers
+  # authority, cookie, and control-accounting calls.
 
   defmodule Equivalence do
     @moduledoc false
