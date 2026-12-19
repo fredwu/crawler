@@ -300,7 +300,6 @@ defmodule Crawler.Store.Server do
     prepare_execution_return: Executions,
     processed: Pages,
     publish_source: Jobs,
-    queue_scopes: Scopes,
     register_alias: Pages,
     release_execution_return: Executions,
     release_queue: Scopes,
@@ -324,8 +323,7 @@ defmodule Crawler.Store.Server do
     source_witness: Exports,
     start_settlement: Pages,
     target_outcome: Jobs,
-    validate_cookie_proof: Cookies,
-    work_pending?: Scopes
+    validate_cookie_proof: Cookies
   }
 
   @casts %{

@@ -33,12 +33,6 @@ defmodule Crawler.Store.SourceManager do
   defdelegate make_room(state, run, bytes), to: Eviction
 
   @doc """
-  Gives up the sources that were used the longest time ago and that no job needs,
-  until `bytes` are free for `run`, or a turn's work is done.
-  """
-  defdelegate evict_oldest(state, run, bytes), to: Eviction
-
-  @doc """
   Makes more room for a wait, unless half of its budgets is free already: what it
   waits for is then what other work holds for a moment. Caches go before sources.
   Answers whether something went.

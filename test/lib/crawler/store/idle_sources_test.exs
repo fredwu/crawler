@@ -8,6 +8,7 @@ defmodule Crawler.Store.IdleSourcesTest do
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.SourceManager
+  alias Crawler.StoreInspection
 
   @body 1_000_000
 
@@ -250,7 +251,7 @@ defmodule Crawler.Store.IdleSourcesTest do
       capped = crawl(["/b", "/c"], max_retained_bytes: 20_000_000)
       run = {capped.scope, capped.generation}
       free = 20_000_000 - run(:sys.get_state(Store), capped).used
-      update(&SourceManager.evict_oldest(&1, run, free + 500_000))
+      update(&StoreInspection.evict_oldest(&1, run, free + 500_000))
       assert in_memory() == ["/a", "/c"]
     end
 
@@ -602,7 +603,7 @@ defmodule Crawler.Store.IdleSourcesTest do
   test "one turn gives up a bounded number of sources" do
     crawl = crawl(for(index <- 1..100, do: "/s#{index}"))
     run = {crawl.scope, crawl.generation}
-    update(&SourceManager.evict_oldest(&1, run, 67_108_864))
+    update(&StoreInspection.evict_oldest(&1, run, 67_108_864))
     assert length(in_memory()) == 36
   end
 
@@ -801,7 +802,7 @@ defmodule Crawler.Store.IdleSourcesTest do
 
   # Makes `bytes` more room, and tells what is left.
   defp evict(bytes) do
-    update(&SourceManager.evict_oldest(&1, {:none, :none}, free(&1) + bytes))
+    update(&StoreInspection.evict_oldest(&1, {:none, :none}, free(&1) + bytes))
     in_memory()
   end
 

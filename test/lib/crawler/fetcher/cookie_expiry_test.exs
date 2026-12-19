@@ -1,9 +1,10 @@
 defmodule Crawler.Fetcher.CookieExpiryTest do
-  # Waits for real cookie lifetimes, which no test can move.
+  # Advances cookie expiry per scope so tests stay async-isolated without sleeping.
   use ExUnit.Case, async: true
 
   import Crawler.TestHelpers, only: [unique_scope: 1, wait: 1]
 
+  alias Crawler.Cookies.Jar
   alias Crawler.Fetcher.Requester
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.HTTP.PreparedRequest.ReuseDisposition
@@ -32,7 +33,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
              Store.save_cookies(
                scope,
                "https://representation.test/private",
-               ["id=A; Path=/private; Secure; Max-Age=3"],
+               ["id=A; Path=/private; Secure; Max-Age=60"],
                generation
              )
 
@@ -78,7 +79,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
              Store.admit_job(Map.put(first, :javascript_goal, :module), prepared, :fetch)
 
     assert Store.target_outcome(late.target_handle) == nil
-    Process.sleep(3_100)
+    expire_scope_cookies(scope, 120)
     OPQ.resume(queue)
     wait(fn -> assert %{status: :succeeded} = Store.target_outcome(late.target_handle) end)
     assert_receive {:interpreted, :module, "expired"}
@@ -106,7 +107,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
 
     Req.Test.stub(name, fn conn ->
       if conn.request_path == "/start-expiring" do
-        Process.sleep(2_100)
+        expire_scope_cookies(scope, 120)
         conn |> Plug.Conn.put_resp_header("location", "/private") |> Plug.Conn.send_resp(302, "")
       else
         cookie = Enum.join(Plug.Conn.get_req_header(conn, "cookie"), "; ")
@@ -128,7 +129,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
     Store.save_cookies(
       opts.scope,
       opts.url,
-      ["id=expires; Path=/private; Secure; Max-Age=2"],
+      ["id=expires; Path=/private; Secure; Max-Age=60"],
       opts.generation
     )
 
@@ -159,5 +160,17 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
     end)
 
     queue
+  end
+
+  defp expire_scope_cookies(scope, seconds) do
+    :sys.replace_state(Store, fn state ->
+      case Map.get(state.cookies, scope) do
+        %Jar{} = jar ->
+          %{state | cookies: Map.put(state.cookies, scope, Jar.shift_expiry(jar, -seconds))}
+
+        _ ->
+          state
+      end
+    end)
   end
 end

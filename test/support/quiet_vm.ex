@@ -42,8 +42,16 @@ defmodule Crawler.QuietVM do
   @doc "Another VM with the code paths of this one."
   def boot do
     paths = for path <- :code.get_path(), path != ~c".", arg <- [~c"-pa", path], do: arg
-    args = [~c"+S", ~c"2:2", ~c"+sbwt", ~c"none" | paths]
-    {:ok, vm, _node} = :peer.start(%{connection: :standard_io, args: args, wait_boot: 60_000})
+    args = [~c"-kernel", ~c"logger_level", ~c"none", ~c"+S", ~c"2:2", ~c"+sbwt", ~c"none" | paths]
+
+    {:ok, vm, _node} =
+      :peer.start(%{
+        connection: :standard_io,
+        shutdown: :close,
+        args: args,
+        wait_boot: 60_000
+      })
+
     vm
   end
 
@@ -55,17 +63,44 @@ defmodule Crawler.QuietVM do
     vm
   end
 
-  def stop(vm), do: :peer.stop(vm)
+  # Ask the peer to stop over its stdio channel and wait for the OS process to
+  # exit before falling back to `:peer.stop/1`, which closes the pipe abruptly
+  # and triggers `erl_child_setup` EPIPE noise on teardown.
+  def stop(vm) do
+    ref = Process.monitor(vm)
+    :peer.cast(vm, :init, :stop, [])
+
+    receive do
+      {:DOWN, ^ref, :process, ^vm, _reason} ->
+        :ok
+    after
+      5_000 ->
+        Process.demonitor(ref, [:flush])
+        force_stop(vm)
+    end
+  end
+
+  defp force_stop(vm) do
+    :peer.stop(vm)
+  catch
+    :exit, _reason -> :ok
+  end
 
   @doc "The settings of this VM that the tests in another one need."
   def environment do
     timeout = Application.fetch_env!(:ex_unit, :assert_receive_timeout)
     crawler_env = Keyword.delete(Application.get_all_env(:crawler), :default_modules)
-    [crawler: crawler_env, ex_unit: [assert_receive_timeout: timeout]]
+
+    [
+      crawler: crawler_env,
+      ex_unit: [assert_receive_timeout: timeout],
+      logger: [backends: [], default_handler: false]
+    ]
   end
 
   # A module that is loaded later would do so in a process that is measured.
   def prepare(module, bytecode, environment) do
+    _ = :logger.remove_handler(:default)
     Application.load(:crawler)
     Application.put_all_env(environment)
     {:ok, _started} = Application.ensure_all_started(:crypto)

@@ -609,7 +609,7 @@ defmodule Crawler.SitemapCrawlTest do
 
     ReqTestSite.expect_once(context.site, "GET", "/later", &html(&1, "later"))
 
-    opts = crawl("#{context.url}/start", context, retries: 1)
+    opts = crawl("#{context.url}/start", context, retries: 1, retry_base_delay: 0)
 
     assert Store.find_processed({"#{context.url}/later", opts.scope}).body == "later"
     assert :counters.get(calls, 1) == 2
@@ -989,7 +989,7 @@ defmodule Crawler.SitemapCrawlTest do
                scraper: PauseParentScraper,
                deadline_parent_url: parent_url,
                deadline_observer: self(),
-               attempt_timeout: 1_000,
+               attempt_timeout: 160,
                run_timeout: 10_000,
                max_body: 262_144,
                max_analysis_bytes: 2_000_000,

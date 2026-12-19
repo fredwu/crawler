@@ -48,7 +48,7 @@ defmodule Crawler.Fetcher.Retrier do
       {:error, %Retryable{} = failure} = result ->
         with true <- left > 0,
              {:ok, delay} <- fitting_delay(failure, opts, made) do
-          Process.sleep(delay)
+          sleep(opts, delay)
           attempt(fetch_url, opts, left - 1, made + 1)
         else
           _no_retry -> result
@@ -58,6 +58,9 @@ defmodule Crawler.Fetcher.Retrier do
         result
     end
   end
+
+  defp sleep(%{retry_sleep: sleeper}, delay) when is_function(sleeper, 1), do: sleeper.(delay)
+  defp sleep(_opts, delay), do: Process.sleep(delay)
 
   defp fitting_delay(failure, opts, count) do
     delay = failure.retry_after || backoff(opts, count)

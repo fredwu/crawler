@@ -1,20 +1,30 @@
-[File.cwd!(), "test", "tmp", "*"]
-|> Path.join()
-|> Path.wildcard()
-|> Enum.each(&File.rm_rf/1)
+defmodule Crawler.TestCleanup do
+  @moduledoc false
 
-# `@tag :tmp_dir` writes below the repository-root tmp/, one directory per module.
-tmp_dir_output = fn ->
-  [File.cwd!(), "tmp", "Crawler.*"]
-  |> Path.join()
-  |> Path.wildcard()
-  |> Enum.each(&File.rm_rf/1)
+  def clean_all do
+    clean_test_tmp(Path.join([File.cwd!(), "test", "tmp"]))
 
-  File.rmdir(Path.join(File.cwd!(), "tmp"))
+    [File.cwd!(), "tmp", "Crawler.*"]
+    |> Path.join()
+    |> Path.wildcard(match_dot: true)
+    |> Enum.each(&File.rm_rf/1)
+
+    File.rmdir(Path.join(File.cwd!(), "tmp"))
+  end
+
+  def clean_test_tmp(dir) do
+    [dir, "*"]
+    |> Path.join()
+    |> Path.wildcard(match_dot: true)
+    |> Enum.reject(&(Path.basename(&1) == ".gitkeep"))
+    |> Enum.each(&File.rm_rf/1)
+  end
 end
 
-tmp_dir_output.()
-ExUnit.after_suite(fn _result -> tmp_dir_output.() end)
+# Tests write into test/tmp/ (including hidden `.crawler-fs-*` claim/stage dirs)
+# and `@tag :tmp_dir` writes below the repository-root tmp/.
+Crawler.TestCleanup.clean_all()
+ExUnit.after_suite(fn _result -> Crawler.TestCleanup.clean_all() end)
 
 # A dead permanent kernel child stops the whole VM (`Kernel pid terminated
 # (application_controller) ({application_terminated,kernel,shutdown})`), and
@@ -43,10 +53,11 @@ end
 # An assert_receive without a timeout waits this long; a loaded runner can take
 # seconds to schedule the sender. refute_receive keeps its short default.
 #
-# Async crawl tests share one Store and its 64 MiB budget, which a few large
-# reservations fill. More cases than that only make them wait for each other.
+# Async crawl tests share one Store and its 64 MiB budget; cap parallel cases at
+# 16 (or 2x schedulers on smaller hosts) so pure async modules run concurrently
+# without excessive Store contention.
 ExUnit.start(
   capture_log: true,
   assert_receive_timeout: 5_000,
-  max_cases: 8
+  max_cases: min(System.schedulers_online() * 2, 16)
 )

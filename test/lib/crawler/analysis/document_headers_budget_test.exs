@@ -1,5 +1,5 @@
 defmodule Crawler.Analysis.DocumentHeadersBudgetTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.ParseHelpers
 

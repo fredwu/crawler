@@ -3,7 +3,7 @@ defmodule Crawler.Store.PageCandidatesTest do
 
   # Long enough for the gated setup to finish while other async modules
   # compete for the schedulers; waiting it out overlaps their work.
-  @expiry 1_500
+  @expiry 200
 
   alias Crawler.Store
   alias Crawler.Store.ResourceManager

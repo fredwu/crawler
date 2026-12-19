@@ -98,12 +98,13 @@ defmodule Crawler.OwnVM do
     vm
   end
 
-  def stop(vm), do: :peer.stop(vm)
+  def stop(vm), do: QuietVM.stop(vm)
 
   def prepare(file, environment) do
+    _ = :logger.remove_handler(:default)
     :persistent_term.put(@here, true)
     # An application that is loaded later has its own settings again.
-    for app <- [:ex_unit, :crawler], do: Application.load(app)
+    for app <- [:ex_unit, :crawler, :logger], do: Application.load(app)
     Application.put_all_env(environment)
     {:ok, _started} = Application.ensure_all_started(:crawler)
 

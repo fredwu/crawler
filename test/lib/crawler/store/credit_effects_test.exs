@@ -6,6 +6,7 @@ defmodule Crawler.Store.CreditEffectsTest do
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Scheduler
+  alias Crawler.StoreInspection
 
   defmodule Stubborn do
     def perform(fetch, opts) do
@@ -421,7 +422,7 @@ defmodule Crawler.Store.CreditEffectsTest do
   # What gave way can, once its execution has ended.
   defp evict do
     wait(fn ->
-      update(&Crawler.Store.SourceManager.evict_oldest(&1, {:none, :none}, 67_108_864))
+      update(&StoreInspection.evict_oldest(&1, {:none, :none}, 67_108_864))
       assert MapSet.size(scheduler().yielded) == 1
       values = Map.values(scheduler().representations)
       refute Enum.any?(values, &match?(%{source: %{receipt: _}}, &1))

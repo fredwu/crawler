@@ -8,7 +8,12 @@ defmodule Crawler.StoreInspection do
 
   import ExUnit.Assertions, only: [assert: 1]
 
+  alias Crawler.Frontier
   alias Crawler.Frontier.Ring
+  alias Crawler.Store.ExportRun
+  alias Crawler.Store.Server.Shared
+  alias Crawler.Store.SourceManager
+  alias Crawler.Store.State
 
   @store Crawler.Store
 
@@ -16,16 +21,56 @@ defmodule Crawler.StoreInspection do
     do: call({:note_enqueued, scope, generation, queue})
 
   @doc "Whether `queue` still has pending work in the scope's current run."
-  def work_pending?(scope, generation, queue),
-    do: call({:work_pending?, scope, generation, queue})
+  def work_pending?(scope, generation, queue) do
+    state = state()
+    lease = Process.get(:crawler_execution_lease)
+
+    Shared.current_work?(state, lease, scope, generation, queue) and
+      (State.work_pending?(state, scope, queue) or
+         ExportRun.automatic_pending?(state, scope) or
+         Frontier.queue_pending(state.scheduler.frontier, {scope, generation}, queue) > 0)
+  end
 
   def finish_work(scope, generation, queue \\ nil),
     do: call({:finish_work, scope, generation, queue})
 
   @doc "The scopes that `queue` still works in, including scopes whose run has ended."
-  def queue_scopes(queue) when is_pid(queue), do: call({:queue_scopes, queue})
+  def queue_scopes(queue) when is_pid(queue), do: State.queue_scopes(state(), queue)
 
   def queue_scopes(_queue), do: []
+
+  @doc """
+  Gives up the oldest idle sources until `bytes` are free for `run` without
+  evicting source caches first.
+  """
+  def evict_oldest(state, run, bytes) do
+    saved =
+      Map.take(state, [
+        :source_cache_order,
+        :source_cache_looks,
+        :source_cache_scheduled?,
+        :source_cache_refund_scheduled?
+      ])
+
+    hidden = %{
+      state
+      | source_cache_order: Ring.new(),
+        source_cache_looks: %{},
+        source_cache_scheduled?: false,
+        source_cache_refund_scheduled?: false
+    }
+
+    {_more, next} = SourceManager.make_room(hidden, run, bytes)
+
+    %{
+      next
+      | source_cache_order: saved.source_cache_order,
+        source_cache_looks: saved.source_cache_looks,
+        source_cache_scheduled?: next.source_cache_scheduled? or saved.source_cache_scheduled?,
+        source_cache_refund_scheduled?:
+          next.source_cache_refund_scheduled? or saved.source_cache_refund_scheduled?
+    }
+  end
 
   @doc "Stored-page holder counts, `receipt => {page, issued}`, from `Crawler.Store.Holds`."
   def persistent_counts(state \\ state()) do

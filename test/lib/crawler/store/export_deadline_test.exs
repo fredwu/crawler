@@ -4,7 +4,8 @@ defmodule Crawler.Store.ExportDeadlineTest do
   use ExUnit.Case, async: true
 
   # Long enough for the gated setup to finish while other modules run.
-  @expiry 4_000
+  @attempt_expiry 250
+  @run_expiry 300
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -171,8 +172,8 @@ defmodule Crawler.Store.ExportDeadlineTest do
 
       timeouts =
         if kind == :attempt,
-          do: %{attempt_timeout: @expiry, run_timeout: 10_000},
-          else: %{attempt_timeout: 10_000, run_timeout: @expiry}
+          do: %{attempt_timeout: @attempt_expiry, run_timeout: 10_000},
+          else: %{attempt_timeout: 10_000, run_timeout: @run_expiry}
 
       opts = rejected_target(Map.merge(c.opts, timeouts))
       assert {:ok, closed} = StoreInspection.close_export(opts)
@@ -272,7 +273,9 @@ defmodule Crawler.Store.ExportDeadlineTest do
   end
 
   test "the exact publication acknowledgment survives disposal before its observer resumes", c do
-    opts = rejected_target(Map.merge(c.opts, %{attempt_timeout: @expiry, run_timeout: 10_000}))
+    opts =
+      rejected_target(Map.merge(c.opts, %{attempt_timeout: @attempt_expiry, run_timeout: 10_000}))
+
     assert {:ok, closed} = StoreInspection.close_export(opts)
     parent = self()
 

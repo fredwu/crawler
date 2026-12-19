@@ -23,7 +23,8 @@ defmodule Crawler.Store.CreditPatienceTest do
     credit = hold_credit()
     send(execution, {:retain, holder, %{}})
 
-    refute_receive {:retained, _}, 200
+    wait_for_waiters(1)
+    refute_receive {:retained, _}, 50
     release(credit)
     assert_receive {:retained, :ok}
   end
@@ -43,7 +44,8 @@ defmodule Crawler.Store.CreditPatienceTest do
       )
     end)
 
-    refute_receive {:saved, _}, 200
+    wait_for_pre_waiters(1)
+    refute_receive {:saved, _}, 50
     release(credit)
     assert_receive {:saved, :ok}
     assert Store.cookie_header(scope, "https://credit.test/", generation) == "id=1"
@@ -56,7 +58,8 @@ defmodule Crawler.Store.CreditPatienceTest do
     hold_credit()
     send(execution, {:retain, holder, %{crawler_deadline: Deadline.after_ms(300)}})
 
-    refute_receive {:retained, _}, 100
+    wait_for_waiters(1)
+    refute_receive {:retained, _}, 40
     assert_receive {:retained, {:error, {:limit, :max_retained_bytes}}}, 2_000
   end
 
@@ -64,8 +67,10 @@ defmodule Crawler.Store.CreditPatienceTest do
     filler = start_filler(free_credit() - 4_000_000)
     :sys.replace_state(Store, &%{&1 | draining_holders: MapSet.new([self()])})
     send(filler, {:grow, 8_000_000})
-    refute_receive {:grown, ^filler, _}, 100
+    wait_for_waiters(1)
+    refute_receive {:grown, ^filler, _}, 50
     :sys.replace_state(Store, &%{&1 | draining_holders: MapSet.new()})
+    _ = Store.ops_count(make_ref())
     assert_receive {:grown, ^filler, {:error, {:limit, :max_retained_bytes}}}, 3_000
     send(filler, :done)
   end
@@ -75,7 +80,8 @@ defmodule Crawler.Store.CreditPatienceTest do
     working = start_filler(share)
     waiting = start_filler(share)
     send(waiting, {:grow, 12_000_000})
-    refute_receive {:grown, ^waiting, _}, 1_000
+    wait_for_waiters(1)
+    refute_receive {:grown, ^waiting, _}, 50
     send(working, :done)
     assert_receive {:grown, ^waiting, {:ok, _receipt}}, 3_000
     send(waiting, :done)
@@ -106,7 +112,8 @@ defmodule Crawler.Store.CreditPatienceTest do
 
     capped = start_filler(14_000_000, nil, %{max_retained_bytes: 27_000_000})
     send(capped, {:grow, 11_500_000})
-    refute_receive {:grown, ^capped, _}, 1_500
+    wait_for_waiters(1)
+    refute_receive {:grown, ^capped, _}, 50
     send(executor, :done)
     assert_receive {:grown, ^capped, {:ok, _receipt}}, 3_000
     send(capped, :done)
@@ -146,7 +153,8 @@ defmodule Crawler.Store.CreditPatienceTest do
 
     waiting = start_filler(4_000_000)
     send(waiting, {:grow, 30_000_000})
-    refute_receive {:grown, ^waiting, _}, 1_500
+    wait_for_waiters(1)
+    refute_receive {:grown, ^waiting, _}, 50
     send(holder, :settle)
     assert_receive {:grown, ^waiting, {:ok, _receipt}}, 3_000
     send(waiting, :done)
@@ -163,7 +171,7 @@ defmodule Crawler.Store.CreditPatienceTest do
       opts = %{scope: scope, max_analysis_bytes: 67_108_864, attempt_timeout: 30_000}
 
       Crawler.Execution.run(opts, fn owned ->
-        limited = %{owned | crawler_deadline: Deadline.after_ms(2_000)}
+        limited = %{owned | crawler_deadline: Deadline.after_ms(300)}
         result = Store.reserve_resource(limited, :scratch, 50_000_000)
         send(test, {:ended, self(), result})
 
@@ -173,9 +181,7 @@ defmodule Crawler.Store.CreditPatienceTest do
       end)
     end)
 
-    Crawler.TestHelpers.wait(fn ->
-      assert :sys.get_state(Store).resources.tally.waiting == 1
-    end)
+    wait_for_waiters(1)
 
     assert_receive {:ended, waiting, {:error, {:limit, :max_retained_bytes}}}, 4_000
     assert :sys.get_state(Store).resources.tally.waiting == 0
@@ -214,10 +220,23 @@ defmodule Crawler.Store.CreditPatienceTest do
       end)
 
     assert_receive :granted
-    refute_receive {:grown, _}, 1_200
+    wait_for_waiters(1)
+    refute_receive {:grown, _}, 50
     send(holder, :settle)
     assert_receive {:grown, {:ok, _receipt}}, 3_000
     monitor = Process.monitor(waiting)
     assert_receive {:DOWN, ^monitor, :process, ^waiting, _}
+  end
+
+  defp wait_for_waiters(count) do
+    Crawler.TestHelpers.wait(fn ->
+      assert :sys.get_state(Store).resources.tally.waiting == count
+    end)
+  end
+
+  defp wait_for_pre_waiters(count) do
+    Crawler.TestHelpers.wait(fn ->
+      assert map_size(:sys.get_state(Store).credit.pre_waiters) == count
+    end)
   end
 end

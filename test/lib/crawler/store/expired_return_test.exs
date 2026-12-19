@@ -16,10 +16,14 @@ defmodule Crawler.Store.ExpiredReturnTest do
       spawn(fn ->
         result =
           Execution.run(
-            %{scope: scope, prepared_request: :return_test, attempt_timeout: 1_000},
+            %{scope: scope, prepared_request: :return_test, attempt_timeout: 100},
             fn opts ->
               result = page(opts)
-              send(parent, {:return_executor, self(), result.credit.retained})
+
+              send(
+                parent,
+                {:return_executor, self(), result.credit.retained, opts.crawler_deadline}
+              )
 
               receive do
                 :deliver -> result
@@ -30,7 +34,7 @@ defmodule Crawler.Store.ExpiredReturnTest do
         send(parent, {:returned, result, Process.info(self(), :messages)})
       end)
 
-    assert_receive {:return_executor, executor, [receipt]}
+    assert_receive {:return_executor, executor, [receipt], deadline}
     assert :erlang.suspend_process(caller)
 
     try do
@@ -43,7 +47,11 @@ defmodule Crawler.Store.ExpiredReturnTest do
 
       Store.dispose_scope(scope)
       assert :sys.get_state(Store).resources.receipts[receipt].holders[caller]
-      Process.sleep(1_020)
+
+      wait(fn ->
+        assert Crawler.Deadline.check(deadline) == {:error, {:deadline, :attempt}}
+      end)
+
       assert :sys.get_state(Store).resources.receipts[receipt].holders[caller]
     after
       if Process.alive?(caller), do: :erlang.resume_process(caller)

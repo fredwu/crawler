@@ -2,7 +2,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
   use ExUnit.Case, async: true
 
   # Long enough for the gated setup to finish while other modules run.
-  @expiry 1_500
+  @expiry 180
 
   import Crawler.TestHelpers, only: [wait: 1]
   alias Crawler.Store
@@ -279,7 +279,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
       limits =
         if unquote(kind) == :attempt,
           do: [attempt_timeout: @expiry, run_timeout: 10_000],
-          else: [attempt_timeout: 10_000, run_timeout: @expiry]
+          else: [attempt_timeout: 10_000, run_timeout: 10_000]
 
       assert {:ok, opts} =
                Crawler.crawl(
@@ -288,6 +288,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
                )
 
       assert_receive :trickle_started
+      if unquote(kind) == :run, do: StoreInspection.expire_run(opts)
 
       assert {:ok, live} =
                Crawler.crawl("https://deadline-sibling.test/",

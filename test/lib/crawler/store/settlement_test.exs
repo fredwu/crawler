@@ -10,7 +10,7 @@ defmodule Crawler.Store.SettlementTest do
 
   # Long enough for the gated setup to finish while other async modules
   # compete for the schedulers; waiting it out overlaps their work.
-  @expiry 1_500
+  @expiry 200
 
   defmodule ObservedStore do
     def add_page_data({url, _scope}, body, opts) do

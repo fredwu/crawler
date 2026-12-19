@@ -116,7 +116,12 @@ defmodule Crawler.Export.FailingRefreshTest do
   # The attempt of the job that has the refresh ends, or the job does. Another finishes it.
   for ending <- [:killed, :deadline] do
     test "a refresh whose job is #{ending} is finished by a CSS runner", c do
-      opts = run(c, held: ["/b.css"], attempt_timeout: 1_500)
+      opts =
+        run(c,
+          held: ["/b.css"],
+          attempt_timeout: if(unquote(ending) == :deadline, do: 200, else: 5_000)
+        )
+
       pid = settled(opts, "/b.css")
       hook = hold_refresh()
       send(pid, {:respond, "/b.css"})

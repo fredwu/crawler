@@ -37,7 +37,7 @@ defmodule Crawler.SharedScopeQueueTest do
         true = :erlang.suspend_process(owner[:queue_owner])
         spawn_link(fn -> Crawler.stop(owner) end)
         wait(fn -> refute Store.current?(owner[:scope], owner[:generation], owner[:queue]) end)
-        Process.sleep(300)
+        Process.sleep(40)
         true = :erlang.resume_process(owner[:queue_owner])
       end)
 

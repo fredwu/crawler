@@ -188,7 +188,7 @@ defmodule Crawler.Store.CreditRestartTest do
       filler = start_job(:filler, 1_000_000)
       put_turn(%{arena: make_ref(), window: 1, full: 4, moved: now() + 60_000})
       :persistent_term.put(__MODULE__, &image(&1, 1_000))
-      opts = [attempt_timeout: 6_000, retries: 0, workers: 1] ++ crawl_options()
+      opts = [attempt_timeout: 300, retries: 0, workers: 1] ++ crawl_options()
       {:ok, crawl} = start_crawl("http://localhost/a.png", opts)
       wait(fn -> assert [_] = claims(crawl) end)
       [first] = claims(crawl)

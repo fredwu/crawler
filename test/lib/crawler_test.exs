@@ -6,8 +6,6 @@ defmodule CrawlerTest do
   doctest Crawler
 
   test ".crawl", %{site: site, url: url, req_options: req_options} do
-    Store.ops_reset()
-
     url = "#{url}/crawler"
     linked_url1 = "#{url}/link1"
     linked_url2 = "#{url}/link2"
@@ -132,8 +130,6 @@ defmodule CrawlerTest do
   end
 
   test ".crawl with max_pages", %{site: site, url: url, req_options: req_options} do
-    Store.ops_reset()
-
     url = "#{url}/crawler_with_max_pages"
     linked_url1 = "#{url}/link1"
     linked_url2 = "#{url}/link2"
@@ -202,8 +198,7 @@ defmodule CrawlerTest do
   end
 
   test ".crawl with an existing queue", %{site: site, url: url, req_options: req_options} do
-    Store.ops_reset()
-
+    scope = unique_scope("shared-queue")
     url = "#{url}/crawler_with_queue"
     linked_url1 = "#{url}/link1"
     linked_url2 = "#{url}/link2"
@@ -240,7 +235,7 @@ defmodule CrawlerTest do
       start_crawl(linked_url1,
         store: Store,
         queue: queue,
-        scope: "shared-queue",
+        scope: scope,
         req_options: req_options
       )
 
@@ -248,19 +243,19 @@ defmodule CrawlerTest do
       start_crawl(linked_url2,
         store: Store,
         queue: queue,
-        scope: "shared-queue",
+        scope: scope,
         req_options: req_options
       )
 
     wait(fn ->
-      assert Store.ops_count("shared-queue") == 3
+      assert Store.ops_count(scope) == 3
     end)
 
     wait(fn ->
-      assert Store.find_processed({linked_url1, "shared-queue"})
-      assert Store.find_processed({linked_url2, "shared-queue"})
-      assert Store.find_processed({linked_url3, "shared-queue"})
-      refute Store.find_processed({linked_url4, "shared-queue"})
+      assert Store.find_processed({linked_url1, scope})
+      assert Store.find_processed({linked_url2, scope})
+      assert Store.find_processed({linked_url3, scope})
+      refute Store.find_processed({linked_url4, scope})
 
       urls = Crawler.Store.all_urls()
 
@@ -277,8 +272,6 @@ defmodule CrawlerTest do
   end
 
   test ".crawl forced", %{site: site, url: url, req_options: req_options} do
-    Store.ops_reset()
-
     url = "#{url}/crawler_forced"
     linked_url1 = "#{url}/link1"
     linked_url2 = "#{url}/link2"

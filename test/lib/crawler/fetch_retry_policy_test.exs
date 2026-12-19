@@ -41,6 +41,7 @@ defmodule Crawler.FetchRetryPolicyTest do
   describe "page fetches" do
     test "a 429 is retried no sooner than its Retry-After allows" do
       hits = hits()
+      test = self()
 
       adapter =
         respond(hits, fn
@@ -48,9 +49,15 @@ defmodule Crawler.FetchRetryPolicyTest do
           "/page", _ -> html("ready")
         end)
 
-      assert %Store.Page{body: "ready"} = fetch("/page", adapter, retries: 1)
-      assert [first, second] = times(hits, "/page")
-      assert second - first >= 1_000
+      assert %Store.Page{body: "ready"} =
+               fetch("/page", adapter,
+                 retries: 1,
+                 retry_sleep: &send(test, {:retry_sleep, &1})
+               )
+
+      assert_received {:retry_sleep, delay}
+      assert delay >= 1_000
+      assert length(times(hits, "/page")) == 2
     end
 
     test "a Retry-After that does not fit the deadline fails at once without a retry" do
@@ -86,7 +93,13 @@ defmodule Crawler.FetchRetryPolicyTest do
       hits = hits()
       adapter = respond(hits, fn "/page", _ -> status(503, []) end)
 
-      assert {:error, _message} = fetch("/page", adapter, retries: 1, modifier: ReqRetryModifier)
+      assert {:error, _message} =
+               fetch("/page", adapter,
+                 retries: 1,
+                 retry_base_delay: 0,
+                 modifier: ReqRetryModifier
+               )
+
       assert length(times(hits, "/page")) == 2
     end
 
@@ -103,9 +116,9 @@ defmodule Crawler.FetchRetryPolicyTest do
         end
       end
 
-      assert {:warn, _} = fetch("/missing", adapter, retries: 2)
-      assert {:error, _} = fetch("/nxdomain", adapter, retries: 2)
-      assert {:error, _} = fetch("/timeout", adapter, retries: 2)
+      assert {:warn, _} = fetch("/missing", adapter, retries: 2, retry_base_delay: 0)
+      assert {:error, _} = fetch("/nxdomain", adapter, retries: 2, retry_base_delay: 0)
+      assert {:error, _} = fetch("/timeout", adapter, retries: 2, retry_base_delay: 0)
       assert length(times(hits, "/missing")) == 1
       assert length(times(hits, "/nxdomain")) == 1
       assert length(times(hits, "/timeout")) == 3
@@ -115,6 +128,7 @@ defmodule Crawler.FetchRetryPolicyTest do
   describe "sitemap fetches" do
     test "a 503 sitemap is retried no sooner than its Retry-After allows" do
       hits = hits()
+      test = self()
 
       adapter =
         respond(hits, fn
@@ -123,11 +137,12 @@ defmodule Crawler.FetchRetryPolicyTest do
           path, _ -> site_page(path)
         end)
 
-      opts = crawl(adapter, retries: 1)
+      opts = crawl(adapter, retries: 1, retry_sleep: &send(test, {:retry_sleep, &1}))
 
       assert Store.find_processed({"#{@site}/later", opts.scope}).body == "later"
-      assert [first, second] = times(hits, "/map.xml")
-      assert second - first >= 1_000
+      assert_received {:retry_sleep, delay}
+      assert delay >= 1_000
+      assert length(times(hits, "/map.xml")) == 2
     end
 
     test "a sitemap Retry-After that does not fit the deadline fails without a retry" do
@@ -186,7 +201,7 @@ defmodule Crawler.FetchRetryPolicyTest do
           path, _ -> site_page(path)
         end)
 
-      crawl(adapter, retries: 1, modifier: ReqRetryModifier)
+      crawl(adapter, retries: 1, retry_base_delay: 0, modifier: ReqRetryModifier)
       assert length(times(hits, "/map.xml")) == 2
     end
   end

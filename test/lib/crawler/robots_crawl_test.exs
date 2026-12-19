@@ -3,7 +3,7 @@ defmodule Crawler.RobotsCrawlTest do
 
   # Long enough for the gated setup to finish while other async modules
   # compete for the schedulers; waiting it out overlaps their work.
-  @expiry 1_500
+  @expiry 200
 
   import Plug.Conn
 
@@ -614,7 +614,7 @@ defmodule Crawler.RobotsCrawlTest do
                  max_body: 1_000,
                  max_control_bytes: 16_384,
                  max_analysis_bytes: 2_097_152,
-                 attempt_timeout: @expiry,
+                 attempt_timeout: if(unquote(failure) == :expiry, do: @expiry, else: 2_000),
                  run_timeout: 10_000,
                  req_options: context.req_options
                )

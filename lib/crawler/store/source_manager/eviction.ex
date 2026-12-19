@@ -35,11 +35,6 @@ defmodule Crawler.Store.SourceManager.Eviction do
     {if(more?, do: :more, else: :done), state}
   end
 
-  def evict_oldest(state, run, bytes) do
-    {domain, short} = shortage(run, Core.capacity(state, run), bytes, bytes)
-    elem(evict_sources(state, domain, short), 1)
-  end
-
   def relieve_wait(state, run) do
     free = Core.capacity(state, run)
     limit = state.resources.limit

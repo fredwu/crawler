@@ -2,7 +2,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
   use ExUnit.Case, async: true
 
   # Long enough for the gated setup to finish while other modules run.
-  @expiry 1_500
+  @expiry 180
 
   import Crawler.TestHelpers, only: [wait: 1]
 
@@ -326,7 +326,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
     end)
 
     opts =
-      options(scope, [plug: {Req.Test, name}], attempt_timeout)
+      options(scope, [plug: {Req.Test, name}], 5_000)
       |> Map.merge(%{
         url: "https://direct.test/start",
         site: "https://direct.test/",
@@ -341,7 +341,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
       assert StoreInspection.owned_by(:sys.get_state(Store).scheduler.claims, scope) == []
     end)
 
-    {opts, calls}
+    {%{opts | attempt_timeout: attempt_timeout}, calls}
   end
 
   defp start_direct_retry(opts) do

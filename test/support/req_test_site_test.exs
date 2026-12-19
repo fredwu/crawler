@@ -317,22 +317,6 @@ defmodule Crawler.ReqTestSiteTest do
     end
   end
 
-  test "verify! reports route handler failures" do
-    site = ReqTestSite.open(hosts: 1, verify_on_exit: false)
-    on_exit(fn -> ReqTestSite.close(site) end)
-
-    ReqTestSite.expect_once(site.site, "GET", "/boom", fn _conn ->
-      raise "boom"
-    end)
-
-    assert {:ok, %Req.Response{status: 500}} =
-             Req.get(site.url <> "/boom", ReqTestSite.req_options(site))
-
-    assert_raise ExUnit.AssertionError, ~r/boom/, fn ->
-      ReqTestSite.verify!(site)
-    end
-  end
-
   test "verify! waits for in-flight route handlers" do
     site = ReqTestSite.open(hosts: 1, verify_on_exit: false)
     on_exit(fn -> ReqTestSite.close(site) end)

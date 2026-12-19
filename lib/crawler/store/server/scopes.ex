@@ -130,21 +130,6 @@ defmodule Crawler.Store.Server.Scopes do
     end
   end
 
-  def handle({:work_pending?, scope, generation, queue}, _from, state, lease) do
-    pending? =
-      Shared.current_work?(state, lease, scope, generation, queue) and
-        (State.work_pending?(state, scope, queue) or
-           Crawler.Store.ExportRun.automatic_pending?(state, scope) or
-           Crawler.Frontier.queue_pending(state.scheduler.frontier, {scope, generation}, queue) >
-             0)
-
-    {:reply, pending?, state}
-  end
-
-  def handle({:queue_scopes, queue}, _from, state, _lease) do
-    {:reply, State.queue_scopes(state, queue), state}
-  end
-
   def handle({:attach_owner, feeder, owner, scope}, _from, state, _lease) do
     state = state |> Shared.monitor_queue(feeder) |> State.attach_owner(feeder, owner, scope)
     {:reply, :ok, state}

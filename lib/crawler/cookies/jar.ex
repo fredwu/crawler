@@ -63,6 +63,25 @@ defmodule Crawler.Cookies.Jar do
 
   def prune(jar, now), do: expire(jar, DateTime.to_unix(now, :microsecond), 0)
 
+  @doc false
+  def shift_expiry(%__MODULE__{} = jar, seconds) when is_integer(seconds) do
+    {entries, expiry} =
+      Enum.reduce(jar.entries, {%{}, :gb_trees.empty()}, &shift_entry(&1, &2, seconds))
+
+    %{jar | entries: entries, expiry: expiry}
+  end
+
+  defp shift_entry({identity, cookie}, {entries, tree}, seconds) do
+    cookie = shift_cookie_expiry(cookie, seconds)
+    {Map.put(entries, identity, cookie), insert_expiry(tree, cookie, identity)}
+  end
+
+  defp shift_cookie_expiry(%{expires_at: nil} = cookie, _seconds), do: cookie
+
+  defp shift_cookie_expiry(%{expires_at: expires_at} = cookie, seconds) do
+    %{cookie | expires_at: DateTime.add(expires_at, seconds, :second)}
+  end
+
   defp expire(jar, now, removed) do
     if :gb_trees.is_empty(jar.expiry) do
       {jar, removed}

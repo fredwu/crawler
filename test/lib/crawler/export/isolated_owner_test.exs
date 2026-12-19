@@ -8,19 +8,6 @@ defmodule Crawler.Export.IsolatedOwnerTest do
   # A child VM boots the full code path before it runs its case.
   @watchdog 30_000
 
-  setup do
-    root =
-      Path.join(
-        Crawler.TestHelpers.physical_tmp(),
-        "crawler-isolated-" <> Base.encode16(:crypto.strong_rand_bytes(8))
-      )
-
-    File.mkdir!(root)
-    File.chmod!(root, 0o700)
-    on_exit(fn -> File.rm_rf!(root) end)
-    %{root: root}
-  end
-
   @cases [
     {"unproved cleanup keeps publication success and bounded recovery after disposal",
      Crawler.Store.ExportLifecycleTest, :unproved_cleanup_case,
@@ -36,19 +23,52 @@ defmodule Crawler.Export.IsolatedOwnerTest do
      Crawler.Export.RuntimeTest, :owner_death_case, "runtime_test.exs"}
   ]
 
-  for {name, module, function, file} <- @cases do
-    @module module
-    @function function
-    @file_path Path.expand(file, __DIR__)
+  setup_all do
+    root =
+      Path.join(
+        Crawler.TestHelpers.physical_tmp(),
+        "crawler-isolated-" <> Base.encode16(:crypto.strong_rand_bytes(8))
+      )
 
-    test name, c do
-      child = IsolatedOwnerHelpers.start(c.root, @module, @function, @file_path)
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+    on_exit(fn -> File.rm_rf!(root) end)
 
-      try do
-        assert :ok = IsolatedOwnerHelpers.await(child, Crawler.Deadline.after_ms(@watchdog))
-      after
-        IsolatedOwnerHelpers.cleanup(child)
+    children =
+      for {_name, module, function, file} <- @cases do
+        path = Path.expand(file, __DIR__)
+        {function, IsolatedOwnerHelpers.start(root, module, function, path)}
       end
+
+    deadline = Crawler.Deadline.after_ms(@watchdog)
+
+    results =
+      Map.new(children, fn {function, child} ->
+        {function, await_case(child, deadline)}
+      end)
+
+    %{results: results}
+  end
+
+  for {name, _module, function, _file} <- @cases do
+    @function function
+
+    test name, %{results: results} do
+      case Map.fetch!(results, @function) do
+        :ok -> :ok
+        {:error, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+      end
+    end
+  end
+
+  defp await_case(child, deadline) do
+    try do
+      assert :ok = IsolatedOwnerHelpers.await(child, deadline)
+      :ok
+    catch
+      kind, reason -> {:error, kind, reason, __STACKTRACE__}
+    after
+      IsolatedOwnerHelpers.cleanup(child)
     end
   end
 end

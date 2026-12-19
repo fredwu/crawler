@@ -1,5 +1,5 @@
 defmodule Crawler.Analysis.PolicyTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.ParseHelpers
 
@@ -1196,7 +1196,7 @@ defmodule Crawler.Analysis.SyntheticPictureAndXHTMLBaseTest do
 end
 
 defmodule Crawler.Analysis.CSSAttributeQuoteTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import Crawler.ParseHelpers
 
