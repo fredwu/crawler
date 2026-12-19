@@ -14,15 +14,31 @@ defmodule Crawler.Analysis.Render.Structural do
 
   def structural_edits(occurrences, state) do
     with {:ok, attrs, base_cache, cache_hold, budget} <-
-           collect_base_cache(state.analysis.regions, state.budget),
-         entries =
-           Enum.reduce(
-             occurrences,
-             attrs + length(occurrences),
-             &(length(List.wrap(&1.integrity)) + &2)
-           ),
-         hold = Budget.cost(:edit, entries) * 3,
-         {:ok, budget} <- Budget.reserve(budget, hold),
+           collect_base_cache(state.analysis.regions, state.budget) do
+      case run_structural_edits(occurrences, attrs, base_cache, cache_hold, %{
+             state
+             | budget: budget
+           }) do
+        {:error, {:limit, :analysis_bytes}} when cache_hold > 0 ->
+          run_structural_edits(occurrences, attrs, %{}, 0, state)
+
+        result ->
+          result
+      end
+    end
+  end
+
+  defp run_structural_edits(occurrences, attrs, base_cache, cache_hold, state) do
+    entries =
+      Enum.reduce(
+        occurrences,
+        attrs + length(occurrences),
+        &(length(List.wrap(&1.integrity)) + &2)
+      )
+
+    hold = Budget.cost(:edit, entries) * 3
+
+    with {:ok, budget} <- Budget.reserve(state.budget, hold),
          {:ok, state} <-
            structural_edits_reserved(occurrences, base_cache, %{state | budget: budget}),
          {:ok, budget} <- Budget.release(state.budget, hold + cache_hold),

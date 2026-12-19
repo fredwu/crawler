@@ -20,6 +20,7 @@ defmodule Crawler.HTTP.FinchAdapter do
   @dynamic_supervisor Crawler.HTTP.Finch.DynamicSupervisor
   @dynamic_finch Crawler.HTTP.Finch.Dynamic
   @dynamic_manager Crawler.HTTP.Finch.DynamicManager
+  @fixed_pool_max_idle_time 60_000
   @max_dynamic_pools 128
 
   def run(original_request) do
@@ -250,7 +251,8 @@ defmodule Crawler.HTTP.FinchAdapter do
     if Process.whereis(name) do
       :ok
     else
-      child = {Finch, name: name, pools: %{default: options}}
+      default_options = Keyword.put_new(options, :pool_max_idle_time, @fixed_pool_max_idle_time)
+      child = {Finch, name: name, pools: %{default: default_options}}
 
       case DynamicSupervisor.start_child(Req.FinchSupervisor, child) do
         {:ok, _pid} -> :ok
@@ -260,7 +262,7 @@ defmodule Crawler.HTTP.FinchAdapter do
   end
 
   defp ensure_dynamic_stack do
-    if Process.whereis(@dynamic_supervisor) do
+    if Process.whereis(@dynamic_manager) do
       :ok
     else
       children = [
@@ -296,7 +298,10 @@ defmodule Crawler.HTTP.FinchAdapter do
 
     tag = :crypto.hash(:sha256, :erlang.term_to_binary(options))
     pool = build_pool(uri, unix_socket, tag)
+    call_acquire(pool, options, tag, 20)
+  end
 
+  defp call_acquire(pool, options, tag, attempts) do
     case GenServer.call(@dynamic_manager, {:acquire, pool, options}, :infinity) do
       {:ok, lease} ->
         {:ok, {@dynamic_finch, [pool_tag: tag], lease}}
@@ -307,6 +312,14 @@ defmodule Crawler.HTTP.FinchAdapter do
       {:exception, exception, stacktrace} ->
         reraise exception, stacktrace
     end
+  catch
+    :exit, {reason, _call} when attempts > 0 and reason in [:noproc, :shutdown, :killed] ->
+      ensure_dynamic_stack()
+      Process.sleep(5)
+      call_acquire(pool, options, tag, attempts - 1)
+
+    :exit, {reason, _call} when reason in [:noproc, :shutdown, :killed] ->
+      {:error, :pool_exhausted}
   end
 
   defp release_dynamic_pool(nil), do: :ok
@@ -386,7 +399,7 @@ defmodule Crawler.HTTP.FinchAdapter do
       :infinity ->
         {:infinity, options}
 
-      timeout when is_integer(timeout) and timeout > 0 ->
+      timeout when is_integer(timeout) and timeout >= 0 ->
         {timeout, Keyword.put(options, :pool_max_idle_time, :infinity)}
 
       _invalid ->
@@ -469,8 +482,9 @@ defmodule Crawler.HTTP.FinchAdapter do
     end
   end
 
-  defp maybe_schedule_idle_expire(key, seq, 0, timeout) when is_integer(timeout) and timeout > 0,
-    do: Process.send_after(self(), {:idle_expire, key, seq}, timeout)
+  defp maybe_schedule_idle_expire(key, seq, 0, timeout)
+       when is_integer(timeout) and timeout >= 0,
+       do: Process.send_after(self(), {:idle_expire, key, seq}, timeout)
 
   defp maybe_schedule_idle_expire(_key, _seq, _count, _timeout), do: nil
 
@@ -524,6 +538,7 @@ defmodule Crawler.HTTP.FinchAdapter do
   end
 
   defp safe_start_pool(pool, options) do
+    pool |> Finch.Pool.to_name() |> await_registry_clear(50)
     :ok = Finch.start_pool(@dynamic_finch, pool, options)
     :ok
   rescue
@@ -539,6 +554,7 @@ defmodule Crawler.HTTP.FinchAdapter do
       [{pid, _data}] ->
         _ = DynamicSupervisor.terminate_child(sup, pid)
         Finch.PoolMetrics.delete_pool(@dynamic_finch, pool_name)
+        await_registry_clear(pool_name, 50)
         :ok
 
       [] ->
@@ -546,6 +562,28 @@ defmodule Crawler.HTTP.FinchAdapter do
     end
   catch
     :exit, _reason -> :ok
+  end
+
+  defp await_registry_clear(_pool_name, 0), do: :ok
+
+  defp await_registry_clear(pool_name, attempts) do
+    sup_registry = Finch.Pool.Manager.supervisor_registry_name(@dynamic_finch)
+
+    if dead_registry_entries?(sup_registry, pool_name) or
+         dead_registry_entries?(@dynamic_finch, pool_name) do
+      Process.sleep(1)
+      await_registry_clear(pool_name, attempts - 1)
+    else
+      :ok
+    end
+  end
+
+  defp dead_registry_entries?(registry, pool_name) do
+    registry
+    |> Registry.lookup(pool_name)
+    |> Enum.any?(fn {pid, _value} -> not Process.alive?(pid) end)
+  rescue
+    ArgumentError -> false
   end
 
   defp max_dynamic_pools do

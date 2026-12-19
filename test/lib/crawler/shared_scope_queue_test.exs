@@ -93,8 +93,12 @@ defmodule Crawler.SharedScopeQueueTest do
     assert paused[:queue_owner] == nil
     assert Store.pending_count(scope) == 1
     assert Store.inflight_count(scope) == 0
-    assert {:paused, %OPQ.Queue{data: data}, _} = OPQ.info(name)
-    assert :queue.len(data) == 1
+
+    wait(fn ->
+      assert {:paused, %OPQ.Queue{data: data}, _} = OPQ.info(name)
+      assert :queue.len(data) == 1
+    end)
+
     refute Crawler.running?(paused)
     refute_receive :resumed_fetch
 

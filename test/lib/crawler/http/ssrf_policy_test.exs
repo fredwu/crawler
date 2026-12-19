@@ -591,7 +591,104 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
 
       assert {:ok, %Req.Response{status: 200}} = Requester.send(prepared)
       assert_received {:pool_name, ^expected_pool}
+      {:ok, %{default_pool_config: default_cfg}} = Registry.meta(expected_pool, :config)
+      assert default_cfg.pool_max_idle_time == 60_000
     end
+  end
+
+  test "DynamicManager owns pool_max_idle_time: 0 and expires immediately after lease release" do
+    owner = self()
+
+    stub_stream = fn req, finch_req, name, _opts ->
+      pool = request_pool(finch_req)
+
+      {pid, _pool_name, _mod, _count, pool_config} =
+        Finch.Pool.Manager.get_pool_supervisor(name, pool)
+
+      send(owner, {:zero_idle_pool, name, pool, pid, pool_config})
+      {req, Req.Response.new(status: 200, body: "ok")}
+    end
+
+    prepare = fn ->
+      assert {:ok, prepared} =
+               Requester.prepare(%{
+                 url: "https://example.com/zero-idle",
+                 url_filter: AllowEverythingFilter,
+                 allow_private_hosts: false,
+                 allow_unpinned_transport: false,
+                 dns_resolver: fn "example.com" -> [{93, 184, 216, 34}] end,
+                 req_options: [finch: [pool_max_idle_time: 0]]
+               })
+
+      %{prepared | request: Req.Request.put_option(prepared.request, :finch_request, stub_stream)}
+    end
+
+    assert {:ok, %Req.Response{status: 200}} = Requester.send(prepare.())
+    assert_receive {:zero_idle_pool, name, pool, pid1, config1}
+    assert config1.conn_opts[:hostname] == "example.com"
+    assert config1.pool_max_idle_time == :infinity
+
+    ref = Process.monitor(pid1)
+    assert_receive {:DOWN, ^ref, :process, ^pid1, _reason}, 5_000
+    refute Process.alive?(pid1)
+
+    assert {:ok, %Req.Response{status: 200}} = Requester.send(prepare.())
+    assert_receive {:zero_idle_pool, ^name, ^pool, pid2, config2}
+    assert pid2 != pid1
+    assert config2.conn_opts[:hostname] == "example.com"
+    assert config2.pool_max_idle_time == :infinity
+  end
+
+  test "Stream does not auto-create an untracked default pool on Dynamic Finch after restart" do
+    # Ensure the dynamic stack is running and clear any leftover pools via restart.
+    assert {_req, %Req.Response{status: 200}} =
+             run_dynamic_pool(22_001, &capture_dynamic_pool/4)
+
+    manager_pid = Process.whereis(Crawler.HTTP.Finch.DynamicManager)
+    ref = Process.monitor(manager_pid)
+    Process.exit(manager_pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^manager_pid, :killed}, 5_000
+    wait_for_manager_restart(manager_pid, 100)
+
+    req =
+      Req.new(url: "https://93.184.216.34/after-restart")
+      |> Req.Request.register_options(Crawler.HTTP.options())
+
+    finch_req =
+      Finch.build(:get, "https://93.184.216.34/after-restart", [], nil,
+        pool_tag: :crypto.hash(:sha256, "missing-after-restart")
+      )
+
+    assert {_returned, %Req.TransportError{reason: :pool_not_available}} =
+             Crawler.HTTP.Stream.stream(req, finch_req, Crawler.HTTP.Finch.Dynamic, [])
+
+    sup = Finch.Pool.Manager.supervisor_name(Crawler.HTTP.Finch.Dynamic)
+    assert DynamicSupervisor.count_children(sup).active == 0
+  end
+
+  test "concurrent cold-start dynamic pool acquires never exit with :noproc" do
+    if sup = Process.whereis(Crawler.HTTP.Finch.DynamicSupervisor) do
+      ref = Process.monitor(sup)
+      :ok = DynamicSupervisor.terminate_child(Req.FinchSupervisor, sup)
+      assert_receive {:DOWN, ^ref, :process, ^sup, _reason}, 5_000
+    end
+
+    parent = self()
+
+    tasks =
+      for index <- 1..12 do
+        Task.async(fn ->
+          send(parent, {:ready, self()})
+          receive do: (:go -> :ok)
+          run_dynamic_pool(23_000 + index, &capture_dynamic_pool/4)
+        end)
+      end
+
+    for _ <- 1..12, do: assert_receive({:ready, _pid}, 5_000)
+    for task <- tasks, do: send(task.pid, :go)
+
+    results = Enum.map(tasks, &Task.await(&1, 5_000))
+    assert Enum.all?(results, &match?({_req, %Req.Response{status: 200}}, &1))
   end
 
   test "IPv6 Host header preserves non-default ports and omits default ports" do

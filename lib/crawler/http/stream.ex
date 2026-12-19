@@ -24,7 +24,7 @@ defmodule Crawler.HTTP.Stream do
            finch_name,
            {req, response, meta},
            &collect(&1, &2, req.into),
-           finch_options
+           stream_options(finch_name, finch_options)
          ) do
       {:ok, {req, response, meta}} ->
         {req, finalize_response(response, meta)}
@@ -41,6 +41,11 @@ defmodule Crawler.HTTP.Stream do
         {req, normalize_error(exception)}
     end
   end
+
+  defp stream_options(Crawler.HTTP.Finch.Dynamic, options),
+    do: Keyword.put(options, :start_pool?, false)
+
+  defp stream_options(_finch_name, options), do: options
 
   defp collect(event, {req, response, _meta} = acc, into) do
     case Body.check_deadline(req, response) do
@@ -153,6 +158,10 @@ defmodule Crawler.HTTP.Stream do
 
   defp field_binary(value) when is_binary(value), do: value
   defp field_binary(value), do: to_string(value)
+
+  defp normalize_error(%Finch.Error{reason: :pool_not_available}) do
+    %Req.TransportError{reason: :pool_not_available}
+  end
 
   defp normalize_error(%Finch.Error{reason: reason}) do
     %Req.HTTPError{protocol: :http2, reason: reason}

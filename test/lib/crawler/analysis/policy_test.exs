@@ -1722,6 +1722,27 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
     refute output =~ ~s|href="/two/"|
   end
 
+  test "single base tag retries via streaming when edit reservation fails under cache hold" do
+    many_attrs = Enum.map_join(1..200, " ", &"data-a#{&1}=\"1\"")
+    source = ~s|<base href="/one/" #{many_attrs}><a href="next.html">Next</a>|
+
+    {analysis, bound, _opts} = prepare(source)
+    read_scratch = Crawler.Analysis.SourceRegion.read_scratch(analysis.regions[analysis.root])
+
+    # Enough headroom for Render's read_scratch + optional single-base cache
+    # reservation (entry_cost + read_scratch), so collect_base_cache succeeds,
+    # while the subsequent structural edit hold (~216 KB) exceeds remaining space
+    # unless optional caching is released and retried via streaming.
+    headroom = read_scratch * 2 + 8_192
+    consume = Budget.available(bound.budget) - headroom
+    assert {:ok, tight_budget} = Budget.charge(bound.budget, consume)
+    tight = %{bound | budget: tight_budget}
+
+    assert {:ok, output} = Analysis.render(analysis, tight, &outer_local/1)
+    assert output =~ ~s|href="next.html"|
+    refute output =~ ~s|href="/one/"|
+  end
+
   defp prepare(source, changes \\ %{}) do
     opts = Map.merge(@opts, changes)
     assert {:ok, analysis} = Analysis.analyze(source, opts)
