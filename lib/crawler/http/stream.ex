@@ -46,7 +46,7 @@ defmodule Crawler.HTTP.Stream do
     )
   rescue
     exception in ArgumentError ->
-      if dynamic_registry_missing?() do
+      if missing_dynamic_registry?(exception, __STACKTRACE__) do
         {:error, Finch.Error.exception(:pool_not_available), acc}
       else
         reraise exception, __STACKTRACE__
@@ -57,11 +57,38 @@ defmodule Crawler.HTTP.Stream do
     Finch.stream_while(finch_request, finch_name, acc, &collect(&1, &2, into), options)
   end
 
-  defp dynamic_registry_missing? do
-    is_nil(Process.whereis(Crawler.HTTP.Finch.Dynamic)) or
-      is_nil(
-        Process.whereis(Finch.Pool.Manager.supervisor_registry_name(Crawler.HTTP.Finch.Dynamic))
-      )
+  defp missing_dynamic_registry?(%ArgumentError{message: message}, stacktrace) do
+    dynamic_registry_frame?(stacktrace) and
+      (unknown_dynamic_registry_message?(message) or ets_lookup_frame?(stacktrace))
+  end
+
+  defp unknown_dynamic_registry_message?(message) do
+    sup_registry = Finch.Pool.Manager.supervisor_registry_name(Crawler.HTTP.Finch.Dynamic)
+
+    message in [
+      "unknown registry: #{inspect(Crawler.HTTP.Finch.Dynamic)}",
+      "unknown registry: #{inspect(sup_registry)}"
+    ]
+  end
+
+  defp ets_lookup_frame?([{:ets, :lookup, _args, _meta} | _rest]), do: true
+  defp ets_lookup_frame?(_stacktrace), do: false
+
+  defp dynamic_registry_frame?(stacktrace) do
+    registry_call? =
+      Enum.any?(Enum.take(stacktrace, 4), fn
+        {Registry, :lookup, 2, _} -> true
+        {Registry, :meta, 2, _} -> true
+        _frame -> false
+      end)
+
+    manager_call? =
+      Enum.any?(Enum.take(stacktrace, 8), fn
+        {Finch.Pool.Manager, _fun, _arity, _} -> true
+        _frame -> false
+      end)
+
+    registry_call? and manager_call?
   end
 
   defp collect(event, {req, response, _meta} = acc, into) do

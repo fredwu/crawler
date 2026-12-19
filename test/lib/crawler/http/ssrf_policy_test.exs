@@ -676,6 +676,29 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
 
     assert {_returned, %Req.TransportError{reason: :pool_not_available}} =
              Crawler.HTTP.Stream.stream(req, finch_req, Crawler.HTTP.Finch.Dynamic, [])
+
+    # Even if Dynamic Finch restarts during exception telemetry before rescue runs,
+    # the missing-Registry ArgumentError is still identified from the exception/stacktrace.
+    handler_id = {:ssrf_policy_test_registry_restart, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:finch, :request, :exception],
+        fn _event, _measurements, %{name: Crawler.HTTP.Finch.Dynamic}, _config ->
+          _ = run_dynamic_pool(22_002, &capture_dynamic_pool/4)
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    assert Process.whereis(Crawler.HTTP.Finch.Dynamic) == nil
+
+    assert {_returned, %Req.TransportError{reason: :pool_not_available}} =
+             Crawler.HTTP.Stream.stream(req, finch_req, Crawler.HTTP.Finch.Dynamic, [])
+
+    assert Process.whereis(Crawler.HTTP.Finch.Dynamic) != nil
   end
 
   test "concurrent cold-start dynamic pool acquires never exit with :noproc" do

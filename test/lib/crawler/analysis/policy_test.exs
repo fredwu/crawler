@@ -1728,17 +1728,16 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
     source = ~s|<base href="/one/" #{many_attrs}>#{links}|
 
     {analysis, bound, _opts} = prepare(source)
-    edit_hold = Budget.cost(:edit, 121) * 3
-    assert edit_hold > 60_000
+    shortfall = div(Budget.cost(:edit, 121) * 3, 2)
+    assert shortfall > 30_000
 
-    # Account for Budget.begin_render (81_920), Render's read_scratch, resolve_all
-    # edit retention for 120 occurrences (~40 KB), and the optional single-base
-    # cache reservation (entry_cost + read_scratch), leaving ~10 KB (< edit_hold)
-    # so collect_base_cache succeeds with cache_hold > 0 while the first
-    # run_structural_edits/5 hits :analysis_bytes and retries via streaming.
+    # Derive headroom directly from the full cached render peak minus a shortfall
+    # smaller than the structural edit hold (so collect_base_cache succeeds with
+    # cache_hold > 0, the first run_structural_edits/5 hits :analysis_bytes, and
+    # the streaming retry succeeds once the cache hold is dropped).
     {:ok, _out, stats} = Crawler.Analysis.Render.run(analysis, bound, &outer_local/1, [])
     full_delta = stats.budget.peak - bound.budget.retained
-    headroom = full_delta - div(edit_hold, 2)
+    headroom = full_delta - shortfall
     consume = Budget.available(bound.budget) - headroom
     assert {:ok, tight_budget} = Budget.charge(bound.budget, consume)
     tight = %{bound | budget: tight_budget}

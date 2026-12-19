@@ -217,8 +217,9 @@ defmodule Crawler.HTTP.FinchAdapter do
   defp select_pool(options, request, unix_socket) do
     case fixed_pool(options) do
       {:ok, name} ->
-        ensure_fixed_finch(name, options)
-        {:ok, {name, [], nil}}
+        with :ok <- ensure_fixed_finch(name, options) do
+          {:ok, {name, [], nil}}
+        end
 
       :dynamic ->
         acquire_dynamic_pool(options, request.url, unix_socket)
@@ -248,7 +249,7 @@ defmodule Crawler.HTTP.FinchAdapter do
   defp ensure_fixed_finch(Req.Finch, _options), do: :ok
 
   defp ensure_fixed_finch(name, options) do
-    if Process.whereis(Finch.Pool.Manager.supervisor_name(name)) do
+    if fixed_finch_ready?(name) do
       :ok
     else
       default_options = Keyword.put_new(options, :pool_max_idle_time, @fixed_pool_max_idle_time)
@@ -256,8 +257,25 @@ defmodule Crawler.HTTP.FinchAdapter do
 
       case DynamicSupervisor.start_child(Req.FinchSupervisor, child) do
         {:ok, _pid} -> :ok
-        {:error, {:already_started, _pid}} -> :ok
+        {:error, {:already_started, _pid}} -> await_fixed_finch_ready(name, 20)
       end
+    end
+  end
+
+  defp fixed_finch_ready?(name) do
+    not is_nil(Process.whereis(Finch.Pool.Manager.supervisor_name(name)))
+  end
+
+  defp await_fixed_finch_ready(name, 0) do
+    if fixed_finch_ready?(name), do: :ok, else: {:error, :pool_exhausted}
+  end
+
+  defp await_fixed_finch_ready(name, attempts) do
+    if fixed_finch_ready?(name) do
+      :ok
+    else
+      Process.sleep(5)
+      await_fixed_finch_ready(name, attempts - 1)
     end
   end
 
