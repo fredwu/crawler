@@ -4,7 +4,6 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
   import Crawler.ParseHelpers
 
   alias Crawler.Parser
-  alias Crawler.Parser.HtmlParser
 
   for incomplete <- [
         "<a href=next",
@@ -18,7 +17,6 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
     test "#{incomplete} is neither discovered nor rewritten at EOF" do
       source = unquote(incomplete)
       assert discovered(source) == []
-      assert HtmlParser.parse(source, %{assets: ["images", "js"]}) == []
       assert rewrite(source, @page) == source
 
       prefix = ~s|<a href="real">Real</a>|

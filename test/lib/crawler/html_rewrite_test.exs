@@ -2,7 +2,6 @@ defmodule Crawler.HTMLRewriteTest do
   use ExUnit.Case, async: true
 
   alias Crawler.HTMLSpans
-  alias Crawler.Parser.HtmlParser
 
   test "unordered source edits preserve untouched text and support adjacent spans" do
     edits = [{{4, 1}, ""}, {{2, 2}, "XY"}, {{1, 1}, "B"}]
@@ -60,11 +59,18 @@ defmodule Crawler.HTMLRewriteTest do
     assert HTMLSpans.rewrite(body, edits) == String.duplicate("LONG-b-", count)
   end
 
-  test "public HTML parsing preserves children across many unquoted attributes" do
+  test "HTML span parsing preserves attributes across many unquoted attributes" do
     count = 1_000
     body = String.duplicate("<a href=next title=keep>go</a>", count)
-    nodes = HtmlParser.parse(body, %{})
-    assert length(nodes) == count
-    assert Enum.all?(nodes, &(&1 == {"a", [{"href", "next"}, {"title", "keep"}], ["go"]}))
+    anchors = body |> HTMLSpans.tags() |> Enum.reject(& &1.closing?)
+    assert length(anchors) == count
+
+    assert Enum.all?(anchors, fn tag ->
+             tag.name == "a" and
+               Enum.map(tag.attributes, &{&1.name, &1.decoded}) == [
+                 {"href", "next"},
+                 {"title", "keep"}
+               ]
+           end)
   end
 end

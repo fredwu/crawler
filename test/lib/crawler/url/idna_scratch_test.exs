@@ -30,7 +30,9 @@ defmodule Crawler.URL.IDNAScratchTest do
 
   # A module that the measured process would load is not part of the processing.
   setup_all do
-    for {_name, label} <- @labels, do: Host.domain(host(label, ".", 2))
+    for {_name, label} <- @labels,
+        do: Host.domain_result(host(label, ".", 2), Budget.unlimited())
+
     :ok
   end
 

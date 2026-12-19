@@ -180,27 +180,6 @@ defmodule Crawler.HTMLSpans do
     }
   end
 
-  def parser_source(body) do
-    edits =
-      body
-      |> collect(0, [], [attributes: false, declarations: true, comments: true], [])
-      |> Enum.flat_map(fn
-        %{declaration?: true, span: span} -> [{span, "<!-- -->"}]
-        %{comment?: true, span: span} -> parser_comment(body, span)
-        _tag -> []
-      end)
-
-    rewrite(body, edits)
-  end
-
-  defp parser_comment(body, span) do
-    source = slice(body, span)
-
-    if source in ["<!-->", "<!--->"] or String.ends_with?(source, "--!>"),
-      do: [{span, "<!-- -->"}],
-      else: []
-  end
-
   defp collect(body, offset, acc, opts, context) do
     {:ok, tags, _budget} = collect_result(body, offset, acc, opts, context, Budget.unlimited())
     tags

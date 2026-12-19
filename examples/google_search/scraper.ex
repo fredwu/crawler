@@ -5,6 +5,7 @@ defmodule Crawler.Example.GoogleSearch.Scraper do
 
   @behaviour Crawler.Scraper.Spec
 
+  alias Crawler.Analysis.Budget
   alias Crawler.Example.GoogleSearch.Data
   alias Crawler.Store.Page
   alias Crawler.URL.Host
@@ -12,7 +13,9 @@ defmodule Crawler.Example.GoogleSearch.Scraper do
   def scrape(%Page{url: url} = page) when is_binary(url) do
     case URI.new(url) do
       {:ok, %URI{scheme: "https", host: host, userinfo: nil}} when is_binary(host) ->
-        if Host.fold(host) == "github.com", do: scrape_project(page), else: {:ok, page}
+        if match?({:ok, "github.com", _budget}, Host.domain_result(host, Budget.unlimited())),
+          do: scrape_project(page),
+          else: {:ok, page}
 
       _ ->
         {:ok, page}

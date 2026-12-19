@@ -1,8 +1,8 @@
 defmodule Crawler.Parser.HTMLReferencePolicyTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.HTMLSpans
   alias Crawler.Parser
-  alias Crawler.Parser.HtmlParser
 
   @page "http://example.com/dir/page"
 
@@ -71,33 +71,31 @@ defmodule Crawler.Parser.HTMLReferencePolicyTest do
            ]
   end
 
-  test "public tuples preserve raw script boundaries and required children" do
+  test "raw script boundaries keep literal anchor markup out of discovery" do
     script = ~s|<!--<script></script><a href="ignored">I</a>-->|
     source = ~s|<script>#{script}</script><a href="next">Next</a>|
 
-    assert HtmlParser.parse(source, %{assets: ["js"]}) == [
-             {"script", [], [script]},
-             {"a", [{"href", "next"}], ["Next"]}
-           ]
+    assert [script_tag, anchor] =
+             source |> HTMLSpans.tags() |> Enum.reject(& &1.closing?)
+
+    assert script_tag.name == "script"
+    assert HTMLSpans.slice(source, script_tag.content_span) == script
+    assert anchor.name == "a"
+    assert references(source, ["js"]) == [{"next", "http://example.com/dir/next", "a"}]
   end
 
-  test "discovery and public tuples use the first active duplicate attribute" do
+  test "discovery uses the first active duplicate attribute" do
     source = ~s|<a href="one" href="two">A</a><a href="two">B</a>|
 
     assert references(source, []) == [
              {"one", "http://example.com/dir/one", "a"},
              {"two", "http://example.com/dir/two", "a"}
            ]
-
-    assert HtmlParser.parse(source, %{}) == [
-             {"a", [{"href", "one"}], ["A"]},
-             {"a", [{"href", "two"}], ["B"]}
-           ]
   end
 
-  test "public tuples preserve children after an unquoted terminal slash" do
-    assert HtmlParser.parse(~s|<a href=next/>Next</a>|, %{}) == [
-             {"a", [{"href", "next/"}], ["Next"]}
+  test "unquoted terminal slash preserves the slash in discovered anchor hrefs" do
+    assert references(~s|<a href=next/>Next</a>|, []) == [
+             {"next/", "http://example.com/dir/next/", "a"}
            ]
   end
 

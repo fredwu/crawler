@@ -7,26 +7,6 @@ defmodule Crawler.URL.Host do
   @idna_options [check_hyphens: false, use_std3_ascii_rules: false, verify_dns_length: false]
   @forbidden ~r/[\x00-\x20\x7f#%\/:<>?@\[\]\\^|]/
 
-  def fold(host) when is_binary(host) do
-    case ipv6(host) do
-      {:ok, address} ->
-        address
-
-      :error ->
-        case domain(host) do
-          {:ok, domain} -> domain
-          :error -> host
-        end
-    end
-  end
-
-  def domain(host) when is_binary(host) do
-    case domain_result(host, Budget.unlimited()) do
-      {:ok, host, _budget} -> {:ok, host}
-      {:invalid, _budget} -> :error
-    end
-  end
-
   # UTS46 maps one UTF-8 byte to at most six codepoints: U+FDFA has three bytes
   # and maps to eighteen. The mapped and NFC lists, the label records, the bidi
   # and context lists, and the Punycode buffers together take less than this for

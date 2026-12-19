@@ -1,14 +1,15 @@
 defmodule Crawler.URLHostTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.Analysis.Budget
   alias Crawler.URL
   alias Crawler.URL.Host
 
-  test "the public host fold contract is shared by examples and URL normalization" do
-    assert Host.fold("例。COM") == "xn--fsq.com"
-    assert Host.fold("ＥＸＡＭＰＬＥ.com") == "example.com"
-    assert Host.fold("e%78ample.com") == "example.com"
-    assert Host.fold("0:0:0:0:0:0:0:1") == "::1"
+  test "host domain and IPv6 normalization are shared by examples and URL normalization" do
+    assert {:ok, "xn--fsq.com", _} = Host.domain_result("例。COM", Budget.unlimited())
+    assert {:ok, "example.com", _} = Host.domain_result("ＥＸＡＭＰＬＥ.com", Budget.unlimited())
+    assert {:ok, "example.com", _} = Host.domain_result("e%78ample.com", Budget.unlimited())
+    assert {:ok, "::1"} = Host.ipv6("0:0:0:0:0:0:0:1")
   end
 
   test "maps Unicode separators, width, compatibility characters, and encoded hosts" do

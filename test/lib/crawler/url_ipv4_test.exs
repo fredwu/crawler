@@ -1,6 +1,7 @@
 defmodule Crawler.URLIPv4Test do
   use ExUnit.Case, async: true
 
+  alias Crawler.Analysis.Budget
   alias Crawler.URL
   alias Crawler.URL.Host
 
@@ -30,8 +31,7 @@ defmodule Crawler.URLIPv4Test do
       url = "http://#{spelling}/page"
       expected = "http://#{address}/page"
 
-      assert Host.domain(spelling) == {:ok, address}
-      assert Host.fold(spelling) == address
+      assert {:ok, ^address, _budget} = Host.domain_result(spelling, Budget.unlimited())
       assert URL.normalize(url) == expected
       assert URL.canonical(url) == expected
       assert URL.resolve(url, "http://base.com/") == {:ok, expected}
@@ -66,7 +66,7 @@ defmodule Crawler.URLIPv4Test do
           "example.09",
           "１２７。０。０。２５６"
         ] do
-      assert Host.domain(host) == :error
+      assert {:invalid, _budget} = Host.domain_result(host, Budget.unlimited())
       assert URL.resolve("http://#{host}/page", "http://base.com/") == :skip
       assert URL.resolve("//#{host}/page", "http://base.com/") == :skip
     end
@@ -74,16 +74,19 @@ defmodule Crawler.URLIPv4Test do
 
   test "preserves domains without a numeric ending and repeated trailing dots" do
     for host <- ["123.example", "example.0xg", "example.1e2", "127.0.0.1..", ".", ".."] do
-      assert Host.domain(host) == {:ok, host}
+      assert {:ok, ^host, _budget} = Host.domain_result(host, Budget.unlimited())
 
       assert URL.resolve("http://#{host}/page", "http://base.com/") ==
                {:ok, "http://#{host}/page"}
     end
 
-    assert Host.domain("example.com.") == {:ok, "example.com."}
-    assert Host.domain("example.com..") == {:ok, "example.com.."}
-    assert Host.domain("127.0.0.1.") == {:ok, "127.0.0.1"}
-    assert Host.domain("127.0.0.1%2e") == {:ok, "127.0.0.1"}
+    assert {:ok, "example.com.", _budget} = Host.domain_result("example.com.", Budget.unlimited())
+
+    assert {:ok, "example.com..", _budget} =
+             Host.domain_result("example.com..", Budget.unlimited())
+
+    assert {:ok, "127.0.0.1", _budget} = Host.domain_result("127.0.0.1.", Budget.unlimited())
+    assert {:ok, "127.0.0.1", _budget} = Host.domain_result("127.0.0.1%2e", Budget.unlimited())
     assert Host.ipv6("::ffff:127.0.0.1") == {:ok, "::ffff:7f00:1"}
     assert URL.normalize("http://[::1]/page") == "http://[::1]/page"
     refute URL.canonical("http://127.0.0.1/page") == URL.canonical("http://127.0.0.1../page")

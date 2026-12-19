@@ -23,7 +23,6 @@ defmodule Crawler.HTMLTokenScopeTest do
       assert markup_next(source, 0, false) == nil
       assert HTMLSpans.tags(source) == []
       assert html_base_tags(source) == []
-      assert HTMLSpans.parser_source(source) == source
     end
   end
 

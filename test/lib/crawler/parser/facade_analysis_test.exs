@@ -6,7 +6,6 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
   alias Crawler.HTMLSpans
   alias Crawler.Parser
   alias Crawler.Parser.Callbacks
-  alias Crawler.Parser.HtmlParser
   alias Crawler.StandaloneRewriteHelpers
   alias Crawler.TraceHelpers
 
@@ -717,11 +716,6 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
 
     assert Parser.prepare(analysis, Map.put(opts, :headers, []), %{}) ==
              {:error, :incompatible_source_options}
-  end
-
-  test "the DOM-child public API remains available" do
-    assert HtmlParser.parse(~s|<a href="next">Out<b>Live</b></a>|, %{}) ==
-             [{"a", [{"href", "next"}], ["Out", {"b", [], ["Live"]}]}]
   end
 
   # Leaves `available` bytes of the collection's own allowance.

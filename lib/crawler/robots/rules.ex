@@ -13,15 +13,6 @@ defmodule Crawler.Robots.Rules do
     %{groups: [%{agents: ["*"], rules: [disallow: compile_rule("/")]}], sitemaps: []}
   end
 
-  def product_token(user_agent) when is_binary(user_agent) do
-    user_agent
-    |> String.trim()
-    |> String.split(~r/[\/\s]+/, parts: 2)
-    |> hd()
-  end
-
-  def product_token(_user_agent), do: "Crawler"
-
   def parse(body) when is_binary(body) do
     lines =
       body

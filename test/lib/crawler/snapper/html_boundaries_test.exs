@@ -9,7 +9,6 @@ defmodule Crawler.Snapper.HTMLBoundariesTest do
   alias Crawler.Charset
   alias Crawler.HTMLSpans
   alias Crawler.Parser
-  alias Crawler.Parser.HtmlParser
   alias Crawler.Snapper
 
   for comment <- [
@@ -25,7 +24,10 @@ defmodule Crawler.Snapper.HTMLBoundariesTest do
       href = target
 
       assert discovered(source) == [target]
-      assert source |> HtmlParser.parse(%{}) |> Floki.attribute("href") == ["next"]
+
+      assert [%{name: "a", attributes: [%{name: "href", decoded: "next"}]}] =
+               source |> HTMLSpans.tags() |> Enum.filter(&(&1.name == "a" and not &1.closing?))
+
       assert rewrite(source, @page) == comment <> ~s|<base><a href="#{href}">real</a>|
     end
   end
@@ -59,12 +61,12 @@ defmodule Crawler.Snapper.HTMLBoundariesTest do
     assert rewrite(source, @page) == script <> ~s|<base><a href="#{href}">real</a>|
   end
 
-  test "ordinary comments and literal script markup retain their parser source bytes" do
+  test "ordinary comments and literal script markup do not expose inner tags" do
     source =
       ~s|<!-- <a href="next">literal</a> -->| <>
         ~s|<script><!--<script></script><meta charset="latin1">--></script>|
 
-    assert HTMLSpans.parser_source(source) == source
+    assert [%{name: "script"}] = source |> HTMLSpans.tags() |> Enum.reject(& &1.closing?)
   end
 
   test "the saved UTF-8 document preserves alternate comments and double-escaped script literals" do

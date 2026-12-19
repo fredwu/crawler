@@ -5,7 +5,6 @@ defmodule Crawler.Snapper.HTMLForeignEndTest do
   import Crawler.TestHelpers, only: [tmp: 1]
 
   alias Crawler.Parser
-  alias Crawler.Parser.HtmlParser
   alias Crawler.Snapper
 
   for foreign <- ["svg", "math"], closing <- ["p", "br"] do
@@ -19,7 +18,6 @@ defmodule Crawler.Snapper.HTMLForeignEndTest do
           ~s|<base href="/wrong/"><a href="next">literal</a>|
 
       assert discovered(source) == []
-      assert HtmlParser.parse(source, %{}) == []
       assert rewrite(source, @page) == source
 
       assert {:ok, artifact} =

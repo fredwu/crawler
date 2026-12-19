@@ -3,7 +3,6 @@ defmodule Crawler.Store.Scheduler do
 
   alias Crawler.Fetcher.Requester
   alias Crawler.Frontier
-  alias Crawler.Frontier.Index
   alias Crawler.Frontier.Ring
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.Job
@@ -18,7 +17,6 @@ defmodule Crawler.Store.Scheduler do
             forks: Ring.new(),
             runs: %{},
             maintenance: Ring.new(),
-            capacity: Index.new(),
             claims: %{},
             outcomes: Ring.new(),
             notifications: Ring.new(),

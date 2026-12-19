@@ -2,8 +2,8 @@ defmodule Crawler.Store.Server.Executions do
   @moduledoc false
 
   # Funded executions and preparations: arenas, deadlines, waiters for
-  # credit, revocation, and execution returns. Owns `executions`,
-  # `execution_*`, `pending_executions`, and `waiting_*`.
+  # credit, revocation, and execution returns. Owns `executions` and
+  # `execution_*` state fields.
 
   alias Crawler.Store.Authority
   alias Crawler.Store.CreditWaits

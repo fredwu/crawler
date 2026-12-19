@@ -248,13 +248,6 @@ defmodule Crawler.Store.ExportRun do
     %{record | settling: settling, settling_bytes: record.settling_bytes - bytes}
   end
 
-  def ensure(state, opts) do
-    case prepare(state, opts) do
-      {{:ok, _} = reply, state} -> {reply, commit_admission(state, opts)}
-      result -> result
-    end
-  end
-
   def prepare(state, opts) do
     key = {opts[:scope], opts.generation}
 

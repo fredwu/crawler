@@ -3,7 +3,6 @@ defmodule Crawler.Snapper.HtmlDeclarationTest do
 
   alias Crawler.Charset
   alias Crawler.HTMLSpans
-  alias Crawler.Parser.HtmlParser
 
   for declaration <- [
         ~s|<!bogus ">|,
@@ -18,7 +17,9 @@ defmodule Crawler.Snapper.HtmlDeclarationTest do
       source = declaration <> ~s|<a href="next">real</a>|
       target = "http://example.com/blog/next"
 
-      assert source |> HtmlParser.parse(%{}) |> Floki.attribute("href") == ["next"]
+      assert [%{attributes: [%{name: "href", decoded: "next"}]}] =
+               source |> HTMLSpans.tags() |> Enum.filter(&(&1.name == "a" and not &1.closing?))
+
       assert rewrite(source, @page) == declaration <> ~s|<a href="#{target}">real</a>|
     end
 
@@ -49,19 +50,22 @@ defmodule Crawler.Snapper.HtmlDeclarationTest do
       source = prefix <> cdata <> ~s|<a href="next">real</a>|
       target = "http://example.com/blog/next"
 
-      assert source |> HtmlParser.parse(%{}) |> Floki.attribute("href") == ["next"]
+      assert [%{attributes: [%{name: "href", decoded: "next"}]}] =
+               source |> HTMLSpans.tags() |> Enum.filter(&(&1.name == "a" and not &1.closing?))
+
       assert rewrite(source, @page) == prefix <> cdata <> ~s|<a href="#{target}">real</a>|
     end
   end
 
-  test "parser declaration normalization uses the same attribute and raw-text boundaries" do
+  test "opaque comments, attributes, raw text, and foreign CDATA hide declaration-like text" do
     opaque =
       ~s|<!-- <?bogus x="> --><i title='<?bogus x=">'></i>| <>
         ~s|<script>"<!DOCTYPE html PUBLIC 'a>"</script>| <>
         ~s|<style>/* <?bogus x="> */</style>| <>
         ~s|<svg><![CDATA[<?bogus x=">]]></svg>|
 
-    assert HTMLSpans.parser_source(opaque) == opaque
+    assert Enum.map(opaque |> HTMLSpans.tags() |> Enum.reject(& &1.closing?), & &1.name) ==
+             ["i", "script", "style", "svg"]
   end
 
   test "XHTML XML declaration conversion and discovery preserve the original source" do
@@ -72,7 +76,9 @@ defmodule Crawler.Snapper.HtmlDeclarationTest do
     target = "http://example.com/blog/café"
 
     assert decoded == expected
-    assert decoded |> HtmlParser.parse(%{}) |> Floki.attribute("href") == ["café"]
+
+    assert [%{attributes: [%{name: "href", decoded: "café"}]}] =
+             decoded |> HTMLSpans.tags() |> Enum.filter(&(&1.name == "a" and not &1.closing?))
 
     assert rewrite(decoded, @page, "application/xhtml+xml") ==
              ~s|<?xml version="1.0" encoding="utf-8"?><a href="#{target}">go</a>|

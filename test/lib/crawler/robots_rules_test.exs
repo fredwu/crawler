@@ -24,12 +24,13 @@ defmodule Crawler.RobotsRulesTest do
   Allow: /docs/public
   """
 
-  test "the product token is the first token before a slash or space" do
-    assert Robots.Rules.product_token("Crawler/1.5.0 (https://github.com/fredwu/crawler)") ==
-             "Crawler"
+  test "the product tokens extract lowercase tokens and default to crawler" do
+    assert "crawler" in Robots.Directives.product_tokens(
+             "Crawler/1.5.0 (https://github.com/fredwu/crawler)"
+           )
 
-    assert Robots.Rules.product_token("  crawlerbot/1 ") == "crawlerbot"
-    assert Robots.Rules.product_token(nil) == "Crawler"
+    assert "crawlerbot" in Robots.Directives.product_tokens("  crawlerbot/1 ")
+    assert Robots.Directives.product_tokens(nil) == ["crawler"]
   end
 
   test "star rules allow the longest match and an equal Allow wins" do
