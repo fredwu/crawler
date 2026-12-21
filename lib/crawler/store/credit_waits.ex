@@ -53,7 +53,6 @@ defmodule Crawler.Store.CreditWaits do
             refusals: %{},
             release_epoch: 0,
             released_since_wake: 0,
-            give_up_pending?: false,
             capped: %{},
             asked: %{},
             tried: %{},
@@ -67,10 +66,14 @@ defmodule Crawler.Store.CreditWaits do
   @doc """
   Records whether `pid` received `:credit_busy` at the current release epoch.
   """
-  def note_reply(state, pid, {:error, :credit_busy}) when is_pid(pid) do
-    credit = state.credit
-    refusals = if map_size(credit.refusals) >= 1_024, do: %{}, else: credit.refusals
-    %{state | credit: %{credit | refusals: Map.put(refusals, pid, credit.release_epoch)}}
+  def note_reply(%{credit: %{refusals: refusals} = credit} = state, pid, {:error, :credit_busy})
+      when is_pid(pid) do
+    if Map.get(refusals, pid) == :pending_retry do
+      %{state | credit: %{credit | refusals: Map.put(refusals, pid, :retry)}}
+    else
+      refusals = if map_size(refusals) >= 1_024, do: %{}, else: refusals
+      %{state | credit: %{credit | refusals: Map.put(refusals, pid, credit.release_epoch)}}
+    end
   end
 
   def note_reply(%{credit: %{refusals: refusals}} = state, pid, _reply)
@@ -79,6 +82,16 @@ defmodule Crawler.Store.CreditWaits do
   end
 
   def note_reply(state, _pid, _reply), do: state
+
+  @doc """
+  Marks `pid` to retry immediately on its next wait registration, because this
+  turn freed or scanned for credit on its behalf.
+  """
+  def note_retry(state, pid) when is_pid(pid) do
+    credit = state.credit
+    refusals = if map_size(credit.refusals) >= 1_024, do: %{}, else: credit.refusals
+    %{state | credit: %{credit | refusals: Map.put(refusals, pid, :pending_retry)}}
+  end
 
   @doc """
   Registers that the execution of `lease` waits (or a pre-lease caller when
@@ -95,15 +108,8 @@ defmodule Crawler.Store.CreditWaits do
     end
   end
 
-  def note_give_up_pending(state),
-    do: %{state | credit: %{state.credit | give_up_pending?: true}}
-
-  defp do_register(%{credit: %{give_up_pending?: true}} = state, nil, _worker, _ref, _flags) do
-    {:retry, %{state | credit: %{state.credit | give_up_pending?: false}}}
-  end
-
   defp do_register(state, nil, worker, ref, _flags) do
-    state = drop_pre_waiter_for_worker(state, worker)
+    state = state |> drop_ended_turns() |> drop_pre_waiter_for_worker(worker)
     monitor = Process.monitor(worker)
     credit = state.credit
     waiter = %{worker: worker, ref: ref, monitor: monitor}
@@ -137,6 +143,9 @@ defmodule Crawler.Store.CreditWaits do
     case Map.pop(credit.refusals, worker) do
       {nil, _refusals} ->
         {false, state}
+
+      {flag, refusals} when flag in [:retry, :pending_retry] ->
+        {true, %{state | credit: %{credit | refusals: refusals}}}
 
       {epoch, refusals} ->
         {epoch != credit.release_epoch, %{state | credit: %{credit | refusals: refusals}}}

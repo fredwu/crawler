@@ -500,20 +500,18 @@ defmodule Crawler.Store.Server.Executions do
     {evicted?, state} = SourceManager.relieve_wait(state, key)
     refused = mark_claim(state, opts, {run, ResourceManager.free(state, run)})
 
-    {found, waits} =
+    {found, give_up_retry?, waits} =
       if ResourceManager.releasable?(refused, domain, held) do
-        {:more, refused}
+        {:more, false, refused}
       else
         case SourceManager.give_up(refused, domain, {:begin, domain, refused.resources.used}) do
           {status, next} when status in [:more, :freed] ->
-            {status, CreditWaits.note_give_up_pending(next)}
+            {status, true, next}
 
-          other ->
-            other
+          {status, next} ->
+            {status, false, next}
         end
       end
-
-    waits = if evicted?, do: CreditWaits.note_give_up_pending(waits), else: waits
 
     cond do
       found == :none and not ResourceManager.releasable?(waits, domain, held) ->
@@ -523,6 +521,11 @@ defmodule Crawler.Store.Server.Executions do
         requeue(waits, opts)
 
       true ->
+        waits =
+          if evicted? or give_up_retry?,
+            do: CreditWaits.note_retry(waits, worker),
+            else: waits
+
         reason = {:begin, worker, deadline, run, ResourceManager.free(state, run)}
         wait_to_begin(waits, opts, reason)
     end

@@ -687,6 +687,54 @@ defmodule Crawler.Store.CreditWaitsTest do
     assert :sys.get_state(Store).credit.pre_waiters == %{}
   end
 
+  test "a pending retry for one caller does not wake an unrelated pre-lease caller" do
+    other = spawn_link(fn -> Process.sleep(:infinity) end)
+
+    state =
+      :sys.get_state(Store)
+      |> CreditWaits.note_retry(other)
+      |> CreditWaits.note_reply(other, {:error, :credit_busy})
+
+    # An unrelated caller still registers as a pre-lease waiter.
+    ref = make_ref()
+    assert {{:ok, :infinity}, state} = CreditWaits.register(state, nil, self(), ref, %{})
+    assert map_size(state.credit.pre_waiters) == 1
+    state = CreditWaits.finish_pre_waiter(state, ref)
+
+    # The caller that earned the retry gets `:retry` once, and its entry is cleared.
+    assert {:retry, state} = CreditWaits.register(state, nil, other, make_ref(), %{})
+    refute Map.has_key?(state.credit.refusals, other)
+
+    # A subsequent non-retry `:credit_busy` refusal replaces an unconsumed `:retry`.
+    state =
+      state
+      |> CreditWaits.note_retry(other)
+      |> CreditWaits.note_reply(other, {:error, :credit_busy})
+      |> CreditWaits.note_reply(other, {:error, :credit_busy})
+
+    last_ref = make_ref()
+    assert {{:ok, :infinity}, state} = CreditWaits.register(state, nil, other, last_ref, %{})
+    assert map_size(state.credit.pre_waiters) == 1
+    _state = CreditWaits.finish_pre_waiter(state, last_ref)
+  end
+
+  test "an ended turn is dropped when registering a pre-lease waiter" do
+    ended_turn = %{
+      arena: make_ref(),
+      window: 1,
+      full: 4,
+      moved: System.monotonic_time(:millisecond) - 5_000
+    }
+
+    state = put_in(:sys.get_state(Store).credit.turns, %{store: ended_turn})
+    ref = make_ref()
+
+    assert {{:ok, :infinity}, state} = CreditWaits.register(state, nil, self(), ref, %{})
+    assert state.credit.turns == %{}
+    assert map_size(state.credit.pre_waiters) == 1
+    _state = CreditWaits.finish_pre_waiter(state, ref)
+  end
+
   test "a release between credit_busy refusal and await_credit registration returns retry" do
     {first, second} = start_pair()
 

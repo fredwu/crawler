@@ -36,7 +36,7 @@ GitHub Actions defines four job groups:
 - **`static`**: compiles `dev` with `--warnings-as-errors`, checks `mix format --check-formatted`, runs Recode via `mix run --no-start .github/recode.exs`, verifies zero `mix xref` cycles and zero `compile-connected` edges, and builds docs with `mix docs --warnings-as-errors`.
 - **`test-1`, `test-2`, `test-3`**: runs the test suite across three parallel partitions.
 - **`quality`**: required gate on every push and pull request; passes only when `static` and all three test partitions succeed.
-- **`long`**: runs `mix dialyzer` (with cached PLTs) and ten fresh seeded test suites (`seed` 1 through 10) on a weekly schedule and on manual `workflow_dispatch`. If a seeded run fails, reproduce with that seed, fix the root cause, and re-run all ten seeds.
+- **`long`**: runs `mix dialyzer` (with cached PLTs) and ten fresh seeded test suites (`seed` 1 through 10) on manual `workflow_dispatch`. If a seeded run fails, reproduce with that seed, fix the root cause, and re-run all ten seeds.
 
 ## Testing conventions
 
