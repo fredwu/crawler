@@ -51,7 +51,8 @@ defmodule Crawler.HTTP.Exchange do
     request = request |> Redirect.restore_logging() |> Redirect.restore_userinfo()
 
     with :ok <- Execution.check(request),
-         :ok <- Body.reserve(request) |> funded(),
+         :ok <- Redirect.check_body(request) |> granted(),
+         :ok <- Body.reserve(request) |> granted(),
          :ok <- Control.start(request) do
       request = Execution.sent(request)
       {returned, response} = transport(request)
@@ -77,13 +78,13 @@ defmodule Crawler.HTTP.Exchange do
           {returned, Failure.new(reason)} |> Body.narrow() |> Control.account()
       end
     else
-      {:unfunded, reason} -> Req.Request.halt(request, Failure.new(reason))
+      {:refused, reason} -> Req.Request.halt(request, Failure.new(reason))
       {:error, reason} -> Req.Request.halt(request, Control.error(reason))
     end
   end
 
-  defp funded(:ok), do: :ok
-  defp funded({:error, reason}), do: {:unfunded, reason}
+  defp granted(:ok), do: :ok
+  defp granted({:error, reason}), do: {:refused, reason}
 
   defp transport(request) do
     Transport.run(%{request | adapter: Transport})

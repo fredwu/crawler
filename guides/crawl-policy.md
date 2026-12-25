@@ -17,7 +17,7 @@ Crawler enforces network safety by default across pages, redirects, subresources
 - IPv6 unique-local addresses (`fc00::/7`, including AWS IPv6 metadata `fd00:ec2::254`)
 - Multicast, reserved, documentation, and benchmarking ranges
 - IPv4-mapped IPv6 (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) addresses wrapping any non-global IPv4 address
-- Deprecated IPv4-compatible IPv6 addresses (`::a.b.c.d`), rejected unconditionally
+- Deprecated IPv4-compatible IPv6 addresses (`::a.b.c.d`), 6to4 (`2002::/16` and its relays in `192.88.99.0/24`), and the IETF protocol block `2001::/23`, which has Teredo, rejected unconditionally
 
 Set `allow_private_hosts: true` only when intentionally crawling local or private-network targets.
 
@@ -69,9 +69,21 @@ Each crawl scope maintains an isolated cookie jar governed by browser rules:
 - Rebuilds the `Cookie` header from the live jar on every redirect hop.
 - Resetting a scope with `force: true` clears its cookie jar.
 
-### Seed-origin credential isolation
+### Seed-origin isolation of caller data
 
-Caller-supplied `Authorization`, custom request headers, and caller `Cookie` headers are sent only while the scheme, host, and effective port match the seed origin. Leaving that origin—including an HTTPS-to-HTTP downgrade or port change—drops those credentials for the remainder of the redirect chain. Crawler does not enable Req's `:redirect_trusted`, and setting it does not widen this policy.
+What you put in requests is sent only while the scheme, host, and effective port match the seed origin:
+
+- Credentials: `Authorization`, custom request headers, the caller `Cookie` header, `:auth`, `:aws_sigv4`, and a client certificate in `connect_options: [transport_opts: ...]`
+- Parameters: `:params` and `:path_params`
+- Bodies: `:form`, `:form_multipart`, `:json`, and `:body`
+
+A request to another origin, such as a third party's image, is made without them. `User-Agent`, `Accept`, and `Accept-Language` are always sent.
+
+A redirect that leaves the seed origin, which includes an HTTPS-to-HTTP downgrade or a port change, drops the credentials for the rest of the chain. If the next request would still have a caller body, as after a `307` or `308`, the redirect is refused with `{:error, {:redirect_rejected, url}}`. Crawler follows the location that it checked, also if a response step changes it. It does not enable Req's `:redirect_trusted`, and setting it does not widen this policy.
+
+A request step that moves a request with caller parameters or a caller body to another origin, or that adds a body to a request of another origin, ends the request with `{:error, {:request_preparation, :caller_data_off_origin}}`.
+
+The rule covers the request that Crawler gives to the transport. What a transport of your own adds to it, after you opt in with `:allow_unpinned_transport`, is up to you.
 
 ### Inspecting cookie outcomes
 

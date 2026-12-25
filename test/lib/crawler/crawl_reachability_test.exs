@@ -34,10 +34,15 @@ defmodule Crawler.CrawlReachabilityTest do
   for {order, {held, awaited}} <- @orders do
     test "#{order} archives each reachable page", context do
       requests = serve(context, unquote(held), unquote(awaited))
-      root = Path.join(physical_tmp(), unique_scope("crawler-reachability"))
-      on_exit(fn -> remove(root) end)
+      # An archive leaves a claim beside it, so the parent directory is new too.
+      suffix = Base.encode16(:crypto.strong_rand_bytes(8))
+      parent = Path.join(physical_tmp(), "reachability-" <> suffix)
+      File.mkdir!(parent)
+      File.chmod!(parent, 0o700)
+      on_exit(fn -> remove(parent) end)
 
-      export = context |> crawl(workers: 2, save_to: root) |> ready_export()
+      export =
+        context |> crawl(workers: 2, save_to: Path.join(parent, "archive")) |> ready_export()
 
       assert requested(requests) == @reachable
       assert archived(export, context.url) == @reachable

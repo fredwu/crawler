@@ -11,6 +11,8 @@
 
 ### Security
 
+- Keep caller data on the seed origin. Requests to other origins, such as third-party assets, no longer get `:params`, `:path_params`, `:form`, `:form_multipart`, `:json`, `:body`, `:auth`, `:aws_sigv4`, or a client certificate from `:req_options` or a modifier. A cross-origin redirect that would send a caller body again, and a request step that moves caller data to another origin, are refused.
+- Follow exactly the redirect location that was checked, and block 6to4, Teredo, and the other special addresses in `2001::/23`, `2002::/16`, `3fff::/20`, and `192.88.99.0/24`.
 - Enforce non-bypassable SSRF protection and DNS IP pinning (preserving the original `Host` header and TLS SNI `hostname`) independent of custom `:url_filter` modules.
 - Harden DoS resource bounds, HTTP protocol compliance, and resource-leak cleanup paths.
 

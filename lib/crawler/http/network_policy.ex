@@ -139,6 +139,8 @@ defmodule Crawler.HTTP.NetworkPolicy do
       a == 192 and b == 0 and c == 0 -> false
       # 192.0.2.0/24 (TEST-NET-1)
       a == 192 and b == 0 and c == 2 -> false
+      # 192.88.99.0/24 (6to4 relays, deprecated)
+      a == 192 and b == 88 and c == 99 -> false
       # 192.168.0.0/16 (RFC 1918)
       a == 192 and b == 168 -> false
       # 198.18.0.0/15 (benchmarking)
@@ -180,10 +182,13 @@ defmodule Crawler.HTTP.NetworkPolicy do
       Bitwise.band(s1, 0xE000) != 0x2000 -> false
       # 2001:db8::/32 documentation
       s1 == 0x2001 and s2 == 0x0DB8 -> false
-      # 2001:2::/48 benchmarking
-      s1 == 0x2001 and s2 == 0x0002 -> false
-      # 2001:10::/28 ORCHID / 2001:20::/28 ORCHIDv2
-      s1 == 0x2001 and s2 in 0x0010..0x002F -> false
+      # 3fff::/20 documentation
+      s1 == 0x3FFF and s2 < 0x1000 -> false
+      # 2001::/23 IETF protocol assignments: Teredo, which has an IPv4 address
+      # inside, benchmarking, and ORCHID
+      s1 == 0x2001 and s2 < 0x0200 -> false
+      # 2002::/16 6to4, which has an IPv4 address inside
+      s1 == 0x2002 -> false
       true -> true
     end
   end

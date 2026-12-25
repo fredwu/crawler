@@ -6,10 +6,10 @@ defmodule Crawler.HTTP do
 
   The effective initial request is prepared once. Redirects keep its transport
   settings and rebuild only hop credentials and cookies. Caller headers,
-  authentication, and the caller `Cookie` header stay only while the scheme,
-  host, and effective port match the credential origin. Leaving that origin
-  permanently removes caller credentials for the chain, including on an HTTPS
-  downgrade.
+  authentication, parameters, bodies, and the caller `Cookie` header stay only
+  while the scheme, host, and effective port match the credential origin.
+  Leaving that origin permanently removes caller credentials for the chain,
+  including on an HTTPS downgrade, and is refused with a caller body.
 
   Req's built-in retry step is removed from every prepared request. Retries
   belong to the fetch layer (`:retries` and `:retrier`).

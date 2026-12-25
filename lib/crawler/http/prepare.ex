@@ -4,6 +4,7 @@ defmodule Crawler.HTTP.Prepare do
   # Runs the request steps once and freezes the effective initial request.
 
   alias Crawler.HTTP.Body
+  alias Crawler.HTTP.CallerData
   alias Crawler.HTTP.CookieTrace
   alias Crawler.HTTP.Exchange
   alias Crawler.HTTP.Execution
@@ -12,10 +13,12 @@ defmodule Crawler.HTTP.Prepare do
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.HTTP.Redirect
   alias Crawler.HTTP.Transport
+  alias Crawler.Site
   alias Crawler.URL
 
   @request_steps ~w(put_user_agent compressed encode_body put_base_url auth put_params put_path_params put_range cache compress_body checksum put_aws_sigv4)a
   @response_steps ~w(handle_http_errors redirect http_digest decompress_body verify_checksum decode_body)a
+  @off_origin {:request_preparation, :caller_data_off_origin}
   @req_retry_options [:retry, :retry_delay, :retry_log_level, :max_retries]
 
   def run(request, credential_site, context) do
@@ -33,18 +36,25 @@ defmodule Crawler.HTTP.Prepare do
         |> Map.put(:into, &Exchange.stream/2)
         |> Req.Request.put_new_header("accept-encoding", "gzip, deflate")
 
+      request =
+        if Site.same_origin?(credential_site, request.url),
+          do: request,
+          else: CallerData.drop(request)
+
+      payload? = CallerData.payload?(request)
+
       with {:ok, request} <- prepare_steps(request),
            request = request |> without_req_retry() |> put_plug(),
            {:ok, url} <- resolve_url(URI.to_string(request.url)),
            :ok <- NetworkPolicy.check_transport(request, allow_unpinned_transport?(request)),
-           :ok <- NetworkPolicy.check_url(url, allow_private_hosts?(request)) do
+           :ok <- NetworkPolicy.check_url(url, allow_private_hosts?(request)),
+           {:ok, request} <- confine(request, credential_site, url, payload?) do
         opaque? = opaque? or opaque?(request)
 
         request =
           request
           |> freeze_steps(url)
           |> Req.Request.put_private(:crawler_cookie_limits, context.cookie_limits)
-          |> Redirect.credentials(credential_site, url)
 
         request =
           if request.options[:crawler_cookie_site],
@@ -69,6 +79,15 @@ defmodule Crawler.HTTP.Prepare do
            }}
         end
       end
+    end
+  end
+
+  # The steps can have moved the request, or added data to it.
+  defp confine(request, credential_site, url, payload?) do
+    cond do
+      Site.same_origin?(credential_site, url) -> {:ok, request}
+      payload? or CallerData.payload?(request) -> {:error, @off_origin}
+      true -> {:ok, CallerData.drop_credentials(request)}
     end
   end
 

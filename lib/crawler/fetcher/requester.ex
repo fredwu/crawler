@@ -26,10 +26,10 @@ defmodule Crawler.Fetcher.Requester do
   Header names are case-insensitive. Default headers are overridden by
   modifier headers, modifier options, and `:req_options` headers, in that order.
   Use `:redirect` to control redirects; `:follow_redirects` returns an error.
-  Caller `Authorization`, other custom headers, and the caller `Cookie` stay
-  only while the scheme, host, and effective port match the seed origin. The
-  caller `Cookie` also needs a credential mode that allows the request. Another
-  origin receives the safe headers and its own jar cookies. Jar cookies use the
+  Caller `Authorization`, other custom headers, parameters, bodies, and the
+  caller `Cookie` stay only while the scheme, host, and effective port match
+  the seed origin. The caller `Cookie` also needs a credential mode that allows
+  the request. Another origin receives the safe headers and its own jar cookies. Jar cookies use the
   page that caused the request. A redirect keeps that page and applies the same
   credential mode on every hop. Req retry options are ignored; use `:retries`
   and `:retrier`.

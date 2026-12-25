@@ -4,6 +4,7 @@ defmodule Crawler.HTTP.Redirect do
   # Redirect review and the caller-credential policy for each hop.
 
   alias Crawler.Diagnostics
+  alias Crawler.HTTP.CallerData
   alias Crawler.HTTP.CookieTrace
   alias Crawler.HTTP.Execution
   alias Crawler.HTTP.Failure
@@ -14,13 +15,7 @@ defmodule Crawler.HTTP.Redirect do
 
   require Logger
 
-  @safe_headers ["user-agent", "accept", "accept-language", "accept-encoding"]
   @statuses [301, 302, 303, 307, 308]
-
-  @doc "Keeps caller credentials only while the request stays on the credential origin."
-  def credentials(request, credential_site, url) do
-    if Site.same_origin?(credential_site, url), do: request, else: drop_credentials(request)
-  end
 
   @doc "Response step before Req's redirect step: reviews the next hop."
   def guard({request, %Req.Response{status: status} = response} = result)
@@ -37,15 +32,22 @@ defmodule Crawler.HTTP.Redirect do
 
   def guard(result), do: result
 
-  @doc "Replaces Req's redirect step so its log line redacts the location."
+  @doc """
+  Replaces Req's redirect step. It follows the location that `guard/1` approved, also
+  if a step changed the response since, and its log line redacts the location.
+  """
   def follow({request, response}) do
+    exhausted? = not hops_remaining?(request)
+    {location, private} = Map.pop(request.private, :crawler_approved_location)
+    request = %{request | private: private}
+
+    if location || exhausted?,
+      do: follow(request, response, location, exhausted?),
+      else: {request, response}
+  end
+
+  defp follow(request, response, location, exhausted?) do
     level = Req.Request.get_option(request, :redirect_log_level, false)
-
-    following? =
-      request.options[:redirect] != false and response.status in @statuses and
-        hops_remaining?(request)
-
-    location = if following?, do: first_location(response)
 
     if location && level != false,
       do: Logger.log(level, ["redirecting to ", Diagnostics.url(location)])
@@ -55,7 +57,6 @@ defmodule Crawler.HTTP.Redirect do
       |> Req.Request.put_private(:crawler_redirect_log_level, level)
       |> Req.Request.put_option(:redirect_log_level, false)
 
-    exhausted? = not hops_remaining?(request)
     {request, outcome} = request |> hold_userinfo(response, location) |> Req.Steps.redirect()
     {request |> restore_logging() |> exhausted(outcome, exhausted?), outcome}
   end
@@ -78,15 +79,16 @@ defmodule Crawler.HTTP.Redirect do
   defp hold_userinfo(request, response, location) do
     case URI.parse(location || "") do
       %URI{userinfo: nil} ->
-        {request, response}
+        {request, put_location(response, location)}
 
       uri ->
-        location = URI.to_string(%{uri | userinfo: nil})
-
         {Req.Request.put_private(request, :crawler_redirect_userinfo, uri.userinfo),
-         Req.Response.put_header(response, "location", location)}
+         put_location(response, URI.to_string(%{uri | userinfo: nil}))}
     end
   end
+
+  defp put_location(response, nil), do: response
+  defp put_location(response, url), do: Req.Response.put_header(response, "location", url)
 
   def restore_userinfo(request) do
     case Map.pop(request.private, :crawler_redirect_userinfo) do
@@ -130,12 +132,16 @@ defmodule Crawler.HTTP.Redirect do
         if Site.same_origin?(request.url, next) do
           request
         else
-          request |> drop_credentials() |> Req.Request.merge_options(crawler_user_cookie: nil)
+          request
+          |> CallerData.drop_credentials()
+          |> Req.Request.merge_options(crawler_user_cookie: nil)
+          |> Req.Request.put_private(:crawler_left_origin, true)
         end
 
       case CookieTrace.put(request, next, CookieTrace.proof(request), context.port) do
         {:ok, request, observation} ->
           request = request |> CookieTrace.mark_dependency() |> CookieTrace.observe(observation)
+          request = Req.Request.put_private(request, :crawler_approved_location, next)
           {request, Req.Response.put_header(response, "location", next)}
 
         {:error, {:ssrf_blocked, _} = reason} ->
@@ -167,17 +173,14 @@ defmodule Crawler.HTTP.Redirect do
 
   defp redirect_allowed?(_allow, _next, _context), do: false
 
-  defp drop_credentials(request) do
-    request = Req.Request.delete_option(request, :auth)
-
-    request.headers
-    |> Req.Fields.get_list()
-    |> Enum.map(&elem(&1, 0))
-    |> Enum.uniq()
-    |> Enum.reduce(request, fn name, request ->
-      if String.downcase(to_string(name)) in @safe_headers,
-        do: request,
-        else: Req.Request.delete_header(request, name)
-    end)
+  @doc """
+  Refuses a redirected request that would take a caller's body to another origin. Req
+  has decided by now what the next hop keeps of the last one.
+  """
+  def check_body(request) do
+    if Req.Request.get_private(request, :crawler_left_origin, false) and
+         CallerData.body?(request),
+       do: {:error, {:redirect_rejected, URI.to_string(request.url)}},
+       else: :ok
   end
 end

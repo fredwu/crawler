@@ -74,7 +74,7 @@ Settings merge in this order (later values override earlier ones, and header nam
 4. Modifier `opts/1`
 5. Per-crawl `:req_options`
 
-Seed-origin credential isolation runs after all of these steps, so a modifier cannot restore credentials that the credential policy stripped.
+[Seed-origin isolation](crawl-policy.md#seed-origin-isolation-of-caller-data) applies to all of these settings, so what a modifier or `:req_options` adds to requests does not reach another origin.
 
 ## Scraper
 

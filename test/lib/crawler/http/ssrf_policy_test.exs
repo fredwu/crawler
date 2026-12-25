@@ -18,7 +18,13 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
   test "public_ip?/1 allows globally routable addresses and rejects all non-global ranges" do
     assert NetworkPolicy.public_ip?({93, 184, 216, 34})
     assert NetworkPolicy.public_ip?({1, 1, 1, 1})
+    assert NetworkPolicy.public_ip?({192, 88, 98, 1})
     assert NetworkPolicy.public_ip?({0x2606, 0x2800, 0x0220, 1, 0x0248, 0x1893, 0x25C8, 0x1946})
+    # The neighbours of the blocked blocks
+    assert NetworkPolicy.public_ip?({0x2001, 0x0200, 0, 0, 0, 0, 0, 1})
+    assert NetworkPolicy.public_ip?({0x2003, 0, 0, 0, 0, 0, 0, 1})
+    assert NetworkPolicy.public_ip?({0x3FFF, 0x1000, 0, 0, 0, 0, 0, 1})
+    assert NetworkPolicy.public_ip?({0x0064, 0xFF9B, 0, 0, 0, 0, 0x5DB8, 0xD822})
 
     blocked = [
       # Unspecified, loopback, RFC 1918, CGNAT, link-local/metadata, test-net, multicast, reserved
@@ -31,6 +37,7 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
       {172, 16, 0, 1},
       {192, 0, 0, 1},
       {192, 0, 2, 1},
+      {192, 88, 99, 1},
       {192, 168, 1, 1},
       {198, 18, 0, 1},
       {198, 51, 100, 1},
@@ -46,6 +53,14 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
       {0xFE80, 0, 0, 0, 0, 0, 0, 1},
       {0xFF02, 0, 0, 0, 0, 0, 0, 1},
       {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1},
+      {0x3FFF, 0x0FFF, 0, 0, 0, 0, 0, 1},
+      # IETF protocol assignments: Teredo, benchmarking, ORCHIDv2
+      {0x2001, 0, 0x4136, 0xE378, 0x8000, 0x63BF, 0x3FFF, 0xFDD2},
+      {0x2001, 0x0002, 0, 0, 0, 0, 0, 1},
+      {0x2001, 0x0020, 0, 0, 0, 0, 0, 1},
+      # 6to4 with 10.0.0.1 and with a public address inside
+      {0x2002, 0x0A00, 0x0001, 0, 0, 0, 0, 1},
+      {0x2002, 0x5DB8, 0xD822, 0, 0, 0, 0, 1},
       {0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001},
       {0, 0, 0, 0, 0, 0xFFFF, 0xA9FE, 0xA9FE},
       {0x0064, 0xFF9B, 0, 0, 0, 0, 0x7F00, 0x0001}
