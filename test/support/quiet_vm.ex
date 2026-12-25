@@ -63,12 +63,12 @@ defmodule Crawler.QuietVM do
     vm
   end
 
-  # Ask the peer to stop over its stdio channel and wait for the OS process to
-  # exit before falling back to `:peer.stop/1`, which closes the pipe abruptly
-  # and triggers `erl_child_setup` EPIPE noise on teardown.
+  # The peer halts, because an orderly `:init.stop/0` takes a second and the peer
+  # has nothing to save. `:peer.stop/1` is only the last resort: it closes the pipe
+  # abruptly, which triggers `erl_child_setup` EPIPE noise on teardown.
   def stop(vm) do
     ref = Process.monitor(vm)
-    :peer.cast(vm, :init, :stop, [])
+    :peer.cast(vm, :erlang, :halt, [0])
 
     receive do
       {:DOWN, ^ref, :process, ^vm, _reason} ->

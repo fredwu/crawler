@@ -1,5 +1,6 @@
 defmodule Crawler.Export.StageTest do
-  use ExUnit.Case, async: false
+  # In a VM of its own because the tests hold and trace the calls to the Store.
+  use Crawler.OwnVM
 
   import Crawler.TestHelpers, only: [wait: 1]
 

@@ -9,6 +9,7 @@ defmodule Crawler.Example.GoogleSearch do
   @site_url "https://www.google.com/search?"
   @search_term "github web scrapers in Elixir"
   @timeout 5_000
+  @poll_interval 50
   @forwarded_opts [
     :allow_private_hosts,
     :allow_unpinned_transport,
@@ -145,7 +146,7 @@ defmodule Crawler.Example.GoogleSearch do
         raise "Google search crawl did not finish within #{timeout} ms"
       end
 
-      Process.sleep(min(remaining, 500))
+      Process.sleep(min(remaining, @poll_interval))
       wait(opts, timeout, deadline)
     else
       :ok

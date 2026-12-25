@@ -1,6 +1,6 @@
 defmodule Crawler.DenseSourceTest do
-  # Sync because it counts the work of the Store that all crawls share.
-  use ExUnit.Case, async: false
+  # In a VM of its own because it counts the work of the Store that all crawls share.
+  use Crawler.OwnVM
 
   alias Crawler.Store
   alias Crawler.Store.Page
