@@ -339,7 +339,6 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
 
       assert_receive {:scraped, ^source, :module, scope}
       assert scope === c.scope
-      assert :ok = StoreInspection.release_page(page)
     end
   end
 
@@ -393,7 +392,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   defp source_request?(_, _), do: false
 
   # This read from the test process releases the held source owner.
-  defp resume_gate(_context), do: Store.target_outcome(:resume_gate)
+  defp resume_gate(_context), do: StoreInspection.target_outcome(:resume_gate)
 
   defp utf16(text),
     do: <<255, 254>> <> :unicode.characters_to_binary(text, :utf8, {:utf16, :little})

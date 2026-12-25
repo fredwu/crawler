@@ -5,7 +5,7 @@ defmodule Crawler.HTTP.StreamHeadersTest do
 
   alias Crawler.DirectRequest
   alias Crawler.HTTP.Body
-  alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
 
   # Plug keeps repeated headers. These requests stream through Finch, which is
   # the path that used to keep only the last Set-Cookie and Link field.
@@ -48,7 +48,10 @@ defmodule Crawler.HTTP.StreamHeadersTest do
              "</extra.css>; rel=\"stylesheet\""
            ]
 
-    assert pairs(Store.cookie_header(scope, url)) == %{"session" => "abc", "csrf" => "xyz"}
+    assert pairs(StoreCookieHelpers.cookie_header(scope, url)) == %{
+             "session" => "abc",
+             "csrf" => "xyz"
+           }
   end
 
   test "a streamed response keeps the fields of an interim response" do
@@ -75,7 +78,7 @@ defmodule Crawler.HTTP.StreamHeadersTest do
              "</app.css>; rel=preload"
            ]
 
-    assert pairs(Store.cookie_header(scope, url)) == %{"early" => "1"}
+    assert pairs(StoreCookieHelpers.cookie_header(scope, url)) == %{"early" => "1"}
   end
 
   test "a streamed same-host redirect sends every set-cookie on the next request" do
@@ -116,7 +119,11 @@ defmodule Crawler.HTTP.StreamHeadersTest do
     assert_receive {:served, "/next", headers}
     assert headers["cookie"] =~ "session=abc"
     assert headers["cookie"] =~ "csrf=xyz"
-    assert pairs(Store.cookie_header(scope, url)) == %{"session" => "abc", "csrf" => "xyz"}
+
+    assert pairs(StoreCookieHelpers.cookie_header(scope, url)) == %{
+             "session" => "abc",
+             "csrf" => "xyz"
+           }
   end
 
   test "a redirect and a broken transfer close the inflate stream" do

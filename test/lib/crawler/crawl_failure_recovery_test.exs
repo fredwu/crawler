@@ -2,6 +2,7 @@ defmodule Crawler.CrawlFailureRecoveryTest do
   use Crawler.TestCase, async: true
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   defmodule BoomParser do
     @moduledoc false
@@ -210,7 +211,9 @@ defmodule Crawler.CrawlFailureRecoveryTest do
         failed
       end)
 
-    assert %{status: :failed} = failed_outcome = Store.target_outcome(failed.target_handle)
+    assert %{status: :failed} =
+             failed_outcome = StoreInspection.target_outcome(failed.target_handle)
+
     state = :sys.get_state(Store)
     representation = state.scheduler.frontier.jobs[failed.target_handle].job.representation_id
 
@@ -236,8 +239,8 @@ defmodule Crawler.CrawlFailureRecoveryTest do
 
     assert again.generation == failed.generation
     assert again.target_handle != failed.target_handle
-    assert Store.target_outcome(failed.target_handle) == failed_outcome
-    assert %{status: :succeeded} = Store.target_outcome(again.target_handle)
+    assert StoreInspection.target_outcome(failed.target_handle) == failed_outcome
+    assert %{status: :succeeded} = StoreInspection.target_outcome(again.target_handle)
     state = :sys.get_state(Store)
 
     assert state.scheduler.frontier.jobs[again.target_handle].job.representation_id ==
@@ -247,8 +250,8 @@ defmodule Crawler.CrawlFailureRecoveryTest do
              state.scheduler.representations[representation]
 
     assert Store.ops_count(scope) == 1
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   test "a linked page does not inherit the parent's redirect or headers", %{

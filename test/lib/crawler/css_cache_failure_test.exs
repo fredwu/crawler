@@ -5,16 +5,16 @@ defmodule Crawler.CssCacheFailureTest do
 
   alias Crawler.Parser.CssParser.Variables
   alias Crawler.Parser.CssSheets
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
   alias Crawler.Store.Authority
   alias Crawler.Store.DB
-  alias Crawler.StoreInspection
 
   for action <- [:reset, :stop, :queue_retirement] do
     test "#{action} survives CSS exit and does not wait for the derived cache", context do
       scope = unique_scope("css-failure-#{unquote(action)}")
       generation = Store.generation(scope)
-      StoreInspection.note_enqueued(scope, generation, self())
+      QueuedJobHelpers.admit_queued(scope, generation, self())
       opts = sheet_options(scope, generation)
       old_body = ~s|:root { --old: url("old.png"); }|
       assert {:ok, []} = resolve_stylesheet(opts, old_body)
@@ -104,7 +104,7 @@ defmodule Crawler.CssCacheFailureTest do
   test "a graph failure is contained and preserves the original group" do
     scope = unique_scope("css-limit")
     generation = Store.generation(scope)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, self())
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, self())
     on_exit(fn -> Store.dispose_scope(scope) end)
     opts = sheet_options(scope, generation)
     original = ":root{--old:url(old.png)}a{background:var(--old)}"
@@ -130,7 +130,7 @@ defmodule Crawler.CssCacheFailureTest do
   test "a limited fallback settlement rolls back pending and failed import state" do
     scope = unique_scope("css-limit-settlement")
     generation = Store.generation(scope)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, self())
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, self())
     on_exit(fn -> Store.dispose_scope(scope) end)
     opts = sheet_options(scope, generation)
     body = "@import 'pending.css';" <> deep_css("var(--missing,var(--v256))")

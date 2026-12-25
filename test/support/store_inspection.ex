@@ -1,24 +1,17 @@
 defmodule Crawler.StoreInspection do
   @moduledoc """
-  Test-only Store requests that have no production caller.
-
-  They set up scope work counters, settlement turns, direct waiters, export
-  closure, and page returns that tests drive without a crawl.
+  Reads of the Store's state for tests, and two of its internal turns.
   """
 
   import ExUnit.Assertions, only: [assert: 1]
 
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
+  alias Crawler.Store
   alias Crawler.Store.ExportRun
   alias Crawler.Store.Server.Shared
   alias Crawler.Store.SourceManager
   alias Crawler.Store.State
-
-  @store Crawler.Store
-
-  def note_enqueued(scope, generation, queue),
-    do: call({:note_enqueued, scope, generation, queue})
 
   @doc "Whether `queue` still has pending work in the scope's current run."
   def work_pending?(scope, generation, queue) do
@@ -26,13 +19,35 @@ defmodule Crawler.StoreInspection do
     lease = Process.get(:crawler_execution_lease)
 
     Shared.current_work?(state, lease, scope, generation, queue) and
-      (State.work_pending?(state, scope, queue) or
+      (settling?(state, scope, queue) or
          ExportRun.automatic_pending?(state, scope) or
          Frontier.queue_pending(state.scheduler.frontier, {scope, generation}, queue) > 0)
   end
 
-  def finish_work(scope, generation, queue \\ nil),
-    do: call({:finish_work, scope, generation, queue})
+  defp settling?(state, scope, queue) do
+    case state.scopes[scope] do
+      %{work: %{^queue => %{pending: pending}}} -> pending > 0
+      _ -> false
+    end
+  end
+
+  @doc "The jobs of the scope's current run that wait or run, and one for an export to come."
+  def pending_count(scope) do
+    state = state()
+    pending = State.pending(state, scope) + Shared.frontier_count(state, scope, :pending)
+    if pending == 0 and ExportRun.automatic_pending?(state, scope), do: 1, else: pending
+  end
+
+  @doc "The jobs of the scope's current run that a worker or an execution has."
+  def inflight_count(scope), do: Shared.frontier_count(state(), scope, :inflight)
+
+  @doc "The outcome of an admitted target, or `nil` while it is open."
+  def target_outcome(handle), do: GenServer.call(Store, {:target_outcome, handle})
+
+  @doc "`{url, page}` for every page of `scope`."
+  def pages(scope) do
+    for url <- Store.all_urls(), page = Store.find({url, scope}), do: {url, page}
+  end
 
   @doc "The scopes that `queue` still works in, including scopes whose run has ended."
   def queue_scopes(queue) when is_pid(queue), do: State.queue_scopes(state(), queue)
@@ -169,7 +184,7 @@ defmodule Crawler.StoreInspection do
     assert state.cookie_bytes == Enum.sum(cookies)
   end
 
-  defp state, do: :sys.get_state(@store)
+  defp state, do: :sys.get_state(Store)
 
   defp holder_counts(state, kind) do
     for {receipt, %{^kind => count}} <- state.holds.receipts, into: %{}, do: {receipt, count}
@@ -179,41 +194,6 @@ defmodule Crawler.StoreInspection do
   def expire_run(%{scope: scope, generation: generation}) do
     timer = state().scopes[scope].run_timer
     ExUnit.Assertions.assert(is_integer(Process.read_timer(timer)), "the run timer is not armed")
-    send(@store, {:expire_run, scope, generation})
-  end
-
-  def start_settlement(ref), do: call({:start_settlement, ref})
-
-  @doc "Asks again while the Store has something left to release, as a direct fetch does."
-  def await_direct(target, deadline) do
-    @store.with_credit(%{crawler_deadline: deadline}, fn _retry? ->
-      GenServer.call(@store, {:await_direct, target, deadline}, :infinity)
-    end)
-  end
-
-  def close_export(opts),
-    do: call({:close_export, Crawler.Export.Client.options(Map.new(opts))})
-
-  def release_page(%Crawler.Store.Page{credit: %{return_token: token}}) do
-    {result, refs} = GenServer.call(@store, {:release_execution_return, token})
-
-    Enum.each(refs, fn ref ->
-      receive do
-        {:crawler_resource_abandon, ^ref, _lease} -> :ok
-      after
-        0 -> :ok
-      end
-    end)
-
-    result
-  end
-
-  def release_page(%Crawler.Store.Page{}), do: :ok
-
-  defp call(request) do
-    case Process.get(:crawler_execution_lease) do
-      nil -> GenServer.call(@store, request)
-      lease -> GenServer.call(@store, {:execution, lease, request})
-    end
+    send(Store, {:expire_run, scope, generation})
   end
 end

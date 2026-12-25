@@ -203,10 +203,10 @@ defmodule Crawler.RobotsCrawlTest do
     assert [disallow: %{pieces: ["/private"]}] = matched
 
     assert {:ready, ^matched} =
-             Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, agent)
+             Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, agent, %{})
 
     assert {:ready, other} =
-             Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, "Other/1")
+             Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, "Other/1", %{})
 
     assert Robots.Rules.allowed?(matched, url, agent)
     refute Robots.Rules.allowed?(other, url, "Other/1")
@@ -485,7 +485,7 @@ defmodule Crawler.RobotsCrawlTest do
     assert opts.max_control_bytes > byte_size(body)
 
     assert %{status: :limited, reason: {:limit, :max_body}} =
-             Store.target_outcome(opts.target_handle)
+             StoreInspection.target_outcome(opts.target_handle)
 
     assert {:ok,
             %{
@@ -658,7 +658,8 @@ defmodule Crawler.RobotsCrawlTest do
 
       wait(fn ->
         for opts <- [first, second] do
-          assert %{status: :limited, reason: ^reason} = Store.target_outcome(opts.target_handle)
+          assert %{status: :limited, reason: ^reason} =
+                   StoreInspection.target_outcome(opts.target_handle)
 
           assert {:ok,
                   %{
@@ -729,7 +730,7 @@ defmodule Crawler.RobotsCrawlTest do
 
     owner =
       spawn(fn ->
-        send(parent, {:claimed, Store.claim_robots(scope, origin, generation)})
+        send(parent, {:claimed, Store.claim_robots(scope, origin, generation, nil, nil, %{})})
 
         receive do
           :stop -> :ok
@@ -738,14 +739,16 @@ defmodule Crawler.RobotsCrawlTest do
 
     assert_receive {:claimed, :owner}
 
-    waiter = Task.async(fn -> Store.claim_robots(scope, origin, generation) end)
+    waiter = Task.async(fn -> Store.claim_robots(scope, origin, generation, nil, nil, %{}) end)
     wait(fn -> assert waiting_robots?(scope, origin) end)
     Process.exit(owner, :kill)
 
     assert {:ready, rules} = Task.await(waiter)
     refute Robots.Rules.allowed?(rules, origin <> "/private", "Crawler/1")
-    assert Store.claim_robots(scope, origin, generation) == :owner
-    assert Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation) == :ok
+    assert Store.claim_robots(scope, origin, generation, nil, nil, %{}) == :owner
+
+    assert Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, nil, %{}) ==
+             :ok
   end
 
   test "a sitemap on another host lists only same-site pages" do

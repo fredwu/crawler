@@ -10,6 +10,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.HTTP.PreparedRequest.ReuseDisposition
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
   alias Crawler.StoreInspection
 
   defmodule Parser do
@@ -31,7 +32,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
     generation = Store.generation(scope)
 
     assert :ok =
-             Store.save_cookies(
+             StoreCookieHelpers.save_cookies(
                scope,
                "https://representation.test/private",
                ["id=A; Path=/private; Secure; Max-Age=60"],
@@ -71,18 +72,31 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
 
     assert :ok = Crawler.QueueTicketHelpers.attach(queue, opts.max_queue_tickets)
     assert {:ok, prepared} = Requester.prepare(opts)
-    assert {:ok, first} = Store.admit_job(opts, prepared, :fetch)
-    wait(fn -> assert %{status: :rejected} = Store.target_outcome(first.target_handle) end)
+    assert {:ok, first} = Store.admit_job(opts, prepared, :fetch, :reference)
+
+    wait(fn ->
+      assert %{status: :rejected} = StoreInspection.target_outcome(first.target_handle)
+    end)
+
     OPQ.pause(queue)
     assert {:paused, _, _} = OPQ.info(queue)
 
     assert {:ok, late} =
-             Store.admit_job(Map.put(first, :javascript_goal, :module), prepared, :fetch)
+             Store.admit_job(
+               Map.put(first, :javascript_goal, :module),
+               prepared,
+               :fetch,
+               :reference
+             )
 
-    assert Store.target_outcome(late.target_handle) == nil
+    assert StoreInspection.target_outcome(late.target_handle) == nil
     expire_scope_cookies(scope, 120)
     OPQ.resume(queue)
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(late.target_handle) end)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(late.target_handle)
+    end)
+
     assert_receive {:interpreted, :module, "expired"}
 
     assert Agent.get(calls, &Enum.reverse/1) == [
@@ -92,7 +106,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
              {"/private", nil}
            ]
 
-    assert %{status: :rejected} = Store.target_outcome(first.target_handle)
+    assert %{status: :rejected} = StoreInspection.target_outcome(first.target_handle)
 
     wait(fn ->
       claims = :sys.get_state(Store).scheduler.claims
@@ -127,7 +141,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
       req_options: [plug: {Req.Test, name}]
     }
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       opts.scope,
       opts.url,
       ["id=expires; Path=/private; Secure; Max-Age=60"],
@@ -145,7 +159,13 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
            } = PreparedRequest.reuse_disposition(response)
 
     assert proof == prepared.context.cookie_proof
-    assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == nil
+
+    assert StoreCookieHelpers.cookie_header(
+             opts.scope,
+             "https://seed.test/private",
+             opts.generation
+           ) ==
+             nil
   end
 
   defp start_queue(scope) do

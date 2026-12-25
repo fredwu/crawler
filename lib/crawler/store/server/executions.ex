@@ -73,15 +73,6 @@ defmodule Crawler.Store.Server.Executions do
     end
   end
 
-  def handle({:prepare_execution_return, opts, caller, credit}, {worker, _}, state, _lease) do
-    if Shared.resource_execution_current?(state, opts[:execution_lease], worker) do
-      {reply, state} = Crawler.Store.Returns.prepare(state, opts, caller, credit, worker)
-      {:reply, ResourceManager.shortfall_reply(state, reply, opts[:execution_lease]), state}
-    else
-      {:reply, {:error, :stale}, state}
-    end
-  end
-
   def handle({:accept_execution_return, token}, {caller, _}, state, _lease) do
     {reply, state} = Crawler.Store.Returns.accept(state, token, caller)
     {:reply, reply, state}
@@ -100,12 +91,6 @@ defmodule Crawler.Store.Server.Executions do
       reply ->
         reply
     end
-  end
-
-  def handle({:release_execution_return, token}, {caller, _}, state, _lease) do
-    refs = Crawler.Store.Returns.references_for(state, token, caller)
-    {reply, state} = Crawler.Store.Returns.release(state, token, caller)
-    {:reply, {reply, refs}, state}
   end
 
   def handle({:discard_execution_return, producer}, {caller, _}, state, _lease) do

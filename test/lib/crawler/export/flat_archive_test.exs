@@ -83,7 +83,9 @@ defmodule Crawler.Export.FlatArchiveTest do
     state = :sys.get_state(Store)
     reason = {:limit, :lexical_facts}
     open = put_in(state.exports[key].helper.phase, :admitting)
-    judged = &ExportRun.job_limit(open, key, %{kind: :fetch, opts: &1}, reason).exports[key]
+
+    judged =
+      &ExportRun.Lifecycle.job_limit(open, key, %{kind: :fetch, opts: &1}, reason).exports[key]
 
     assert judged.(%{html_tag: "script"}).document_limit == reason
     assert judged.(%{}) == open.exports[key]
@@ -103,11 +105,9 @@ defmodule Crawler.Export.FlatArchiveTest do
         Map.get(ExportRun.document(state, key, job, outcome).exports[key], field)
       end
 
-      for kind <- [:fetch, :interpret] do
-        assert noted?.(kind, %{html_tag: "a"})
-        refute noted?.(kind, %{html_tag: "img"})
-        refute noted?.(kind, %{})
-      end
+      assert noted?.(:fetch, %{html_tag: "a"})
+      refute noted?.(:fetch, %{html_tag: "img"})
+      refute noted?.(:fetch, %{})
 
       # They can have the options of a page.
       for kind <- [:sitemap, :css_settlement, :finalize],
@@ -125,7 +125,7 @@ defmodule Crawler.Export.FlatArchiveTest do
     reason = {:limit, :analysis_bytes}
 
     judged = fn kind, opts ->
-      ExportRun.job_limit(state, key, %{kind: kind, opts: opts}, reason).exports[key]
+      ExportRun.Lifecycle.job_limit(state, key, %{kind: kind, opts: opts}, reason).exports[key]
     end
 
     for opts <- [%{html_tag: "a"}, %{html_tag: "link"}, %{}] do

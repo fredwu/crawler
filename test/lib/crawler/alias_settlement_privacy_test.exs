@@ -3,6 +3,7 @@ defmodule Crawler.AliasSettlementPrivacyTest do
 
   import Crawler.ManagedSnapshotHelpers
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   @secret "private-settlement-callback-secret"
   @userinfo "private-settlement-user:private-settlement-password"
@@ -145,8 +146,8 @@ defmodule Crawler.AliasSettlementPrivacyTest do
     do: url |> URI.parse() |> Map.put(:userinfo, @userinfo) |> URI.to_string()
 
   defp assert_settled(scope) do
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     state = :sys.get_state(Store)
     refute Enum.any?(state.settlements.candidates, fn {_ref, c} -> elem(c.key, 1) == scope end)
     refute Enum.any?(state.claims.active, fn {_ref, claim} -> claim.scope == scope end)

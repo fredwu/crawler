@@ -7,6 +7,7 @@ defmodule Crawler.Store.CreditPatienceTest do
 
   alias Crawler.Deadline
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
 
   @copy copy()
 
@@ -40,7 +41,8 @@ defmodule Crawler.Store.CreditPatienceTest do
     spawn(fn ->
       send(
         test,
-        {:saved, Store.save_cookies(scope, "https://credit.test/", ["id=1"], generation)}
+        {:saved,
+         StoreCookieHelpers.save_cookies(scope, "https://credit.test/", ["id=1"], generation)}
       )
     end)
 
@@ -48,7 +50,7 @@ defmodule Crawler.Store.CreditPatienceTest do
     refute_receive {:saved, _}, 50
     release(credit)
     assert_receive {:saved, :ok}
-    assert Store.cookie_header(scope, "https://credit.test/", generation) == "id=1"
+    assert StoreCookieHelpers.cookie_header(scope, "https://credit.test/", generation) == "id=1"
   end
 
   test "a retain that waits for credit returns the limit at its deadline" do

@@ -18,19 +18,12 @@ defmodule Crawler.Frontier.Maintenance do
   end
 
   def count_once(state, key, claim, logical, landing) do
-    with %{retired?: false, count: count, groups: groups} = run <- state.runs[key],
-         %{^logical => %{counted: {^count, ^claim}} = group} <- groups do
-      count_once_landing(state, key, run, groups, logical, group, landing, count)
+    with %{retired?: false, groups: groups} = run <- state.runs[key],
+         %{^logical => %{counted: ^claim} = group} <- groups do
+      count_once_landing(state, key, run, groups, logical, group, landing)
     else
       _ -> state
     end
-  end
-
-  def reset_completed(state) do
-    Enum.reduce(state.runs, state, fn
-      {key, %{retired?: false}}, state -> reset_completed(state, key)
-      _, state -> state
-    end)
   end
 
   def completed(state, key) do
@@ -64,18 +57,6 @@ defmodule Crawler.Frontier.Maintenance do
   def settle_batch(state, key, batch) when is_integer(batch) and batch > 0,
     do: settle(state, key, batch, [])
 
-  defp reset_completed(state, key) do
-    case state.runs[key] do
-      %{retired?: false} = run ->
-        # What was counted before is counted no more.
-        run = %{run | completed: 0, count: run.count + 1}
-        Core.refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
-
-      _ ->
-        state
-    end
-  end
-
   defp seed_succeeded(run, logical) do
     case run.groups[logical] do
       nil ->
@@ -103,9 +84,9 @@ defmodule Crawler.Frontier.Maintenance do
     end
   end
 
-  defp count_once_landing(state, key, run, groups, logical, group, landing, count) do
+  defp count_once_landing(state, key, run, groups, logical, group, landing) do
     case groups[landing] do
-      %{counted: {^count, _claim}} ->
+      %{counted: claim} when claim != nil ->
         groups = Map.put(groups, logical, %{group | counted: nil})
         run = %{run | groups: groups, completed: max(run.completed - 1, 0)}
         Core.refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)

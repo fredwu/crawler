@@ -51,7 +51,6 @@ defmodule Crawler.Export.Manifest do
     :epoch,
     :limits,
     :seal_token,
-    :failure,
     state: :admitting,
     targets: %{},
     responses: %{},
@@ -525,14 +524,6 @@ defmodule Crawler.Export.Manifest do
          do: {:ok, %{state | state: :ready}}
   end
 
-  def fail(state, reason) when is_atom(reason) do
-    with :ok <- active(state), do: {:ok, %{state | state: :failed, failure: reason}}
-  end
-
-  def cancel(state) do
-    with :ok <- active(state), do: {:ok, %{state | state: :cancelled}}
-  end
-
   def public_manifest(id, resources, references),
     do: %{format: 1, id: id, resources: resources, references: references}
 
@@ -595,7 +586,6 @@ defmodule Crawler.Export.Manifest do
     do: %{
       id: state.id,
       state: state.state,
-      reason: state.failure,
       targets: map_size(state.targets),
       artifacts: map_size(state.interpretations),
       edges: state.edge_count,

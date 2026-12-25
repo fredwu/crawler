@@ -9,6 +9,7 @@ defmodule Crawler.Store.ExportFundingTest do
   alias Crawler.Export.Client
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
+  alias Crawler.ExportLifecycleHelpers
   alias Crawler.Frontier
   alias Crawler.StageHelpers
   alias Crawler.Store
@@ -421,7 +422,7 @@ defmodule Crawler.Store.ExportFundingTest do
         :run -> {state, %{opts | max_retained_bytes: limit}}
       end
 
-    reply = StoreInspection.close_export(opts)
+    reply = ExportLifecycleHelpers.close_export(opts)
     state = :sys.get_state(Store)
     :sys.replace_state(Store, &put_in(&1.resources.limit, c.limit))
 
@@ -502,7 +503,7 @@ defmodule Crawler.Store.ExportFundingTest do
 
   defp assert_sealed(c, cap, reserved) do
     opts = failed_targets(c.opts, 1)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = ExportLifecycleHelpers.close_export(opts)
 
     assert {:ok, :sealed} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->

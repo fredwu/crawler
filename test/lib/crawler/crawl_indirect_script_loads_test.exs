@@ -4,6 +4,7 @@ defmodule Crawler.CrawlIndirectScriptLoadsTest do
   import Crawler.ManagedSnapshotHelpers
 
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
 
   defmodule AllowAll do
     @behaviour Crawler.Fetcher.UrlFilter.Spec
@@ -654,10 +655,14 @@ defmodule Crawler.CrawlIndirectScriptLoadsTest do
   end
 
   defp seed_foreign_cookies(scope) do
-    Store.save_cookies(scope, "https://other.test/", [
-      "session=1; Path=/; SameSite=Lax",
-      "open=1; Path=/; Secure; SameSite=None"
-    ])
+    StoreCookieHelpers.save_cookies(
+      scope,
+      "https://other.test/",
+      [
+        "session=1; Path=/; SameSite=Lax",
+        "open=1; Path=/; Secure; SameSite=None"
+      ]
+    )
   end
 
   defp hits do

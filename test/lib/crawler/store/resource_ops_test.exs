@@ -9,7 +9,7 @@ defmodule Crawler.Store.ResourceOpsTest do
     generation = Store.generation(scope)
     on_exit(fn -> Store.dispose_scope(scope) end)
     opts = Crawler.Options.assign_defaults(%{scope: scope, generation: generation})
-    {:ok, lease} = Store.begin_execution(opts, Deadline.after_ms(5_000))
+    {:ok, lease, _reserved} = Store.begin_execution(opts, Deadline.after_ms(5_000), nil, [])
     on_exit(fn -> Store.end_execution(lease) end)
     {:ok, opts: Map.put(opts, :execution_lease, lease)}
   end

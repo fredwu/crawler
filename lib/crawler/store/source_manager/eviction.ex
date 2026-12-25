@@ -63,11 +63,7 @@ defmodule Crawler.Store.SourceManager.Eviction do
     end
   end
 
-  def staged_source(
-        state,
-        %{run: run, operation: operation, head: head} = staged,
-        _representation_id \\ nil
-      ) do
+  def staged_source(state, %{run: run, operation: operation, head: head} = staged) do
     with %{failure: nil, epoch: epoch, helper: %{staged: %{^operation => plan}}} <-
            state.exports[run] do
       {:ok, %{epoch: epoch, plan: plan, head: head}, Map.get(staged, :witness)}

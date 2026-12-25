@@ -32,7 +32,7 @@ defmodule Crawler.WorkerAuthorityTest do
         assert :ets.info(Authority, :protection) == :protected
         assert state.scheduler.claims[bound.scheduler_claim].run == {scope, bound.generation}
         assert execution.opts.scheduler_claim == bound.scheduler_claim
-        assert Store.inflight_count(scope) == 1
+        assert StoreInspection.inflight_count(scope) == 1
         generation = Store.generation(scope)
         monitor = Process.monitor(worker)
 
@@ -59,8 +59,8 @@ defmodule Crawler.WorkerAuthorityTest do
         refute Store.find({context.url <> "/old-worker", scope})
         refute_received {:requested, "/old-worker"}
         assert Store.ops_count(scope) == 1
-        assert Store.inflight_count(scope) == 0
-        assert Store.pending_count(scope) == 0
+        assert StoreInspection.inflight_count(scope) == 0
+        assert StoreInspection.pending_count(scope) == 0
         assert bound.generation === generation
         assert bound.scope === scope
         refute Authority.current?(scope, generation, nil)
@@ -89,13 +89,12 @@ defmodule Crawler.WorkerAuthorityTest do
     scope = unique_scope("missing-claim-authority")
     opts = options(context, scope, "/unbound-worker")
     deadline = Crawler.Deadline.after_ms(1_000, :attempt)
-    assert {:error, :stale} = StoreInspection.await_direct(make_ref(), deadline)
+    assert {:error, :stale_finalizer} = Store.await_finalizer(make_ref(), deadline)
     assert {:error, :stale} = Store.reserve_resource(opts, :snapshot, 1)
 
     assert {:error, :stale} =
              Store.reserve_resource(Map.put(opts, :generation, nil), :snapshot, 1)
 
-    assert {:error, :stale} = StoreInspection.note_enqueued(scope, nil, self())
     assert StoreInspection.scope_state(scope) == %{}
   end
 
@@ -156,8 +155,8 @@ defmodule Crawler.WorkerAuthorityTest do
       refute Store.find({raw.url, scope})
       refute_received {:requested, "/old-submission"}
       assert Store.ops_count(scope) == 1
-      assert Store.pending_count(scope) == 0
-      assert Store.inflight_count(scope) == 0
+      assert StoreInspection.pending_count(scope) == 0
+      assert StoreInspection.inflight_count(scope) == 0
       assert Process.alive?(queue)
       assert Process.alive?(owner)
       refute fresh[:generation] === old_generation

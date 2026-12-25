@@ -10,6 +10,7 @@ defmodule Crawler.Export.StageTest do
   alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
   alias Crawler.Export.Stage
+  alias Crawler.ExportLifecycleHelpers
   alias Crawler.Fetcher
   alias Crawler.Parser
   alias Crawler.Parser.Prepared
@@ -17,7 +18,6 @@ defmodule Crawler.Export.StageTest do
   alias Crawler.Store
   alias Crawler.Store.Export
   alias Crawler.Store.ExportRun
-  alias Crawler.StoreInspection
 
   @moduletag :tmp_dir
 
@@ -482,7 +482,13 @@ defmodule Crawler.Export.StageTest do
               assert {:ok, prepared} = Fetcher.Requester.prepare(opts)
 
               assert {:ok, claim, :fetch, admitted} =
-                       Store.admit_direct(opts, prepared, runtime.opts.crawler_deadline)
+                       Store.admit_direct(
+                         opts,
+                         prepared,
+                         runtime.opts.crawler_deadline,
+                         :fetch,
+                         nil
+                       )
 
               send(owner, {{observed, :claim}, claim})
               {:ok, admitted}
@@ -519,7 +525,14 @@ defmodule Crawler.Export.StageTest do
                    |> Plan.edge_digest()
 
           assert_receive {{^observed, :claim}, claim}
-          assert :ok = Store.complete_job(claim, Crawler.Job.Outcome.new(:failed, :fixture))
+
+          assert :ok =
+                   Store.complete_job(
+                     claim,
+                     Crawler.Job.Outcome.new(:failed, :fixture),
+                     :completion
+                   )
+
           refute_receive {{^observed, :claim}, _claim}
         after
           Store.release_resource(index_receipt)
@@ -1041,7 +1054,7 @@ defmodule Crawler.Export.StageTest do
     # The execution of the producer that returned last can still end.
     closed =
       wait(fn ->
-        assert {:ok, closed} = StoreInspection.close_export(opts)
+        assert {:ok, closed} = ExportLifecycleHelpers.close_export(opts)
         closed
       end)
 
@@ -1418,7 +1431,7 @@ defmodule Crawler.Export.StageTest do
             Plan.edge_digest(edges)
           )
 
-        {:ok, 2, helper} = Export.candidate(helper, target, 1, descriptor, memberships)
+        {:ok, 2, helper} = Export.candidate(helper, target, 1, descriptor, memberships, nil)
         {:ok, helper} = staged_copy(helper, export.epoch, third, plan, "third.etf")
         next = %{bound | operation: third}
 
@@ -1463,7 +1476,7 @@ defmodule Crawler.Export.StageTest do
   defp staged_copy(helper, epoch, operation, plan, name) do
     plan = %{plan | path: "metadata/bound/copy/" <> name}
 
-    with {:ok, helper} <- Export.reserve(helper, epoch, operation, plan),
+    with {:ok, helper} <- Export.reserve(helper, epoch, operation, plan, nil),
          do: Export.written(helper, operation)
   end
 

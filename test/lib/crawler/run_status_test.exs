@@ -7,6 +7,7 @@ defmodule Crawler.RunStatusTest do
   alias Crawler.Options
   alias Crawler.Queue
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   @status_keys Enum.sort([
                  :state,
@@ -132,7 +133,7 @@ defmodule Crawler.RunStatusTest do
     assert status.reported_limit == {:limit, :max_pending}
     assert status.reason == {:limit, :max_pending}
     assert Store.ops_count(opts.scope) == 2
-    assert %{status: :succeeded} = Store.target_outcome(child)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(child)
     refute status.running?
     assert status.pending == 0
     assert status.inflight == 0
@@ -174,7 +175,8 @@ defmodule Crawler.RunStatusTest do
     assert Store.ops_count(opts.scope) == 1
 
     for child <- children do
-      assert %{status: :limited, reason: {:limit, :max_pages}} = Store.target_outcome(child)
+      assert %{status: :limited, reason: {:limit, :max_pages}} =
+               StoreInspection.target_outcome(child)
     end
   end
 
@@ -220,7 +222,7 @@ defmodule Crawler.RunStatusTest do
     assert status.pending == 0
     assert status.inflight == 0
     assert Store.ops_count(opts.scope) == 1
-    assert %{status: :succeeded} = Store.target_outcome(opts.target_handle)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(opts.target_handle)
     refute String.contains?(inspect(status), secret)
   end
 

@@ -22,6 +22,7 @@ defmodule Crawler.Store.CssState do
     %{state | css_jobs: jobs, css_unsettled: counts}
   end
 
+  @doc "Has a runner refresh what is left of one of `groups`, if the Store knows one."
   def refresh(state, run, groups) do
     case Enum.find(groups, &is_map_key(state.css_jobs, {run, &1})) do
       nil ->
@@ -35,6 +36,7 @@ defmodule Crawler.Store.CssState do
     end
   end
 
+  @doc "Why the last revision of one of `groups` was not settled, if it was not."
   def unsettled(state, run, groups) do
     Enum.find_value(groups, fn group ->
       case state.css_jobs[{run, group}] do

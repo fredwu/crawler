@@ -24,7 +24,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
              Crawler.Export.Client.status(opts)
 
     assert {:ok, %{state: :paused, running?: false}} = Crawler.Export.Client.status(opts, true)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     state = :sys.get_state(Store)
     target = state.scheduler.frontier.jobs[closed.target_handle]
     assert target.job.kind == :finalize
@@ -34,9 +34,14 @@ defmodule Crawler.Store.ExportLifecycleTest do
     refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
 
     assert {:error, :closed_export} =
-             Store.admit_job(%{opts | url: "https://example.test/late"}, nil, :sitemap)
+             Store.admit_job(
+               %{opts | url: "https://example.test/late"},
+               nil,
+               :sitemap,
+               :reference
+             )
 
-    assert {:error, :closed_export} = StoreInspection.close_export(opts)
+    assert {:error, :closed_export} = close_export(opts)
     assert {:ok, %{state: :finalizing, ready?: false}} = Crawler.Export.Client.status(opts)
   end
 
@@ -56,12 +61,12 @@ defmodule Crawler.Store.ExportLifecycleTest do
       end)
 
     assert_receive {:held, opts, executor}, 5000
-    assert :busy = StoreInspection.close_export(opts)
+    assert :busy = close_export(opts)
     assert Authority.export_writable?(opts.scope, opts.generation, opts.queue)
     send(executor, :finish)
     assert Task.await(task, 5000) == {:warn, :fixture_rejection}
     wait(fn -> assert(idle?(opts)) end)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     record = :sys.get_state(Store).exports[{opts.scope, opts.generation}]
     assert record.helper.manifest.targets[opts.target_handle].outcome == :rejected
     assert record.helper.manifest.responses == %{}
@@ -71,7 +76,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
   test "rejected close leaves admission and bounded metadata unchanged", c do
     opts = rejected_target(Map.put(c.opts, :max_interpretations, 1))
     before = StoreInspection.scope_state(opts.scope)
-    assert {:error, {:limit, :max_interpretations}} = StoreInspection.close_export(opts)
+    assert {:error, {:limit, :max_interpretations}} = close_export(opts)
     assert StoreInspection.scope_state(opts.scope) == before
     StoreInspection.assert_totals()
     assert Authority.export_writable?(opts.scope, opts.generation, opts.queue)
@@ -79,36 +84,52 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
   test "waiter capacity refusal keeps the same finalizer parked and retryable", c do
     opts = rejected_target(Map.put(c.opts, :max_pending, 1))
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     other_scope = make_ref()
     on_exit(fn -> Store.dispose_scope(other_scope) end)
-    other = rejected_target(%{c.opts | scope: other_scope, save_to: Path.join(c.root, "other")})
-    assert {:ok, other_closed} = StoreInspection.close_export(other)
+    other = %{Map.delete(c.opts, :save_to) | scope: other_scope}
+    parent = self()
+
+    holder =
+      Task.async(fn ->
+        Execution.run_job(other, fn owned ->
+          send(parent, {:observed, owned, self()})
+
+          receive do
+            :finish -> {:warn, :fixture_rejection}
+          end
+        end)
+      end)
+
+    assert_receive {:observed, %{target_handle: observed, generation: generation}, executor}, 5000
 
     waiter =
       Task.async(fn ->
-        StoreInspection.await_direct(other_closed.target_handle, Crawler.Deadline.after_ms(5000))
+        Execution.run_job(Map.put(other, :generation, generation), fn _owned ->
+          flunk("the waiter ran the job that it waits for")
+        end)
       end)
 
-    on_exit(fn -> if Process.alive?(waiter.pid), do: Process.exit(waiter.pid, :kill) end)
-    observed = other_closed.target_handle
+    on_exit(fn ->
+      for task <- [holder, waiter], Process.alive?(task.pid), do: Process.exit(task.pid, :kill)
+    end)
+
     waiters = fn -> Map.values(:sys.get_state(Store).direct_waiters) end
     wait(fn -> assert [%{owner?: false}] = Enum.filter(waiters.(), &(&1.target == observed)) end)
-    state = :sys.get_state(Store)
-    refute Map.has_key?(state.direct_owners, observed)
-    assert state.scheduler.frontier.jobs[observed].status == {:waiting, :finalizer_driver}
 
     assert_capacity_refusal(closed.target_handle, {:limit, :max_pending})
     assert_unrelated_progress(c.opts)
     Task.shutdown(waiter, :brutal_kill)
     wait(fn -> refute Enum.any?(waiters.(), &(&1.target == observed)) end)
+    send(executor, :finish)
+    assert Task.await(holder, 5000) == {:warn, :fixture_rejection}
     assert {:ok, :committed} = finalize(opts, closed)
-    assert Store.target_outcome(closed.target_handle).status == :succeeded
+    assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
   end
 
   test "retained capacity refusal keeps the same finalizer parked and retryable", c do
     opts = rejected_target(c.opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     pressure_scope = make_ref()
     on_exit(fn -> Store.dispose_scope(pressure_scope) end)
     parent = self()
@@ -144,12 +165,12 @@ defmodule Crawler.Store.ExportLifecycleTest do
     assert_unrelated_progress(c.opts)
     wait(fn -> assert(retained_headroom(:sys.get_state(Store), opts) >= 16_384) end)
     assert {:ok, :committed} = finalize(opts, closed)
-    assert Store.target_outcome(closed.target_handle).status == :succeeded
+    assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
   end
 
   test "the exact finalizer seals, stages a manifest and becomes ready only after cleanup", c do
     opts = rejected_target(c.opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     assert {:ok, :committed} = finalize(opts, closed)
 
     wait(fn ->
@@ -161,7 +182,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       )
     end)
 
-    assert Store.target_outcome(closed.target_handle).status == :succeeded
+    assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
     assert File.regular?(Path.join([c.root, "archive", "manifest.json"]))
     assert Enum.sort(File.ls!(c.root)) == [".crawler-fs-claims", "archive"]
     state = :sys.get_state(Store)
@@ -171,7 +192,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
   test "a promoted archive stays finalizing while its selected filesystem cleanup is held", c do
     opts = rejected_target(c.opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     parent = self()
 
     task =
@@ -200,7 +221,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
                Crawler.Export.Client.status(opts)
 
       assert Task.await(task, 5000) == {:ok, :committed}
-      assert Store.target_outcome(closed.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
       wait(fn -> assert(not Authority.execution_current?(owned.execution_lease)) end)
       assert Crawler.running?(opts)
       sibling = make_ref()
@@ -214,7 +235,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert(match?({:ok, %{state: :ready, ready?: true}}, Crawler.Export.Client.status(opts)))
     end)
 
-    assert Store.target_outcome(closed.target_handle).status == :succeeded
+    assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
   end
 
   # Runs in a child VM from `Crawler.Export.IsolatedOwnerTest`.
@@ -222,7 +243,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
   def unproved_cleanup_case(c) do
     c = Map.put(c, :opts, lifecycle_options(c.root, c.scope))
     opts = rejected_target(c.opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     parent = self()
 
     task =
@@ -242,7 +263,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
     try do
       assert Task.await(task, 5000) == {:ok, :committed}
-      assert Store.target_outcome(closed.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
       key = {opts.scope, opts.generation}
       record = :sys.get_state(Store).exports[key]
       assert record.phase == :finishing
@@ -280,7 +301,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       assert File.dir?(recovery.receipt.claim)
       assert filesystem_actors_for_run(failed, key) == %{}
       refute Enum.any?(failed.export_monitors, fn {_ref, actor} -> actor == {key, filesystem} end)
-      assert Store.target_outcome(closed.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
       assert File.read!(manifest_path) == manifest
       refute Crawler.running?(opts)
       assert :ok = Store.dispose_scope(opts.scope, opts.generation)
@@ -306,7 +327,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
   test "successful terminal cleanup retains custody until the actual filesystem DOWN is processed",
        c do
     opts = rejected_target(c.opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     parent = self()
 
     task =
@@ -381,7 +402,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       refute File.exists?(record.receipt.stage)
       assert File.dir?(record.receipt.claim)
       assert File.regular?(Path.join([c.root, "archive", "manifest.json"]))
-      assert Store.target_outcome(closed.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
     after
       :sys.resume(owner)
 
@@ -542,7 +563,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
   test "publication acknowledgment survives disposal of the returned executor before result delivery",
        c do
     opts = rejected_target(c.opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     parent = self()
 
     task =
@@ -585,7 +606,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       end)
 
       assert Process.info(executor, :status) == {:status, :suspended}
-      assert Store.target_outcome(closed.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
       manifest_path = Path.join([c.root, "archive", "manifest.json"])
       manifest = File.read!(manifest_path)
 
@@ -619,7 +640,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
   for kind <- [:error, :throw, :exit] do
     test "finalizer #{kind} is preserved when no publication acknowledgment was accepted", c do
       opts = rejected_target(c.opts)
-      assert {:ok, closed} = StoreInspection.close_export(opts)
+      assert {:ok, closed} = close_export(opts)
       kind = unquote(kind)
 
       execute = fn ->
@@ -639,7 +660,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
       end
 
       refute File.exists?(Path.join(c.root, "archive"))
-      assert Store.target_outcome(closed.target_handle).status == :failed
+      assert StoreInspection.target_outcome(closed.target_handle).status == :failed
     end
   end
 
@@ -762,7 +783,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
 
   test "a retired parked finalizer cannot acquire execution or reopen writers", c do
     opts = rejected_target(c.opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     Store.dispose_scope(c.scope)
 
     assert {:error, _} =
@@ -851,7 +872,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
         )
       end)
 
-      assert {:error, ^reason} = StoreInspection.close_export(opts)
+      assert {:error, ^reason} = close_export(opts)
       refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
       record = :sys.get_state(Store).exports[{opts.scope, opts.generation}]
       assert record.epoch === epoch
@@ -947,13 +968,11 @@ defmodule Crawler.Store.ExportLifecycleTest do
     before = finalizer_wait_snapshot(target)
     assert before.target.status == {:waiting, :finalizer_driver}
 
-    for await <- [&StoreInspection.await_direct/2, &Crawler.Store.await_finalizer/2] do
-      deadline = Crawler.Deadline.after_ms(30_000)
-      assert {:error, ^reason} = await.(target, deadline)
-      assert Crawler.Deadline.check(deadline) == :ok
-      assert finalizer_wait_snapshot(target) === before
-      assert Process.alive?(Process.whereis(Store))
-    end
+    deadline = Crawler.Deadline.after_ms(30_000)
+    assert {:error, ^reason} = Store.await_finalizer(target, deadline)
+    assert Crawler.Deadline.check(deadline) == :ok
+    assert finalizer_wait_snapshot(target) === before
+    assert Process.alive?(Process.whereis(Store))
   end
 
   defp finalizer_wait_snapshot(target) do

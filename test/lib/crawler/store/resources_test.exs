@@ -5,20 +5,20 @@ defmodule Crawler.Store.ResourcesTest do
 
   test "a complete envelope is atomic and contention is distinct from an impossible envelope" do
     lease = make_ref()
-    cost = Resources.arena_cost(:one, lease, self(), 60_000)
+    cost = arena_cost(:one, lease, 60_000)
     state = Resources.new(max_retained_bytes: cost)
-    {{:ok, arena}, state, _} = Resources.acquire(state, :one, lease, self(), 60_000)
-    assert Resources.bytes(state) == cost
+    {{:ok, arena}, state, _} = Resources.acquire(state, :one, lease, self(), 60_000, %{})
+    assert state.used == cost
 
     assert {{:blocked, :resource_credit}, ^state, []} =
-             Resources.acquire(state, :two, make_ref(), self(), 20_000)
+             Resources.acquire(state, :two, make_ref(), self(), 20_000, %{})
 
     assert {{:limited, :pipeline_envelope}, ^state, []} =
-             Resources.acquire(state, :two, make_ref(), self(), cost)
+             Resources.acquire(state, :two, make_ref(), self(), cost, %{})
 
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :response, 40_000)
     assert {:ok, state, []} = Resources.commit(state, ref, lease, 40_000)
-    assert Resources.bytes(state) == cost
+    assert state.used == cost
     assert_accounted(state)
   end
 
@@ -41,9 +41,9 @@ defmodule Crawler.Store.ResourcesTest do
     {state, arena, lease} = arena(100_000, 120_000)
     {{:ok, body}, state, _} = Resources.reserve(state, arena, lease, :response, 30_000)
     {:ok, state, []} = Resources.commit(state, body, lease, 25_000)
-    before = Resources.bytes(state)
+    before = state.used
     {{:ok, analysis}, state, _} = Resources.reserve(state, arena, lease, :analysis, 30_000)
-    assert Resources.bytes(state) == before
+    assert state.used == before
 
     assert {{:error, {:limit, :arena_capacity}}, ^state, []} =
              Resources.reserve(state, arena, lease, :decoded, 80_000)
@@ -55,13 +55,13 @@ defmodule Crawler.Store.ResourcesTest do
   test "partial reservation funds both receipt holders before returning its exact capacity" do
     cache = holder()
     {state, arena, lease} = arena(100_000, 120_000)
-    before = Resources.bytes(state)
+    before = state.used
 
     {{:ok, ref, capacity}, state, _} =
       Resources.reserve_up_to(state, arena, lease, :analysis, 100_000, cache)
 
     assert capacity > 0 and capacity < 100_000
-    assert Resources.bytes(state) == before
+    assert state.used == before
     assert state.arenas[arena].free == 0
     assert Resources.receipt(state, ref).capacity == capacity
     assert Resources.current?(state, ref, lease, self())
@@ -69,11 +69,11 @@ defmodule Crawler.Store.ResourcesTest do
     assert_accounted(state)
 
     assert {{:error, {:limit, :arena_capacity}}, ^state, []} =
-             Resources.reserve_up_to(state, arena, lease, :analysis, 0)
+             Resources.reserve_up_to(state, arena, lease, :analysis, 0, nil)
 
     {:ok, state, []} = Resources.commit(state, ref, lease, 1_000)
     assert state.arenas[arena].free == capacity - 1_000
-    assert Resources.bytes(state) == before
+    assert state.used == before
     assert_accounted(state)
     {:ok, state, _} = Resources.adopt(state, ref, cache)
     state = state |> drain(self(), 100) |> drain(cache, 100)
@@ -82,9 +82,9 @@ defmodule Crawler.Store.ResourcesTest do
 
   test "a persistent external transfer consumes existing arena credit without double counting" do
     {state, arena, lease} = arena()
-    before = Resources.bytes(state)
+    before = state.used
     {:ok, state, []} = Resources.transfer_external(state, arena, lease, 25_000)
-    assert Resources.bytes(state) + 25_000 == before
+    assert state.used + 25_000 == before
     assert state.arenas[arena].free == 75_000
     assert_accounted(state)
 
@@ -92,7 +92,7 @@ defmodule Crawler.Store.ResourcesTest do
              Resources.transfer_external(state, arena, lease, 75_001)
 
     {{:ok, receipt, 50_000}, state, _} =
-      Resources.reserve_up_to(state, arena, lease, :response, 50_000)
+      Resources.reserve_up_to(state, arena, lease, :response, 50_000, nil)
 
     {:ok, state, _} = Resources.commit(state, receipt, lease, 1_000)
     {:ok, state, _} = Resources.close(state, arena)
@@ -113,7 +113,7 @@ defmodule Crawler.Store.ResourcesTest do
 
     {:ok, state, []} = Resources.commit(state, ref, lease, 10_000)
     {:ok, state, _} = Resources.close(state, arena)
-    assert Resources.bytes(state) > 10_000
+    assert state.used > 10_000
     assert Resources.receipt(state, ref).actual == 10_000
     assert {{:error, :stale}, ^state, []} = Resources.commit(state, ref, lease, 0)
     {:ok, state, _} = Resources.release(state, ref, self())
@@ -150,13 +150,13 @@ defmodule Crawler.Store.ResourcesTest do
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :source, 10_000, cache)
     {:ok, state, _} = Resources.adopt(state, ref, cache)
     {:ok, state, []} = Resources.commit(state, ref, lease, 9_000)
-    {:ok, state, _} = Resources.retain(state, ref, lease, self(), source)
+    {:ok, state, _} = Resources.retain_from(state, ref, arena, lease, self(), source)
     {:ok, state, _} = Resources.adopt(state, ref, source)
-    before = Resources.bytes(state)
+    before = state.used
     {:ok, state, [{:revoke_run, :run}]} = Resources.retire_run(state, :run)
-    assert Resources.bytes(state) == before
+    assert state.used == before
     refute Resources.current?(state, ref, lease, cache)
-    {{:done, _}, state, effects} = Resources.release_holder(state, self())
+    {{:done, _}, state, effects} = Resources.holder_down(state, self(), 64)
     refute Enum.any?(effects, &match?({:abandon, _, _, _}, &1))
     assert Resources.receipt(state, ref).actual == 9_000
     assert_accounted(state)
@@ -174,13 +174,13 @@ defmodule Crawler.Store.ResourcesTest do
       Resources.reserve(state, arena, lease, :css_snapshot, 11_000, cache)
 
     assert {:put_grant, ref, lease, cache, :run, arena} in effects
-    {{:done, _}, state, effects} = Resources.holder_down(state, self())
+    {{:done, _}, state, effects} = Resources.holder_down(state, self(), 64)
     assert {:abandon, cache, ref, lease} in effects
 
     assert Enum.find_index(effects, &(&1 == {:delete_grant, ref, cache})) <
              Enum.find_index(effects, &(&1 == {:abandon, cache, ref, lease}))
 
-    assert Resources.bytes(state) > 11_000
+    assert state.used > 11_000
     assert Resources.receipt(state, ref).holders[cache].status == :abandoned
     refute Resources.current?(state, ref, lease, cache)
     {:ok, state, _} = Resources.settle(state, ref, cache, :released)
@@ -193,12 +193,12 @@ defmodule Crawler.Store.ResourcesTest do
     {state, arena, lease} = arena()
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :css_snapshot, 9_000, cache)
     {:ok, state, []} = Resources.commit(state, ref, lease, 8_000)
-    {{:done, _}, state, _} = Resources.holder_down(state, self())
-    before = Resources.bytes(state)
+    {{:done, _}, state, _} = Resources.holder_down(state, self(), 64)
+    before = state.used
     {:ok, state, []} = Resources.settle(state, ref, cache, :retained)
-    assert Resources.bytes(state) == before
+    assert state.used == before
     refute Resources.current?(state, ref, lease, cache)
-    {{:done, _}, state, _} = Resources.holder_down(state, cache)
+    {{:done, _}, state, _} = Resources.holder_down(state, cache, 64)
     assert_empty(state)
   end
 
@@ -207,8 +207,8 @@ defmodule Crawler.Store.ResourcesTest do
     {state, arena, lease} = arena()
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :css_facts, 3_000, cache)
     {:ok, state, _} = Resources.retire_run(state, :run)
-    {{:done, _}, state, _} = Resources.holder_down(state, self())
-    {{:done, _}, state, _} = Resources.holder_down(state, cache)
+    {{:done, _}, state, _} = Resources.holder_down(state, self(), 64)
+    {{:done, _}, state, _} = Resources.holder_down(state, cache, 64)
     assert_empty(state)
     assert {{:error, :unknown_grant}, ^state, []} = Resources.release(state, ref, cache)
   end
@@ -225,10 +225,10 @@ defmodule Crawler.Store.ResourcesTest do
       end)
 
     {{:done, _}, state, _} = Resources.holder_down(state, self(), 100)
-    before = Resources.stats(state).visited
+    before = state.stats.visited
     {{:more, 7}, state, effects} = Resources.holder_down(state, cache, 7)
-    assert Resources.stats(state).visited - before == 7
-    assert Resources.holder_size(state, cache) == 23
+    assert state.stats.visited - before == 7
+    assert held_by(state, cache) == 23
     assert Enum.count(effects, &(&1 == :credit)) == 1
     refute Resources.current?(state, hd(Map.keys(state.receipts)), lease, cache)
     state = drain(state, cache, 7)
@@ -248,12 +248,12 @@ defmodule Crawler.Store.ResourcesTest do
       end)
 
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :snapshot, 5, cache)
-    before = Resources.stats(state).visited
+    before = state.stats.visited
     {{:done, 1}, state, _} = Resources.holder_down(state, cache, 1)
-    assert Resources.stats(state).visited == before + 1
+    assert state.stats.visited == before + 1
     assert map_size(state.receipts) == 201
     assert Resources.receipt(state, ref).holders[self()]
-    assert Resources.holder_size(state, unrelated) == 200
+    assert held_by(state, unrelated) == 200
     assert_accounted(state)
   end
 
@@ -261,10 +261,10 @@ defmodule Crawler.Store.ResourcesTest do
     {state, _arena, _lease} = arena(70_000, 110_000)
 
     assert {{:blocked, :resource_credit}, ^state, []} =
-             Resources.acquire(state, :large, make_ref(), self(), 40_000)
+             Resources.acquire(state, :large, make_ref(), self(), 40_000, %{})
 
-    {{:ok, _}, state, _} = Resources.acquire(state, :small, make_ref(), self(), 5_000)
-    assert Resources.bytes(state) <= state.limit
+    {{:ok, _}, state, _} = Resources.acquire(state, :small, make_ref(), self(), 5_000, %{})
+    assert state.used <= state.limit
     assert_accounted(state)
   end
 
@@ -312,13 +312,13 @@ defmodule Crawler.Store.ResourcesTest do
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :css_snapshot, 10_000, cache)
     {:ok, state, []} = Resources.commit(state, ref, lease, 8_000)
     {:ok, state, _} = Resources.adopt(state, ref, cache)
-    before = Resources.bytes(state)
-    {:ok, state, _} = Resources.retain(state, ref, lease, self(), snapshot)
-    assert Resources.bytes(state) == before
+    before = state.used
+    {:ok, state, _} = Resources.retain_from(state, ref, arena, lease, self(), snapshot)
+    assert state.used == before
     {:ok, state, _} = Resources.adopt(state, ref, snapshot)
-    {{:done, _}, state, _} = Resources.holder_down(state, self())
+    {{:done, _}, state, _} = Resources.holder_down(state, self(), 64)
     {:ok, state, _} = Resources.release(state, ref, cache)
-    assert Resources.bytes(state) > 8_000
+    assert state.used > 8_000
     {:ok, state, _} = Resources.release(state, ref, snapshot)
     assert_empty(state)
   end
@@ -331,9 +331,11 @@ defmodule Crawler.Store.ResourcesTest do
     {:ok, state, []} = Resources.commit(state, ref, lease, 8_000)
     {:ok, state, _} = Resources.adopt(state, ref, cache)
     {:ok, state, _} = Resources.retire_run(state, :run)
-    {{:done, _}, state, _} = Resources.holder_down(state, self())
+    {{:done, _}, state, _} = Resources.holder_down(state, self(), 64)
     next_lease = make_ref()
-    {{:ok, next_arena}, state, _} = Resources.acquire(state, :next, next_lease, consumer, 100_000)
+
+    {{:ok, next_arena}, state, _} =
+      Resources.acquire(state, :next, next_lease, consumer, 100_000, %{})
 
     {:ok, state, effects} =
       Resources.retain_from(state, ref, next_arena, next_lease, cache, consumer)
@@ -341,10 +343,10 @@ defmodule Crawler.Store.ResourcesTest do
     assert {:put_grant, ref, next_lease, consumer, :next, next_arena} in effects
     assert Resources.current?(state, ref, next_lease, consumer)
     {:ok, state, _} = Resources.adopt(state, ref, consumer)
-    {{:done, _}, state, _} = Resources.holder_down(state, cache)
+    {{:done, _}, state, _} = Resources.holder_down(state, cache, 64)
     assert Resources.receipt(state, ref)
     assert_accounted(state)
-    {{:done, _}, state, _} = Resources.holder_down(state, consumer)
+    {{:done, _}, state, _} = Resources.holder_down(state, consumer, 64)
     assert_empty(state)
   end
 
@@ -357,7 +359,7 @@ defmodule Crawler.Store.ResourcesTest do
     {:ok, state, _} = Resources.commit_response(state, ref, lease, 200_000, 512)
     {:ok, state, _} = Resources.adopt(state, ref, cache)
     next_lease = make_ref()
-    {{:ok, next}, state, _} = Resources.acquire(state, :run, next_lease, consumer, 30_000)
+    {{:ok, next}, state, _} = Resources.acquire(state, :run, next_lease, consumer, 30_000, %{})
 
     {:ok, state, _} =
       Resources.retain_from(state, ref, next, next_lease, cache, consumer, :backing)
@@ -372,7 +374,7 @@ defmodule Crawler.Store.ResourcesTest do
     {:ok, state, _} = Resources.retire_run(state, :run)
     state = state |> drain(self(), 100) |> drain(cache, 100) |> drain(consumer, 100)
     assert Resources.receipt(state, ref).actual == 200_000
-    assert Resources.bytes(state) >= 200_000
+    assert state.used >= 200_000
     assert_accounted(state)
     state = drain(state, recipient, 100)
     assert_empty(state)
@@ -407,7 +409,7 @@ defmodule Crawler.Store.ResourcesTest do
       {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :source, 9_000, cache)
       {:ok, state, _} = Resources.adopt(state, ref, cache)
       next_lease = make_ref()
-      {{:ok, next}, state, _} = Resources.acquire(state, :run, next_lease, consumer, 50_000)
+      {{:ok, next}, state, _} = Resources.acquire(state, :run, next_lease, consumer, 50_000, %{})
       {:ok, state, _} = Resources.retain_from(state, ref, next, next_lease, cache, consumer)
       {:ok, state, _} = Resources.adopt(state, ref, consumer)
 
@@ -429,10 +431,10 @@ defmodule Crawler.Store.ResourcesTest do
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :source, 9_000, cache)
     {:ok, state, _} = Resources.adopt(state, ref, cache)
     next_lease = make_ref()
-    {{:ok, next}, state, _} = Resources.acquire(state, :next, next_lease, consumer, 50_000)
+    {{:ok, next}, state, _} = Resources.acquire(state, :next, next_lease, consumer, 50_000, %{})
     {:ok, state, _} = Resources.retain_from(state, ref, next, next_lease, cache, consumer)
     assert Resources.current?(state, ref, next_lease, consumer)
-    {{:done, _}, state, effects} = Resources.holder_down(state, cache)
+    {{:done, _}, state, effects} = Resources.holder_down(state, cache, 64)
     assert {:abandon, consumer, ref, next_lease} in effects
     refute Resources.current?(state, ref, next_lease, consumer)
     {:ok, state, []} = Resources.settle(state, ref, consumer, :retained)
@@ -444,19 +446,37 @@ defmodule Crawler.Store.ResourcesTest do
 
   test "metadata, holder indexes and empty pipeline roots are charged" do
     {state, arena, lease} = arena()
-    assert Resources.bytes(state) > 100_000
+    assert state.used > 100_000
     {{:ok, ref}, state, _} = Resources.reserve(state, arena, lease, :scratch, 0)
     {:ok, state, _} = Resources.close(state, arena)
-    assert Resources.bytes(state) > Resources.arena_cost(:run, lease, self(), 0)
+    assert state.used > arena_cost(:run, lease, 0)
     {:ok, state, _} = Resources.release(state, ref, self())
     assert_empty(state)
   end
+
+  # What a ledger has used when it has only this arena.
+  defp arena_cost(run, lease, envelope) do
+    {{:ok, _arena}, state, _} =
+      Resources.acquire(Resources.new(), run, lease, self(), envelope, %{})
+
+    state.used
+  end
+
+  defp held_by(state, holder),
+    do: Enum.count(state.receipts, fn {_ref, receipt} -> is_map_key(receipt.holders, holder) end)
 
   defp arena(envelope \\ 100_000, cap \\ 1_000_000) do
     lease = make_ref()
 
     {{:ok, ref}, state, _} =
-      Resources.acquire(Resources.new(max_retained_bytes: cap), :run, lease, self(), envelope)
+      Resources.acquire(
+        Resources.new(max_retained_bytes: cap),
+        :run,
+        lease,
+        self(),
+        envelope,
+        %{}
+      )
 
     {state, ref, lease}
   end
@@ -485,7 +505,7 @@ defmodule Crawler.Store.ResourcesTest do
   end
 
   defp assert_empty(state) do
-    assert Resources.bytes(state) == 0
+    assert state.used == 0
     assert state.runs == %{}
     assert state.arenas == %{}
     assert state.receipts == %{}
@@ -507,9 +527,9 @@ defmodule Crawler.Store.ResourcesTest do
         for {_, receipt} <- state.receipts, {_, grant} <- receipt.holders, do: grant.metadata
       )
 
-    assert Resources.bytes(state) == roots + arenas + backing + grants
-    assert Resources.bytes(state) == Enum.sum(for {_, run} <- state.runs, do: run.used)
-    assert Resources.bytes(state) <= state.limit
+    assert state.used == roots + arenas + backing + grants
+    assert state.used == Enum.sum(for {_, run} <- state.runs, do: run.used)
+    assert state.used <= state.limit
     assert Enum.all?(state.arenas, fn {_, arena} -> arena.free >= 0 end)
   end
 end

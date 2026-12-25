@@ -7,9 +7,11 @@ defmodule Crawler.StoreIncarnationTest do
   alias Crawler.ManagedSnapshotHelpers, as: Managed
   alias Crawler.Options
   alias Crawler.Parser.CssSheets
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Robots
   alias Crawler.Store
   alias Crawler.Store.DB
+  alias Crawler.StoreCookieHelpers
   alias Crawler.StoreInspection
 
   setup do
@@ -38,8 +40,8 @@ defmodule Crawler.StoreIncarnationTest do
     assert_receive {:held, ^phase, worker}
     on_exit(fn -> send(worker, :release) end)
     worker_monitor = Process.monitor(worker)
-    assert Store.inflight_count(scope) == 1
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.inflight_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
 
     old_state = :sys.get_state(Store)
 
@@ -77,13 +79,15 @@ defmodule Crawler.StoreIncarnationTest do
     assert fresh.queue == queue
     assert fresh[:queue_owner] == nil
     fresh_claim = fresh_page.opts.scheduler_claim
-    assert Store.inflight_count(scope) == 1
-    assert {:error, :stale} = Store.complete_job(old_claim, Crawler.Job.Outcome.new(:failed))
+    assert StoreInspection.inflight_count(scope) == 1
+
+    assert {:error, :stale} =
+             Store.complete_job(old_claim, Crawler.Job.Outcome.new(:failed), :completion)
 
     assert {:running, ^fresh_claim} =
              :sys.get_state(Store).scheduler.frontier.jobs[fresh.target_handle].status
 
-    assert Store.inflight_count(scope) == 1
+    assert StoreInspection.inflight_count(scope) == 1
     send(fresh_executor, :release_parser)
     export = Managed.ready_export(fresh)
     await_idle(fresh)
@@ -104,8 +108,8 @@ defmodule Crawler.StoreIncarnationTest do
     assert Store.find_processed({page_url, scope}) == page
     assert File.read!(file) == snapshot
     assert Store.ops_count(scope) == 1
-    assert Store.inflight_count(scope) == 0
-    assert Store.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
     assert Store.current?(scope, fresh.generation, queue)
     assert Path.wildcard(Path.join([root, "**", ".crawler-*.tmp"])) == []
     assert Enum.all?(external_processes, &Process.alive?/1)
@@ -181,7 +185,7 @@ defmodule Crawler.StoreIncarnationTest do
         parser_observer: observer
       })
 
-    assert :ok = StoreInspection.note_enqueued(nil, opts.generation, queue)
+    assert :ok = QueuedJobHelpers.enroll_queues(nil, [queue])
     task = Task.async(fn -> Crawler.crawl_now(opts) end)
     assert_receive {:parser_held, worker, _page}
     on_exit(fn -> send(worker, :release_parser) end)
@@ -344,17 +348,15 @@ defmodule Crawler.StoreIncarnationTest do
     assert {:error, :stale} = start_crawl(old.url <> "/stale-child", old)
     refute Store.current?(scope, generation, queue)
 
-    assert {:error, :stale} =
-             StoreInspection.await_direct(target, Crawler.Deadline.after_ms(1_000, :attempt))
+    assert {:error, :stale_finalizer} =
+             Store.await_finalizer(target, Crawler.Deadline.after_ms(1_000, :attempt))
 
-    assert {:error, :stale} = StoreInspection.note_enqueued(scope, generation, queue)
-    assert {:error, :stale} = StoreInspection.finish_work(scope, generation, queue)
     assert {:error, :stale} = Store.add(key, generation, queue)
     assert {:error, :stale} = Store.add_page_data(key, "STALE", old)
     assert {:error, :stale} = Store.register_alias(key, generation, queue)
     assert {:error, :stale} = Store.retain_alias(key, "STALE", old)
     assert {:error, :stale} = Store.processed(key, generation, queue)
-    assert {:error, :stale} = Store.complete_page(key, generation, queue)
+    assert {:error, :stale} = Store.complete_page(key, generation, queue, nil, true)
     assert {:error, :stale} = Store.delete(key, generation, queue)
     assert {:error, :stale} = Store.rollback_alias(key, generation, queue, true)
     css = ~s|:root { --retired: url("retired.png"); }|
@@ -363,18 +365,16 @@ defmodule Crawler.StoreIncarnationTest do
     assert [] = CssSheets.settle(old)
     assert Map.get(:sys.get_state(CssSheets).scopes, {scope, old.generation}) == css_before
     origin = Crawler.Site.origin(old.url)
-    assert {:error, :stale} = Store.claim_robots(scope, origin, generation, queue)
+    assert {:error, :stale} = Store.claim_robots(scope, origin, generation, queue, nil, %{})
 
     assert {:error, :stale} =
-             Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, queue)
+             Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, queue, %{})
 
     assert {:error, :stale} =
              Store.forget_robots(scope, origin, Robots.Rules.allow_all(), generation, queue)
 
-    Store.save_cookies(scope, old.url, ["retired=1"], generation, %{queue: queue})
-    assert Store.cookie_header(scope, old.url, generation, %{queue: queue}) == nil
-    assert :ok = Store.ops_inc(scope, generation, queue)
-    assert {:error, :stale} = StoreInspection.close_export(old)
+    StoreCookieHelpers.save_cookies(scope, old.url, ["retired=1"], generation, %{queue: queue})
+    assert StoreCookieHelpers.cookie_header(scope, old.url, generation, %{queue: queue}) == nil
     assert {:error, :stale} = Store.reserve_resource(old, :snapshot, 1)
   end
 

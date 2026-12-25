@@ -201,7 +201,7 @@ defmodule Crawler.Store.InvalidSizeTest do
 
       for key <- [:max_body, :max_analysis_bytes, :max_retained_bytes] do
         opts = Map.put(c.opts, key, size)
-        assert Store.begin_execution(opts, deadline) == {:error, :invalid_size}
+        assert Store.begin_execution(opts, deadline, nil, []) == {:error, :invalid_size}
         assert Store.begin_preparation(opts, deadline, self()) == {:error, :invalid_size}
       end
 
@@ -225,9 +225,9 @@ defmodule Crawler.Store.InvalidSizeTest do
       end)
 
       opts = Map.merge(c.opts, %{max_frontier_bytes: size, queue: nil})
-      assert Store.admit_job(opts, nil, :fetch) == {:error, :invalid_size}
+      assert Store.admit_job(opts, nil, :fetch, :reference) == {:error, :invalid_size}
 
-      assert Store.admit_direct(opts, nil, Deadline.after_ms(5_000)) ==
+      assert Store.admit_direct(opts, nil, Deadline.after_ms(5_000), :fetch, nil) ==
                {:error, :invalid_size}
     end
   end

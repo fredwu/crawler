@@ -45,7 +45,7 @@ defmodule Crawler.Store.PageCandidatesTest do
 
     defp retain_for_holder(page, holder) do
       receipt = page.opts.page_resource
-      :ok = Store.retain_resource(receipt, holder)
+      :ok = Store.retain_resource(receipt, holder, %{})
       {:ok, _} = Store.deliver_resource(receipt, holder, page.body)
     end
   end
@@ -98,7 +98,9 @@ defmodule Crawler.Store.PageCandidatesTest do
              end)
 
     assert_receive {:direct_candidate_failed, target, receipt}
-    assert %{status: :failed, reason: :bad_direct_variant} = Store.target_outcome(target)
+
+    assert %{status: :failed, reason: :bad_direct_variant} =
+             StoreInspection.target_outcome(target)
 
     wait(fn ->
       state = :sys.get_state(Store)
@@ -118,7 +120,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     send(variant.worker, :process_candidate)
     worker = variant.worker
     assert_receive {:candidate_processed, ^worker}
-    assert Store.target_outcome(variant.opts.target_handle) == nil
+    assert StoreInspection.target_outcome(variant.opts.target_handle) == nil
     assert_accepted(rig)
     assert_candidate_retained(variant)
     finish_variant(variant, :success)
@@ -208,7 +210,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     on_exit(fn -> Crawler.stop(fresh) end)
     refute fresh.generation === rig.opts.generation
     await_idle(fresh)
-    assert %{status: :succeeded} = Store.target_outcome(fresh.target_handle)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(fresh.target_handle)
     accepted = Store.find_processed(rig.key)
     assert accepted.body == "<p>FRESH GENERATION</p>"
     assert accepted.target_handle === fresh.target_handle
@@ -298,7 +300,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     assert scope.outcome == {:limited, {:deadline, :run}}
 
     assert %{status: :limited, reason: {:deadline, :run}} =
-             Store.target_outcome(variant_opts.target_handle)
+             StoreInspection.target_outcome(variant_opts.target_handle)
   end
 
   defp accepted_page(context, extra \\ []) do
@@ -338,7 +340,7 @@ defmodule Crawler.Store.PageCandidatesTest do
 
     on_exit(fn -> Crawler.stop(opts) end)
     await_idle(opts)
-    assert %{status: :succeeded} = Store.target_outcome(opts.target_handle)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(opts.target_handle)
     key = {url, opts.scope}
     page = Store.find_processed(key)
     assert page.body == "<p>SHARED SOURCE</p>"
@@ -373,7 +375,7 @@ defmodule Crawler.Store.PageCandidatesTest do
     expected = if result == :success, do: :succeeded, else: :failed
 
     wait(fn ->
-      assert %{status: ^expected} = Store.target_outcome(variant.opts.target_handle)
+      assert %{status: ^expected} = StoreInspection.target_outcome(variant.opts.target_handle)
 
       refute Map.has_key?(
                :sys.get_state(Store).scheduler_workers,

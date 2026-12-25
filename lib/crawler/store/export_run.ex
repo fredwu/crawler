@@ -24,12 +24,10 @@ defmodule Crawler.Store.ExportRun do
   defdelegate acquired(state, nonce, pid, result), to: Lifecycle
   defdelegate down(state, monitor, pid, reason), to: Lifecycle
   defdelegate terminal_result(state, pid, nonce, operation, result), to: Lifecycle
-  defdelegate limit(state, key, reason), to: Lifecycle
   defdelegate stop_at_limit(state, scope, generation, reason), to: Lifecycle
   defdelegate stop_at_job_limit(state, job, reason), to: Lifecycle
-  defdelegate job_limit(state, key, job, reason), to: Lifecycle
   defdelegate document(state, key, job, outcome), to: Lifecycle
-  defdelegate retire(state, key, dispose? \\ true), to: Lifecycle
+  defdelegate retire(state, key, dispose?), to: Lifecycle
   defdelegate execution_ended(state, lease), to: Lifecycle
   defdelegate source_drained(state, key), to: Lifecycle
 
@@ -37,7 +35,6 @@ defmodule Crawler.Store.ExportRun do
   defdelegate write(state, opts, epoch, operation, plan, credit, rendered), to: Custody
   defdelegate written(state, opts, job, epoch, operation, ticket, rendered), to: Custody
   defdelegate staged(state, pid, operation, result), to: Custody
-  defdelegate abandon_reserved(state, opts, epoch, operation), to: Custody
 
   # Staging: target replies, source registration, candidates, discovery, and settlement
   defdelegate target_reply(state, opts, job, receipt, command), to: Staging
@@ -50,8 +47,7 @@ defmodule Crawler.Store.ExportRun do
                 target,
                 version,
                 descriptor,
-                memberships,
-                owner \\ nil
+                memberships
               ),
               to: Staging
 
@@ -104,7 +100,6 @@ defmodule Crawler.Store.ExportRun do
               to: Refresh
 
   # Finalizer: close, prepare, seal, atomic commit, and automatic driver lifecycle
-  defdelegate close(state, opts), to: Finalizer
   defdelegate prepare(state, opts, job, epoch, token, cursor), to: Finalizer
   defdelegate seal(state, opts, job, receipt, epoch, token), to: Finalizer
   defdelegate sealed(state, opts, job, receipt, epoch, seal, cursor), to: Finalizer
@@ -117,16 +112,12 @@ defmodule Crawler.Store.ExportRun do
   defdelegate driver_down(state, monitor, pid, reason), to: Finalizer
 
   # Shared: low-level record storage, budget accounting, failure, and scheduling primitives
-  defdelegate context(record), to: Shared
   defdelegate quiescent?(state, key), to: Shared
   defdelegate fail(state, key, reason), to: Shared
   defdelegate cancel_waiter(state, reference, worker), to: Shared
-  defdelegate wake_sources(state, key), to: Shared
   defdelegate schedule_sources(state, key), to: Shared
   defdelegate progress(state, key), to: Shared
   defdelegate schedule_pending(state), to: Shared
-  defdelegate finalizer(state, opts, job, epoch, callback, wait? \\ false), to: Shared
-  defdelegate change(state, opts, epoch, callback, wait? \\ false), to: Shared
   defdelegate export_limit(state, key, error), to: Shared
   defdelegate put(state, key, record), to: Shared
   defdelegate grow_owner(state, opts, record), to: Shared

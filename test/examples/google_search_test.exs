@@ -7,6 +7,7 @@ defmodule Crawler.Example.GoogleSearchTest do
   alias Crawler.Example.GoogleSearch.Scraper
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   setup do
     scope = make_ref()
@@ -246,10 +247,10 @@ defmodule Crawler.Example.GoogleSearchTest do
              }
            }
 
-    assert Store.pending_count(scope_1) == 0
-    assert Store.inflight_count(scope_1) == 0
-    assert Store.pending_count(scope_2) == 0
-    assert Store.inflight_count(scope_2) == 0
+    assert StoreInspection.pending_count(scope_1) == 0
+    assert StoreInspection.inflight_count(scope_1) == 0
+    assert StoreInspection.pending_count(scope_2) == 0
+    assert StoreInspection.inflight_count(scope_2) == 0
     assert_cleaned_up(context)
   end
 
@@ -453,8 +454,8 @@ defmodule Crawler.Example.GoogleSearchTest do
   defp assert_cleaned_up(context) do
     assert linked_pids(self()) -- context.existing_links == []
     assert queue_owners() -- context.existing_queues == []
-    assert Store.pending_count(context.scope) == 0
-    assert Store.inflight_count(context.scope) == 0
+    assert StoreInspection.pending_count(context.scope) == 0
+    assert StoreInspection.inflight_count(context.scope) == 0
   end
 
   defp linked_pids(pid) do

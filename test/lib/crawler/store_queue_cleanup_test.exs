@@ -3,6 +3,7 @@ defmodule Crawler.StoreQueueCleanupTest do
 
   alias Crawler.Fetcher
   alias Crawler.Options
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
   alias Crawler.Store.Page
   alias Crawler.StoreInspection
@@ -46,7 +47,7 @@ defmodule Crawler.StoreQueueCleanupTest do
     on_exit(fn -> send(handler, :release) end)
     assert %Page{body: nil, processed: nil} = Store.find(key)
 
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     exercise_queue_cleanup(event, scope, generation, url)
     assert %Page{body: nil} = Store.find(key)
     assert Store.generation(scope) == generation
@@ -56,19 +57,19 @@ defmodule Crawler.StoreQueueCleanupTest do
     stored = Store.find(key)
     assert %Page{body: "DIRECT BODY", processed: nil} = stored
     # The executor's end reaches the Store after the caller has its result.
-    wait(fn -> assert Store.inflight_count(scope) == 0 end)
+    wait(fn -> assert StoreInspection.inflight_count(scope) == 0 end)
 
     exercise_queue_cleanup(event, scope, generation, url)
     assert Store.find(key) == stored
     assert Store.generation(scope) == generation
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert Store.ops_count(scope) == 1
   end
 
   defp exercise_queue_cleanup(event, scope, generation, url) do
-    pending = Store.pending_count(scope)
-    inflight = Store.inflight_count(scope)
+    pending = StoreInspection.pending_count(scope)
+    inflight = StoreInspection.inflight_count(scope)
 
     queue =
       spawn(fn ->
@@ -82,20 +83,20 @@ defmodule Crawler.StoreQueueCleanupTest do
     failed = {url <> "/failed-#{suffix}", scope}
     kept = {url <> "/kept-#{suffix}", scope}
 
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
     assert {:ok, _} = Store.add(failed, generation, queue)
     assert {:ok, _} = Store.add(kept, generation, queue)
     Store.processed(kept, generation, queue)
 
     case event do
-      :finish -> assert :ok = StoreInspection.finish_work(scope, generation, queue)
+      :finish -> assert :ok = QueuedJobHelpers.finish_queued(queue)
       :retire -> assert :ok = Store.release_queue(queue)
     end
 
     refute Store.find(failed)
     assert Store.find_processed(kept)
-    assert Store.pending_count(scope) == pending
-    assert Store.inflight_count(scope) == inflight
+    assert StoreInspection.pending_count(scope) == pending
+    assert StoreInspection.inflight_count(scope) == inflight
     assert {:ok, _} = Store.add(failed, generation)
   end
 end

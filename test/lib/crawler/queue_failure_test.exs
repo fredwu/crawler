@@ -4,6 +4,7 @@ defmodule Crawler.QueueFailureTest do
   use Crawler.TestCase, async: false
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   test "a feeder crash releases shared work and preserves completed pages", %{
     site: site,
@@ -69,17 +70,17 @@ defmodule Crawler.QueueFailureTest do
 
     wait(fn ->
       assert Store.find_processed({kept_page, guest_scope})
-      assert Store.pending_count(guest_scope) == 0
+      assert StoreInspection.pending_count(guest_scope) == 0
     end)
 
     {:ok, guest} = start_crawl(guest_page, guest)
     assert_receive {:blocked, :guest, guest_handler}, 5_000
     on_exit(fn -> send(guest_handler, :release) end)
 
-    assert Store.inflight_count(owner_scope) == 1
-    assert Store.inflight_count(guest_scope) == 1
-    assert Store.pending_count(owner_scope) == 1
-    assert Store.pending_count(guest_scope) == 1
+    assert StoreInspection.inflight_count(owner_scope) == 1
+    assert StoreInspection.inflight_count(guest_scope) == 1
+    assert StoreInspection.pending_count(owner_scope) == 1
+    assert StoreInspection.pending_count(guest_scope) == 1
 
     {:links, links} = Process.info(owner[:queue_owner], :links)
     supervisor = Process.whereis(Crawler.QueueSupervisor)
@@ -100,10 +101,10 @@ defmodule Crawler.QueueFailureTest do
     assert Process.alive?(supervisor)
     assert Store.queue_record(owner[:queue]) == nil
     wait(fn -> assert Registry.lookup(OPQ.Registry, owner[:queue]) == [] end)
-    assert Store.inflight_count(owner_scope) == 0
-    assert Store.inflight_count(guest_scope) == 0
-    assert Store.pending_count(owner_scope) == 0
-    assert Store.pending_count(guest_scope) == 0
+    assert StoreInspection.inflight_count(owner_scope) == 0
+    assert StoreInspection.inflight_count(guest_scope) == 0
+    assert StoreInspection.pending_count(owner_scope) == 0
+    assert StoreInspection.pending_count(guest_scope) == 0
     assert Store.ops_count(guest_scope) == 1
     refute Store.generation(owner_scope) == owner[:generation]
     refute Store.generation(guest_scope) == guest[:generation]

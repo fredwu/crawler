@@ -90,6 +90,14 @@ defmodule Crawler.TestHelpers do
     wait(fn -> refute Crawler.running?(opts) end)
   end
 
+  @doc "Waits until the crawl's job `target` ends and returns its outcome."
+  def await_outcome(target) do
+    wait(fn ->
+      assert %Crawler.Job.Outcome{} = outcome = Crawler.StoreInspection.target_outcome(target)
+      outcome
+    end)
+  end
+
   def unique_scope(name), do: "#{name}-#{System.unique_integer([:positive])}"
 
   def image_file do

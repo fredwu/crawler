@@ -35,8 +35,8 @@ defmodule Crawler.CrawlLifecycleTest do
     refute Store.find({page, scope})
     assert StoreInspection.queue_scopes(name) == []
     assert Store.generation(scope) == generation
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert Store.ops_count(scope) == 0
   end
 
@@ -113,7 +113,7 @@ defmodule Crawler.CrawlLifecycleTest do
 
     supervisor_after = supervisor_links()
     assert Enum.sort(supervisor_before) == Enum.sort(supervisor_after)
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert Store.ops_count(scope) == 0
     refute Crawler.running?(opts)
     refute Store.find({page, scope})
@@ -134,7 +134,7 @@ defmodule Crawler.CrawlLifecycleTest do
       refute Crawler.running?(again)
       assert %Store.Page{body: "stopped"} = Store.find_processed({page, scope})
       assert Store.ops_count(scope) == 1
-      assert Store.inflight_count(scope) == 0
+      assert StoreInspection.inflight_count(scope) == 0
     end)
   end
 
@@ -185,7 +185,7 @@ defmodule Crawler.CrawlLifecycleTest do
 
     supervisor_after = supervisor_links()
     assert Enum.sort(supervisor_before) == Enum.sort(supervisor_after)
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert Store.find_processed({page, scope})
   end
 
@@ -253,7 +253,7 @@ defmodule Crawler.CrawlLifecycleTest do
     wait(fn -> assert {:normal, %{data: {[], []}}, 1} = OPQ.info(queue) end)
     refute Store.find({page, scope})
     assert Store.ops_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert %Store.Page{body: "kept"} = Store.find_processed({kept, kept_scope})
     refute Crawler.running?(opts)
   end
@@ -340,8 +340,8 @@ defmodule Crawler.CrawlLifecycleTest do
              )
 
     refute Map.has_key?(:sys.get_state(Store).scopes, scope)
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert Agent.get(hits, & &1) == 0
 
     {:ok, opts} =

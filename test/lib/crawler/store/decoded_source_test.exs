@@ -27,7 +27,7 @@ defmodule Crawler.Store.DecodedSourceTest do
     assert root.metadata_bytes == need.retained_bytes
     assert :erts_debug.same(root.decode_context, context)
     assert root.status == :vacant
-    assert Source.cleanup_workspace(root) == 10_752
+    assert Source.cleanup_workspace_for_caps(root.caps) == 10_752
   end
 
   test "pending cap one allows one waiter beside its fixed prepaid producer" do
@@ -345,14 +345,19 @@ defmodule Crawler.Store.DecodedSourceTest do
     {:ok, retiring, [], _} = run(full, :retire)
 
     {{:done, 1}, empty, [_], %{metadata_delta: -1024}} =
-      Source.transition(retiring, :drain, bounds(), credit(0, Source.cleanup_workspace(retiring)))
+      Source.transition(
+        retiring,
+        :drain,
+        bounds(),
+        credit(0, Source.cleanup_workspace_for_caps(retiring.caps))
+      )
 
     assert empty.metadata_bytes == full.metadata_bytes - 1024
   end
 
   test "large configured cap does not reserve future waiter nodes for an empty source" do
     root = root(100_000)
-    assert Source.cleanup_workspace(root) == 43_520
+    assert Source.cleanup_workspace_for_caps(root.caps) == 43_520
     {:ok, acquire} = requirements(root, acquire(root))
     assert acquire.retained_bytes == 0
     assert acquire.workspace_bytes == 201_216
@@ -396,10 +401,15 @@ defmodule Crawler.Store.DecodedSourceTest do
     {:ok, retiring, [], _} = run(full, :retire)
 
     {_, next, [_], %{visited: 1, metadata_delta: -1024}} =
-      Source.transition(retiring, :drain, bounds(), credit(0, Source.cleanup_workspace(retiring)))
+      Source.transition(
+        retiring,
+        :drain,
+        bounds(),
+        credit(0, Source.cleanup_workspace_for_caps(retiring.caps))
+      )
 
     assert :gb_trees.size(next.waiters) == 1023
-    assert Source.cleanup_workspace(retiring) < 43_520
+    assert Source.cleanup_workspace_for_caps(retiring.caps) < 43_520
   end
 
   test "exact canonical atom charlist and numeric headers are retained without extra header storage" do
@@ -539,7 +549,12 @@ defmodule Crawler.Store.DecodedSourceTest do
     refused(retiring, :drain, :effect_capacity, bounds(1, 0))
 
     {{:more, 1}, next, [{:release, receipt}], %{visited: 1, effects: 1, metadata_delta: 0}} =
-      Source.transition(retiring, :drain, bounds(), credit(0, Source.cleanup_workspace(retiring)))
+      Source.transition(
+        retiring,
+        :drain,
+        bounds(),
+        credit(0, Source.cleanup_workspace_for_caps(retiring.caps))
+      )
 
     assert receipt == entry.copy_receipt
     assert next.capsule == nil
@@ -874,7 +889,7 @@ defmodule Crawler.Store.DecodedSourceTest do
         root,
         command,
         limits,
-        credit(0, max(201_216, Source.cleanup_workspace(root)))
+        credit(0, max(201_216, Source.cleanup_workspace_for_caps(root.caps)))
       )
 
   defp run(root, command, limits \\ bounds()) do
@@ -892,7 +907,7 @@ defmodule Crawler.Store.DecodedSourceTest do
           root,
           command,
           limits,
-          credit(0, max(201_216, Source.cleanup_workspace(root)))
+          credit(0, max(201_216, Source.cleanup_workspace_for_caps(root.caps)))
         )
     end
   end

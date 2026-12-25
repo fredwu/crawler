@@ -57,9 +57,6 @@ defmodule Crawler.Frontier do
   """
   defdelegate count_once(state, key, claim, logical, landing), to: Maintenance
 
-  @doc "Resets the completed-page count of every active run."
-  defdelegate reset_completed(state), to: Maintenance
-
   @doc """
   The completed-page count of one run. This is the crawl's only page counter;
   `:max_pages` is enforced against it.

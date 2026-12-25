@@ -256,7 +256,9 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert :ok =
                Execution.run(opts, fn bound ->
                  {:ok, prepared} = Crawler.Fetcher.Requester.prepare(bound)
-                 {:ok, claim, :fetch, admitted} = Store.admit_direct(bound, prepared, deadline)
+
+                 {:ok, claim, :fetch, admitted} =
+                   Store.admit_direct(bound, prepared, deadline, :fetch, nil)
 
                  try do
                    assert admitted.scheduler_mode == :fetch
@@ -285,14 +287,15 @@ defmodule Crawler.Export.StagedFinalizerTest do
                    {:ok, ancillary_bytes} =
                      Crawler.Store.Retained.bytes(%{source | body: nil}, 4096)
 
-                   assert :ok =
-                            Store.commit_response_resource(
-                              resource,
-                              retained_bytes,
-                              ancillary_bytes + min(byte_size(source.body), 64)
-                            )
+                   copy_bytes = ancillary_bytes + min(byte_size(source.body), 64)
 
-                   assert :ok = Store.publish_source(admitted, resource, source)
+                   assert :ok =
+                            Store.publish_source(
+                              admitted,
+                              resource,
+                              source,
+                              {retained_bytes, copy_bytes}
+                            )
 
                    assert :sys.get_state(Store).scheduler.representations[
                             admitted.representation_id
@@ -306,7 +309,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
                    :ok
                  after
-                   Store.complete_job(claim, Outcome.new(:succeeded))
+                   Store.complete_job(claim, Outcome.new(:succeeded), :completion)
                  end
                end)
 
@@ -324,7 +327,8 @@ defmodule Crawler.Export.StagedFinalizerTest do
                           {{bound.scope, bound.generation}, prepared.equivalence}
                         ] == representation
 
-                 {:ok, claim, :fetch, admitted} = Store.admit_direct(bound, prepared, deadline)
+                 {:ok, claim, :fetch, admitted} =
+                   Store.admit_direct(bound, prepared, deadline, :fetch, nil)
 
                  try do
                    refute Authority.execution_current?(old_lease)
@@ -359,7 +363,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
                      Store.release_resource(source_receipt)
                    end
                  after
-                   Store.complete_job(claim, Outcome.new(:succeeded))
+                   Store.complete_job(claim, Outcome.new(:succeeded), :completion)
                  end
                end)
 
@@ -691,7 +695,6 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert :ok = FS.promote(prepared)
       assert {:ok, ready} = Manifest.ready(pipeline.manifest, seal, manifest_operation)
       assert Manifest.status(ready).state == :ready
-      assert {:error, :closed_export} = Manifest.fail(ready, :failed)
       assert {:error, :closed} = FS.promote(prepared)
       assert {:ok, :promoted} = finish(c.fs)
       assert File.exists?(Path.join(c.root, "archive/manifest.json"))
@@ -785,8 +788,6 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
       {:ok, prepared} = FS.prepare(c.fs)
       assert :ok = FS.cancel(prepared)
-      {:ok, cancelled} = Manifest.cancel(pipeline.manifest)
-      assert cancelled.state == :cancelled
       assert {:error, :closed} = FS.promote(prepared)
       assert {:ok, :aborted} = finish(c.fs)
       refute File.exists?(Path.join(c.root, "archive"))

@@ -9,6 +9,7 @@ defmodule Crawler.ExecutionTest do
   alias Crawler.Execution
   alias Crawler.Store
   alias Crawler.Store.Authority
+  alias Crawler.StoreInspection
 
   test "a stale run returns before starting a nested executor" do
     scope = make_ref()
@@ -37,7 +38,7 @@ defmodule Crawler.ExecutionTest do
     refute is_map_key(:sys.get_state(Store).scopes, other)
 
     opts = Crawler.Options.assign_defaults(%{scope: scope, generation: nil})
-    assert Store.begin_execution(opts, Deadline.after_ms(5_000)) == {:error, :stale}
+    assert Store.begin_execution(opts, Deadline.after_ms(5_000), nil, []) == {:error, :stale}
   end
 
   test "intentional retirement returns typed stale without leaking its revocation signal" do
@@ -60,7 +61,7 @@ defmodule Crawler.ExecutionTest do
     generation = Store.generation(scope)
     deadline = Deadline.after_ms(5_000)
     opts = Crawler.Options.assign_defaults(%{scope: scope, generation: generation})
-    {:ok, lease} = Store.begin_execution(opts, deadline)
+    {:ok, lease, _reserved} = Store.begin_execution(opts, deadline, nil, [])
     send(Process.whereis(Store), {:expire_execution, lease})
     :sys.get_state(Store)
     refute Authority.execution_current?(lease)
@@ -207,7 +208,7 @@ defmodule Crawler.ExecutionTest do
              end)
 
     assert_receive {:target, target}
-    assert %{status: :succeeded} = Store.target_outcome(target)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(target)
   end
 
   test "Store.State removes empty scope maps from state.robots when deleting the last origin" do
@@ -274,9 +275,9 @@ defmodule Crawler.ExecutionTest do
     other = %{opts | javascript_goal: :module}
     third = %{opts | javascript_goal: :worker}
 
-    {:accepted, _owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
-    {:accepted, second, state} = Scheduler.admit(state, other, prepared)
-    {:accepted, third_id, state} = Scheduler.admit(state, third, prepared)
+    {:accepted, _owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
+    {:accepted, second, state} = Scheduler.admit(state, other, prepared, :fetch)
+    {:accepted, third_id, state} = Scheduler.admit(state, third, prepared, :fetch)
 
     {:ok, claim1, :fetch, job1, state} = checkout_scheduler(state, opts.queue)
     rep_id = job1.representation_id
@@ -292,13 +293,18 @@ defmodule Crawler.ExecutionTest do
     {:ok, state} = Scheduler.publish(state, claim1, source)
 
     {:ok, state} =
-      Scheduler.complete(state, claim1, Outcome.new(:limited, {:limit, :max_retained_bytes}))
+      Scheduler.complete(
+        state,
+        claim1,
+        Outcome.new(:limited, {:limit, :max_retained_bytes}),
+        :completion
+      )
 
     state = Scheduler.release(state, claim1)
 
     state = drain_scheduler(state)
     {:ok, claim2, :interpret, %{id: ^second}, state} = checkout_scheduler(state, opts.queue)
-    {:ok, state} = Scheduler.complete(state, claim2, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, claim2, Outcome.new(:succeeded), :completion)
     state = Scheduler.release(state, claim2)
 
     refute second in state.representations[rep_id].sharers
@@ -320,7 +326,7 @@ defmodule Crawler.ExecutionTest do
   end
 
   defp drain_scheduler(state) do
-    case Crawler.Store.Scheduler.maintenance(state) do
+    case Crawler.Store.Scheduler.maintenance(state, 64) do
       {:done, _count, state} -> state
       {:more, _count, state} -> drain_scheduler(state)
     end

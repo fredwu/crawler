@@ -4,6 +4,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
   import Crawler.ManagedSnapshotHelpers
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   defmodule CapturingStore do
     def add_page_data(key, body, opts) do
@@ -86,12 +87,12 @@ defmodule Crawler.RedirectAliasOverlapTest do
 
       :landing_first ->
         send(direct, :release)
-        wait(fn -> assert Store.inflight_count(scope) == 1 end)
+        wait(fn -> assert StoreInspection.inflight_count(scope) == 1 end)
         send(redirected, :release)
     end
 
     await_idle(opts)
-    assert %{status: :succeeded} = Store.target_outcome(source_target)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(source_target)
     page = Store.find_processed({landing, scope})
 
     assert %Page{processed: true} = page
@@ -149,8 +150,8 @@ defmodule Crawler.RedirectAliasOverlapTest do
 
       wait(fn ->
         assert Process.alive?(callback)
-        assert Store.pending_count(rig.scope) == 1
-        assert Store.inflight_count(rig.scope) == 0
+        assert StoreInspection.pending_count(rig.scope) == 1
+        assert StoreInspection.inflight_count(rig.scope) == 0
       end)
 
       assert Store.generation(rig.scope) == rig.opts.generation
@@ -213,7 +214,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
       assert_receive {:settlement, callback}
       on_exit(fn -> send(callback, {:release_settlement, :ok}) end)
       monitor = Process.monitor(callback)
-      assert Store.pending_count(rig.scope) == 1
+      assert StoreInspection.pending_count(rig.scope) == 1
 
       fresh_root = Path.join(Path.dirname(root), "fresh")
       fresh_opts = %{rig.opts | store: Store, save_to: fresh_root}
@@ -276,7 +277,7 @@ defmodule Crawler.RedirectAliasOverlapTest do
   test "a failed redirect source discards its provisional landing body", context do
     rig = start_overlap(context, Store, :failure, source_failure: true)
     send(rig.redirected, :release)
-    wait(fn -> assert Store.inflight_count(rig.scope) == 1 end)
+    wait(fn -> assert StoreInspection.inflight_count(rig.scope) == 1 end)
     assert candidates(rig.scope) == []
     send(rig.direct, :release)
     await_idle(rig.opts)
@@ -388,8 +389,8 @@ defmodule Crawler.RedirectAliasOverlapTest do
   end
 
   defp assert_settled(scope) do
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert candidates(scope) == []
   end
 

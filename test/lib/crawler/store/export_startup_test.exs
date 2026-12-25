@@ -3,6 +3,7 @@ defmodule Crawler.Store.ExportStartupTest do
 
   import Crawler.TestHelpers, only: [wait: 1]
 
+  alias Crawler.ExportLifecycleHelpers
   alias Crawler.Store
 
   alias Crawler.Execution
@@ -123,7 +124,7 @@ defmodule Crawler.Store.ExportStartupTest do
     OPQ.stop(queue)
     wait(fn -> assert(:sys.get_state(Store).exports[run] == nil) end)
     send(owner, :export_pending)
-    assert {:error, :stale} = StoreInspection.close_export(owned)
+    assert {:error, :stale} = ExportLifecycleHelpers.close_export(owned)
     assert Process.whereis(Store) === owner
     refute Map.has_key?(:sys.get_state(Store).scopes, owned.scope)
     refute File.exists?(Path.join(c.root, "archive"))
@@ -199,10 +200,12 @@ defmodule Crawler.Store.ExportStartupTest do
     assert ordinary.generation === generation
     assert ordinary.run_deadline === first.run_deadline
 
-    wait(fn -> assert(not is_nil(Store.target_outcome(ordinary.target_handle))) end)
+    wait(fn -> assert(not is_nil(StoreInspection.target_outcome(ordinary.target_handle))) end)
 
     assert %{status: :succeeded} =
-             ordinary.target_handle |> Store.target_outcome() |> Crawler.Job.Outcome.bounded()
+             ordinary.target_handle
+             |> StoreInspection.target_outcome()
+             |> Crawler.Job.Outcome.bounded()
 
     wait(fn -> assert(Store.ops_count(c.scope) == 5 and not Crawler.running?(ordinary)) end)
 

@@ -11,6 +11,7 @@ defmodule Crawler.Export.RuntimeTest do
   alias Crawler.Export.Plan
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
+  alias Crawler.ExportLifecycleHelpers
   alias Crawler.Fetcher
   alias Crawler.StageHelpers
   alias Crawler.Store
@@ -468,7 +469,7 @@ defmodule Crawler.Export.RuntimeTest do
                refused.(runtime, shared, :unfunded)
                Store.release_resource(shared, helper)
                retained = workspace.(self())
-               :ok = Store.retain_resource(retained, helper)
+               :ok = Store.retain_resource(retained, helper, %{})
                refused.(runtime, retained, :unfunded)
                Process.exit(helper, :kill)
 
@@ -644,7 +645,7 @@ defmodule Crawler.Export.RuntimeTest do
 
   defp close(opts) do
     wait(fn ->
-      assert {:ok, closed} = StoreInspection.close_export(opts)
+      assert {:ok, closed} = ExportLifecycleHelpers.close_export(opts)
       closed
     end)
   end

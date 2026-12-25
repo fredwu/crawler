@@ -77,8 +77,8 @@ defmodule Crawler.Store.SettlementCleanupTest do
     assert_receive {:retried, _handler}
     await_idle(retry)
     assert Store.find_processed({failed, scope}).body == "RECOVERED"
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   defp paused_queue(scope, id) do
@@ -99,7 +99,7 @@ defmodule Crawler.Store.SettlementCleanupTest do
       |> Crawler.Options.assign_defaults()
 
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
-    assert {:ok, _admitted} = Store.admit_job(opts, prepared)
+    assert {:ok, _admitted} = Store.admit_job(opts, prepared, :fetch, :reference)
     observer = self()
 
     worker =
@@ -120,7 +120,13 @@ defmodule Crawler.Store.SettlementCleanupTest do
         receive do
           :finish ->
             if resolution, do: finish_landing(opts, resolution)
-            Store.complete_job(claim, Crawler.Job.Outcome.new(:failed, :fixture_finished))
+
+            Store.complete_job(
+              claim,
+              Crawler.Job.Outcome.new(:failed, :fixture_finished),
+              :completion
+            )
+
             send(observer, {:finished, self(), claim})
         end
       end)
@@ -141,7 +147,7 @@ defmodule Crawler.Store.SettlementCleanupTest do
   end
 
   defp finish_landing(opts, :processed) do
-    Store.complete_page({opts.url, opts.scope}, opts.generation, opts.queue)
+    Store.complete_page({opts.url, opts.scope}, opts.generation, opts.queue, nil, true)
   end
 
   defp finish_landing(opts, :direct_registration) do

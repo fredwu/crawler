@@ -11,6 +11,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.Export.Finalizer
   alias Crawler.Export.Paths
   alias Crawler.Export.Runtime
+  alias Crawler.ExportLifecycleHelpers
   alias Crawler.Fetcher
   alias Crawler.Fetcher.HeaderPreparer
   alias Crawler.Fetcher.Recorder
@@ -20,7 +21,6 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.RequestLog
   alias Crawler.StageHelpers
   alias Crawler.Store
-  alias Crawler.StoreInspection
 
   defmodule GateParser do
     def parse(%Crawler.Store.Page{opts: opts} = page) do
@@ -272,7 +272,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   # once that work settles.
   defp close_when_settled(opts) do
     wait(5_000, fn ->
-      result = StoreInspection.close_export(opts)
+      result = ExportLifecycleHelpers.close_export(opts)
       refute result == :busy
       result
     end)

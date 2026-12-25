@@ -199,7 +199,7 @@ defmodule Crawler.Store.Export do
   filesystem. A write of `target`'s rendered output also reserves the record that
   `rendered/5` stores once the write is done. `prepaid` names it until then.
   """
-  def reserve(state, epoch, operation, %Plan{} = plan, target \\ nil) do
+  def reserve(state, epoch, operation, %Plan{} = plan, target) do
     with :ok <- matching_epoch(state, epoch),
          true <- is_reference(operation) or {:error, :invalid_operation},
          true <-
@@ -458,7 +458,7 @@ defmodule Crawler.Store.Export do
 
   defp rest_plan(state, _row), do: {:ok, state.staged, 0}
 
-  def candidate(state, target, expected_version, descriptor, memberships, owner \\ nil) do
+  def candidate(state, target, expected_version, descriptor, memberships, owner) do
     with :ok <- admitting(state),
          {:ok, row} <- active_target(state, target),
          true <- expected_version === row.version or {:superseded, state},
@@ -707,8 +707,6 @@ defmodule Crawler.Store.Export do
   end
 
   @doc "Bound all fan-out member visits and target dispatches by limit; waiting is not done."
-  def refresh_batch(state, limit, eligible \\ fn _target -> true end, owner \\ nil)
-
   def refresh_batch(state, limit, eligible, owner)
       when is_integer(limit) and limit > 0 and is_function(eligible, 1) do
     with :ok <- admitting(state), do: refresh(state, limit, [], 0, eligible, owner)
@@ -1066,18 +1064,6 @@ defmodule Crawler.Store.Export do
          {:ok, manifest} <-
            Manifest.seal(state.manifest, state.epoch, state.close_proof.seal_token),
          do: budget(%{state | manifest: manifest}, %{phase: :sealed}, 0)
-  end
-
-  @doc "Revoke only after the owner closes every prepared filesystem gate."
-  def terminate(state, %Outcome{status: status} = outcome)
-      when status in [:cancelled, :failed, :limited] do
-    result =
-      if status == :cancelled,
-        do: Manifest.cancel(state.manifest),
-        else: Manifest.fail(state.manifest, status)
-
-    with {:ok, manifest} <- result,
-         do: {:ok, %{state | manifest: manifest, finalizer_outcome: outcome, phase: :terminal}}
   end
 
   defp refresh(state, 0, ids, visited, _eligible, _owner), do: refresh_result(state, ids, visited)

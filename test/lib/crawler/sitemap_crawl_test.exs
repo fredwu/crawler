@@ -4,6 +4,7 @@ defmodule Crawler.SitemapCrawlTest do
   import Plug.Conn
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   defmodule RejectSkips do
     @behaviour Crawler.Fetcher.UrlFilter.Spec
@@ -1001,7 +1002,11 @@ defmodule Crawler.SitemapCrawlTest do
     assert_receive {:sitemap_parent_paused, attempt, run}, 2_000
     assert run === opts.run_deadline
     assert {:paused, _, _} = OPQ.info(opts.queue)
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(opts.target_handle) end)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(opts.target_handle)
+    end)
+
     frontier = :sys.get_state(Store).scheduler.frontier
 
     children =
@@ -1037,7 +1042,7 @@ defmodule Crawler.SitemapCrawlTest do
     await_idle(opts)
 
     for {target, _path} <- children do
-      assert %{status: :succeeded} = Store.target_outcome(target)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(target)
     end
   end
 

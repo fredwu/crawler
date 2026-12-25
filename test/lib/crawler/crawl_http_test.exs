@@ -5,6 +5,7 @@ defmodule Crawler.CrawlHTTPTest do
 
   import Crawler.ManagedSnapshotHelpers
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
 
   defmodule SecretModifier do
     @behaviour Crawler.Fetcher.Modifier.Spec
@@ -352,7 +353,7 @@ defmodule Crawler.CrawlHTTPTest do
     end
 
     crawl("http://example.com/reset", adapter_context(adapter), scope: scope)
-    assert Store.cookie_header(scope, "http://example.com/after") == nil
+    assert StoreCookieHelpers.cookie_header(scope, "http://example.com/after") == nil
 
     crawl("http://example.com/after", adapter_context(adapter), scope: scope)
     assert hop(hits, "example.com", "/after").cookie == %{}
@@ -911,10 +912,14 @@ defmodule Crawler.CrawlHTTPTest do
   test "a cross-site document redirect sends lax cookies but not strict cookies" do
     scope = unique_scope("samesite-redirect")
 
-    Store.save_cookies(scope, "https://other.test/", [
-      "strict=1; SameSite=Strict; Path=/",
-      "lax=1; Path=/"
-    ])
+    StoreCookieHelpers.save_cookies(
+      scope,
+      "https://other.test/",
+      [
+        "strict=1; SameSite=Strict; Path=/",
+        "lax=1; Path=/"
+      ]
+    )
 
     hits = hits()
 
@@ -971,7 +976,7 @@ defmodule Crawler.CrawlHTTPTest do
       respect_robots: false
     )
 
-    assert Store.cookie_header(scope, "https://cdn.test/next.js") == "cdn=1"
+    assert StoreCookieHelpers.cookie_header(scope, "https://cdn.test/next.js") == "cdn=1"
 
     for path <- ["/next.js", "/frame", "/object", "/embed"] do
       assert hop(hits, "cdn.test", path).cookie == %{}
@@ -1016,9 +1021,9 @@ defmodule Crawler.CrawlHTTPTest do
       url_filter: AllowAll
     )
 
-    assert Store.cookie_header(scope, "https://cdn.test/next.js") == "plain=1"
+    assert StoreCookieHelpers.cookie_header(scope, "https://cdn.test/next.js") == "plain=1"
 
-    assert Store.cookie_header(scope, "https://cdn.test/next.js", nil, %{
+    assert StoreCookieHelpers.cookie_header(scope, "https://cdn.test/next.js", nil, %{
              site: "https://example.com/start",
              navigation: false
            }) == "part=1; plain=1"
@@ -1063,12 +1068,16 @@ defmodule Crawler.CrawlHTTPTest do
   test "robots and sitemap fetches are not document navigations" do
     scope = unique_scope("cookie-fetch-kind")
 
-    Store.save_cookies(scope, "https://cdn.test/", ["cdn=1; Path=/"])
+    StoreCookieHelpers.save_cookies(scope, "https://cdn.test/", ["cdn=1; Path=/"])
 
-    Store.save_cookies(scope, "https://other.test/", [
-      "strict=1; SameSite=Strict; Path=/",
-      "lax=1; Path=/"
-    ])
+    StoreCookieHelpers.save_cookies(
+      scope,
+      "https://other.test/",
+      [
+        "strict=1; SameSite=Strict; Path=/",
+        "lax=1; Path=/"
+      ]
+    )
 
     hits = hits()
 
@@ -1110,7 +1119,7 @@ defmodule Crawler.CrawlHTTPTest do
   test "a seed sitemap keeps the page as the cookie document" do
     scope = unique_scope("seed-sitemap-cookies")
 
-    Store.save_cookies(scope, "https://cdn.test/", ["cdn=1; Path=/"])
+    StoreCookieHelpers.save_cookies(scope, "https://cdn.test/", ["cdn=1; Path=/"])
 
     hits = hits()
 
@@ -1151,12 +1160,12 @@ defmodule Crawler.CrawlHTTPTest do
     assert hop(hits, "cdn.test", "/pic.png").cookie == %{"part" => "1"}
     assert hop(hits, "cdn.test", "/robots.txt").cookie == %{}
 
-    assert Store.cookie_header(scope, "https://cdn.test/pic.png", nil, %{
+    assert StoreCookieHelpers.cookie_header(scope, "https://cdn.test/pic.png", nil, %{
              site: "https://example.com/start",
              navigation: false
            }) == "part=1"
 
-    assert Store.cookie_header(scope, "https://cdn.test/pic.png", nil, %{
+    assert StoreCookieHelpers.cookie_header(scope, "https://cdn.test/pic.png", nil, %{
              site: "https://other.test/page",
              navigation: false
            }) == nil

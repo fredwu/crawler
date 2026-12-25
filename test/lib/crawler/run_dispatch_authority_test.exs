@@ -4,6 +4,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
   alias Crawler.HeldParser
   alias Crawler.ManagedSnapshotHelpers
   alias Crawler.Options
+  alias Crawler.QueuedJobHelpers
   alias Crawler.QueueHandler
   alias Crawler.Store
   alias Crawler.Store.Authority
@@ -98,7 +99,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       assert Store.current?(nil, bound.generation, bound.queue)
       assert Store.queue_record(bound.queue).owner == bound.queue_owner
       assert Store.ops_count(nil) == 2
-      assert Store.pending_count(nil) == 0
+      assert StoreInspection.pending_count(nil) == 0
       refute Store.find({context.url <> "/over-budget", nil})
       refute_received {:requested, "/over-budget"}
       assert :ok = Crawler.stop(bound)
@@ -259,8 +260,8 @@ defmodule Crawler.RunDispatchAuthorityTest do
   test "a direct absent-scope sitemap shares the nil run and its page budget", context do
     queue = paused_queue()
     generation = Store.generation(nil)
-    assert :ok = StoreInspection.note_enqueued(nil, generation, queue)
-    assert :ok = StoreInspection.finish_work(nil, generation, queue)
+    assert :ok = QueuedJobHelpers.admit_queued(nil, generation, queue)
+    assert :ok = QueuedJobHelpers.finish_queued(queue)
     install_route(context, "/sitemap-child", "CHILD", self())
 
     opts =
@@ -297,8 +298,8 @@ defmodule Crawler.RunDispatchAuthorityTest do
               }}
 
     assert Store.ops_count(nil) == 1
-    assert Store.pending_count(nil) == 0
-    assert Store.inflight_count(nil) == 0
+    assert StoreInspection.pending_count(nil) == 0
+    assert StoreInspection.inflight_count(nil) == 0
     refute Store.find({context.url <> "/sitemap-over-budget", nil})
   end
 
@@ -499,7 +500,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
       cookies: Map.fetch(state.cookies, scope),
       robots: Map.fetch(state.robots, scope),
       authority: :ets.lookup(Authority, scope),
-      pages: Map.new(Store.DB.pages(scope))
+      pages: Map.new(StoreInspection.pages(scope))
     }
   end
 

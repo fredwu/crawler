@@ -81,14 +81,6 @@ defmodule Crawler.Store.DB do
     true
   end
 
-  @doc "Returns `{url, page}` for every page of `scope`."
-  def pages(scope) do
-    case id(scope) do
-      nil -> []
-      id -> :ets.select(@table, [{{{id, :"$1"}, :"$2"}, [], [{{:"$1", :"$2"}}]}])
-    end
-  end
-
   @doc false
   def urls, do: :ets.select(@table, [{{{:_, :"$1"}, :_}, [], [:"$1"]}])
 

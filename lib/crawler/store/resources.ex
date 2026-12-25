@@ -95,14 +95,11 @@ defmodule Crawler.Store.Resources do
     %__MODULE__{limit: limit, owner: self()}
   end
 
-  def bytes(state), do: state.used
   def kind?(kind), do: kind in @kinds
-  def stats(state), do: state.stats
-  def holder_size(state, holder), do: set_size(get_in(state.holders, [holder, :entries]))
 
   def receipt(state, ref), do: state.receipts[ref]
 
-  def capacity(state, run, opts \\ %{}) do
+  def capacity(state, run, opts) do
     opts = Map.new(opts)
     record = state.runs[run]
     limit = min(state.limit, Map.get(opts, :max_retained_bytes, state.limit))
@@ -114,15 +111,11 @@ defmodule Crawler.Store.Resources do
     }
   end
 
-  def arena_cost(run, lease, executor, envelope) do
-    envelope + arena_charge(run, lease, executor) + run_charge(run)
-  end
-
   @doc "The bookkeeping charge of an empty arena for `run`, before it grows."
   def initial_arena(run), do: arena_charge(run, make_ref(), self())
 
   @doc "Check metadata admission while preserving room for one starting arena."
-  def admission(state, run, metadata, envelope, opts \\ %{})
+  def admission(state, run, metadata, envelope, opts)
       when is_integer(metadata) and metadata >= 0 and is_integer(envelope) and envelope >= 0 do
     opts = Map.new(opts)
     limit = min(state.limit, Map.get(opts, :max_retained_bytes, state.limit))
@@ -152,7 +145,7 @@ defmodule Crawler.Store.Resources do
     end
   end
 
-  def acquire(state, run, lease, executor, envelope, opts \\ %{})
+  def acquire(state, run, lease, executor, envelope, opts)
       when is_reference(lease) and is_pid(executor) and is_integer(envelope) and envelope >= 0 do
     metadata = arena_charge(run, lease, executor)
 
@@ -701,8 +694,6 @@ defmodule Crawler.Store.Resources do
     end
   end
 
-  def reserve_up_to(state, arena, lease, kind, maximum, holder \\ nil)
-
   def reserve_up_to(state, _arena, _lease, kind, _maximum, _holder) when kind not in @kinds,
     do: error(state, :invalid_kind)
 
@@ -829,16 +820,6 @@ defmodule Crawler.Store.Resources do
 
   def commit_response(state, _ref, _lease, _actual, _copy_bytes),
     do: error(state, :invalid_response_charge)
-
-  def retain(state, ref, lease, executor, holder) when is_pid(holder) do
-    case state.receipts[ref] do
-      %{lease: ^lease, executor: ^executor} = record ->
-        retain_from(state, ref, record.arena, lease, executor, holder)
-
-      _ ->
-        error(state, :stale)
-    end
-  end
 
   @doc """
   Retain a value using a live arena. Each new holder reserves its structural copy.
@@ -1042,9 +1023,7 @@ defmodule Crawler.Store.Resources do
   end
 
   @doc "Process only this holder's indexed entries; call again while result is :more."
-  def holder_down(state, holder, batch \\ 64), do: release_holder(state, holder, batch)
-
-  def release_holder(state, holder, batch \\ 64) when is_integer(batch) and batch > 0 do
+  def holder_down(state, holder, batch) when is_integer(batch) and batch > 0 do
     case state.holders[holder] do
       nil ->
         {{:done, 0}, state, []}

@@ -49,7 +49,8 @@ defmodule Crawler.Store.LiveBudgetTest do
                arena,
                lease,
                :analysis,
-               900_000
+               900_000,
+               nil
              )
 
     assert capacity < 900_000
@@ -64,7 +65,8 @@ defmodule Crawler.Store.LiveBudgetTest do
                arena,
                lease,
                :analysis,
-               900_000
+               900_000,
+               nil
              )
   end
 

@@ -4,7 +4,6 @@ defmodule Crawler.CrawlPageBudgetTest do
   import Crawler.PageBudgetHelpers
 
   alias Crawler.Store
-
   alias Crawler.StoreInspection
 
   for status <- [404, 500] do
@@ -51,8 +50,8 @@ defmodule Crawler.CrawlPageBudgetTest do
 
     wait(fn ->
       assert Store.ops_count(scope) == 1
-      assert Store.pending_count(scope) == 1
-      assert Store.inflight_count(scope) == 1
+      assert StoreInspection.pending_count(scope) == 1
+      assert StoreInspection.inflight_count(scope) == 1
     end)
 
     refute_receive :small_fetched
@@ -133,10 +132,8 @@ defmodule Crawler.CrawlPageBudgetTest do
     end)
 
     assert %Store.Page{body: "DIRECT"} =
-             returned =
              Crawler.crawl_now(Map.merge(other, %{url: elem(direct_key, 0), count_page: false}))
 
-    assert :ok = StoreInspection.release_page(returned)
     direct = Store.find(direct_key)
     failed_key = {url <> "/budget/exhausted-failure", scope}
     owner = crawl(elem(failed_key, 0), scope, req_options, max_pages: 2, workers: 2)
@@ -153,8 +150,8 @@ defmodule Crawler.CrawlPageBudgetTest do
     send(failure_handler, :release)
 
     wait(fn ->
-      assert Store.pending_count(scope) == 2
-      assert Store.inflight_count(scope) == 1
+      assert StoreInspection.pending_count(scope) == 2
+      assert StoreInspection.inflight_count(scope) == 1
       assert Store.find(failed_key)
     end)
 

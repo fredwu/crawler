@@ -61,6 +61,25 @@ defmodule Crawler.ExportLifecycleHelpers do
     Map.drop(owned, [:execution_lease, :crawler_deadline, :scheduler_claim])
   end
 
+  @doc """
+  Applies the close transition that the Store's export driver applies to a quiet
+  run, and leaves its finalizer to the test.
+  """
+  def close_export(opts) do
+    options = Crawler.Export.Client.options(Map.new(opts))
+    caller = self()
+    ref = make_ref()
+
+    :sys.replace_state(Store, fn state ->
+      {reply, state} = Crawler.Store.ExportRun.Finalizer.close(state, options)
+      send(caller, {ref, reply})
+      state
+    end)
+
+    assert_received {^ref, reply}
+    reply
+  end
+
   def finalize(opts, closed, before_commit \\ fn _, _ -> :ok end) do
     Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
       assert owned.target_handle == closed.target_handle

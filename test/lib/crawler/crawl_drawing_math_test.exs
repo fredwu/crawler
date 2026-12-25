@@ -5,9 +5,9 @@ defmodule Crawler.CrawlDrawingMathTest do
   import Crawler.ManagedSnapshotHelpers
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   alias Crawler.Store.Page
-  alias Crawler.StoreInspection
 
   defmodule CustomStore do
     def add_page_data({url, _scope}, body, opts) do
@@ -467,13 +467,9 @@ defmodule Crawler.CrawlDrawingMathTest do
     document_target = document.target_handle
     refute document_target == picture_target
 
-    assert {:terminal, %Crawler.Job.Outcome{status: :succeeded},
-            %{target_handle: ^document_target}} =
-             StoreInspection.await_direct(document_target, Crawler.Deadline.after_ms(2_000))
-
+    assert await_outcome(document_target).status == :succeeded
     assert Process.alive?(fetch)
-    assert Store.target_outcome(picture_target) == nil
-    assert %Crawler.Job.Outcome{status: :succeeded} = Store.target_outcome(document_target)
+    assert StoreInspection.target_outcome(picture_target) == nil
 
     assert %Page{processed: true, body: "JPEG", target_handle: ^document_target} =
              Store.find_processed({picture, scope})
@@ -511,8 +507,8 @@ defmodule Crawler.CrawlDrawingMathTest do
              )
 
     refute document_admission.target_handle == picture_target
-    assert Store.target_outcome(picture_target) == nil
-    assert Store.target_outcome(document_admission.target_handle) == nil
+    assert StoreInspection.target_outcome(picture_target) == nil
+    assert StoreInspection.target_outcome(document_admission.target_handle) == nil
     refute_receive {:managed_parser_held, :document, _, _, _, _}, 200
     refute Store.find_processed({context.url <> "/next.html", scope})
     assert {:ok, %{ready?: false}} = Crawler.export_status(opts)
@@ -795,7 +791,10 @@ defmodule Crawler.CrawlDrawingMathTest do
              } = Store.find({new, scope})
 
       assert is_reference(alias_target)
-      assert %Crawler.Job.Outcome{status: :succeeded} = Store.target_outcome(alias_target)
+
+      assert %Crawler.Job.Outcome{status: :succeeded} =
+               StoreInspection.target_outcome(alias_target)
+
       authority = {scope, opts.generation, opts.queue}
 
       assert %{
@@ -838,15 +837,13 @@ defmodule Crawler.CrawlDrawingMathTest do
   end
 
   defp ready_root(opts) do
-    result = StoreInspection.await_direct(opts.target_handle, Crawler.Deadline.after_ms(5_000))
-
-    assert {:terminal, %Crawler.Job.Outcome{status: :succeeded}, _} = result,
-           "root canonical outcome: #{inspect(result)}"
+    outcome = await_outcome(opts.target_handle)
+    assert outcome.status == :succeeded, "root canonical outcome: #{inspect(outcome)}"
 
     export = ready_export(opts)
 
     assert Enum.any?(export.manifest["resources"], &(&1["url"] == opts.url)),
-           "ready export omitted its root; canonical outcome: #{inspect(result)}"
+           "ready export omitted its root; canonical outcome: #{inspect(outcome)}"
 
     export
   end

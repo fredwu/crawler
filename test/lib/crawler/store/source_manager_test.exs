@@ -46,9 +46,9 @@ defmodule Crawler.Store.SourceManagerTest do
                assert %Page{analysis: analysis} = page = source_page(owned)
 
                assert {:compute, token} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
-               assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed)
+               assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed, nil)
                state = :sys.get_state(Store)
                run = {owned.scope, owned.generation}
                assert map_size(source_caches(state, run)) == 1
@@ -57,7 +57,7 @@ defmodule Crawler.Store.SourceManagerTest do
                send(parent, {:publication, owned.execution_lease, run})
 
                assert {:cached, cached, credit} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
                assert cached === analysis
                assert credit.root_ownership == :borrowed
@@ -97,12 +97,12 @@ defmodule Crawler.Store.SourceManagerTest do
                assert %Page{analysis: analysis} = page = source_page(owned)
 
                assert {:compute, token} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
                assert {:error, :stale_token} =
-                        Store.publish_analysis(page.opts, :malformed, analysis, :borrowed)
+                        Store.publish_analysis(page.opts, :malformed, analysis, :borrowed, nil)
 
-               assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed)
+               assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed, nil)
                assert Process.alive?(Process.whereis(Store))
                :ok
              end)
@@ -115,9 +115,9 @@ defmodule Crawler.Store.SourceManagerTest do
                assert %Page{analysis: analysis} = page = source_page(owned)
 
                assert {:compute, token} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
-               assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed)
+               assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed, nil)
                {request, incoming} = funded_acquire(page.opts, analysis.lexical_key)
                state = :sys.get_state(Store)
                [copy] = Map.keys(cache_resources(state, {owned.scope, owned.generation}))
@@ -148,7 +148,7 @@ defmodule Crawler.Store.SourceManagerTest do
                assert MapSet.subset?(after_refs, before)
 
                assert {:cached, _, _} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
                :ok
              end)
@@ -195,7 +195,7 @@ defmodule Crawler.Store.SourceManagerTest do
                assert Map.get(state.source_cache_run_bytes, run, 0) == 0
 
                assert {:compute, _} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
                :ok
              end)
@@ -222,9 +222,9 @@ defmodule Crawler.Store.SourceManagerTest do
                assert analysis.allocation.seed.retained > 0
 
                assert {:compute, token} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
-               assert :ok = Store.publish_analysis(page.opts, token, analysis, :retained)
+               assert :ok = Store.publish_analysis(page.opts, token, analysis, :retained, nil)
                send(parent, {:original, self(), owned.execution_lease, analysis.allocation.seed})
                :ok
              end)
@@ -239,7 +239,7 @@ defmodule Crawler.Store.SourceManagerTest do
                assert %Page{analysis: analysis} = page = source_page(owned)
 
                assert {:cached, cached, credit} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
                assert cached.allocation.seed === seed
                normalized = Map.merge(page.opts, Map.new(Crawler.Limits.analysis(page.opts)))
@@ -280,7 +280,7 @@ defmodule Crawler.Store.SourceManagerTest do
             assert %Page{analysis: analysis} = page = source_page(owned)
 
             assert {:compute, _} =
-                     Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                     Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
             send(
               parent,
@@ -305,7 +305,7 @@ defmodule Crawler.Store.SourceManagerTest do
           assert %Page{analysis: analysis} = page = source_page(owned)
 
           assert {:waiting, _} =
-                   Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                   Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
           target = owned.target_handle
           lease = owned.execution_lease
@@ -318,10 +318,10 @@ defmodule Crawler.Store.SourceManagerTest do
           end
 
           assert {:compute, token} =
-                   Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                   Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
           assert elem(token, 2) === target
-          assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed)
+          assert :ok = Store.publish_analysis(page.opts, token, analysis, :borrowed, nil)
           send(parent, {:replaced, target})
           :ok
         end)
@@ -344,7 +344,7 @@ defmodule Crawler.Store.SourceManagerTest do
       )
     end)
 
-    assert Store.target_outcome(target).status == :succeeded
+    assert StoreInspection.target_outcome(target).status == :succeeded
   end
 
   test "new lexical modes borrow only an exactly matching decoded-source capsule", c do
@@ -363,9 +363,9 @@ defmodule Crawler.Store.SourceManagerTest do
                assert %Page{analysis: analysis} = page = source_page(owned)
 
                assert {:compute, token} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
-               assert :ok = Store.publish_analysis(page.opts, token, analysis, :retained)
+               assert :ok = Store.publish_analysis(page.opts, token, analysis, :retained, nil)
                assert {:decode, root_token} = Store.acquire_decoded(page.opts, make_ref())
 
                assert :ok =
@@ -374,7 +374,8 @@ defmodule Crawler.Store.SourceManagerTest do
                           root_token,
                           page.body,
                           page.credit.decoder_checkpoint,
-                          :retained
+                          :retained,
+                          nil
                         )
 
                send(parent, {:decoded_source, page.source_revision, analysis.allocation.seed})
@@ -390,7 +391,7 @@ defmodule Crawler.Store.SourceManagerTest do
                assert {:decoded, root} = Store.acquire_decoded(page.opts, make_ref())
 
                assert {:compute, token} =
-                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref())
+                        Store.acquire_analysis(page.opts, analysis.lexical_key, make_ref(), nil)
 
                assert elem(token, 0) === revision
                assert root.source_revision === revision

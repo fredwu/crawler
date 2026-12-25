@@ -4,9 +4,11 @@ defmodule Crawler.RunAuthorityTest do
   import Crawler.ParseHelpers
 
   alias Crawler.Parser.CssSheets
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Robots
   alias Crawler.Store
   alias Crawler.Store.Authority
+  alias Crawler.StoreCookieHelpers
   alias Crawler.StoreInspection
 
   defmodule HeldFilter do
@@ -24,10 +26,10 @@ defmodule Crawler.RunAuthorityTest do
   for action <- [:reset, :stop, :queue_death] do
     test "#{action} fences every held CSS and robots operation" do
       scope = unique_scope("authority-#{unquote(action)}")
-      queue = spawn(fn -> receive do: (:stop -> :ok) end)
+      queue = spawn(&await_stop/0)
       on_exit(fn -> Process.exit(queue, :kill) end)
       generation = Store.generation(scope)
-      assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+      assert :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
       opts = sheet_opts(scope, generation, queue)
       origin = "http://authority.test"
       observer = self()
@@ -35,14 +37,16 @@ defmodule Crawler.RunAuthorityTest do
 
       worker =
         Task.async(fn ->
-          assert :owner = Store.claim_robots(scope, origin, generation, queue)
+          assert :owner = Store.claim_robots(scope, origin, generation, queue, nil, %{})
           send(observer, :held_authority)
 
           receive do
             :release ->
               assert {:error, :stale} = resolve_stylesheet(opts, old_body)
               assert [] = CssSheets.settle(opts)
-              assert {:error, :stale} = Store.claim_robots(scope, origin, generation, queue)
+
+              assert {:error, :stale} =
+                       Store.claim_robots(scope, origin, generation, queue, nil, %{})
 
               assert {:error, :stale} =
                        Store.finish_robots(
@@ -50,7 +54,8 @@ defmodule Crawler.RunAuthorityTest do
                          origin,
                          Robots.Rules.disallow_all(),
                          generation,
-                         queue
+                         queue,
+                         %{}
                        )
 
               assert {:error, :stale} =
@@ -63,7 +68,9 @@ defmodule Crawler.RunAuthorityTest do
                        )
 
               assert {:error, :stale} =
-                       Store.save_cookies(scope, origin, ["old=1"], generation, %{queue: queue})
+                       StoreCookieHelpers.save_cookies(scope, origin, ["old=1"], generation, %{
+                         queue: queue
+                       })
           end
         end)
 
@@ -86,17 +93,27 @@ defmodule Crawler.RunAuthorityTest do
       fresh_generation = Store.generation(scope)
       refute generation == fresh_generation
       fresh = sheet_opts(scope, fresh_generation, nil)
-      assert :owner = Store.claim_robots(scope, origin, fresh_generation)
-      assert :ok = Store.finish_robots(scope, origin, Robots.Rules.allow_all(), fresh_generation)
+      assert :owner = Store.claim_robots(scope, origin, fresh_generation, nil, nil, %{})
+
+      assert :ok =
+               Store.finish_robots(
+                 scope,
+                 origin,
+                 Robots.Rules.allow_all(),
+                 fresh_generation,
+                 nil,
+                 %{}
+               )
+
       fresh_body = ~s|body { background: var(--old, url("fresh.png")); }|
       assert {:ok, [%{value: "fresh.png"}]} = resolve_stylesheet(fresh, fresh_body)
       css_before = Map.get(:sys.get_state(CssSheets).scopes, {scope, fresh_generation})
       send(worker.pid, :release)
       Task.await(worker)
       assert Map.get(:sys.get_state(CssSheets).scopes, {scope, fresh_generation}) == css_before
-      assert {:ready, rules} = Store.claim_robots(scope, origin, fresh_generation)
+      assert {:ready, rules} = Store.claim_robots(scope, origin, fresh_generation, nil, nil, %{})
       assert Robots.Rules.allowed?(rules, origin <> "/private", "Crawler")
-      assert Store.cookie_header(scope, origin, fresh_generation) == nil
+      assert StoreCookieHelpers.cookie_header(scope, origin, fresh_generation) == nil
       assert :ok = Store.dispose_scope(scope)
     end
   end
@@ -142,10 +159,10 @@ defmodule Crawler.RunAuthorityTest do
   test "a retired queue cannot mutate shared-scope caches through its surviving generation" do
     scope = unique_scope("shared-authority")
     generation = Store.generation(scope)
-    survivor = spawn(fn -> receive do: (:stop -> :ok) end)
+    survivor = spawn(&await_stop/0)
     on_exit(fn -> Process.exit(survivor, :kill) end)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, self())
-    assert :ok = StoreInspection.note_enqueued(scope, generation, survivor)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, self())
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, survivor)
     assert :ok = Store.release_queue(self())
     assert Store.generation(scope) == generation
     refute Authority.current?(scope, generation, self())
@@ -155,11 +172,15 @@ defmodule Crawler.RunAuthorityTest do
     assert {:error, :stale} = resolve_stylesheet(opts, body)
 
     assert {:error, :stale} =
-             Store.claim_robots(scope, "http://authority.test", generation, self())
+             Store.claim_robots(scope, "http://authority.test", generation, self(), nil, %{})
 
-    Store.save_cookies(scope, "http://authority.test", ["old=1"], generation, %{queue: self()})
+    StoreCookieHelpers.save_cookies(scope, "http://authority.test", ["old=1"], generation, %{
+      queue: self()
+    })
 
-    assert Store.cookie_header(scope, "http://authority.test", generation, %{queue: survivor}) ==
+    assert StoreCookieHelpers.cookie_header(scope, "http://authority.test", generation, %{
+             queue: survivor
+           }) ==
              nil
 
     Store.dispose_scope(scope)
@@ -169,17 +190,17 @@ defmodule Crawler.RunAuthorityTest do
     scope = unique_scope("robots-queue-waiter")
     generation = Store.generation(scope)
     origin = "http://authority.test"
-    survivor = spawn(fn -> receive do: (:stop -> :ok) end)
+    survivor = spawn(&await_stop/0)
     on_exit(fn -> Process.exit(survivor, :kill) end)
-    StoreInspection.note_enqueued(scope, generation, self())
-    StoreInspection.note_enqueued(scope, generation, survivor)
-    assert :owner = Store.claim_robots(scope, origin, generation, self())
+    QueuedJobHelpers.admit_queued(scope, generation, self())
+    QueuedJobHelpers.admit_queued(scope, generation, survivor)
+    assert :owner = Store.claim_robots(scope, origin, generation, self(), nil, %{})
 
     waiter =
       Task.async(fn ->
-        assert :retry = Store.claim_robots(scope, origin, generation, survivor)
-        assert :owner = Store.claim_robots(scope, origin, generation, survivor)
-        Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, survivor)
+        assert :retry = Store.claim_robots(scope, origin, generation, survivor, nil, %{})
+        assert :owner = Store.claim_robots(scope, origin, generation, survivor, nil, %{})
+        Store.finish_robots(scope, origin, Robots.Rules.allow_all(), generation, survivor, %{})
       end)
 
     wait(fn ->
@@ -188,7 +209,7 @@ defmodule Crawler.RunAuthorityTest do
 
     assert :ok = Store.release_queue(self())
     assert :ok = Task.await(waiter)
-    assert {:ready, rules} = Store.claim_robots(scope, origin, generation, survivor)
+    assert {:ready, rules} = Store.claim_robots(scope, origin, generation, survivor, nil, %{})
     assert Robots.Rules.allowed?(rules, origin <> "/page", "Crawler")
     Store.dispose_scope(scope)
   end
@@ -306,5 +327,11 @@ defmodule Crawler.RunAuthorityTest do
       referrer_url: "http://authority.test/app.css",
       style_group: "http://authority.test/page"
     }
+  end
+
+  defp await_stop do
+    receive do
+      :stop -> :ok
+    end
   end
 end

@@ -5,6 +5,8 @@ defmodule Crawler.Store.CookieOutcomeIntegrationTest do
 
   alias Crawler.Fetcher.Requester
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
+  alias Crawler.StoreInspection
 
   test "every canonical cookie cap has a public redacted latest-save outcome" do
     for {key, value, headers} <- [
@@ -53,7 +55,7 @@ defmodule Crawler.Store.CookieOutcomeIntegrationTest do
       assert :sys.get_state(Store).scopes[scope].reported_limit == {:limit, hd(limits)}
 
       assert :ok =
-               Store.save_cookies(
+               StoreCookieHelpers.save_cookies(
                  scope,
                  opts.url,
                  ["ok=1; Path=/"],
@@ -119,9 +121,9 @@ defmodule Crawler.Store.CookieOutcomeIntegrationTest do
 
           wait(fn ->
             assert %{status: :limited, reason: {:limit, :max_retained_bytes}} =
-                     Store.target_outcome(admitted.target_handle)
+                     StoreInspection.target_outcome(admitted.target_handle)
 
-            assert Store.pending_count(scope) == 0
+            assert StoreInspection.pending_count(scope) == 0
           end)
       end
 
@@ -167,7 +169,7 @@ defmodule Crawler.Store.CookieOutcomeIntegrationTest do
              )
 
     assert :ok =
-             Store.save_cookies(
+             StoreCookieHelpers.save_cookies(
                scope,
                "https://cookie-outcome.test/",
                ["id=value; Path=/"],

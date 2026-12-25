@@ -3,6 +3,7 @@ defmodule Crawler.PercentSpellingCrawlTest do
 
   alias Crawler.RequestLog
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   test "browser spellings use a separate request and page for each address" do
     hub = "http://example.com/hub"
@@ -122,8 +123,8 @@ defmodule Crawler.PercentSpellingCrawlTest do
       refute_receive {:unexpected_seed_request, _}
       refute Store.find({seed, scope})
       assert Store.ops_count(scope) == 0
-      assert Store.pending_count(scope) == 0
-      assert Store.inflight_count(scope) == 0
+      assert StoreInspection.pending_count(scope) == 0
+      assert StoreInspection.inflight_count(scope) == 0
     end
   end
 

@@ -672,7 +672,7 @@ defmodule Crawler.CssSettlementTest do
               cache
             )
 
-          :ok = Store.retain_resource(facts, Process.whereis(Store))
+          :ok = Store.retain_resource(facts, Process.whereis(Store), %{})
           owned = Map.put(owned, :css_obligation_receipt, facts)
 
           {:ok, delivery} =
@@ -834,7 +834,7 @@ defmodule Crawler.CssSettlementTest do
         cache
       )
 
-    :ok = Store.retain_resource(facts, Process.whereis(Store))
+    :ok = Store.retain_resource(facts, Process.whereis(Store), %{})
     opts = Map.put(opts, :css_obligation_receipt, facts)
 
     {:ok, ref} =

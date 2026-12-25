@@ -253,29 +253,26 @@ defmodule Crawler.Store.Settlements do
     end)
   end
 
+  @doc "Starts the queued candidate `ref`, as `next/2` answers it."
   def start(state, ref) do
-    case state.settlements.candidates[ref] do
-      %Candidate{status: :queued} = candidate ->
-        cond do
-          Aliases.completed?(state, candidate.key) or not current?(state, candidate) ->
-            {:skip, elem(candidate.key, 1), drop(state, ref)}
+    %Candidate{status: :queued} = candidate = state.settlements.candidates[ref]
 
-          not eligible?(state, candidate) ->
-            {:skip, put(state, ref, %{candidate | status: :waiting})}
+    cond do
+      Aliases.completed?(state, candidate.key) or not current?(state, candidate) ->
+        {:skip, elem(candidate.key, 1), drop(state, ref)}
 
-          true ->
-            state = reset_page(state, candidate.key, candidate.target_handle)
+      not eligible?(state, candidate) ->
+        {:skip, put(state, ref, %{candidate | status: :waiting})}
 
-            state =
-              state
-              |> State.forget_page(candidate.key)
-              |> State.track_page(candidate.key, candidate.queue)
+      true ->
+        state = reset_page(state, candidate.key, candidate.target_handle)
 
-            {:ok, candidate, state}
-        end
+        state =
+          state
+          |> State.forget_page(candidate.key)
+          |> State.track_page(candidate.key, candidate.queue)
 
-      _ ->
-        {:skip, state}
+        {:ok, candidate, state}
     end
   end
 
@@ -393,8 +390,6 @@ defmodule Crawler.Store.Settlements do
       Map.update(index, term, %{ref => true}, &Map.put(&1, ref, true))
     end)
   end
-
-  def ready?(state, queue), do: ready_count(state, queue) > 0
 
   def ready_count(state, queue), do: map_size(Map.get(state.settlements.ready, queue, %{}))
 

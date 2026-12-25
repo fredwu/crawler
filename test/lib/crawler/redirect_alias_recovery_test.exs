@@ -4,6 +4,7 @@ defmodule Crawler.RedirectAliasRecoveryTest do
   alias Crawler.RequestLog
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   defmodule CapturingStore do
     def add_page_data({url, scope} = key, body, opts) do
@@ -262,14 +263,14 @@ defmodule Crawler.RedirectAliasRecoveryTest do
           :finish -> :ok
         end
 
-        Store.complete_job(claim, Crawler.Job.Outcome.from_result(result))
+        Store.complete_job(claim, Crawler.Job.Outcome.from_result(result), :completion)
         result
       end)
 
     worker = task.pid
     assert_receive {:reused_claimed, ^worker}
     send(held.held_request, :release)
-    wait(fn -> assert %{status: :failed} = Store.target_outcome(held.target_handle) end)
+    wait(fn -> assert %{status: :failed} = StoreInspection.target_outcome(held.target_handle) end)
     send(worker, :fetch)
 
     try do

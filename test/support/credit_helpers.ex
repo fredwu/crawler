@@ -99,7 +99,7 @@ defmodule Crawler.CreditHelpers do
   end
 
   defp retain(receipt, holder, credit) when map_size(credit) == 0,
-    do: Store.retain_resource(receipt, holder)
+    do: Store.retain_resource(receipt, holder, %{})
 
   defp retain(receipt, holder, credit), do: Store.retain_resource(receipt, holder, credit)
 

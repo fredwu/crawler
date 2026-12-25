@@ -6,6 +6,7 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
   alias Crawler.HTTP.FinchAdapter
   alias Crawler.HTTP.NetworkPolicy
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
 
   defmodule AllowEverythingFilter do
     @behaviour Crawler.Fetcher.UrlFilter.Spec
@@ -341,8 +342,12 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
                      {"host", "other.example"}, nil}
 
     assert Req.Response.get_private(response, :crawler_url) == "https://other.example/final"
-    assert Store.cookie_header(scope, "https://example.com/next", generation) == "sid=abc"
-    assert Store.cookie_header(scope, "https://93.184.216.34/next", generation) == nil
+
+    assert StoreCookieHelpers.cookie_header(scope, "https://example.com/next", generation) ==
+             "sid=abc"
+
+    assert StoreCookieHelpers.cookie_header(scope, "https://93.184.216.34/next", generation) ==
+             nil
   end
 
   test "HTTPS pinning merges TLS hostname cleanly with relaxed pool and unnamed Finch options" do
@@ -714,7 +719,11 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
       for index <- 1..12 do
         Task.async(fn ->
           send(parent, {:ready, self()})
-          receive do: (:go -> :ok)
+
+          receive do
+            :go -> :ok
+          end
+
           run_dynamic_pool(23_000 + index, &capture_dynamic_pool/4)
         end)
       end

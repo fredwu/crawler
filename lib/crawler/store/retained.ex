@@ -259,11 +259,6 @@ defmodule Crawler.Store.Retained do
     walk(rest, bytes + policy.other, work + 1, limit, space, policy)
   end
 
-  @doc """
-  The most entries of one map that the walk holds at a time.
-  """
-  def iterator_batch, do: @iterator_batch
-
   # An immediate takes the one word that the term which holds it pays.
   defp push(term, depth, rest) when depth <= @max_depth do
     if immediate?(term), do: rest, else: [{term, depth} | rest]

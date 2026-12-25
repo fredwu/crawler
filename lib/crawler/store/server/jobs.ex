@@ -193,40 +193,6 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
-  def handle({:await_direct, target, deadline}, from, state, lease) do
-    case state.scheduler.frontier.jobs[target] do
-      nil ->
-        {:reply, {:error, :stale}, state}
-
-      %{outcome: %Crawler.Job.Outcome{} = outcome} ->
-        {:reply, {:terminal, outcome, %{target_handle: target}}, state}
-
-      %{job: job} = record ->
-        with {:ok, bytes} <- direct_waiter_capacity(state, Job.options(job), deadline),
-             true <-
-               Shared.current_work?(
-                 state,
-                 lease,
-                 elem(job.authority, 0),
-                 elem(job.authority, 1),
-                 elem(job.authority, 2)
-               ) do
-          owner? =
-            is_nil(elem(job.authority, 2)) and
-              record.status != {:waiting, :finalizer_driver} and
-              not Map.has_key?(state.direct_owners, target)
-
-          state = %{state | waiting_bytes: state.waiting_bytes + bytes}
-
-          {:noreply,
-           Shared.schedule_frontier(enroll_direct(state, from, target, deadline, owner?, bytes))}
-        else
-          {:error, _} = error -> {:reply, error, state}
-          false -> {:reply, {:error, :stale}, state}
-        end
-    end
-  end
-
   def handle({:retry_direct, claim, deadline}, {worker, _} = from, state, execution) do
     with %{worker: ^worker, job: job, monitor: monitor} <- state.scheduler_workers[claim],
          lease when is_reference(lease) <- state.execution_workers[worker],
@@ -336,63 +302,9 @@ defmodule Crawler.Store.Server.Jobs do
   def handle({:target_outcome, handle}, _from, state, _lease),
     do: {:reply, Crawler.Frontier.outcome(state.scheduler.frontier, handle), state}
 
-  def handle({:publish_source, opts, receipt, source}, {worker, _}, state, _lease) do
-    lease = opts[:execution_lease]
-
-    if Authority.execution_current?(lease, worker) and
-         Authority.resource_current?(receipt, lease, self()) do
-      reuse = Crawler.HTTP.PreparedRequest.reuse_disposition(source)
-      {valid?, state} = Shared.reusable_source(state, reuse, opts)
-
-      reuse =
-        if valid?,
-          do: reuse,
-          else: %{reuse | disposition: :private, reason: :cookie_state_changed}
-
-      previous =
-        case state.scheduler.claims[opts.scheduler_claim] do
-          %{representation: id} -> state.scheduler.representations[id].source
-          _ -> nil
-        end
-
-      response = %{
-        value: source,
-        receipt: receipt,
-        reuse: reuse,
-        cookies?: Map.get(state.executions[lease], :saved_cookies?, false)
-      }
-
-      case Crawler.Store.Scheduler.publish(state.scheduler, opts.scheduler_claim, response) do
-        {:ok, scheduler} ->
-          state = remember_private(state, lease, response)
-          state = retire_replaced_source(%{state | scheduler: scheduler}, previous, receipt)
-
-          operation =
-            if reuse.disposition == :candidate,
-              do: Resources.adopt(state.resources, receipt, self()),
-              else: {:ok, state.resources, []}
-
-          {_, state} = ResourceManager.transition(state, operation)
-
-          state =
-            if reuse.disposition == :candidate,
-              do: ResourceManager.hold(state, receipt, :source),
-              else: state
-
-          state = Shared.remember_physical_source(state, lease, source)
-          {:reply, :ok, Shared.schedule_frontier(state)}
-
-        {:error, reason, _} ->
-          {:reply, {:error, reason}, state}
-      end
-    else
-      {:reply, {:error, :stale}, state}
-    end
-  end
-
-  def handle({:publish_source, opts, receipt, source, {bytes, copy}}, from, state, lease) do
+  def handle({:publish_source, opts, receipt, source, {bytes, copy}}, {worker, _}, state, _lease) do
     {reply, state} =
-      if Shared.resource_execution_current?(state, opts[:execution_lease], elem(from, 0)) do
+      if Shared.resource_execution_current?(state, opts[:execution_lease], worker) do
         ResourceManager.transition(
           state,
           Resources.commit_response(state.resources, receipt, opts[:execution_lease], bytes, copy)
@@ -402,7 +314,7 @@ defmodule Crawler.Store.Server.Jobs do
       end
 
     case reply do
-      :ok -> handle({:publish_source, opts, receipt, source}, from, state, lease)
+      :ok -> publish_source(state, opts, receipt, source, worker)
       error -> {:reply, error, state}
     end
   end
@@ -1195,9 +1107,63 @@ defmodule Crawler.Store.Server.Jobs do
     {:reply, {:error, :representation_deferred}, Shared.schedule_frontier(state)}
   end
 
+  defp publish_source(state, opts, receipt, source, worker) do
+    lease = opts[:execution_lease]
+
+    if Authority.execution_current?(lease, worker) and
+         Authority.resource_current?(receipt, lease, self()) do
+      reuse = Crawler.HTTP.PreparedRequest.reuse_disposition(source)
+      {valid?, state} = Shared.reusable_source(state, reuse, opts)
+
+      reuse =
+        if valid?,
+          do: reuse,
+          else: %{reuse | disposition: :private, reason: :cookie_state_changed}
+
+      previous =
+        case state.scheduler.claims[opts.scheduler_claim] do
+          %{representation: id} -> state.scheduler.representations[id].source
+          _ -> nil
+        end
+
+      response = %{
+        value: source,
+        receipt: receipt,
+        reuse: reuse,
+        cookies?: Map.get(state.executions[lease], :saved_cookies?, false)
+      }
+
+      case Crawler.Store.Scheduler.publish(state.scheduler, opts.scheduler_claim, response) do
+        {:ok, scheduler} ->
+          state = remember_private(state, lease, response)
+          state = retire_replaced_source(%{state | scheduler: scheduler}, previous, receipt)
+
+          operation =
+            if reuse.disposition == :candidate,
+              do: Resources.adopt(state.resources, receipt, self()),
+              else: {:ok, state.resources, []}
+
+          {_, state} = ResourceManager.transition(state, operation)
+
+          state =
+            if reuse.disposition == :candidate,
+              do: ResourceManager.hold(state, receipt, :source),
+              else: state
+
+          state = Shared.remember_physical_source(state, lease, source)
+          {:reply, :ok, Shared.schedule_frontier(state)}
+
+        {:error, reason, _} ->
+          {:reply, {:error, reason}, state}
+      end
+    else
+      {:reply, {:error, :stale}, state}
+    end
+  end
+
   # The execution reads the body from the stage, for itself.
   defp staged_reply(state, opts, source) do
-    case SourceManager.staged_source(state, source.staged, opts[:representation_id]) do
+    case SourceManager.staged_source(state, source.staged) do
       {:ok, staged, %{} = witness} ->
         state = Shared.remember_physical_source(state, opts.execution_lease, witness)
         {:reply, {:staged, staged}, state}

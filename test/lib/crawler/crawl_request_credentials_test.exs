@@ -4,6 +4,7 @@ defmodule Crawler.CrawlRequestCredentialsTest do
   import Crawler.CssReferenceHelpers
 
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
 
   defmodule AllowAll do
     @behaviour Crawler.Fetcher.UrlFilter.Spec
@@ -297,7 +298,7 @@ defmodule Crawler.CrawlRequestCredentialsTest do
     end
 
     crawl("https://www.example.com/reset", adapter, scope: scope)
-    assert Store.cookie_header(scope, "https://www.example.com/after") == nil
+    assert StoreCookieHelpers.cookie_header(scope, "https://www.example.com/after") == nil
 
     crawl("https://www.example.com/after", adapter, scope: scope)
     assert_cookie(hits, "https://www.example.com/after", @none)
@@ -477,10 +478,14 @@ defmodule Crawler.CrawlRequestCredentialsTest do
   # Domain=example.com does not match other.test. The foreign host's own
   # cookies are what an include request can send there.
   defp seed_foreign_cookies(scope) do
-    Store.save_cookies(scope, "https://other.test/", [
-      "session=1; Path=/; SameSite=Lax",
-      "open=1; Path=/; Secure; SameSite=None"
-    ])
+    StoreCookieHelpers.save_cookies(
+      scope,
+      "https://other.test/",
+      [
+        "session=1; Path=/; SameSite=Lax",
+        "open=1; Path=/; Secure; SameSite=None"
+      ]
+    )
   end
 
   defp page(body, extra \\ []) do

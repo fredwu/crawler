@@ -50,8 +50,6 @@ defmodule Crawler.Store.ResourceManager do
   holds the credit that it needs, and `{:error, {:limit, :max_retained_bytes}}`
   when the budget or the requester's own cap cannot pay it.
   """
-  def shortfall_reply(state, error, lease \\ nil)
-
   def shortfall_reply(state, {:error, {:limit, :max_retained_bytes}} = error, lease),
     do: credit_reply(state, error, lease)
 
@@ -66,7 +64,7 @@ defmodule Crawler.Store.ResourceManager do
   holding `lease` is limited by its own run's cap and is that run's only open
   arena, nothing it can wait for frees that cap.
   """
-  def credit_waits?(state, lease \\ nil) do
+  def credit_waits?(state, lease) do
     (state.resources.open_arenas > 1 or not CreditLedger.quiet?(state, :store)) and
       not alone_at_run_cap?(state, lease)
   end

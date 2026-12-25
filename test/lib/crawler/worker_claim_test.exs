@@ -65,21 +65,26 @@ defmodule Crawler.WorkerClaimTest do
     active = canonical_claim(context, scope, generation, self(), "/claim/active")
 
     finish_canonical_claim(finished)
-    assert {:error, :stale} = Store.complete_job(finished.claim, Crawler.Job.Outcome.new(:failed))
+
+    assert {:error, :stale} =
+             Store.complete_job(finished.claim, Crawler.Job.Outcome.new(:failed), :completion)
+
     send(Store, {:DOWN, finished.monitor, :process, finished.worker, :normal})
-    assert Store.pending_count(scope) == 1
-    assert Store.inflight_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
+    assert StoreInspection.inflight_count(scope) == 1
     assert Store.ops_count(scope) == 0
 
     outsider =
-      Task.async(fn -> Store.complete_job(active.claim, Crawler.Job.Outcome.new(:failed)) end)
+      Task.async(fn ->
+        Store.complete_job(active.claim, Crawler.Job.Outcome.new(:failed), :completion)
+      end)
 
     assert {:error, :stale} = Task.await(outsider)
-    assert Store.pending_count(scope) == 1
-    assert Store.inflight_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
+    assert StoreInspection.inflight_count(scope) == 1
     finish_canonical_claim(active)
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   for event <- [:drop_scope, :retire_queue] do
@@ -143,8 +148,8 @@ defmodule Crawler.WorkerClaimTest do
     assert {:ok, sibling} = start_crawl(elem(sibling_key, 0), owner)
 
     wait(fn ->
-      assert Store.pending_count(scope) == 2
-      assert Store.inflight_count(scope) == 1
+      assert StoreInspection.pending_count(scope) == 2
+      assert StoreInspection.inflight_count(scope) == 1
       assert {:normal, %OPQ.Queue{data: data}, _} = OPQ.info(owner[:queue])
       assert :queue.is_empty(data)
     end)
@@ -154,8 +159,8 @@ defmodule Crawler.WorkerClaimTest do
     assert Process.alive?(owner[:queue])
     assert Process.alive?(owner[:queue_owner])
     await_idle(sibling)
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert Store.ops_count(scope) == 1
     assert Store.find_processed(sibling_key)
     refute Store.find(failed_key)
@@ -177,8 +182,8 @@ defmodule Crawler.WorkerClaimTest do
     assert Store.find_processed(sibling_key)
     assert Store.find(direct_key) == direct
     assert Store.ops_count(scope) == 2
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   defp stop_worker(:linked_exit, _worker, child) do
@@ -197,7 +202,7 @@ defmodule Crawler.WorkerClaimTest do
     resources = page_resources(root)
     assert root.body == "PROVISIONAL ROOT"
     assert is_reference(root.opts.page_resource)
-    assert Store.target_outcome(root.target_handle) == nil
+    assert StoreInspection.target_outcome(root.target_handle) == nil
 
     assert Crawler.Store.State.page_owner(:sys.get_state(Store), root_key) ==
              {:owned, owner.queue}
@@ -210,13 +215,14 @@ defmodule Crawler.WorkerClaimTest do
 
     wait(fn ->
       expected = if event == :kill, do: :failed, else: :limited
-      assert %{status: ^expected} = Store.target_outcome(root.target_handle)
-      assert Store.pending_count(owner.scope) == 1
-      assert Store.inflight_count(owner.scope) == 1
+      assert %{status: ^expected} = StoreInspection.target_outcome(root.target_handle)
+      assert StoreInspection.pending_count(owner.scope) == 1
+      assert StoreInspection.inflight_count(owner.scope) == 1
     end)
 
     if event == :limit do
-      assert %{reason: {:limit, :max_retained_bytes}} = Store.target_outcome(root.target_handle)
+      assert %{reason: {:limit, :max_retained_bytes}} =
+               StoreInspection.target_outcome(root.target_handle)
     end
 
     assert Store.find_processed(root_key) === root
@@ -229,11 +235,11 @@ defmodule Crawler.WorkerClaimTest do
     assert_persistent_page(owner.scope, resources)
     send(sibling_worker, :release)
     await_idle(owner)
-    assert Store.pending_count(owner.scope) == 0
-    assert Store.inflight_count(owner.scope) == 0
+    assert StoreInspection.pending_count(owner.scope) == 0
+    assert StoreInspection.inflight_count(owner.scope) == 0
     assert Store.ops_count(owner.scope) == 1
     assert %{body: "SUCCESSFUL SIBLING"} = sibling = Store.find_processed(sibling_key)
-    assert %{status: :succeeded} = Store.target_outcome(sibling.target_handle)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(sibling.target_handle)
     assert_persistent_page(owner.scope, page_resources(sibling))
     refute Store.find(root_key)
     refute Store.find_processed(root_key)
@@ -334,15 +340,18 @@ defmodule Crawler.WorkerClaimTest do
     generation = Store.generation(scope)
     active = canonical_claim(context, scope, generation, queue, "/claim/fresh")
     send(Store, {:DOWN, stale.monitor, :process, stale.worker, :killed})
-    assert {:error, :stale} = Store.complete_job(stale.claim, Crawler.Job.Outcome.new(:failed))
+
+    assert {:error, :stale} =
+             Store.complete_job(stale.claim, Crawler.Job.Outcome.new(:failed), :completion)
+
     assert Store.current?(scope, generation, queue)
-    assert Store.pending_count(scope) == 1
-    assert Store.inflight_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
+    assert StoreInspection.inflight_count(scope) == 1
     assert Store.ops_count(scope) == 0
 
     finish_canonical_claim(active)
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   defp canonical_claim(context, scope, generation, queue, path) do
@@ -360,7 +369,7 @@ defmodule Crawler.WorkerClaimTest do
       })
 
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
-    assert {:ok, _admitted} = Store.admit_job(opts, prepared)
+    assert {:ok, _admitted} = Store.admit_job(opts, prepared, :fetch, :reference)
     observer = self()
 
     worker =
@@ -373,7 +382,7 @@ defmodule Crawler.WorkerClaimTest do
 
         receive do
           :finish ->
-            assert :ok = Store.complete_job(claim, Crawler.Job.Outcome.new(:failed))
+            assert :ok = Store.complete_job(claim, Crawler.Job.Outcome.new(:failed), :completion)
             send(observer, {:canonical_finished, self()})
         end
       end)

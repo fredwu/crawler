@@ -8,6 +8,7 @@ defmodule Crawler.Store.IdleSourcesTest do
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
   alias Crawler.Store.SourceManager
+  alias Crawler.StoreCookieHelpers
   alias Crawler.StoreInspection
 
   @body 1_000_000
@@ -312,7 +313,14 @@ defmodule Crawler.Store.IdleSourcesTest do
         if c.evict?, do: assert(evict(1) == [])
 
         # Cookies of another site change nothing about the request.
-        :ok = Store.save_cookies(crawl.scope, "https://other.test/", ["id=1"], crawl.generation)
+        :ok =
+          StoreCookieHelpers.save_cookies(
+            crawl.scope,
+            "https://other.test/",
+            ["id=1"],
+            crawl.generation
+          )
+
         {:ok, same} = Crawler.crawl_reference(url("/a"), crawl)
         assert same.target_handle == crawl.target_handle
         await_idle(crawl)
@@ -716,7 +724,7 @@ defmodule Crawler.Store.IdleSourcesTest do
 
   defp refer_open(crawl, path) do
     {:ok, reference} = Crawler.crawl_reference(url(path), other(crawl))
-    outcome = wait(fn -> assert Store.target_outcome(reference.target_handle) end)
+    outcome = wait(fn -> assert StoreInspection.target_outcome(reference.target_handle) end)
     outcome.status
   end
 

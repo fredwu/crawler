@@ -255,7 +255,7 @@ defmodule Crawler.Store.CreditWaitsTest do
     wait(fn -> assert length(robots_waiters(scope, origin)) == 1 end)
     assert wait_for(second, 20_000_000) == :credit_busy
     refute_credit([second])
-    :ok = Store.forget_robots(scope, origin, Crawler.Robots.Rules.disallow_all(), generation)
+    :ok = Store.forget_robots(scope, origin, Crawler.Robots.Rules.disallow_all(), generation, nil)
     assert_receive {^answer, {:ready, _rules}}
   end
 

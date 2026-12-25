@@ -77,7 +77,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
       assert state.exports[key].phase == :finishing
       assert state.exports[key].terminal.nonce === nonce
       assert state.exports[key].terminal.pid === filesystem
-      assert Store.target_outcome(opts.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(opts.target_handle).status == :succeeded
       assert Crawler.Deadline.check(opts.run_deadline) == :ok
       archive = published_files(opts)
 
@@ -154,7 +154,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
       assert complete.exports[key].terminal.down?
       assert complete.exports[key].terminal.result == {:ok, :promoted}
       assert filesystem_actors_for_run(complete, key) == %{}
-      assert Store.target_outcome(opts.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(opts.target_handle).status == :succeeded
       assert published_files(opts) === archive
       refute Authority.current?(opts.scope, opts.generation, opts.queue)
       refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
@@ -175,7 +175,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
           else: %{attempt_timeout: 20_000, run_timeout: 10_000}
 
       opts = rejected_target(Map.merge(c.opts, timeouts))
-      assert {:ok, closed} = StoreInspection.close_export(opts)
+      assert {:ok, closed} = close_export(opts)
       parent = self()
 
       task =
@@ -196,7 +196,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
 
       try do
         assert Task.await(task, 5000) == {:ok, :committed}
-        assert Store.target_outcome(closed.target_handle).status == :succeeded
+        assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
         key = {opts.scope, opts.generation}
         state = :sys.get_state(Store)
         record = state.exports[key]
@@ -224,7 +224,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
         assert expired.exports[key].terminal.pid == record.terminal.pid
         assert filesystem_actors_for_run(expired, key) == filesystem_actors_for_run(state, key)
         assert Process.alive?(filesystem)
-        assert Store.target_outcome(closed.target_handle).status == :succeeded
+        assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
         refute Authority.execution_current?(owned.execution_lease)
         refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
         assert File.read!(manifest_path) == manifest
@@ -245,7 +245,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
         assert complete.exports[key].terminal.result == {:ok, :promoted}
         assert complete.exports[key].terminal.down?
         assert filesystem_actors_for_run(complete, key) == %{}
-        assert Store.target_outcome(closed.target_handle).status == :succeeded
+        assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
         refute Authority.execution_current?(owned.execution_lease)
         refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
       after
@@ -259,7 +259,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
     opts =
       rejected_target(Map.merge(c.opts, %{attempt_timeout: @attempt_expiry, run_timeout: 10_000}))
 
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = close_export(opts)
     parent = self()
 
     task =
@@ -285,7 +285,9 @@ defmodule Crawler.Store.ExportDeadlineTest do
       send(executor, :start_commit)
 
       wait(fn ->
-        assert(match?(%{status: :succeeded}, Store.target_outcome(closed.target_handle)))
+        assert(
+          match?(%{status: :succeeded}, StoreInspection.target_outcome(closed.target_handle))
+        )
       end)
 
       key = {opts.scope, opts.generation}
@@ -334,7 +336,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
           )
       end)
 
-      assert Store.target_outcome(closed.target_handle) == nil
+      assert StoreInspection.target_outcome(closed.target_handle) == nil
       assert Process.info(task.pid, :status) == {:status, :suspended}
       assert File.read!(manifest_path) == manifest
       assert :sys.get_state(Store).exports[replacement_key] == replacement_record
@@ -342,7 +344,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
       assert {{:ok, :committed}, remaining} = Task.await(task, 5000)
       assert other_close in remaining
       refute publication in remaining
-      assert Store.target_outcome(closed.target_handle) == nil
+      assert StoreInspection.target_outcome(closed.target_handle) == nil
       assert {:error, :stale} = Crawler.Export.Client.status(opts)
       assert {:ok, %{state: :admitting}} = Crawler.Export.Client.status(replacement)
       assert :sys.get_state(Store).exports[replacement_key] == replacement_record

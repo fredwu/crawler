@@ -4,6 +4,7 @@ defmodule Crawler.Store.ScopeKeyTest do
 
   alias Crawler.Store
   alias Crawler.Store.DB
+  alias Crawler.StoreInspection
 
   @scopes Module.concat(DB, Scopes)
 
@@ -27,7 +28,7 @@ defmodule Crawler.Store.ScopeKeyTest do
 
       assert {:ok, _} = Store.add({url, left})
       assert not is_nil(Store.find({url, right})) == same?
-      assert DB.pages(right) == if(same?, do: DB.pages(left), else: [])
+      assert StoreInspection.pages(right) == if(same?, do: StoreInspection.pages(left), else: [])
 
       assert match?({:ok, _}, Store.add({url, right})) == not same?
       Store.drop_scope(left)
@@ -49,7 +50,10 @@ defmodule Crawler.Store.ScopeKeyTest do
     Enum.reduce(scopes, scopes, fn scope, [scope | rest] ->
       Store.drop_scope(scope)
       refute Store.find({url, scope})
-      for kept <- rest, do: assert(Enum.count(DB.pages(kept), &match?({^url, _}, &1)) == 1)
+
+      for kept <- rest,
+          do: assert(Enum.count(StoreInspection.pages(kept), &match?({^url, _}, &1)) == 1)
+
       rest
     end)
   end

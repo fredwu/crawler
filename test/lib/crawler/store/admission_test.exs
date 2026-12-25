@@ -5,6 +5,7 @@ defmodule Crawler.Store.AdmissionTest do
 
   alias Crawler.Frontier
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
   alias Crawler.StoreInspection
 
   test "failed automatic admission retains no scope, authority or cookie metadata" do
@@ -39,7 +40,7 @@ defmodule Crawler.Store.AdmissionTest do
     on_exit(fn -> Store.dispose_scope(scope) end)
 
     assert :ok =
-             Store.save_cookies(
+             StoreCookieHelpers.save_cookies(
                scope,
                url,
                ["id=one; Path=/; Secure"],
@@ -67,7 +68,7 @@ defmodule Crawler.Store.AdmissionTest do
     assert {:ok, admitted} = Crawler.crawl(url, opts)
     assert admitted.generation == generation
     assert Store.current?(scope, generation, self())
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     Store.drop_scope(scope)
 
     wait(fn -> assert StoreInspection.scope_state(generation) == %{} end)
@@ -87,7 +88,7 @@ defmodule Crawler.Store.AdmissionTest do
       assert duplicate.target_handle == first.target_handle
     end
 
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
 
     assert MapSet.size(
              :sys.get_state(Store).scheduler.frontier.runs[{scope, first.generation}].jobs
@@ -158,9 +159,9 @@ defmodule Crawler.Store.AdmissionTest do
     assert_receive :transport_sent
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(latest.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(latest.target_handle)
       assert Store.ops_count(scope) == 1
-      assert Store.pending_count(scope) == 0
+      assert StoreInspection.pending_count(scope) == 0
     end)
 
     assert Process.alive?(queue)
@@ -184,7 +185,11 @@ defmodule Crawler.Store.AdmissionTest do
 
     adapter = fn request ->
       send(parent, {:held_failure, self()})
-      receive do: (:release -> :ok)
+
+      receive do
+        :release -> :ok
+      end
+
       {request, Req.Response.new(status: 503, body: "failed")}
     end
 
@@ -205,7 +210,7 @@ defmodule Crawler.Store.AdmissionTest do
     assert_receive {:held_failure, executor}
     results = for index <- 1..100, do: Crawler.crawl("https://failures.test/#{index}", opts)
     assert Enum.any?(results, &match?({:error, {:limit, _}}, &1))
-    assert Store.pending_count(scope) <= 4
+    assert StoreInspection.pending_count(scope) <= 4
 
     assert {:ok, other} =
              Crawler.crawl("https://sibling.test/",
@@ -231,7 +236,11 @@ defmodule Crawler.Store.AdmissionTest do
              )
 
     assert_receive :sibling_progress
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(other.target_handle) end)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(other.target_handle)
+    end)
+
     send(executor, :release)
 
     for _ <- 1..3 do
@@ -243,8 +252,8 @@ defmodule Crawler.Store.AdmissionTest do
     end
 
     wait(fn ->
-      assert %{status: :failed} = Store.target_outcome(first.target_handle)
-      assert Store.pending_count(scope) == 0
+      assert %{status: :failed} = StoreInspection.target_outcome(first.target_handle)
+      assert StoreInspection.pending_count(scope) == 0
       assert :sys.get_state(Store).scheduler.claims == %{}
     end)
   end
@@ -293,9 +302,9 @@ defmodule Crawler.Store.AdmissionTest do
     Process.exit(queue, :kill)
 
     wait(fn ->
-      assert %{status: :cancelled} = Store.target_outcome(owner.target_handle)
-      assert %{status: :succeeded} = Store.target_outcome(waiter.target_handle)
-      assert Store.pending_count(scope) == 0
+      assert %{status: :cancelled} = StoreInspection.target_outcome(owner.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(waiter.target_handle)
+      assert StoreInspection.pending_count(scope) == 0
     end)
 
     assert_receive {:surviving_queue_transport, "/shared"}
@@ -305,7 +314,10 @@ defmodule Crawler.Store.AdmissionTest do
     assert {:ok, live} =
              Crawler.crawl("https://queue-death.test/live", opts ++ [queue: other_queue])
 
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(live.target_handle) end)
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(live.target_handle)
+    end)
+
     assert Process.alive?(other_queue)
   end
 

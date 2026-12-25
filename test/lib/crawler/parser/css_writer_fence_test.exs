@@ -6,7 +6,9 @@ defmodule Crawler.Parser.CssWriterFenceTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Execution
+  alias Crawler.ExportLifecycleHelpers
   alias Crawler.Parser.CssSheets
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
   alias Crawler.Store.Authority
   alias Crawler.StoreInspection
@@ -69,7 +71,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     opts = failed_target(c.opts)
     before = frozen(opts)
     receipts = retained(before)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = ExportLifecycleHelpers.close_export(opts)
     assert Authority.current?(opts.scope, opts.generation, opts.queue)
     refute Authority.export_writable?(opts.scope, opts.generation, opts.queue)
 
@@ -115,7 +117,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
   test "closed writer cannot register groups or settle failures through a current finalizer", c do
     opts = failed_target(c.opts)
     before = frozen(opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = ExportLifecycleHelpers.close_export(opts)
 
     assert {:error, :fixture_finalizer_end} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
@@ -132,7 +134,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
     opts = failed_target(c.opts)
     before = frozen(opts)
     assert before.group.emitted == MapSet.new(["https://css.test/dir/frozen.png"])
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = ExportLifecycleHelpers.close_export(opts)
 
     assert {:error, :fixture_finalizer_end} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
@@ -154,7 +156,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
   test "late commit grants are rejected without changing the committed group", c do
     opts = failed_target(c.opts)
     before = frozen(opts)
-    assert {:ok, closed} = StoreInspection.close_export(opts)
+    assert {:ok, closed} = ExportLifecycleHelpers.close_export(opts)
 
     assert {:error, :fixture_finalizer_end} =
              Execution.run_finalizer(Map.merge(opts, closed), fn owned ->
@@ -212,8 +214,9 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
     retiring_queue = Crawler.Queue.feeder(retiring_owner)
     generation = Store.generation(c.scope)
-    assert :ok = StoreInspection.note_enqueued(c.scope, generation, retiring_queue)
-    assert :ok = StoreInspection.finish_work(c.scope, generation, retiring_queue)
+    OPQ.pause(retiring_queue)
+    assert :ok = QueuedJobHelpers.admit_queued(c.scope, generation, retiring_queue)
+    assert :ok = QueuedJobHelpers.finish_queued(retiring_queue)
 
     assert {:ok, opts} =
              Crawler.TestHelpers.start_crawl(

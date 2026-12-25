@@ -5,8 +5,9 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
   alias Crawler.Fetcher.Requester
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.HTTP.PreparedRequest.ReuseDisposition
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
-  alias Crawler.StoreInspection
+  alias Crawler.StoreCookieHelpers
 
   defmodule CountingModifier do
     def opts(opts) do
@@ -398,7 +399,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
         assert prepared.context.cookie_limits.max_cookie_updates == 1
         assert prepared.request.private.crawler_cookie_limits.max_cookie_updates == 1
         assert {:ok, _response} = Requester.send(prepared)
-        assert Store.cookie_header(scope, opts.url, generation) == "a=1"
+        assert StoreCookieHelpers.cookie_header(scope, opts.url, generation) == "a=1"
         assert :sys.get_state(Store).cookie_outcomes[scope].limits == [:max_cookie_updates]
       end
     after
@@ -506,7 +507,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     generation = Store.generation(scope)
     url = "https://seed.test/account/first"
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       scope,
       url,
       ["id=root; Path=/; Secure", "id=account; Path=/account; Secure"],
@@ -542,7 +543,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
 
     assert {:ok, prepared} = Requester.prepare(opts)
     assert prepared.request.headers["cookie"] == ["id=account; id=root; extra=caller"]
-    Store.save_cookies(scope, url, ["after=prepare; Path=/; Secure"], generation)
+    StoreCookieHelpers.save_cookies(scope, url, ["after=prepare; Path=/; Secure"], generation)
     assert {:ok, _} = Requester.send(prepared)
     assert_receive {:cookie, "/account/first", ["id=account; id=root; extra=caller"]}
 
@@ -577,7 +578,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
                  req_options: [adapter: adapter]
                })
 
-      assert Store.cookie_header(scope, "https://seed.test/", generation) == nil
+      assert StoreCookieHelpers.cookie_header(scope, "https://seed.test/", generation) == nil
     end
   end
 
@@ -727,7 +728,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     url = "https://third.test/asset"
     context = %{site: "https://top.test/page", navigation: false, credentials: :include}
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       scope,
       url,
       [
@@ -855,10 +856,10 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert_receive {:modifier_headers, ^url}
 
     generation = Store.generation(scope)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, executing_queue)
-    Store.save_cookies(scope, url, ["late=root; Path=/; Secure"], generation)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, executing_queue)
+    StoreCookieHelpers.save_cookies(scope, url, ["late=root; Path=/; Secure"], generation)
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       scope,
       "https://foreign.test/last",
       ["foreign=jar; Path=/; Secure; SameSite=None"],
@@ -868,7 +869,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
 
     deadline = Crawler.Deadline.after_ms(5000)
     context = %{scope: scope, generation: generation, queue: executing_queue}
-    assert {:ok, lease} = Store.begin_execution(context, deadline)
+    assert {:ok, lease, _reserved} = Store.begin_execution(context, deadline, nil, [])
     previous_lease = make_ref()
     Process.put(:crawler_execution_lease, previous_lease)
 
@@ -913,10 +914,17 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       Store.end_execution(lease)
     end
 
-    assert Store.cookie_header(scope, url, generation) =~ "landed=seed"
+    assert StoreCookieHelpers.cookie_header(scope, url, generation) =~ "landed=seed"
 
     assert {:ready, _rules} =
-             Store.claim_robots(scope, "https://foreign.test", generation, executing_queue)
+             Store.claim_robots(
+               scope,
+               "https://foreign.test",
+               generation,
+               executing_queue,
+               nil,
+               %{}
+             )
   end
 
   test "a retired generation or revoked execution lease cannot send or mutate fresh cookies" do
@@ -945,7 +953,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
                })
 
       generation = Store.generation(scope)
-      :ok = StoreInspection.note_enqueued(scope, generation, queue)
+      :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
       context = %{scope: scope, generation: generation, queue: queue}
 
       context =
@@ -955,7 +963,9 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
             context
 
           :lease ->
-            {:ok, lease} = Store.begin_execution(context, Crawler.Deadline.after_ms(5000))
+            {:ok, lease, _reserved} =
+              Store.begin_execution(context, Crawler.Deadline.after_ms(5000), nil, [])
+
             :ok = Store.end_execution(lease)
             Map.put(context, :execution_lease, lease)
         end
@@ -964,7 +974,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       refute_received :stale_transport
       assert Process.get(:crawler_execution_lease) == nil
       fresh = Store.generation(scope)
-      assert Store.cookie_header(scope, "https://seed.test/", fresh) == nil
+      assert StoreCookieHelpers.cookie_header(scope, "https://seed.test/", fresh) == nil
     end
   end
 
@@ -993,10 +1003,10 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
              })
 
     generation = Store.generation(scope)
-    :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
     context = %{scope: scope, generation: generation, queue: queue}
     deadline = Crawler.Deadline.after_ms(5000)
-    {:ok, lease} = Store.begin_execution(context, deadline)
+    {:ok, lease, _reserved} = Store.begin_execution(context, deadline, nil, [])
 
     try do
       assert {:error, :stale} =
@@ -1013,7 +1023,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     end
 
     fresh = Store.generation(scope)
-    assert Store.cookie_header(scope, "https://seed.test/", fresh) == nil
+    assert StoreCookieHelpers.cookie_header(scope, "https://seed.test/", fresh) == nil
     refute Map.has_key?(:sys.get_state(Store).robots, scope)
   end
 
@@ -1034,17 +1044,17 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert {:ok, prebind} = Requester.prepare(opts)
     generation = Store.generation(scope)
     other_generation = Store.generation(other_scope)
-    :ok = StoreInspection.note_enqueued(scope, generation, left_queue)
-    :ok = StoreInspection.note_enqueued(scope, generation, right_queue)
+    :ok = QueuedJobHelpers.admit_queued(scope, generation, left_queue)
+    :ok = QueuedJobHelpers.admit_queued(scope, generation, right_queue)
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       scope,
       url,
       ["future=left; Path=/future; Secure; SameSite=None"],
       generation
     )
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       other_scope,
       url,
       ["future=right; Path=/future; Secure; SameSite=None"],
@@ -1082,8 +1092,12 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert left.context.cookie_partition == scope
     assert other.context.cookie_partition == other_scope
 
-    assert Store.cookie_header(scope, "https://seed.test/future", generation) !=
-             Store.cookie_header(other_scope, "https://seed.test/future", other_generation)
+    assert StoreCookieHelpers.cookie_header(scope, "https://seed.test/future", generation) !=
+             StoreCookieHelpers.cookie_header(
+               other_scope,
+               "https://seed.test/future",
+               other_generation
+             )
 
     identity = %Crawler.Job.Identity{representation: left.equivalence, interpretation: :document}
     attrs = %{logical_id: url, logical_key: url, prepared_request: left}
@@ -1151,8 +1165,14 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       scope = unique()
       queue = alive_queue()
       generation = Store.generation(scope)
-      :ok = StoreInspection.note_enqueued(scope, generation, queue)
-      Store.save_cookies(scope, url, ["tenant=#{tenant}; Path=/future; Secure"], generation)
+      :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
+
+      StoreCookieHelpers.save_cookies(
+        scope,
+        url,
+        ["tenant=#{tenant}; Path=/future; Secure"],
+        generation
+      )
 
       assert {:ok, %Req.Response{body: "OK"}} =
                Requester.send(prepared, %{scope: scope, generation: generation, queue: queue})
@@ -1161,7 +1181,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       expected = "tenant=#{tenant}; arrived=one; caller=one"
       assert_receive {:run_cookie, ^scope, "/future", [^expected]}
 
-      assert Store.cookie_header(scope, "https://seed.test/future", generation) ==
+      assert StoreCookieHelpers.cookie_header(scope, "https://seed.test/future", generation) ==
                "tenant=#{tenant}; arrived=one"
     end
 
@@ -1201,9 +1221,9 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     generation = Store.generation(scope)
     old_queue = alive_queue()
     new_queue = alive_queue()
-    :ok = StoreInspection.note_enqueued(scope, generation, old_queue)
+    :ok = QueuedJobHelpers.admit_queued(scope, generation, old_queue)
     url = "https://seed.test/start"
-    Store.save_cookies(scope, url, ["session=shared; Path=/; Secure"], generation)
+    StoreCookieHelpers.save_cookies(scope, url, ["session=shared; Path=/; Secure"], generation)
 
     assert {:ok, prepared} = Requester.prepare(%{url: url, scope: scope, queue: new_queue})
     assert prepared.request.headers["cookie"] == ["session=shared"]
@@ -1226,7 +1246,12 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert_receive {:modifier_headers, _}
     assert prepared.request.headers["cookie"] == ["caller=one"]
 
-    Store.save_cookies(opts.scope, opts.url, ["late=root; Path=/; Secure"], opts.generation)
+    StoreCookieHelpers.save_cookies(
+      opts.scope,
+      opts.url,
+      ["late=root; Path=/; Secure"],
+      opts.generation
+    )
 
     assert {:ok, observation} =
              Store.validate_cookie_proof(
@@ -1384,7 +1409,12 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert %ReuseDisposition{dependency: :initial, disposition: :candidate, reason: nil} =
              PreparedRequest.reuse_disposition(response)
 
-    assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == "id=B"
+    assert StoreCookieHelpers.cookie_header(
+             opts.scope,
+             "https://seed.test/private",
+             opts.generation
+           ) ==
+             "id=B"
   end
 
   test "omit has no future jar dependency and rejects own response cookies" do
@@ -1402,7 +1432,12 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     assert %ReuseDisposition{dependency: :initial, disposition: :candidate} =
              PreparedRequest.reuse_disposition(response)
 
-    assert Store.cookie_header(opts.scope, "https://seed.test/private", opts.generation) == "id=A"
+    assert StoreCookieHelpers.cookie_header(
+             opts.scope,
+             "https://seed.test/private",
+             opts.generation
+           ) ==
+             "id=A"
   end
 
   test "reuse receipts redact proofs and missing or invalid receipts fail closed" do

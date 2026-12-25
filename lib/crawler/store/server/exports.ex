@@ -19,15 +19,6 @@ defmodule Crawler.Store.Server.Exports do
       else: {:reply, Crawler.Store.ExportRun.retired_status(state, opts, paused?), state}
   end
 
-  def handle({:close_export, opts}, _from, state, lease) do
-    if Shared.current_work?(state, lease, opts[:scope], opts[:generation], opts[:queue]) do
-      {reply, state} = Crawler.Store.ExportRun.close(state, opts)
-      {:reply, reply, state}
-    else
-      {:reply, {:error, :stale}, state}
-    end
-  end
-
   def handle({:await_finalizer, target, deadline}, from, state, _lease) do
     with %{job: %{kind: :finalize} = job, status: {:waiting, :finalizer_driver}} <-
            state.scheduler.frontier.jobs[target],

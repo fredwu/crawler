@@ -3,6 +3,7 @@ defmodule Crawler.RedirectStorageTest do
 
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   import Crawler.RedirectHelpers
 
@@ -180,7 +181,7 @@ defmodule Crawler.RedirectStorageTest do
     assert_receive {:failed_source_target, target}
 
     assert %{status: :failed, reason: :source_failed_after_completion} =
-             Store.target_outcome(target)
+             StoreInspection.target_outcome(target)
 
     assert Store.find_processed({context.landing, opts.scope})
     assert Store.ops_count(opts.scope) == 1

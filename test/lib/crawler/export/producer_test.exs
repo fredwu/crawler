@@ -8,7 +8,6 @@ defmodule Crawler.Export.ProducerTest do
   alias Crawler.Parser.CssSheets
   alias Crawler.Store
   alias Crawler.Store.Page
-  alias Crawler.StoreInspection
 
   @moduletag :tmp_dir
 
@@ -109,7 +108,6 @@ defmodule Crawler.Export.ProducerTest do
     wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
     assert_receive {:requested, "/child"}
     assert length(manifest(c)["resources"]) == 2
-    assert :ok = StoreInspection.release_page(page)
   end
 
   test "direct fetch stages safe online references without dispatch or parser callbacks", c do
@@ -136,7 +134,6 @@ defmodule Crawler.Export.ProducerTest do
              "https://producer.test/child#next"
 
     assert %Page{body: nil, opts: nil} = Store.find({c.opts.url, c.opts.scope})
-    assert :ok = StoreInspection.release_page(page)
   end
 
   test "direct stylesheet imports do not require undispatched children to become ready", c do
@@ -231,7 +228,6 @@ defmodule Crawler.Export.ProducerTest do
     assert_receive {:requested, "/child"}, 5_000
     wait(fn -> assert {:ok, %{state: :ready}} = Crawler.Export.Client.status(page.opts) end)
     assert length(manifest(c)["resources"]) == 2
-    assert :ok = StoreInspection.release_page(page)
   end
 
   for body_limit <- [nil, 1_048_576] do

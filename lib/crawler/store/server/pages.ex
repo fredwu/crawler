@@ -117,11 +117,6 @@ defmodule Crawler.Store.Server.Pages do
     {:reply, :ok, Settlements.discard(state, ref, worker)}
   end
 
-  def handle({:start_settlement, ref}, {worker, _}, state, _lease) do
-    {reply, state} = start_settlement(state, ref, worker)
-    {:reply, reply, state}
-  end
-
   def handle({:settlement_payload, ref, token, opts, receipt}, {worker, _}, state, _lease) do
     lease = opts[:execution_lease]
     candidate = state.settlements.candidates[ref]
@@ -530,30 +525,12 @@ defmodule Crawler.Store.Server.Pages do
 
       ref ->
         {reply, state} = start_settlement(state, ref, worker)
-
-        reply =
-          case reply do
-            {:ok, token, options, bytes} -> {:alias_settlement, ref, token, options, bytes}
-            :skip -> :empty
-          end
-
+        Shared.ensure_queue_ticket(state, queue)
         {:reply, reply, state}
     end
   end
 
   defp start_settlement(state, ref, worker) do
-    queue =
-      case state.settlements.candidates[ref] do
-        %{queue: queue} -> queue
-        _ -> nil
-      end
-
-    {reply, state} = enroll_settlement(state, ref, worker)
-    Shared.ensure_queue_ticket(state, queue)
-    {reply, state}
-  end
-
-  defp enroll_settlement(state, ref, worker) do
     case Settlements.start(state, ref) do
       {:ok, candidate, state} ->
         token = Process.monitor(worker)
@@ -579,13 +556,13 @@ defmodule Crawler.Store.Server.Pages do
           |> Map.put(:scheduler_claim, nil)
 
         bytes = Resources.receipt(state.resources, hd(candidate.resources)).actual
-        {{:ok, token, options, bytes}, state}
+        {{:alias_settlement, ref, token, options, bytes}, state}
 
       {:skip, scope, state} ->
-        {:skip, settle_scope_work(state, scope)}
+        {:empty, settle_scope_work(state, scope)}
 
       {:skip, state} ->
-        {:skip, state}
+        {:empty, state}
     end
   end
 

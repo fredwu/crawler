@@ -4,6 +4,7 @@ defmodule Crawler.CrawlSharedQueueTest do
   use Crawler.TestCase, async: false
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   test "a crawl that finishes keeps its pages when another scope stops", %{
     site: site,
@@ -208,8 +209,8 @@ defmodule Crawler.CrawlSharedQueueTest do
     wait(fn -> assert Registry.lookup(OPQ.Registry, owner[:queue]) == [] end)
     refute Store.find({page_a, scope_a})
     assert Store.ops_count(scope_a) == 0
-    assert Store.inflight_count(scope_a) == 0
-    assert Store.inflight_count(scope_b) == 0
+    assert StoreInspection.inflight_count(scope_a) == 0
+    assert StoreInspection.inflight_count(scope_b) == 0
     assert %Store.Page{body: "guest"} = Store.find_processed({page_b, scope_b})
     assert Store.ops_count(scope_b) == 1
     refute Crawler.running?(owner)
@@ -377,8 +378,8 @@ defmodule Crawler.CrawlSharedQueueTest do
     refute Process.alive?(owner[:queue])
     refute Crawler.running?(owner)
     refute Crawler.running?(guest)
-    assert Store.inflight_count(scope_a) == 0
-    assert Store.inflight_count(scope_b) == 0
+    assert StoreInspection.inflight_count(scope_a) == 0
+    assert StoreInspection.inflight_count(scope_b) == 0
     refute Store.find({page_a, scope_a})
     refute Store.find({page_b, scope_b})
 

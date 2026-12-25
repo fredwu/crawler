@@ -64,7 +64,6 @@ defmodule Crawler.Frontier.Core do
       group_tasks: Ring.new(),
       full_groups: Index.new(),
       completed: 0,
-      count: 0,
       reserved: 0,
       controls: 0,
       retired?: false,
@@ -77,7 +76,7 @@ defmodule Crawler.Frontier.Core do
     %{
       active: MapSet.new(),
       succeeded?: false,
-      # The page count that has this page, and the claim that earned it.
+      # The claim that earned this page its place in the page count.
       counted: nil,
       # The queues that have waiting jobs of this page, by their lowest ceiling.
       minima: Index.new(),
@@ -182,7 +181,7 @@ defmodule Crawler.Frontier.Core do
       group
       | active: MapSet.delete(group.active, claim),
         succeeded?: succeeded?,
-        counted: if(extra == 1, do: {run.count, claim}, else: group.counted)
+        counted: if(extra == 1, do: claim, else: group.counted)
     }
 
     reserved? = not group.succeeded? and MapSet.size(group.active) > 0

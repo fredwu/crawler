@@ -38,7 +38,7 @@ defmodule Crawler.Store.ExportRun.Refresh do
     key = {opts[:scope], opts.generation}
     worker = state.executions[opts.execution_lease].worker
 
-    with true <- job.kind in [:fetch, :interpret, :css_settlement],
+    with true <- job.kind in [:fetch, :css_settlement],
          %{epoch: ^epoch, failure: nil} = record <- state.exports[key],
          true <- receipt !== metadata,
          true <- Authority.resource_current?(receipt, opts.execution_lease, worker),
@@ -391,14 +391,14 @@ defmodule Crawler.Store.ExportRun.Refresh do
   defp refresh_target(state, opts, job, epoch, target, version) do
     run = {opts[:scope], opts.generation}
 
-    with true <- job.kind in [:fetch, :interpret, :css_settlement],
+    with true <- job.kind in [:fetch, :css_settlement],
          %{epoch: ^epoch, failure: nil, helper: %{phase: :admitting, targets: targets}} <-
            state.exports[run],
          %{epoch: ^epoch, selected: selected, owner: owner} <-
            state.executions[opts.execution_lease][:export_refresh],
          true <- selected[target] === version,
          %{job: canonical} <- state.scheduler.frontier.jobs[target],
-         true <- canonical.kind in [:fetch, :interpret],
+         true <- canonical.kind == :fetch,
          true <- Frontier.run_key(canonical) === run do
       case targets[target] do
         %{dirty?: true, version: ^version, refresh_owner: ^owner} -> {:ok, owner}

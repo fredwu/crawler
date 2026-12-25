@@ -123,7 +123,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     on_exit(fn -> Crawler.Queue.stop(first.queue_owner) end)
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(first.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
       refute Crawler.running?(first)
     end)
 
@@ -178,9 +178,9 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
 
     wait(fn ->
       assert %{status: :limited, reason: {:deadline, :run}} =
-               Store.target_outcome(replacement.target_handle)
+               StoreInspection.target_outcome(replacement.target_handle)
 
-      assert Store.pending_count(scope) == 0
+      assert StoreInspection.pending_count(scope) == 0
 
       assert {:ok, %{state: :limited, reason: {:deadline, :run}}} =
                Crawler.run_status(replacement)
@@ -310,10 +310,10 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
 
       wait(fn ->
         assert %{status: :limited, reason: {:deadline, unquote(kind)}} =
-                 Store.target_outcome(opts.target_handle)
+                 StoreInspection.target_outcome(opts.target_handle)
 
-        assert %{status: :succeeded} = Store.target_outcome(live.target_handle)
-        assert Store.pending_count(scope) == 0
+        assert %{status: :succeeded} = StoreInspection.target_outcome(live.target_handle)
+        assert StoreInspection.pending_count(scope) == 0
         assert_no_claims(scope)
         assert_no_claims(sibling)
       end)
@@ -348,8 +348,8 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     assert_receive :retry_attempt
 
     wait(fn ->
-      assert %{status: :failed} = Store.target_outcome(opts.target_handle)
-      assert Store.pending_count(scope) == 0
+      assert %{status: :failed} = StoreInspection.target_outcome(opts.target_handle)
+      assert StoreInspection.pending_count(scope) == 0
       assert_no_claims(scope)
     end)
 

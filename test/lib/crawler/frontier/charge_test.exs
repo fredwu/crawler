@@ -108,7 +108,7 @@ defmodule Crawler.Frontier.ChargeTest do
     state =
       Enum.reduce(1..5_000, state, fn n, state ->
         {opts, prepared} = request(c, n, Map.merge(limits, page.(n)))
-        {:accepted, _target, state} = Scheduler.admit(state, opts, prepared)
+        {:accepted, _target, state} = Scheduler.admit(state, opts, prepared, :fetch)
         state
       end)
 
@@ -205,7 +205,7 @@ defmodule Crawler.Frontier.ChargeTest do
 
       state =
         Enum.reduce(requests, Scheduler.new(), fn {opts, prepared}, state ->
-          {:accepted, _target, state} = Scheduler.admit(state, opts, prepared)
+          {:accepted, _target, state} = Scheduler.admit(state, opts, prepared, :fetch)
           state
         end)
 
@@ -225,9 +225,9 @@ defmodule Crawler.Frontier.ChargeTest do
     test "is not used by a job that differs in most of its bytes", c do
       [one, two] = for n <- 1..2, do: %{req_options: [headers: [{"x-#{n}", big(n)}]]}
       {opts, prepared} = request(c, 1, one)
-      {:accepted, _, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:accepted, _, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
       {opts, prepared} = request(c, 2, two)
-      {:accepted, target, state} = Scheduler.admit(state, opts, prepared)
+      {:accepted, target, state} = Scheduler.admit(state, opts, prepared, :fetch)
       assert [{_, _, _, 1}, {_, _, _, 1}] = run(state, c).copies
       assert Job.options(state.frontier.jobs[target].job) === opts
     end
@@ -423,7 +423,9 @@ defmodule Crawler.Frontier.ChargeTest do
   end
 
   defp finish(state, claim) do
-    {:ok, state} = Scheduler.complete(state, claim, Crawler.Job.Outcome.new(:succeeded))
+    {:ok, state} =
+      Scheduler.complete(state, claim, Crawler.Job.Outcome.new(:succeeded), :completion)
+
     Scheduler.release(state, claim)
   end
 
@@ -449,7 +451,7 @@ defmodule Crawler.Frontier.ChargeTest do
     Enum.reduce(range, state, fn n, state ->
       url = "https://charge.test/shared/#{n}"
       opts = opts |> Map.merge(@many) |> Map.put(:url, url) |> copy()
-      {:accepted, _target, state} = Scheduler.admit(state, opts, copy(prepared))
+      {:accepted, _target, state} = Scheduler.admit(state, opts, copy(prepared), :fetch)
       state
     end)
   end
@@ -460,7 +462,7 @@ defmodule Crawler.Frontier.ChargeTest do
   defp admit(state, c, range) do
     Enum.reduce(range, state, fn n, state ->
       {opts, prepared} = request(c, n)
-      {:accepted, _target, state} = Scheduler.admit(state, opts, prepared)
+      {:accepted, _target, state} = Scheduler.admit(state, opts, prepared, :fetch)
       state
     end)
   end

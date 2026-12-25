@@ -170,7 +170,7 @@ defmodule Crawler.Store.ResourceChargeTest do
       executor = :c.pid(0, state.next, 2)
 
       {{:ok, arena}, ledger, effects} =
-        Resources.acquire(state.ledger, received(run), lease, executor, 8_192)
+        Resources.acquire(state.ledger, received(run), lease, executor, 8_192, %{})
 
       effects(
         %{

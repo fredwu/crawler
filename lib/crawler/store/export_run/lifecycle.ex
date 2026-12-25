@@ -39,9 +39,6 @@ defmodule Crawler.Store.ExportRun.Lifecycle do
   ]
   @document_tags [nil, "a", "area", "iframe", "frame", "object", "embed", "meta", "form"]
 
-  # Other jobs have no page, whatever options they have.
-  @page_kinds [:fetch, :interpret]
-
   # What these elements have is a document or a picture, which the response says.
   @embedding_tags ["iframe", "frame", "object", "embed"]
 
@@ -157,7 +154,7 @@ defmodule Crawler.Store.ExportRun.Lifecycle do
   """
   def reserve_settlement(state, run, target) do
     with %{failure: nil, helper: %{phase: :admitting} = helper} = record <- state.exports[run],
-         %{job: %{kind: kind} = job} when kind in [:fetch, :interpret] <-
+         %{job: %{kind: :fetch} = job} <-
            state.scheduler.frontier.jobs[target],
          false <-
            Map.has_key?(helper.manifest.targets, target) or Map.has_key?(record.settling, target),
@@ -326,7 +323,7 @@ defmodule Crawler.Store.ExportRun.Lifecycle do
   def arm(state, opts, job, epoch) do
     key = {opts[:scope], opts.generation}
 
-    with true <- job.kind in [:fetch, :interpret],
+    with true <- job.kind == :fetch,
          %{epoch: ^epoch, failure: nil, helper: %{phase: :admitting} = helper} = record <-
            state.exports[key],
          # A later CSS revision can dirty a staged row again; refresh settles it before close.
@@ -357,7 +354,7 @@ defmodule Crawler.Store.ExportRun.Lifecycle do
 
   defp automatic_run_pending?(%{automatic: options, failure: nil, retired?: false} = record)
        when not is_nil(options),
-       do: record.helper.manifest.state not in [:ready, :failed, :cancelled]
+       do: record.helper.manifest.state != :ready
 
   defp automatic_run_pending?(_record), do: false
 
@@ -637,7 +634,7 @@ defmodule Crawler.Store.ExportRun.Lifecycle do
     do: if(Job.option(job, :html_tag) in @document_tags, do: :document, else: :asset)
 
   @doc "Records that a document of the run succeeded or failed."
-  def document(state, _key, %{kind: kind}, _outcome) when kind not in @page_kinds, do: state
+  def document(state, _key, %{kind: kind}, _outcome) when kind != :fetch, do: state
 
   def document(state, _key, _job, %{reason: :control_document}), do: state
 

@@ -4,6 +4,8 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
+  alias Crawler.StoreInspection
 
   defmodule Parser do
     def parse(%Crawler.Store.Page{} = page) do
@@ -142,8 +144,8 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       OPQ.resume(context.queue)
 
       wait(fn ->
-        assert %{status: outcome} = Store.target_outcome(classic.target_handle)
-        assert %{status: ^outcome} = Store.target_outcome(module.target_handle)
+        assert %{status: outcome} = StoreInspection.target_outcome(classic.target_handle)
+        assert %{status: ^outcome} = StoreInspection.target_outcome(module.target_handle)
         assert outcome == if(status == 200, do: :succeeded, else: :failed)
       end)
 
@@ -184,11 +186,11 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
     assert {:ok, first} = Crawler.crawl(url, options(context, adapter))
 
     wait(fn ->
-      assert %{status: :failed} = Store.target_outcome(first.target_handle)
+      assert %{status: :failed} = StoreInspection.target_outcome(first.target_handle)
       state = :sys.get_state(Store)
       assert state.scheduler.claims == %{}
-      assert Store.pending_count(context.scope) == 0
-      assert Store.inflight_count(context.scope) == 0
+      assert StoreInspection.pending_count(context.scope) == 0
+      assert StoreInspection.inflight_count(context.scope) == 0
       assert Map.get(state.scheduler.notification_runs, {context.scope, first.generation}, 0) == 0
     end)
 
@@ -200,11 +202,11 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
     assert retry.target_handle != first.target_handle
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(retry.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(retry.target_handle)
       assert :sys.get_state(Store).scheduler.claims == %{}
     end)
 
-    assert %{status: :failed} = Store.target_outcome(first.target_handle)
+    assert %{status: :failed} = StoreInspection.target_outcome(first.target_handle)
     assert Agent.get(calls, & &1) == 2
     assert Store.ops_count(context.scope) == 1
   end
@@ -296,9 +298,17 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       Keyword.update!(opts, :req_options, &Keyword.put(&1, :headers, [{"x-variant", "second"}]))
 
     assert {:ok, second} = Crawler.crawl("https://representation.test/overlap", second_opts)
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(second.target_handle) end)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(second.target_handle)
+    end)
+
     send(executor, :continue_variant)
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(first.target_handle) end)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
+    end)
+
     assert_receive {:interpreted, :module, "first"}
     assert_receive {:interpreted, :module, "second"}
     assert Store.ops_count(context.scope) == 1
@@ -334,8 +344,11 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
     assert :ok = Crawler.QueueTicketHelpers.attach(context.queue, opts.max_queue_tickets)
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
     prepared = %{prepared | context: %{prepared.context | opaque?: true}}
-    assert {:ok, first} = Store.admit_job(opts, prepared, :fetch)
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(first.target_handle) end)
+    assert {:ok, first} = Store.admit_job(opts, prepared, :fetch, :reference)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
+    end)
 
     wait(fn ->
       assert :sys.get_state(Store).scheduler.claims == %{}
@@ -343,10 +356,19 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
     end)
 
     assert {:ok, second} =
-             Store.admit_job(Map.put(first, :javascript_goal, :module), prepared, :fetch)
+             Store.admit_job(
+               Map.put(first, :javascript_goal, :module),
+               prepared,
+               :fetch,
+               :reference
+             )
 
     assert second.target_handle != first.target_handle
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(second.target_handle) end)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(second.target_handle)
+    end)
+
     assert_receive {:private_transport, 1}
     assert_receive {:private_transport, 2}
     assert_receive {:interpreted, :script, "attempt 1"}
@@ -389,25 +411,36 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
     assert prepared.context.opaque?
     OPQ.pause(context.queue)
     assert {:paused, _, _} = OPQ.info(context.queue)
-    assert {:ok, first} = Store.admit_job(opts, prepared, :fetch)
+    assert {:ok, first} = Store.admit_job(opts, prepared, :fetch, :reference)
 
     assert {:ok, pending} =
-             Store.admit_job(Map.put(first, :javascript_goal, :module), prepared, :fetch)
+             Store.admit_job(
+               Map.put(first, :javascript_goal, :module),
+               prepared,
+               :fetch,
+               :reference
+             )
 
     OPQ.resume(context.queue)
 
     wait(fn ->
-      assert %{status: :rejected} = Store.target_outcome(first.target_handle)
-      assert %{status: :succeeded} = Store.target_outcome(pending.target_handle)
+      assert %{status: :rejected} = StoreInspection.target_outcome(first.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(pending.target_handle)
       assert :sys.get_state(Store).scheduler.claims == %{}
       assert Crawler.Frontier.Ring.size(:sys.get_state(Store).scheduler.outcomes) == 0
     end)
 
     assert_receive {:interpreted, :module, "attempt 2"}
-    assert {:ok, late} = Store.admit_job(Map.put(first, :html_tag, "img"), prepared, :fetch)
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(late.target_handle) end)
+
+    assert {:ok, late} =
+             Store.admit_job(Map.put(first, :html_tag, "img"), prepared, :fetch, :reference)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(late.target_handle)
+    end)
+
     assert Agent.get(calls, & &1) == 3
-    assert %{status: :rejected} = Store.target_outcome(first.target_handle)
+    assert %{status: :rejected} = StoreInspection.target_outcome(first.target_handle)
     assert Store.ops_count(context.scope) == 1
     wait(fn -> assert :sys.get_state(Store).scheduler.claims == %{} end)
   end
@@ -416,7 +449,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
        context do
     generation = Store.generation(context.scope)
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       context.scope,
       "https://representation.test/private",
       ["id=A; Path=/private; Secure"],
@@ -452,9 +485,11 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
         Keyword.put(opts, :javascript_goal, :script)
       )
 
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(first.target_handle) end)
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
+    end)
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       context.scope,
       "https://representation.test/private",
       ["id=B; Path=/private; Secure"],
@@ -467,7 +502,10 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
         Keyword.put(opts, :javascript_goal, :module)
       )
 
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(second.target_handle) end)
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(second.target_handle)
+    end)
+
     calls = Enum.reverse(Agent.get(calls, & &1))
     assert calls == [{"/start", nil}, {"/private", "id=A"}, {"/start", nil}, {"/private", "id=B"}]
     assert Store.ops_count(context.scope) == 1
@@ -522,7 +560,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       generation = Store.generation(context.scope)
 
       assert :ok =
-               Store.save_cookies(
+               StoreCookieHelpers.save_cookies(
                  context.scope,
                  "https://representation.test/private",
                  ["id=A; Path=/private; Secure"],
@@ -567,7 +605,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       assert_receive {:cap_transport, executor}
 
       assert :ok =
-               Store.save_cookies(
+               StoreCookieHelpers.save_cookies(
                  context.scope,
                  "https://representation.test/private",
                  ["id=B; Path=/private; Secure"],
@@ -577,10 +615,10 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       send(executor, :continue_cap)
 
       wait(fn ->
-        assert %{status: :succeeded} = Store.target_outcome(first.target_handle)
+        assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
 
         assert %{status: :limited, reason: {:limit, :max_representations}} =
-                 Store.target_outcome(waiting.target_handle)
+                 StoreInspection.target_outcome(waiting.target_handle)
 
         state = :sys.get_state(Store)
         representations = run_representations(state.scheduler.frontier, run)
@@ -593,7 +631,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
         assert state.scheduler.representations[representation].owner == first.target_handle
         assert state.scheduler.claims == %{}
         assert state.scopes[context.scope].reported_limit == {:limit, :max_representations}
-        assert Store.pending_count(context.scope) == 0
+        assert StoreInspection.pending_count(context.scope) == 0
       end)
 
       assert Agent.get(calls, & &1) == 1
@@ -608,7 +646,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       parent = self()
       generation = Store.generation(context.scope)
 
-      Store.save_cookies(
+      StoreCookieHelpers.save_cookies(
         context.scope,
         "https://representation.test/private",
         ["id=A; Path=/private; Secure"],
@@ -659,7 +697,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       OPQ.resume(context.queue)
       assert_receive {:initial_transport, executor}
 
-      Store.save_cookies(
+      StoreCookieHelpers.save_cookies(
         context.scope,
         "https://representation.test/private",
         ["id=B; Path=/private; Secure"],
@@ -669,9 +707,9 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       send(executor, :continue)
 
       wait(fn ->
-        assert %{status: first_outcome} = Store.target_outcome(first.target_handle)
+        assert %{status: first_outcome} = StoreInspection.target_outcome(first.target_handle)
         assert first_outcome == if(first_status == 200, do: :succeeded, else: :rejected)
-        assert %{status: :succeeded} = Store.target_outcome(waiting.target_handle)
+        assert %{status: :succeeded} = StoreInspection.target_outcome(waiting.target_handle)
       end)
 
       assert Agent.get(calls, & &1) == 2
@@ -701,7 +739,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
 
       for {site, value} <- [{"https://first.test", "one"}, {"https://second.test", "two"}] do
         assert :ok =
-                 Store.save_cookies(
+                 StoreCookieHelpers.save_cookies(
                    context.scope,
                    url,
                    ["id=#{value}; Secure; SameSite=None; Partitioned; Path=/"],
@@ -740,7 +778,11 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
           |> Keyword.update!(:req_options, &Keyword.put(&1, :headers, [{"x-variant", header}]))
 
         assert {:ok, target} = Crawler.crawl(url, opts)
-        wait(fn -> assert %{status: :succeeded} = Store.target_outcome(target.target_handle) end)
+
+        wait(fn ->
+          assert %{status: :succeeded} = StoreInspection.target_outcome(target.target_handle)
+        end)
+
         assert_receive {:variant_transport, ^expected}
         assert_receive {:interpreted, :module, ^expected}
       end
@@ -807,12 +849,12 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
     send(executor, :release_first)
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(y.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(y.target_handle)
 
       assert %{status: :limited, reason: {:limit, :max_pages}} =
-               Store.target_outcome(owner.target_handle)
+               StoreInspection.target_outcome(owner.target_handle)
 
-      assert %{status: :succeeded} = Store.target_outcome(waiter.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(waiter.target_handle)
       assert :sys.get_state(Store).scheduler.claims == %{}
     end)
 
@@ -877,14 +919,14 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
 
     wait(fn ->
       assert %{status: :cancelled, reason: :queue_retired} =
-               Store.target_outcome(owner.target_handle)
+               StoreInspection.target_outcome(owner.target_handle)
     end)
 
-    assert Store.target_outcome(waiter.target_handle) == nil
+    assert StoreInspection.target_outcome(waiter.target_handle) == nil
     OPQ.resume(sibling)
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(waiter.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(waiter.target_handle)
       assert :sys.get_state(Store).scheduler.claims == %{}
     end)
 
@@ -970,8 +1012,8 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       :erlang.trace_pattern({:timer, :sleep, 1}, false, [])
 
       wait(fn ->
-        assert %{status: :failed} = Store.target_outcome(owner.target_handle)
-        assert %{status: :succeeded} = Store.target_outcome(waiter.target_handle)
+        assert %{status: :failed} = StoreInspection.target_outcome(owner.target_handle)
+        assert %{status: :succeeded} = StoreInspection.target_outcome(waiter.target_handle)
         assert :sys.get_state(Store).scheduler.claims == %{}
       end)
 
@@ -981,7 +1023,10 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
                  opts ++ [javascript_goal: :module, html_tag: "img"]
                )
 
-      wait(fn -> assert %{status: :succeeded} = Store.target_outcome(late.target_handle) end)
+      wait(fn ->
+        assert %{status: :succeeded} = StoreInspection.target_outcome(late.target_handle)
+      end)
+
       assert_receive {:backoff_transport, 1}
       assert_receive {:backoff_transport, 2}
       refute_received {:backoff_transport, _}
@@ -1038,11 +1083,11 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       assert {:ok, waiter} = Crawler.crawl(direct.url, opts ++ [javascript_goal: :module])
       send(executor, :fail_locally)
       assert {:error, {unquote(failure), _}} = Task.await(task)
-      assert %{status: :failed} = Store.target_outcome(owner)
+      assert %{status: :failed} = StoreInspection.target_outcome(owner)
       OPQ.resume(context.queue)
 
       wait(fn ->
-        assert %{status: :succeeded} = Store.target_outcome(waiter.target_handle)
+        assert %{status: :succeeded} = StoreInspection.target_outcome(waiter.target_handle)
         assert :sys.get_state(Store).scheduler.claims == %{}
       end)
 

@@ -63,15 +63,6 @@ defmodule Crawler.Store.Server.Scopes do
     {:reply, State.generation(state, scope), state}
   end
 
-  def handle({:ops_inc, scope, generation, queue}, _from, state, lease) do
-    state =
-      if Shared.current_work?(state, lease, scope, generation, queue),
-        do: Shared.count_page(State.ensure_scope(state, scope), scope),
-        else: state
-
-    {:reply, :ok, state}
-  end
-
   def handle({:ops_count, scope}, _from, state, _lease) do
     {:reply, State.ops(state, scope), state}
   end
@@ -80,22 +71,10 @@ defmodule Crawler.Store.Server.Scopes do
     {:reply, State.ops_count(state), state}
   end
 
-  def handle(:ops_reset, _from, state, _lease) do
-    state = %{state | scheduler: Crawler.Store.Scheduler.reset_completed(state.scheduler)}
-    {:reply, :ok, Shared.schedule_frontier(state)}
-  end
-
   def handle({:finish_claim, token, reason}, {worker, _tag}, state, lease) do
     state = Pages.note_claim_limit(state, lease, token, worker, reason)
     {:reply, :ok, Pages.release_claim(state, token, worker)}
   end
-
-  def handle({:inflight_count, scope}, _from, state, _lease) do
-    {:reply, Shared.frontier_count(state, scope, :inflight), state}
-  end
-
-  def handle({:pending_count, scope}, _from, state, _lease),
-    do: {:reply, pending(state, scope), state}
 
   def handle({:working?, scope}, _from, state, _lease) do
     working? =
@@ -103,31 +82,6 @@ defmodule Crawler.Store.Server.Scopes do
         unsettled?(state, scope)
 
     {:reply, working?, state}
-  end
-
-  def handle({:note_enqueued, scope, generation, queue}, _from, state, _lease) do
-    if not is_nil(generation) and State.current?(state, scope, generation) and
-         Shared.queue_available?(state, queue) do
-      state =
-        state
-        |> Shared.monitor_queue(queue)
-        |> State.note_enqueued(scope, queue)
-        |> Authority.sync()
-
-      {:reply, :ok, state}
-    else
-      {:reply, {:error, :stale}, state}
-    end
-  end
-
-  def handle({:finish_work, scope, generation, queue}, _from, state, lease) do
-    if Shared.current_work?(state, lease, scope, generation, queue) do
-      state = state |> State.finish_work(scope, queue) |> Pages.settle_scope_work(scope)
-
-      {:reply, :ok, state}
-    else
-      {:reply, {:error, :stale}, state}
-    end
   end
 
   def handle({:attach_owner, feeder, owner, scope}, _from, state, _lease) do

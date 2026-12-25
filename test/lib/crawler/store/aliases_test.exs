@@ -1,8 +1,8 @@
 defmodule Crawler.Store.AliasesTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
-
   alias Crawler.StoreInspection
 
   import Crawler.TestHelpers, only: [unique_scope: 1]
@@ -11,10 +11,10 @@ defmodule Crawler.Store.AliasesTest do
     scope = unique_scope("alias-ownership")
     generation = Store.generation(scope)
     queue = self()
-    :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    claim = QueuedJobHelpers.claim_queued(scope, generation, queue)
     on_exit(fn -> Store.drop_scope(scope) end)
 
-    %{scope: scope, generation: generation, queue: queue}
+    %{scope: scope, generation: generation, queue: queue, claim: claim}
   end
 
   test "reuses an unprocessed page only after its canonical requested claim finishes", context do
@@ -134,8 +134,8 @@ defmodule Crawler.Store.AliasesTest do
       Store.drop_scope(float_scope)
     end)
 
-    assert :ok = StoreInspection.note_enqueued(integer_scope, integer_generation, context.queue)
-    assert :ok = StoreInspection.note_enqueued(float_scope, float_generation, context.queue)
+    QueuedJobHelpers.claim_queued(integer_scope, integer_generation, context.queue)
+    QueuedJobHelpers.claim_queued(float_scope, float_generation, context.queue)
     assert {:ok, _} = Store.add({url, float_scope}, float_generation, context.queue)
     worker = start_claim(integer_context, url)
 
@@ -163,7 +163,7 @@ defmodule Crawler.Store.AliasesTest do
     original = Store.find(key)
     assert is_reference(original.target_handle)
     assert original.body == "ORIGINAL LANDING"
-    assert Store.target_outcome(original.target_handle) == nil
+    assert StoreInspection.target_outcome(original.target_handle) == nil
     send(source, {:acquire, key})
     assert_receive {:alias_acquired, ^source, :reused}
     locked = Store.find(key)
@@ -175,8 +175,8 @@ defmodule Crawler.Store.AliasesTest do
     assert Store.find_processed(key)
     refute Crawler.Store.Aliases.completed?(:sys.get_state(Store), key)
     finish_claim(source, Crawler.Job.Outcome.new(:succeeded))
-    assert %{status: :succeeded} = Store.target_outcome(locked.alias_owner)
-    assert Store.target_outcome(original.target_handle) == nil
+    assert %{status: :succeeded} = StoreInspection.target_outcome(locked.alias_owner)
+    assert StoreInspection.target_outcome(original.target_handle) == nil
     page = Store.find_processed(key)
     assert page.alias_owner === locked.alias_owner
     assert page.target_handle === original.target_handle
@@ -197,7 +197,7 @@ defmodule Crawler.Store.AliasesTest do
       assert Crawler.Store.State.page_owner(:sys.get_state(Store), key) == {:owned, context.queue}
       outcome = Crawler.Job.Outcome.new(unquote(status), unquote(Macro.escape(reason)))
       finish_claim(landing, outcome)
-      assert Store.target_outcome(original.target_handle) == outcome
+      assert StoreInspection.target_outcome(original.target_handle) == outcome
       assert Store.find_processed(key) === original
       refute Crawler.Store.Aliases.completed?(:sys.get_state(Store), key)
       assert Crawler.Store.State.page_owner(:sys.get_state(Store), key) == {:owned, context.queue}
@@ -208,14 +208,14 @@ defmodule Crawler.Store.AliasesTest do
       assert is_reference(reacquired.alias_owner)
       assert reacquired.target_handle === original.target_handle
       assert reacquired.body === original.body
-      assert Store.target_outcome(original.target_handle) == outcome
+      assert StoreInspection.target_outcome(original.target_handle) == outcome
       assert Crawler.Store.State.page_owner(:sys.get_state(Store), key) == {:owned, context.queue}
       refute Crawler.Store.Aliases.completed?(:sys.get_state(Store), key)
 
       send(source, {:rollback, key, false})
       assert_receive {:rolled_back, ^source}
       assert Store.find_processed(key) === original
-      assert Store.target_outcome(original.target_handle) == outcome
+      assert StoreInspection.target_outcome(original.target_handle) == outcome
       finish_claim(source)
     end
   end
@@ -230,14 +230,13 @@ defmodule Crawler.Store.AliasesTest do
 
     on_exit(fn -> Process.exit(owner, :kill) end)
     key = {"http://example.com/other-queue", context.scope}
-    assert :ok = StoreInspection.note_enqueued(context.scope, context.generation, owner)
+    assert :ok = QueuedJobHelpers.admit_queued(context.scope, context.generation, owner)
     assert {:ok, _} = Store.add(key, context.generation, owner)
 
     assert {:ok, :skip} = Store.register_alias(key, context.generation, context.queue)
     assert Store.find(key)
 
-    assert :ok =
-             StoreInspection.finish_work(context.scope, context.generation, context.queue)
+    assert :ok = QueuedJobHelpers.finish_claim(context.claim)
 
     assert Store.find(key)
   end
@@ -285,7 +284,7 @@ defmodule Crawler.Store.AliasesTest do
             executor -> {executor, Crawler.Job.Outcome.new(:failed, :fixture_finished)}
           end
 
-        :ok = Store.complete_job(claim, outcome)
+        :ok = Store.complete_job(claim, outcome, :completion)
         send(parent, {:claim_finished, executor})
       end)
 
@@ -307,7 +306,7 @@ defmodule Crawler.Store.AliasesTest do
       |> Crawler.Options.assign_defaults()
 
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
-    assert {:ok, admitted} = Store.admit_job(opts, prepared)
+    assert {:ok, admitted} = Store.admit_job(opts, prepared, :fetch, :reference)
     admitted
   end
 
@@ -337,7 +336,7 @@ defmodule Crawler.Store.AliasesTest do
       {:complete_requested, body} ->
         key = {context.url, context.scope}
         :stored = Store.add_page_data(key, body, context)
-        :ok = Store.complete_page(key, context.generation, context.queue)
+        :ok = Store.complete_page(key, context.generation, context.queue, nil, true)
         send(parent, {:requested_completed, self()})
         await_finish(parent, context)
 

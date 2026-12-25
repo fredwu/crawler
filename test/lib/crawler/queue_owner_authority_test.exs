@@ -2,6 +2,7 @@ defmodule Crawler.QueueOwnerAuthorityTest do
   use Crawler.TestCase, async: true
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   for target <- [:creator, :other] do
     test "copied options borrowing the #{target} queue cannot stop either creator", context do
@@ -52,7 +53,7 @@ defmodule Crawler.QueueOwnerAuthorityTest do
     assert Process.alive?(worker)
     assert Process.alive?(fresh.queue)
     assert Process.alive?(fresh.queue_owner)
-    assert Store.target_outcome(fresh.target_handle) == nil
+    assert StoreInspection.target_outcome(fresh.target_handle) == nil
     send(worker, :release_parser)
     await_idle(fresh)
     assert Store.find_processed({fresh_url, scope}).body == "FRESH"
@@ -118,8 +119,8 @@ defmodule Crawler.QueueOwnerAuthorityTest do
     assert Store.generation(creator_scope) == creator[:generation]
     refute Store.generation(guest_scope) == guest[:generation]
     refute Store.current?(guest_scope, guest[:generation])
-    assert Store.inflight_count(creator_scope) == 1
-    assert Store.inflight_count(other_scope) == 1
+    assert StoreInspection.inflight_count(creator_scope) == 1
+    assert StoreInspection.inflight_count(other_scope) == 1
     assert Store.find({url <> "/authority/creator", creator_scope})
     assert Store.find({url <> "/authority/other", other_scope})
     refute Store.find({url <> "/authority/guest", guest_scope})
@@ -133,8 +134,8 @@ defmodule Crawler.QueueOwnerAuthorityTest do
     assert Store.find_processed({url <> "/authority/guest-progress", guest_scope})
     assert :ok = Crawler.stop(progress)
     assert Process.alive?(queue)
-    assert Store.inflight_count(creator_scope) == 1
-    assert Store.inflight_count(other_scope) == 1
+    assert StoreInspection.inflight_count(creator_scope) == 1
+    assert StoreInspection.inflight_count(other_scope) == 1
 
     send(creator_handler, :release)
     send(other_handler, :release)

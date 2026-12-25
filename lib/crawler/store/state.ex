@@ -1,7 +1,6 @@
 defmodule Crawler.Store.State do
   @moduledoc false
 
-  alias Crawler.Store.CookieProof
   alias Crawler.Store.Scope
   alias Crawler.Store.Work
 
@@ -177,18 +176,11 @@ defmodule Crawler.Store.State do
     |> Enum.reduce(0, &(&2 + &1.pending))
   end
 
-  defp increment_pending(state, scope, queue),
+  def note_enqueued(state, scope, queue),
     do: update_work(state, scope, queue, &%{&1 | pending: &1.pending + 1})
 
-  defp decrement_pending(state, scope, queue),
+  def finish_work(state, scope, queue),
     do: update_work(state, scope, queue, &%{&1 | pending: max(&1.pending - 1, 0)})
-
-  def work_pending?(state, scope, queue),
-    do: Map.get(get_scope(state, scope).work, queue, %Work{}).pending > 0
-
-  def note_enqueued(state, scope, queue), do: increment_pending(state, scope, queue)
-
-  def finish_work(state, scope, queue), do: decrement_pending(state, scope, queue)
 
   def track_page(state, {_, scope} = key, queue) do
     update_work(state, scope, queue, &%{&1 | pages: MapSet.put(&1.pages, key)})
@@ -262,13 +254,6 @@ defmodule Crawler.Store.State do
          cookie_bytes:
            state.cookie_bytes - Crawler.Cookies.Jar.retained_cost(state.cookies[scope])
      }}
-  end
-
-  def cookie_header(state, scope, url, generation, context) do
-    case CookieProof.snapshot(state, scope, url, generation, context, :unbound) do
-      {{:ok, header, _}, state} -> {header, state}
-      _ -> {nil, state}
-    end
   end
 
   def claim_robots(state, scope, origin, from, pid, queue, user_agent) do

@@ -54,8 +54,6 @@ defmodule Crawler.Store.Authority do
   The client-side form of the Store's work check. A `nil` generation or queue
   matches any, and with `lease` the work must also be that execution's own.
   """
-  def work_current?(scope, generation, queue, lease \\ nil)
-
   def work_current?(scope, generation, queue, nil), do: work_open?(scope, generation, queue)
 
   def work_current?(scope, generation, queue, lease) do

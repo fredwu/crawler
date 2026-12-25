@@ -1,6 +1,7 @@
 defmodule Crawler.Store.SettlementTest do
   use Crawler.TestCase, async: true
 
+  alias Crawler.QueuedJobHelpers
   alias Crawler.SettlementClaimHelpers
 
   alias Crawler.Queue
@@ -143,11 +144,12 @@ defmodule Crawler.Store.SettlementTest do
     [rig] = queued_fallbacks(context, 1)
     receipts = candidate(rig).resources
     ticket = assert_queued_ticket(context, [rig])
+    %{ref: ref, source_opts: %{queue: queue}} = rig
     observer = self()
 
     actor =
       spawn(fn ->
-        assert {:ok, token, _options, bytes} = StoreInspection.start_settlement(rig.ref)
+        assert {:alias_settlement, ^ref, token, _options, bytes} = Store.checkout_job(queue)
         send(observer, {:settlement_issued, self(), token, bytes})
 
         receive do
@@ -176,7 +178,7 @@ defmodule Crawler.Store.SettlementTest do
     assert candidate(rig).status == {:running, token}
     assert Crawler.Store.Claims.owned?(state.claims, token, actor)
     assert_no_queued_settlements(state, context.scope)
-    assert Store.pending_count(context.scope) == 1
+    assert StoreInspection.pending_count(context.scope) == 1
 
     for receipt <- receipts do
       assert Map.has_key?(state.resources.receipts, receipt)
@@ -301,11 +303,12 @@ defmodule Crawler.Store.SettlementTest do
   test "only the issued fallback owner can report a limit in its current generation", context do
     [rig] = queued_fallbacks(context, 1)
     receipts = candidate(rig).resources
+    %{ref: ref, source_opts: %{queue: queue}} = rig
     observer = self()
 
     actor =
       spawn(fn ->
-        assert {:ok, token, _options, _bytes} = StoreInspection.start_settlement(rig.ref)
+        assert {:alias_settlement, ^ref, token, _options, _bytes} = Store.checkout_job(queue)
         send(observer, {:settlement_issued, self(), token})
 
         receive do
@@ -326,7 +329,7 @@ defmodule Crawler.Store.SettlementTest do
     assert state.claims.active[token] == claim
     assert candidate(rig).status == {:running, token}
     assert state.scopes[context.scope].reported_limit == nil
-    assert Store.pending_count(context.scope) == 1
+    assert StoreInspection.pending_count(context.scope) == 1
 
     generation = Store.drop_scope(context.scope)
     refute generation == context.generation
@@ -394,7 +397,7 @@ defmodule Crawler.Store.SettlementTest do
     assert source_outcome(rig) == nil
     finish_landing(rig)
     assert candidate(rig).status == :waiting
-    assert :skip = StoreInspection.start_settlement(rig.ref)
+    assert :empty = Store.checkout_job(context.queue)
     OPQ.resume(context.queue)
     refute_receive {:fallback_stored, _}
 
@@ -429,7 +432,7 @@ defmodule Crawler.Store.SettlementTest do
     assert_receive {:landing_completed, ^previous_worker}
     finish_local_landing(previous, :succeeded)
     assert Store.find_processed({source, context.scope})
-    assert %{status: :succeeded} = Store.target_outcome(previous.target)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(previous.target)
     assert Store.ops_count(context.scope) == 1
 
     context =
@@ -480,7 +483,7 @@ defmodule Crawler.Store.SettlementTest do
     key = {rig.landing, context.scope}
     assert %Crawler.Store.Page{processed: nil} = Store.find(key)
     assert Crawler.Store.State.page_owner(:sys.get_state(Store), key) == {:owned, context.queue}
-    assert Store.pending_count(context.scope) == 1
+    assert StoreInspection.pending_count(context.scope) == 1
     send(callback, :release_fallback)
     assert_receive {:fallback_stored, "FALLBACK"}
     await_idle(rig.source_opts)
@@ -590,17 +593,17 @@ defmodule Crawler.Store.SettlementTest do
                Store.find({landing, context.scope})
 
       assert target == local.target
-      assert Store.target_outcome(target) == nil
+      assert StoreInspection.target_outcome(target) == nil
       publish_source(rig, :succeeded)
       assert source_outcome(rig).status == :succeeded
       assert candidate(rig).status == :waiting
-      assert :skip = StoreInspection.start_settlement(rig.ref)
+      assert :empty = Store.checkout_job(context.queue)
       assert candidate(rig).status == :waiting
       OPQ.resume(context.queue)
       refute_receive {:fallback_stored, _}
       finish_local_landing(local, unquote(status))
       assert_landing_result(unquote(status), rig)
-      assert %{status: unquote(status)} = Store.target_outcome(local.target)
+      assert %{status: unquote(status)} = StoreInspection.target_outcome(local.target)
       assert Store.find_processed({landing, context.scope})
       assert_released(receipts)
       assert_idle(context.scope)
@@ -615,9 +618,9 @@ defmodule Crawler.Store.SettlementTest do
     finish_landing(rig)
     assert candidate(rig).status == :queued
     next = claim_worker(Map.put(rig.target_opts, :javascript_goal, :module))
-    assert :skip = StoreInspection.start_settlement(rig.ref)
+    assert :empty = Store.checkout_job(context.queue)
     assert candidate(rig).status == :waiting
-    assert Store.pending_count(context.scope) == 2
+    assert StoreInspection.pending_count(context.scope) == 2
     finish_worker(next)
     assert candidate(rig).status == :queued
     OPQ.resume(context.queue)
@@ -651,7 +654,8 @@ defmodule Crawler.Store.SettlementTest do
       )
 
     other = Queue.feeder(other_owner)
-    assert :ok = StoreInspection.note_enqueued(context.scope, context.generation, other)
+    OPQ.pause(other)
+    assert :ok = QueuedJobHelpers.admit_queued(context.scope, context.generation, other)
     assert {:ok, _} = Store.add({rig.landing, context.scope}, context.generation, other)
 
     Store.add_page_data({rig.landing, context.scope}, "OTHER", %{
@@ -660,10 +664,10 @@ defmodule Crawler.Store.SettlementTest do
       queue: other
     })
 
-    assert :skip = StoreInspection.start_settlement(rig.ref)
+    assert :empty = Store.checkout_job(context.queue)
     assert Store.find({rig.landing, context.scope}).body == "OTHER"
     assert candidate(rig).status == :waiting
-    assert :ok = StoreInspection.finish_work(context.scope, context.generation, other)
+    assert :ok = QueuedJobHelpers.finish_queued(other)
     assert candidate(rig).status == :queued
     OPQ.resume(context.queue)
     await_idle(rig.source_opts)
@@ -686,7 +690,7 @@ defmodule Crawler.Store.SettlementTest do
     rig = retain_fallback(context, queue)
     finish_source(rig)
     source = candidate(rig).opts.target_handle
-    assert %{status: :succeeded} = Store.target_outcome(source)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(source)
     Process.exit(context.queue, :kill)
     wait(fn -> assert candidate(rig).status == :queued end)
     assert Store.generation(context.scope) == context.generation
@@ -703,8 +707,8 @@ defmodule Crawler.Store.SettlementTest do
     finish_source(rig)
     Process.exit(queue, :kill)
     wait(fn -> assert scope_candidates(:sys.get_state(Store), context.scope) == %{} end)
-    assert Store.inflight_count(context.scope) == 1
-    assert Store.pending_count(context.scope) == 1
+    assert StoreInspection.inflight_count(context.scope) == 1
+    assert StoreInspection.pending_count(context.scope) == 1
     assert Store.find({rig.landing, context.scope})
     finish_landing(rig)
     refute Store.find({rig.landing, context.scope})
@@ -763,8 +767,8 @@ defmodule Crawler.Store.SettlementTest do
     refute_receive {:fallback_stored, _}
     assert candidate(current) == nil
     assert_released(current_receipts)
-    assert Store.pending_count(context.scope) == 0
-    assert Store.inflight_count(context.scope) == 0
+    assert StoreInspection.pending_count(context.scope) == 0
+    assert StoreInspection.inflight_count(context.scope) == 0
     assert Store.ops_count(context.scope) == before_ops + 1
     page = Store.find_processed({current.landing, context.scope})
     assert page.alias_owner == {:completed, current.source_claim.target}
@@ -867,7 +871,7 @@ defmodule Crawler.Store.SettlementTest do
     replacement_receipts = Crawler.Store.ResourceManager.page_receipts(page.opts)
     assert MapSet.size(replacement_receipts) > 0
     ops = Store.ops_count(context.scope)
-    assert Store.pending_count(context.scope) == 1
+    assert StoreInspection.pending_count(context.scope) == 1
     finish_issued_actor(actor, token, ending)
 
     wait(fn ->
@@ -877,7 +881,7 @@ defmodule Crawler.Store.SettlementTest do
     end)
 
     assert Store.find(key) == page
-    assert Store.pending_count(context.scope) == 1
+    assert StoreInspection.pending_count(context.scope) == 1
     assert Store.ops_count(context.scope) == ops
     assert Crawler.Store.State.page_owner(:sys.get_state(Store), key) == {:owned, queue}
 
@@ -892,18 +896,19 @@ defmodule Crawler.Store.SettlementTest do
     assert_receive {:landing_completed, ^replacement_worker}
     finish_local_landing(replacement, :succeeded)
     assert Store.find_processed(key).body == "LANDING"
-    assert %{status: :succeeded} = Store.target_outcome(replacement.target)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(replacement.target)
     assert Store.ops_count(context.scope) == ops + 1
     assert_idle(context.scope)
     refute_receive {:fallback_stored, _, _}
   end
 
   defp issue_settlement(rig) do
+    %{ref: ref, source_opts: %{queue: queue}} = rig
     observer = self()
 
     actor =
       spawn(fn ->
-        assert {:ok, token, _options, _bytes} = StoreInspection.start_settlement(rig.ref)
+        assert {:alias_settlement, ^ref, token, _options, _bytes} = Store.checkout_job(queue)
         send(observer, {:settlement_issued, self(), token})
 
         receive do
@@ -965,7 +970,7 @@ defmodule Crawler.Store.SettlementTest do
     successful_landing = Store.find_processed(successful.landing)
     assert successful_source.body == "ACCEPTED"
     assert successful_landing.body == "ACCEPTED"
-    assert %{status: :succeeded} = Store.target_outcome(successful.target)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(successful.target)
 
     successful_resources =
       MapSet.union(
@@ -1002,7 +1007,7 @@ defmodule Crawler.Store.SettlementTest do
              :ets.lookup(Crawler.Store.Resources, {:grant, held.receipt, Process.whereis(Store)})
 
     assert Store.find_processed(held.source)
-    assert Store.target_outcome(held.target) == nil
+    assert StoreInspection.target_outcome(held.target) == nil
     assert Store.ops_count(context.scope) == 1
     monitor = Process.monitor(held.worker)
 
@@ -1111,7 +1116,7 @@ defmodule Crawler.Store.SettlementTest do
     assert :ok =
              Crawler.Execution.run(admitted, &hold_completed_alias(&1, observer, worker))
 
-    assert :ok = Store.complete_job(claim, Crawler.Job.Outcome.new(:succeeded))
+    assert :ok = Store.complete_job(claim, Crawler.Job.Outcome.new(:succeeded), :completion)
   end
 
   defp hold_completed_alias(owned, observer, worker) do
@@ -1156,7 +1161,7 @@ defmodule Crawler.Store.SettlementTest do
     assert_receive {:DOWN, ^monitor, :process, _, :normal}
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(held.target)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(held.target)
       refute Map.has_key?(:sys.get_state(Store).scheduler_workers, held.claim)
       assert_released([held.receipt])
     end)
@@ -1166,7 +1171,7 @@ defmodule Crawler.Store.SettlementTest do
 
   defp retain_retired_body(holder, page) do
     receipt = page.opts.body_resource
-    assert :ok = Store.retain_resource(receipt, holder)
+    assert :ok = Store.retain_resource(receipt, holder, %{})
     assert {:ok, _} = Store.deliver_resource(receipt, holder, page.body)
   end
 
@@ -1215,8 +1220,8 @@ defmodule Crawler.Store.SettlementTest do
              entry.status == :queued
            end)
 
-    assert Store.pending_count(context.scope) == length(rigs)
-    assert Store.inflight_count(context.scope) == 0
+    assert StoreInspection.pending_count(context.scope) == length(rigs)
+    assert StoreInspection.inflight_count(context.scope) == 0
     assert %{cap: 1, outstanding: 1} = QueueTicketHelpers.status(context.queue)
     paused_ticket(context.queue)
   end
@@ -1341,7 +1346,11 @@ defmodule Crawler.Store.SettlementTest do
         receive do
           {:publish_source, status} ->
             assert :ok =
-                     Store.complete_job(claim, Crawler.Job.Outcome.new(status, :fixture_finished))
+                     Store.complete_job(
+                       claim,
+                       Crawler.Job.Outcome.new(status, :fixture_finished),
+                       :completion
+                     )
 
             send(observer, {:source_published, self()})
         end
@@ -1420,7 +1429,7 @@ defmodule Crawler.Store.SettlementTest do
       |> Crawler.Options.assign_defaults()
 
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
-    assert {:ok, _admitted} = Store.admit_job(opts, prepared)
+    assert {:ok, _admitted} = Store.admit_job(opts, prepared, :fetch, :reference)
     observer = self()
 
     worker =
@@ -1453,16 +1462,30 @@ defmodule Crawler.Store.SettlementTest do
         receive do
           {:finish, status} ->
             assert :ok =
-                     Store.complete_job(claim, Crawler.Job.Outcome.new(status, :fixture_finished))
+                     Store.complete_job(
+                       claim,
+                       Crawler.Job.Outcome.new(status, :fixture_finished),
+                       :completion
+                     )
 
             send(observer, {:finished, self(), claim})
 
           :finish ->
-            Store.complete_job(claim, Crawler.Job.Outcome.new(:failed, :fixture_finished))
+            Store.complete_job(
+              claim,
+              Crawler.Job.Outcome.new(:failed, :fixture_finished),
+              :completion
+            )
+
             send(observer, {:finished, self(), claim})
 
           :complete ->
-            Store.complete_job(claim, Crawler.Job.Outcome.new(:failed, :fixture_finished))
+            Store.complete_job(
+              claim,
+              Crawler.Job.Outcome.new(:failed, :fixture_finished),
+              :completion
+            )
+
             send(observer, {:completed, self(), claim})
 
             receive do
@@ -1553,8 +1576,8 @@ defmodule Crawler.Store.SettlementTest do
   defp candidate(rig), do: :sys.get_state(Store).settlements.candidates[rig.ref]
 
   defp assert_idle(scope) do
-    assert Store.inflight_count(scope) == 0
-    assert Store.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
     assert_no_settlements(:sys.get_state(Store), scope)
   end
 

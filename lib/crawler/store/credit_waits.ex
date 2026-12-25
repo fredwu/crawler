@@ -289,7 +289,7 @@ defmodule Crawler.Store.CreditWaits do
     * `{:source, run, representation, lease}` - an export source whose owner has no
       room for another waiter.
   """
-  defdelegate block(state, arena, reason \\ nil), to: CreditLedger
+  defdelegate block(state, arena, reason), to: CreditLedger
 
   @doc "Ends the mark that `block/3` made."
   defdelegate unblock(state, arena), to: CreditLedger
@@ -730,9 +730,6 @@ defmodule Crawler.Store.CreditWaits do
 
   defp waits?(credit, arena),
     do: is_map_key(credit.waits, arena) or is_map_key(credit.asked, arena)
-
-  @doc "Notes that an arena of `run` closes."
-  defdelegate close(state, arena, run), to: CreditLedger
 
   defp disturb(state, nil), do: state
 

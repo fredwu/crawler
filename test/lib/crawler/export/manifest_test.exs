@@ -367,25 +367,6 @@ defmodule Crawler.Export.ManifestTest do
     assert :ok = Manifest.validate_commit(state, :seal, :manifest)
     assert {:ok, state} = Manifest.ready(state, :seal, :manifest)
     assert Manifest.status(state).state == :ready
-    assert {:error, :closed_export} = Manifest.cancel(state)
-  end
-
-  for terminal <- [:failed, :cancelled] do
-    test "#{terminal} cannot become ready and a sealed token cannot bypass revocation" do
-      assert {:ok, _, state} = seal(complete(), :epoch, :seal)
-
-      result =
-        case unquote(terminal) do
-          :failed -> Manifest.fail(state, :write)
-          :cancelled -> Manifest.cancel(state)
-        end
-
-      assert {:ok, state} = result
-      assert {:error, :closed_export} = Manifest.ready(state, :seal, :manifest)
-
-      assert {:error, :closed_export} =
-               Manifest.reserve(state, :archive, :archive, "manifest.json", 1)
-    end
   end
 
   defp public(snapshot) do

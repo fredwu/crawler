@@ -50,13 +50,7 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
-  def reset_completed(scheduler) do
-    frontier = Frontier.reset_completed(scheduler.frontier)
-
-    Enum.reduce(Map.keys(scheduler.runs), %{scheduler | frontier: frontier}, &schedule(&2, &1))
-  end
-
-  def admit(scheduler, opts, prepared, kind \\ :fetch, ingress \\ :reference) do
+  def admit(scheduler, opts, prepared, kind, ingress \\ :reference) do
     key = {opts[:scope], opts[:generation]}
 
     representation =
@@ -923,7 +917,7 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
-  def complete(scheduler, claim, outcome, origin \\ :completion) do
+  def complete(scheduler, claim, outcome, origin) do
     case scheduler.claims[claim] do
       nil ->
         {:stale, scheduler}
@@ -1272,7 +1266,7 @@ defmodule Crawler.Store.Scheduler do
     |> schedule(value.run)
   end
 
-  def maintenance(scheduler, batch \\ 64), do: maintain(scheduler, batch, 0)
+  def maintenance(scheduler, batch), do: maintain(scheduler, batch, 0)
   defp maintain(scheduler, 0, count), do: {:more, count, scheduler}
 
   defp maintain(scheduler, remaining, count) do

@@ -58,7 +58,7 @@ defmodule Crawler.Store.CreditLedgerTest do
 
     # Once it has had that credit it needs no more, unless it waits again.
     {{:ok, share, _}, ledger, _} =
-      Resources.reserve_up_to(with_budget(ledger), older, older_lease, :analysis, 8_000_000)
+      Resources.reserve_up_to(with_budget(ledger), older, older_lease, :analysis, 8_000_000, nil)
 
     {_, ledger, _} = Resources.release(ledger, share, self())
     assert {:ok, _, _} = grow.(ledger)
@@ -86,7 +86,8 @@ defmodule Crawler.Store.CreditLedgerTest do
                older,
                older_lease,
                :analysis,
-               20_000_000
+               20_000_000,
+               nil
              )
 
     assert capacity >= 8_000_000
@@ -217,7 +218,7 @@ defmodule Crawler.Store.CreditLedgerTest do
       {:ok, ledger, _} = Resources.transfer_external(ledger, newest, newest_lease, transferred)
       ledger = Resources.press(ledger, newest)
       budget = fn ledger -> %{ledger | budget: %{free_budget() | global: transferred}} end
-      reserve = &Resources.reserve_up_to(budget.(&1), oldest, lease, :scratch, 20_000_000)
+      reserve = &Resources.reserve_up_to(budget.(&1), oldest, lease, :scratch, 20_000_000, nil)
       assert {{:error, {:limit, :max_retained_bytes}}, _, _} = reserve.(ledger)
 
       yields = Resources.yields(budget.(ledger), oldest)
@@ -349,7 +350,7 @@ defmodule Crawler.Store.CreditLedgerTest do
     {[first | _], ledger} = stalled(10_000_000)
     last = Resources.give_last(ledger, first)
     %{lease: lease} = ledger.arenas[first]
-    reserve = &Resources.reserve_up_to(&1, first, lease, :analysis, 20_000_000)
+    reserve = &Resources.reserve_up_to(&1, first, lease, :analysis, 20_000_000, nil)
     assert {{:error, {:limit, :max_retained_bytes}}, _, _} = reserve.(ledger)
     assert {{:ok, _, capacity}, _, _} = reserve.(last)
     assert capacity in 1_900_000..2_000_000

@@ -10,6 +10,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
   alias Crawler.Limits
   alias Crawler.Options
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
 
   test "control accounting charges inflated entity bytes and keeps receipt sequences across sends in one lease" do
     with_control_context(6, 8, fn context ->
@@ -107,7 +108,13 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
         assert_receive :control_transport
         refute_received :control_transport
         refute_received :control_retry
-        assert Store.cookie_header(context.scope, "https://seed.test/", context.generation) == nil
+
+        assert StoreCookieHelpers.cookie_header(
+                 context.scope,
+                 "https://seed.test/",
+                 context.generation
+               ) ==
+                 nil
       end)
     end
   end
@@ -347,7 +354,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
                      control_accounting: true
                    })
 
-                 assert {:ok, lease} = Store.begin_execution(opts, deadline)
+                 assert {:ok, lease, _reserved} = Store.begin_execution(opts, deadline, nil, [])
                  context = Map.merge(opts, %{execution_lease: lease, crawler_deadline: deadline})
                  adapter = fn _request -> hold_control_interval(owner) end
                  assert {:ok, prepared} = control_prepare(context, adapter)
@@ -387,7 +394,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
           })
 
         deadline = Deadline.after_ms(30_000)
-        assert {:ok, lease} = Store.begin_execution(opts, deadline)
+        assert {:ok, lease, _reserved} = Store.begin_execution(opts, deadline, nil, [])
         context = Map.merge(opts, %{execution_lease: lease, crawler_deadline: deadline})
         callback.(context, owner)
       end)
@@ -432,7 +439,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       })
 
     deadline = Deadline.after_ms(5000)
-    assert {:ok, lease} = Store.begin_execution(opts, deadline)
+    assert {:ok, lease, _reserved} = Store.begin_execution(opts, deadline, nil, [])
     context = Map.merge(opts, %{execution_lease: lease, crawler_deadline: deadline})
 
     try do
@@ -986,7 +993,14 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
   defp cookie_funding_fixture do
     scope = "cookie-funding-#{System.unique_integer([:positive])}"
     generation = Store.generation(scope)
-    Store.save_cookies(scope, "https://seed.test/", ["keep=original; Path=/"], generation)
+
+    StoreCookieHelpers.save_cookies(
+      scope,
+      "https://seed.test/",
+      ["keep=original; Path=/"],
+      generation
+    )
+
     {scope, generation, :sys.get_state(Store)}
   end
 
@@ -1035,7 +1049,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       assert {:ok, prepared} = Requester.prepare(opts)
       assert prepared.context.cookie_limits == Crawler.Limits.cookies(opts)
       assert {:ok, _response} = Requester.send(prepared)
-      assert Store.cookie_header(scope, opts.url, generation) == retained
+      assert StoreCookieHelpers.cookie_header(scope, opts.url, generation) == retained
       outcome = :sys.get_state(Store).cookie_outcomes[scope]
       assert outcome.status == :limited
       assert key in outcome.limits
@@ -1117,7 +1131,10 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
       assert_receive {:redirect_policy_cookie, ["a=1"], first_outcome}
       assert first_outcome.limits == [:max_cookie_updates]
       assert first_outcome.processed == 1
-      assert Store.cookie_header(scope, "https://seed.test/", generation) == "a=1; c=3"
+
+      assert StoreCookieHelpers.cookie_header(scope, "https://seed.test/", generation) ==
+               "a=1; c=3"
+
       assert :sys.get_state(Store).cookie_outcomes[scope].limits == [:max_cookie_updates]
     after
       case original do
@@ -1147,7 +1164,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
                retry: false
              )
 
-    assert Store.cookie_header(scope, "https://seed.test/") == "a=1"
+    assert StoreCookieHelpers.cookie_header(scope, "https://seed.test/") == "a=1"
     assert :sys.get_state(Store).cookie_outcomes[scope].limits == [:max_cookie_updates]
   end
 

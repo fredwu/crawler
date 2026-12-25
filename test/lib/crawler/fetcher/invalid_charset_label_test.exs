@@ -8,7 +8,6 @@ defmodule Crawler.Fetcher.InvalidCharsetLabelTest do
   alias Crawler.Fetcher.Retrier
   alias Crawler.Store
   alias Crawler.Store.Page
-  alias Crawler.StoreInspection
 
   defmodule Once do
     @behaviour Retrier.Spec
@@ -77,12 +76,10 @@ defmodule Crawler.Fetcher.InvalidCharsetLabelTest do
     assert stored.url == page.url
     assert stored.fetch_tag == page.opts[:html_tag]
     assert stored.target_handle == page.target_handle
-    on_exit(fn -> StoreInspection.release_page(page) end)
 
     export = ready_export(page.opts)
     resource = resource_for_url(export, url)
     assert resource["content_type"] == "text/html"
     assert read_resource(export, resource) == <<0xEF, 0xBB, 0xBF>> <> decoded
-    assert :ok = StoreInspection.release_page(page)
   end
 end

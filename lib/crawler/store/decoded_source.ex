@@ -208,9 +208,6 @@ defmodule Crawler.Store.DecodedSource do
     end
   end
 
-  @spec cleanup_workspace(t()) :: non_neg_integer()
-  def cleanup_workspace(%__MODULE__{caps: caps}), do: cleanup_workspace_for_caps(caps)
-
   @doc "Quotes the cleanup reserve before the host funds and constructs a root."
   @spec cleanup_workspace_for_caps(caps()) :: non_neg_integer()
   def cleanup_workspace_for_caps(caps) do

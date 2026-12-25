@@ -1,6 +1,7 @@
 defmodule Crawler.Store.PageResourcesTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
 
   alias Crawler.Execution
@@ -65,7 +66,7 @@ defmodule Crawler.Store.PageResourcesTest do
     kept = Store.find_processed(kept_key)
     generation = Store.generation(scope)
     queue = idle_queue()
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
     opts = options(scope, "/retired") |> Map.merge(%{generation: generation, queue: queue})
     key = {opts.url, scope}
     assert :ok = Execution.run(opts, &store_page(&1, key, "RETIRE"))
@@ -243,7 +244,7 @@ defmodule Crawler.Store.PageResourcesTest do
                receipt = page.opts.page_resource
                assert {:ok, _} = Store.add(second, owned.generation)
                assert :stored = Store.add_page_data(second, page.body, page.opts)
-               assert :ok = Store.retain_resource(receipt, holder)
+               assert :ok = Store.retain_resource(receipt, holder, %{})
                assert {:ok, _} = Store.deliver_resource(receipt, holder, page.body)
 
                # Adoption reaches the Store asynchronously. A grant that this

@@ -3,6 +3,8 @@ defmodule Crawler.Store.ControlTest do
 
   import Crawler.TestHelpers, only: [wait: 1]
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
+  alias Crawler.StoreInspection
 
   setup do
     Req.Test.set_req_test_to_shared()
@@ -30,7 +32,7 @@ defmodule Crawler.Store.ControlTest do
 
     for {site, value} <- [{"https://one.test", "one"}, {"https://two.test", "two"}] do
       assert :ok =
-               Store.save_cookies(
+               StoreCookieHelpers.save_cookies(
                  context.scope,
                  url,
                  ["id=#{value}; Secure; SameSite=None; Partitioned; Path=/"],
@@ -94,9 +96,11 @@ defmodule Crawler.Store.ControlTest do
     end
 
     wait(fn ->
-      for handle <- handles, do: assert(%{status: :succeeded} = Store.target_outcome(handle))
+      for handle <- handles,
+          do: assert(%{status: :succeeded} = StoreInspection.target_outcome(handle))
+
       assert :sys.get_state(Store).scheduler.claims == %{}
-      assert Store.pending_count(context.scope) == 0
+      assert StoreInspection.pending_count(context.scope) == 0
     end)
   end
 
@@ -134,8 +138,8 @@ defmodule Crawler.Store.ControlTest do
     assert_receive {:deferred_control_session, "B"}
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(first.target_handle)
-      assert %{status: :succeeded} = Store.target_outcome(second.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(second.target_handle)
       state = :sys.get_state(Store)
       first_job = state.scheduler.frontier.jobs[first.target_handle].job
       second_job = state.scheduler.frontier.jobs[second.target_handle].job
@@ -148,7 +152,7 @@ defmodule Crawler.Store.ControlTest do
                state.scheduler.representations[second_job.representation_id]
 
       assert state.scheduler.claims == %{}
-      assert Store.pending_count(context.scope) == 0
+      assert StoreInspection.pending_count(context.scope) == 0
     end)
   end
 
@@ -200,10 +204,10 @@ defmodule Crawler.Store.ControlTest do
 
     wait(fn ->
       assert %{status: :limited, reason: {:limit, :max_control_depth}} =
-               Store.target_outcome(deep.target_handle)
+               StoreInspection.target_outcome(deep.target_handle)
 
-      assert %{status: :succeeded} = Store.target_outcome(shallow.target_handle)
-      assert Store.pending_count(context.scope) == 0
+      assert %{status: :succeeded} = StoreInspection.target_outcome(shallow.target_handle)
+      assert StoreInspection.pending_count(context.scope) == 0
       assert :sys.get_state(Store).scheduler.claims == %{}
     end)
 
@@ -250,8 +254,8 @@ defmodule Crawler.Store.ControlTest do
     assert_receive {:global_control_auth, ["Bearer B"]}
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(first.target_handle)
-      assert %{status: :succeeded} = Store.target_outcome(second.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(second.target_handle)
       state = :sys.get_state(Store)
 
       first_job = state.scheduler.frontier.jobs[first.target_handle].job
@@ -283,7 +287,10 @@ defmodule Crawler.Store.ControlTest do
     url = "https://control.test/capped"
     assert {:ok, first} = Crawler.QueueHandler.enqueue_control(url, opts)
     assert_receive {:capped_control, []}
-    wait(fn -> assert %{status: :succeeded} = Store.target_outcome(first.target_handle) end)
+
+    wait(fn ->
+      assert %{status: :succeeded} = StoreInspection.target_outcome(first.target_handle)
+    end)
 
     OPQ.pause(context.queue)
     assert {:paused, _, _} = OPQ.info(context.queue)
@@ -311,10 +318,10 @@ defmodule Crawler.Store.ControlTest do
     OPQ.resume(context.queue)
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(replay.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(replay.target_handle)
 
       assert %{status: :limited, reason: {:limit, :max_representations}} =
-               Store.target_outcome(changed.target_handle)
+               StoreInspection.target_outcome(changed.target_handle)
 
       state = :sys.get_state(Store)
 
@@ -322,7 +329,7 @@ defmodule Crawler.Store.ControlTest do
                1
 
       assert state.scheduler.claims == %{}
-      assert Store.pending_count(context.scope) == 0
+      assert StoreInspection.pending_count(context.scope) == 0
     end)
 
     refute_received {:capped_control, _}
@@ -351,7 +358,7 @@ defmodule Crawler.Store.ControlTest do
     assert_receive :single_control_transport
 
     wait(fn ->
-      assert %{status: :succeeded} = Store.target_outcome(opts.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(opts.target_handle)
       state = :sys.get_state(Store)
 
       assert state.scheduler.frontier.runs[{context.scope, opts.generation}].representation_count ==
@@ -398,7 +405,7 @@ defmodule Crawler.Store.ControlTest do
 
     wait(fn ->
       state = :sys.get_state(Store)
-      assert Store.pending_count(context.scope) == 0
+      assert StoreInspection.pending_count(context.scope) == 0
       assert state.scheduler.claims == %{}
       assert %{reported_limit: {:limit, :max_control_documents}} = state.scopes[context.scope]
 
@@ -416,7 +423,7 @@ defmodule Crawler.Store.ControlTest do
              ) == 1
     end)
 
-    assert %{status: :succeeded} = Store.target_outcome(root.target_handle)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(root.target_handle)
     assert Store.ops_count(context.scope) == 0
     refute_received {:control_request, 3}
   end
@@ -449,9 +456,9 @@ defmodule Crawler.Store.ControlTest do
       state = :sys.get_state(Store)
 
       assert %{status: :limited, reason: {:deadline, :attempt}} =
-               Store.target_outcome(root.target_handle)
+               StoreInspection.target_outcome(root.target_handle)
 
-      assert Store.pending_count(context.scope) == 0
+      assert StoreInspection.pending_count(context.scope) == 0
       assert state.scheduler.claims == %{}
       assert state.execution_claims == %{}
     end)

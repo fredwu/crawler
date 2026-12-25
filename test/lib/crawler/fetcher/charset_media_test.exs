@@ -8,7 +8,6 @@ defmodule Crawler.Fetcher.CharsetMediaTest do
   alias Crawler.Fetcher.Retrier
   alias Crawler.Store
   alias Crawler.Store.Page
-  alias Crawler.StoreInspection
 
   defmodule Once do
     @behaviour Retrier.Spec
@@ -102,7 +101,6 @@ defmodule Crawler.Fetcher.CharsetMediaTest do
     assert stored.url == page.url
     assert stored.fetch_tag == page.opts[:html_tag]
     assert stored.target_handle == page.target_handle
-    on_exit(fn -> StoreInspection.release_page(page) end)
 
     export = ready_export(page.opts)
     resource = resource_for_url(export, context.url <> path)
@@ -116,7 +114,6 @@ defmodule Crawler.Fetcher.CharsetMediaTest do
         else: source
 
     assert read_resource(export, resource) == expected
-    assert :ok = StoreInspection.release_page(page)
     page
   end
 end

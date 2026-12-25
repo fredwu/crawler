@@ -10,6 +10,7 @@ defmodule Crawler.Export.RunnerTest do
   alias Crawler.Export.Runner
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
+  alias Crawler.ExportLifecycleHelpers
   alias Crawler.Fetcher
   alias Crawler.Options
   alias Crawler.StageHelpers
@@ -56,7 +57,7 @@ defmodule Crawler.Export.RunnerTest do
     [artifact] = manifest["resources"]
     assert Path.extname(artifact["path"]) == ".png"
     assert File.read!(Path.join([c.root, "archive", artifact["path"]])) == body
-    assert Store.target_outcome(closed.target_handle).status == :succeeded
+    assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
     assert Enum.sort(File.ls!(c.root)) == [".crawler-fs-claims", "archive"]
     assert_no_run_grants(opts)
   end
@@ -177,7 +178,7 @@ defmodule Crawler.Export.RunnerTest do
         assert {:ok, _claim, :finalize, admitted} =
                  Crawler.Store.await_finalizer(closed.target_handle, deadline)
 
-        assert {:ok, lease} = Store.begin_execution(admitted, deadline)
+        assert {:ok, lease, _reserved} = Store.begin_execution(admitted, deadline, nil, [])
         Process.put(:crawler_execution_lease, lease)
         owned = Map.merge(admitted, %{execution_lease: lease, crawler_deadline: deadline})
         assert {:ok, filesystem} = Crawler.Export.Client.filesystem(owned, closed.epoch)
@@ -279,8 +280,8 @@ defmodule Crawler.Export.RunnerTest do
                  )
         end
 
-        assert Store.target_outcome(failed).status == :failed
-        assert Store.target_outcome(closed.target_handle).status == :succeeded
+        assert StoreInspection.target_outcome(failed).status == :failed
+        assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
         assert_no_run_grants(opts)
       end)
     end
@@ -760,8 +761,8 @@ defmodule Crawler.Export.RunnerTest do
                  Crawler.Export.Client.status(opts)
       end)
 
-      assert Store.target_outcome(closed.target_handle).status == :succeeded
-      assert Store.target_outcome(failed).status == :failed
+      assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
+      assert StoreInspection.target_outcome(failed).status == :failed
       public = manifest(c)
       assert length(public["resources"]) == 2
       assert length(public["references"]) == 4
@@ -1210,7 +1211,7 @@ defmodule Crawler.Export.RunnerTest do
   defp close(_opts, 0), do: flunk("export did not become quiescent")
 
   defp close(opts, attempts) do
-    case StoreInspection.close_export(opts) do
+    case ExportLifecycleHelpers.close_export(opts) do
       {:ok, closed} ->
         closed
 

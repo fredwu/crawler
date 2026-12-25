@@ -54,8 +54,8 @@ defmodule Crawler.StoreRestartTest do
     assert_receive {:held_request, handler}
     on_exit(fn -> send(handler, :release) end)
     assert {:ok, _queued} = start_crawl(context.url <> "/store-restart/queued", old)
-    assert Store.pending_count(scope) == 2
-    assert Store.inflight_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 2
+    assert StoreInspection.inflight_count(scope) == 1
 
     owned = owned_processes(old, queue_supervisor)
     monitors = monitor_processes([store, queue_supervisor, handler | owned])
@@ -85,8 +85,8 @@ defmodule Crawler.StoreRestartTest do
 
     assert Store.queue_record(old.queue) == nil
     assert StoreInspection.queue_scopes(old.queue) == []
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     refute Store.find({context.url <> "/store-restart/held", scope})
     refute Crawler.running?(old)
     refute_received :retired_request

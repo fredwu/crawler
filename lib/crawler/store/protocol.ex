@@ -216,21 +216,6 @@ defmodule Crawler.Store.Protocol do
     call(server, {:cache_robots_failure, scope, origin, rules, generation, queue, kept})
   end
 
-  def save_cookies(_server, nil, _url, _headers, _generation, _context), do: :ok
-
-  # A write that other executions' credit blocks is sent again within the
-  # deadline in `context`.
-  def save_cookies(server, scope, url, headers, generation, context) do
-    request = {:save_cookies, scope, url, List.wrap(headers), generation, context}
-    with_credit(server, context, fn _retry? -> call(server, request) end)
-  end
-
-  def cookie_header(_server, nil, _url, _generation, _context), do: nil
-
-  def cookie_header(server, scope, url, generation, context) do
-    call(server, {:cookie_header, scope, url, generation, context})
-  end
-
   def bind_run(server, opts), do: call(server, {:bind_execution_run, with_limits(opts)})
 
   def finish_claim(server, token, reason) do
@@ -528,8 +513,6 @@ defmodule Crawler.Store.Protocol do
     end
   end
 
-  def target_outcome(server, handle), do: call(server, {:target_outcome, handle})
-
   def run_status(server, opts, paused?) do
     authority = Map.take(opts, [:scope, :generation, :queue, :target_handle])
     call(server, {:run_status, authority, paused?})
@@ -539,11 +522,6 @@ defmodule Crawler.Store.Protocol do
     if RunStatus.limit_reason(reason),
       do: call(server, {:report_run_limit, reason}),
       else: {:error, :invalid_limit}
-  end
-
-  def publish_source(server, opts, receipt, source) do
-    authority = claim_authority(opts)
-    call_as(server, authority, {:publish_source, authority, receipt, source})
   end
 
   def publish_source(server, opts, receipt, source, {bytes, copy}) do
@@ -593,6 +571,8 @@ defmodule Crawler.Store.Protocol do
   def cookie_snapshot(server, scope, url, generation, context, expected),
     do: call(server, {:cookie_snapshot, scope, url, generation, context, expected})
 
+  # A write that other executions' credit blocks is sent again within the
+  # deadline in `context`.
   def save_cookies_with_proof(server, scope, url, headers, generation, context, expected) do
     request =
       {:save_cookies_with_proof, scope, url, List.wrap(headers), generation, context, expected}
@@ -744,12 +724,6 @@ defmodule Crawler.Store.Protocol do
 
   def end_preparation(server, lease), do: GenServer.call(server, {:end_preparation, lease})
 
-  def prepare_execution_return(server, opts, caller, credit) do
-    with_credit(server, opts, fn _retry? ->
-      GenServer.call(server, {:prepare_execution_return, opts, caller, credit})
-    end)
-  end
-
   def accept_execution_return(server, token),
     do: GenServer.call(server, {:accept_execution_return, token})
 
@@ -786,7 +760,7 @@ defmodule Crawler.Store.Protocol do
   def expire_execution(server, executor),
     do: GenServer.call(server, {:expire_execution, executor})
 
-  def resources(server, opts, ops, release \\ []) do
+  def resources(server, opts, ops, release) do
     authority = resource_authority(opts)
 
     # A retry carries no release: the first attempt applied it.
@@ -1048,7 +1022,7 @@ defmodule Crawler.Store.Protocol do
   end
 
   # Sends `request` under the caller's execution lease, if any.
-  def request(server, request, timeout \\ 5_000), do: call(server, request, timeout)
+  def request(server, request, timeout), do: call(server, request, timeout)
 
   def request_releasing(server, request, release), do: call_releasing(server, request, release)
 

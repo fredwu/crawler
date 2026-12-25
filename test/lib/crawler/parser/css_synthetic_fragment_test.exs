@@ -15,6 +15,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
   alias Crawler.ReqTestSite
   alias Crawler.Store
   alias Crawler.Store.Retained
+  alias Crawler.StoreInspection
   alias Crawler.URL
 
   @root "https://css.test/root.css"
@@ -144,7 +145,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
     refute Enum.any?(calls, &fragment_resolution?/1)
     refute Enum.any?(calls, &match?({_, {Dispatcher, :dispatch, _}}, &1))
     refute Enum.any?(calls, &match?({_, {Store, :admit_job, _}}, &1))
-    assert Store.pending_count(opts.scope) == 1
+    assert StoreInspection.pending_count(opts.scope) == 1
 
     cached =
       :sys.get_state(CssSheets).scopes[{opts.scope, opts.generation}].groups[opts.style_group]
@@ -172,7 +173,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
     refute Enum.any?(calls, &fragment_resolution?/1)
     refute Enum.any?(calls, &match?({_, {Dispatcher, :dispatch, _}}, &1))
     refute Enum.any?(calls, &match?({_, {Store, :admit_job, _}}, &1))
-    assert Store.pending_count(opts.scope) == 1
+    assert StoreInspection.pending_count(opts.scope) == 1
     assert Process.alive?(Process.whereis(Store))
     assert Process.alive?(Process.whereis(CssSheets))
   end
@@ -201,7 +202,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
              _ -> false
            end)
 
-    assert Store.pending_count(opts.scope) == 2
+    assert StoreInspection.pending_count(opts.scope) == 2
     OPQ.resume(opts.queue)
     assert_receive {:synthetic_external_requested, "/picture.png"}
     Crawler.TestHelpers.await_idle(opts)
@@ -294,7 +295,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
     OPQ.info(queue)
     {:ok, opts} = Crawler.crawl(opts.url, Map.put(opts, :queue, queue))
     on_exit(fn -> Crawler.stop(opts) end)
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     opts
   end
 
@@ -362,7 +363,7 @@ defmodule Crawler.Parser.CssSyntheticFragmentTest do
     {:ok, facts} = Store.reserve_resource(opts, :css_facts, bytes, cache)
     {:ok, snapshot} = Store.reserve_resource(opts, :css_snapshot, capacities.snapshot, cache)
     {:ok, output} = Store.reserve_resource(opts, :scratch, capacities.output, cache)
-    :ok = Store.retain_resource(facts, Process.whereis(Store))
+    :ok = Store.retain_resource(facts, Process.whereis(Store), %{})
     opts = Map.put(opts, :css_obligation_receipt, facts)
     prepared = Map.merge(prepared, %{bytes: bytes, capacities: capacities})
 

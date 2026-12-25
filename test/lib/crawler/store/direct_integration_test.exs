@@ -10,6 +10,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
   alias Crawler.Fetcher
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreCookieHelpers
   alias Crawler.StoreInspection
 
   defmodule Parser do
@@ -114,7 +115,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
     assert state.scheduler_workers[claim].worker == executor
     refute Map.has_key?(state.direct_owners, target)
     refute Map.has_key?(state.scheduler.forks.members, target)
-    assert Store.target_outcome(target) == nil
+    assert StoreInspection.target_outcome(target) == nil
     assert Process.alive?(executor)
 
     assert :ok =
@@ -145,7 +146,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
     refute retried.scheduler_claim == claim
     assert retried.crawler_deadline == owned.crawler_deadline
     assert monitors == %{scheduler: 1, execution: 1, arenas: 1, dead_scratch: 0}
-    assert %{status: :succeeded} = Store.target_outcome(target)
+    assert %{status: :succeeded} = StoreInspection.target_outcome(target)
 
     assert Enum.reverse(Agent.get(calls, & &1)) == [
              {"/start", nil},
@@ -181,18 +182,21 @@ defmodule Crawler.Store.DirectIntegrationTest do
 
           wait(fn ->
             assert %{status: :failed, reason: {:executor_down, :killed}} =
-                     Store.target_outcome(target)
+                     StoreInspection.target_outcome(target)
           end)
 
         :raise ->
           assert {:caught, :error, %RuntimeError{message: "deferred direct retry failed"}} =
                    result
 
-          assert %{status: :failed, reason: {:callback, :error}} = Store.target_outcome(target)
+          assert %{status: :failed, reason: {:callback, :error}} =
+                   StoreInspection.target_outcome(target)
 
         :attempt_expiry ->
           assert result == {:error, {:deadline, :attempt}}
-          assert %{status: :limited, reason: {:deadline, :attempt}} = Store.target_outcome(target)
+
+          assert %{status: :limited, reason: {:deadline, :attempt}} =
+                   StoreInspection.target_outcome(target)
       end
 
       assert Enum.reverse(Agent.get(calls, & &1)) == [{"/start", nil}, {"/private", "id=A"}]
@@ -213,7 +217,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
       assert_receive {:direct_retry_claimed, ^executor, retried, _monitors}
       assert retried.target_handle == owned.target_handle
       assert_receive {:DOWN, ^monitor, :process, ^executor, :normal}
-      assert %{status: :succeeded} = Store.target_outcome(owned.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(owned.target_handle)
 
       receive do
       after
@@ -221,7 +225,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
       end
 
       assert Crawler.Deadline.check(owned.crawler_deadline) == {:error, {:deadline, :attempt}}
-      assert %{status: :succeeded} = Store.target_outcome(owned.target_handle)
+      assert %{status: :succeeded} = StoreInspection.target_outcome(owned.target_handle)
     after
       if Process.alive?(retry.pid), do: :erlang.resume_process(retry.pid)
     end
@@ -313,7 +317,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
   defp direct_retry_fixture(scope, attempt_timeout) do
     generation = Store.generation(scope)
 
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       scope,
       "https://direct.test/private",
       ["id=A; Path=/private; Secure"],
@@ -372,7 +376,7 @@ defmodule Crawler.Store.DirectIntegrationTest do
   end
 
   defp direct_retry_callback(%{scheduler_mode: :interpret} = owned, parent) do
-    Store.save_cookies(
+    StoreCookieHelpers.save_cookies(
       owned.scope,
       "https://direct.test/private",
       ["id=B; Path=/private; Secure"],
@@ -433,8 +437,8 @@ defmodule Crawler.Store.DirectIntegrationTest do
       assert StoreInspection.owned_by(state.scheduler_workers, scope) == []
       assert StoreInspection.owned_by(state.executions, scope) == []
       assert open_arenas(state, scope) == []
-      assert Store.pending_count(scope) == 0
-      assert Store.inflight_count(scope) == 0
+      assert StoreInspection.pending_count(scope) == 0
+      assert StoreInspection.inflight_count(scope) == 0
     end)
   end
 

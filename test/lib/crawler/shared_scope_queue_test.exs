@@ -81,8 +81,8 @@ defmodule Crawler.SharedScopeQueueTest do
     await_idle(opts)
     assert Store.find_processed({url <> "/named-queue", scope})
     assert Store.ops_count(scope) == 1
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert StoreInspection.queue_scopes(queue) == [scope]
 
     Crawler.pause(opts)
@@ -91,8 +91,8 @@ defmodule Crawler.SharedScopeQueueTest do
     assert paused[:queue] == queue
     assert paused[:queue_name] == name
     assert paused[:queue_owner] == nil
-    assert Store.pending_count(scope) == 1
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 1
+    assert StoreInspection.inflight_count(scope) == 0
 
     wait(fn ->
       assert {:paused, %OPQ.Queue{data: data}, _} = OPQ.info(name)
@@ -107,8 +107,8 @@ defmodule Crawler.SharedScopeQueueTest do
     await_idle(paused)
     assert Store.find_processed({url <> "/named-queue/resumed", scope})
     assert Store.ops_count(scope) == 2
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert StoreInspection.queue_scopes(queue) == [scope]
     assert Store.queue_record(queue) == nil
 
@@ -169,7 +169,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert {:ok, pending_old} = start_crawl(url <> "/rebound/old", old)
     assert pending_old[:queue] == old_queue
     refute pending_old[:queue_name]
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     refute Crawler.running?(old)
     refute Crawler.running?(pending_old)
     assert {:normal, _, _} = OPQ.info(name)
@@ -178,7 +178,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert {:paused, _, _} = OPQ.info(name)
     replacement = start_crawl(url <> "/rebound/new", replacement_scope, req_options, queue: name)
     assert replacement[:queue] == replacement_queue
-    assert Store.pending_count(replacement_scope) == 1
+    assert StoreInspection.pending_count(replacement_scope) == 1
 
     Crawler.resume(old)
     assert_receive {:old_queue_fetch, handler}
@@ -197,7 +197,7 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Store.queue_record(replacement_queue) == nil
     assert StoreInspection.queue_scopes(old_queue) == []
     assert StoreInspection.queue_scopes(replacement_queue) == [replacement_scope]
-    assert Store.pending_count(replacement_scope) == 1
+    assert StoreInspection.pending_count(replacement_scope) == 1
 
     Crawler.resume(replacement)
     assert_receive :new_queue_fetch
@@ -250,8 +250,8 @@ defmodule Crawler.SharedScopeQueueTest do
 
     wait(fn ->
       assert Store.find_processed({url <> "/retire/kept", shared_scope})
-      assert Store.pending_count(shared_scope) == 2
-      assert Store.inflight_count(shared_scope) == 1
+      assert StoreInspection.pending_count(shared_scope) == 2
+      assert StoreInspection.inflight_count(shared_scope) == 1
     end)
 
     live = start_crawl(url <> "/retire/live", shared_scope, req_options, queue: survivor[:queue])
@@ -260,8 +260,8 @@ defmodule Crawler.SharedScopeQueueTest do
 
     start_crawl(url <> "/retire/live-queued", shared_scope, req_options, queue: survivor[:queue])
 
-    assert Store.pending_count(shared_scope) == 4
-    assert Store.inflight_count(shared_scope) == 2
+    assert StoreInspection.pending_count(shared_scope) == 4
+    assert StoreInspection.inflight_count(shared_scope) == 2
     assert Store.ops_count(shared_scope) == 1
 
     monitors = monitor_owned_processes(owner, [owner_handler, lost_handler])
@@ -272,8 +272,8 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Process.alive?(survivor[:queue])
     assert Process.alive?(live_handler)
     assert Store.generation(shared_scope) == survivor[:generation]
-    assert Store.pending_count(shared_scope) == 2
-    assert Store.inflight_count(shared_scope) == 1
+    assert StoreInspection.pending_count(shared_scope) == 2
+    assert StoreInspection.inflight_count(shared_scope) == 1
     assert Store.ops_count(shared_scope) == 1
     assert Store.find_processed({url <> "/retire/kept", shared_scope})
     state = :sys.get_state(Store)
@@ -296,10 +296,16 @@ defmodule Crawler.SharedScopeQueueTest do
     assert Map.get(Agent.get(requests, & &1), "/retire/lost-queued", 0) == 0
 
     assert {:error, :stale} =
-             StoreInspection.finish_work(shared_scope, lost[:generation], owner[:queue])
+             Store.complete_page(
+               {url <> "/retire/lost", shared_scope},
+               lost[:generation],
+               owner[:queue],
+               nil,
+               true
+             )
 
-    assert Store.pending_count(shared_scope) == 2
-    assert Store.inflight_count(shared_scope) == 1
+    assert StoreInspection.pending_count(shared_scope) == 2
+    assert StoreInspection.inflight_count(shared_scope) == 1
 
     retry_abandoned_work(survivor, shared_scope, url, req_options, requests, live_handler)
   end
@@ -360,8 +366,8 @@ defmodule Crawler.SharedScopeQueueTest do
     end
 
     assert Store.ops_count(shared_scope) == 4
-    assert Store.pending_count(shared_scope) == 0
-    assert Store.inflight_count(shared_scope) == 0
+    assert StoreInspection.pending_count(shared_scope) == 0
+    assert StoreInspection.inflight_count(shared_scope) == 0
 
     queued_retry =
       start_crawl(url <> "/retire/lost-queued", shared_scope, req_options,
@@ -372,8 +378,8 @@ defmodule Crawler.SharedScopeQueueTest do
     await_idle(queued_retry)
     assert Store.find_processed({url <> "/retire/lost-queued", shared_scope})
     assert Store.ops_count(shared_scope) == 5
-    assert Store.pending_count(shared_scope) == 0
-    assert Store.inflight_count(shared_scope) == 0
+    assert StoreInspection.pending_count(shared_scope) == 0
+    assert StoreInspection.inflight_count(shared_scope) == 0
 
     assert Agent.get(requests, & &1) == %{
              "/retire/owner" => 1,

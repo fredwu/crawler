@@ -4,7 +4,6 @@ defmodule Crawler.Store.PipelineIntegrationTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Store
-  alias Crawler.Store.Resources
 
   setup do
     Req.Test.set_req_test_to_shared()
@@ -39,7 +38,7 @@ defmodule Crawler.Store.PipelineIntegrationTest do
               ],
               &elem(&1, 0)
             ) do
-        :ok = Store.retain_resource(receipt, page.opts.pipeline_holder)
+        :ok = Store.retain_resource(receipt, page.opts.pipeline_holder, %{})
         {:ok, _} = Store.deliver_resource(receipt, page.opts.pipeline_holder, {:backing, body})
       end
 
@@ -58,7 +57,7 @@ defmodule Crawler.Store.PipelineIntegrationTest do
           budget: stats.budget,
           arena: execution.arena,
           envelope: Crawler.Store.ResourceManager.envelope(page.opts),
-          used: Resources.bytes(state.resources),
+          used: state.resources.used,
           arena_free: arena.free
         }
       })

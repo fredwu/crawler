@@ -6,6 +6,7 @@ defmodule Crawler.PageBudgetHelpers do
 
   alias Crawler.ReqTestSite
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   def blocked_route(site, path, parent, status) do
     ReqTestSite.expect_once(site, "GET", path, fn conn ->
@@ -19,16 +20,16 @@ defmodule Crawler.PageBudgetHelpers do
 
   def await_parked(opts, pending, inflight) do
     wait(fn ->
-      assert Store.pending_count(opts[:scope]) == pending
-      assert Store.inflight_count(opts[:scope]) == inflight
+      assert StoreInspection.pending_count(opts[:scope]) == pending
+      assert StoreInspection.inflight_count(opts[:scope]) == inflight
       assert {:normal, %OPQ.Queue{data: data}, _} = OPQ.info(opts[:queue])
       assert :queue.is_empty(data)
     end)
   end
 
   def assert_idle_counts(scope) do
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   def crawl(page, scope, req_options, extra) do

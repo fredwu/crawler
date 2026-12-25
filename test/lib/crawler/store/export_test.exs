@@ -80,11 +80,11 @@ defmodule Crawler.Store.ExportTest do
   test "IO descriptors consume the same remaining cap without losing helper debit", c do
     {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
     operation = make_ref()
-    {:ok, state} = Export.reserve(c.state, c.epoch, operation, plan)
+    {:ok, state} = Export.reserve(c.state, c.epoch, operation, plan, nil)
     assert state.charged_bytes == c.state.charged_bytes
     assert state.descriptor_bytes > state.charged_bytes
-    assert {:error, :operation_exists} = Export.reserve(state, c.epoch, operation, plan)
-    assert {:error, :stale_epoch} = Export.reserve(c.state, make_ref(), make_ref(), plan)
+    assert {:error, :operation_exists} = Export.reserve(state, c.epoch, operation, plan, nil)
+    assert {:error, :stale_epoch} = Export.reserve(c.state, make_ref(), make_ref(), plan, nil)
     assert {:ok, written} = Export.written(state, operation)
     assert {:existing, ^written} = Export.written(written, operation)
     assert {:error, :stale_write} = Export.written(written, make_ref())
@@ -94,7 +94,7 @@ defmodule Crawler.Store.ExportTest do
     {:ok, tiny} = Export.new(state.manifest.id, state.run, c.epoch, limits)
 
     assert {:error, {:limit, :max_manifest_bytes}} =
-             Export.reserve(tiny, c.epoch, operation, plan)
+             Export.reserve(tiny, c.epoch, operation, plan, nil)
   end
 
   test "released staged writes refund their descriptor and Manifest charges", c do
@@ -111,11 +111,18 @@ defmodule Crawler.Store.ExportTest do
 
   test "candidate replay is exact and physical or lexical revision cannot change", c do
     {state, target, descriptor, _bound, _ack} = copy_target(c, c.state, 1)
-    assert {:existing, 1, ^state} = Export.candidate(state, target, 1, descriptor, %{})
-    assert {:superseded, ^state} = Export.candidate(state, target, 0, descriptor, %{})
+    assert {:existing, 1, ^state} = Export.candidate(state, target, 1, descriptor, %{}, nil)
+    assert {:superseded, ^state} = Export.candidate(state, target, 0, descriptor, %{}, nil)
 
     assert {:error, :source_revision_mismatch} =
-             Export.candidate(state, target, 1, %{descriptor | source_revision: make_ref()}, %{})
+             Export.candidate(
+               state,
+               target,
+               1,
+               %{descriptor | source_revision: make_ref()},
+               %{},
+               nil
+             )
 
     assert {:error, :copy_has_analysis} =
              Export.candidate(
@@ -123,14 +130,15 @@ defmodule Crawler.Store.ExportTest do
                target,
                1,
                %{descriptor | analysis_revision: <<0::256>>},
-               %{}
+               %{},
+               nil
              )
 
     assert {:error, :lexical_revision_changed} =
-             Export.candidate(state, target, 1, %{descriptor | public_id: public_id(2)}, %{})
+             Export.candidate(state, target, 1, %{descriptor | public_id: public_id(2)}, %{}, nil)
 
     assert {:error, :invalid_descriptor} =
-             Export.candidate(state, target, 1, Map.put(descriptor, :payload, "body"), %{})
+             Export.candidate(state, target, 1, Map.put(descriptor, :payload, "body"), %{}, nil)
 
     assert state.targets[target].version == 1
   end
@@ -140,7 +148,7 @@ defmodule Crawler.Store.ExportTest do
     memberships = Map.new(1..20_000, fn serial -> {make_ref(), group_version(serial)} end)
 
     assert {:error, {:limit, :max_manifest_bytes}} =
-             Export.candidate(state, target, 1, descriptor, memberships)
+             Export.candidate(state, target, 1, descriptor, memberships, nil)
 
     assert state.groups == %{}
     assert state.targets[target].memberships == %{}
@@ -183,7 +191,7 @@ defmodule Crawler.Store.ExportTest do
     without_responses = state
 
     assert {:error, :missing_target_response} =
-             Export.candidate(state, left.id, 0, own_descriptor, %{})
+             Export.candidate(state, left.id, 0, own_descriptor, %{}, nil)
 
     assert state === without_responses
     assert state.targets[left.id].version == 0
@@ -196,7 +204,7 @@ defmodule Crawler.Store.ExportTest do
     original = state
 
     assert {:error, :target_source_mismatch} =
-             Export.candidate(state, left.id, 0, descriptor, memberships)
+             Export.candidate(state, left.id, 0, descriptor, memberships, nil)
 
     assert state === original
     assert state.targets[left.id].version == 0
@@ -208,13 +216,22 @@ defmodule Crawler.Store.ExportTest do
     assert state.charged_bytes == original.charged_bytes
     assert state.descriptor_bytes == original.descriptor_bytes
 
-    assert {:ok, 1, accepted} = Export.candidate(state, left.id, 0, own_descriptor, memberships)
+    assert {:ok, 1, accepted} =
+             Export.candidate(state, left.id, 0, own_descriptor, memberships, nil)
+
     assert accepted.targets[left.id].descriptor === own_descriptor
     assert Map.keys(accepted.groups) == [group]
     assert accepted.dirty_count == 2
 
     assert {:ok, 1, accepted} =
-             Export.candidate(accepted, right.id, 0, %{descriptor | public_id: public_id(2)}, %{})
+             Export.candidate(
+               accepted,
+               right.id,
+               0,
+               %{descriptor | public_id: public_id(2)},
+               %{},
+               nil
+             )
 
     assert accepted.targets[right.id].descriptor.source_operation == right_operation
   end
@@ -270,7 +287,7 @@ defmodule Crawler.Store.ExportTest do
              Export.invalidate(state, group, group_version(3))
 
     assert {:error, :stale_group_version} =
-             Export.candidate(state, target, 1, descriptor, %{group => group_version(2)})
+             Export.candidate(state, target, 1, descriptor, %{group => group_version(2)}, nil)
 
     assert {:error, :invalid_group_version} =
              Export.invalidate(state, group, %{serial: -1, revision: make_ref()})
@@ -284,7 +301,7 @@ defmodule Crawler.Store.ExportTest do
     assert state.pending_fanouts == 1
     assert state.dirty_count == 0
     assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
-    {:ok, [], 1, next} = Export.refresh_batch(state, 1)
+    {:ok, [], 1, next} = refresh_batch(state, 1)
     assert next.pending_fanouts == 1
     assert next.dirty_count == 1
     {next, dispatched, visits} = drain_refresh(next, 1)
@@ -292,7 +309,7 @@ defmodule Crawler.Store.ExportTest do
     assert Enum.all?(visits, &(&1 <= 1))
     assert next.pending_fanouts == 0
     assert next.dirty_count == 5
-    assert {:waiting, ^next} = Export.refresh_batch(next, 1)
+    assert {:waiting, ^next} = refresh_batch(next, 1)
   end
 
   test "coalesced fanout retains one obligation and includes new members after its high water",
@@ -324,7 +341,7 @@ defmodule Crawler.Store.ExportTest do
     {state, targets} = clean_copies(c, 5, %{group => group_version(1)})
     assert %{left: 0, rows: 0, arrivals: arrivals} = Export.unfinished(state)
     {:ok, state} = Export.invalidate(state, group, group_version(2))
-    {:ok, [], 2, state} = Export.refresh_batch(state, 2)
+    {:ok, [], 2, state} = refresh_batch(state, 2)
 
     # The visit of all members starts again when it has ended.
     newest = group_version(3)
@@ -362,7 +379,7 @@ defmodule Crawler.Store.ExportTest do
     memberships = %{make_ref() => group_version(1)}
     {:ok, 2, refreshed} = Export.candidate(state, target, 1, descriptor, memberships, owner)
     assert %{arrivals: 2} = Export.unfinished(refreshed)
-    {:ok, 2, staged} = Export.candidate(state, target, 1, descriptor, memberships)
+    {:ok, 2, staged} = Export.candidate(state, target, 1, descriptor, memberships, nil)
     assert %{arrivals: 3} = Export.unfinished(staged)
   end
 
@@ -398,7 +415,7 @@ defmodule Crawler.Store.ExportTest do
 
   # Takes one step of the fanout at a time, until only rows are left.
   defp visit_all(state, left) do
-    {:ok, ids, 1, next} = Export.refresh_batch(state, 1)
+    {:ok, ids, 1, next} = refresh_batch(state, 1)
     assert ids == []
     %{left: after_visit} = Export.unfinished(next)
     assert after_visit < left
@@ -410,14 +427,14 @@ defmodule Crawler.Store.ExportTest do
     version = group_version(1)
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
     {:ok, state, _released} = discovered(state, target, 1, %{group => version}, bound, %{})
-    {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{})
+    {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{}, nil)
     {:ok, state, _released} = discovered(state, target, 2, %{}, bound, %{})
     assert :gb_trees.is_empty(state.groups[group].members)
     {:ok, state} = Export.invalidate(state, group, group_version(2))
     {state, dispatched, _visits} = drain_refresh(state, 1)
     assert dispatched == []
     assert state.dirty_count == 0
-    assert {:done, ^state} = Export.refresh_batch(state, 1)
+    assert {:done, ^state} = refresh_batch(state, 1)
   end
 
   test "a current discovery is not dirtied again by a late fanout cursor visit", c do
@@ -431,7 +448,7 @@ defmodule Crawler.Store.ExportTest do
     {state, dispatched, _visits} = drain_refresh(state, 1)
     assert dispatched == []
     assert state.dirty_count == 0
-    assert {:done, ^state} = Export.refresh_batch(state, 1)
+    assert {:done, ^state} = refresh_batch(state, 1)
   end
 
   test "a missing provisional candidate cannot starve a ready target", c do
@@ -443,7 +460,7 @@ defmodule Crawler.Store.ExportTest do
     assert Enum.all?(visits, &(&1 <= 1))
     assert state.targets[pending.id].descriptor == nil
     assert state.dirty_count == 2
-    assert {:waiting, ^state} = Export.refresh_batch(state, 1)
+    assert {:waiting, ^state} = refresh_batch(state, 1)
     assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
   end
 
@@ -464,10 +481,10 @@ defmodule Crawler.Store.ExportTest do
     group = make_ref()
     version = group_version(1)
     {state, target, descriptor, bound, _ack} = copy_target(c, c.state, 1, %{group => version})
-    {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
-    assert {:waiting, ^state} = Export.refresh_batch(state, 1)
+    {:ok, [^target], 1, state} = refresh_batch(state, 1)
+    assert {:waiting, ^state} = refresh_batch(state, 1)
     assert {:superseded, state} = discovered(state, target, 1, %{}, bound, %{})
-    {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
+    {:ok, [^target], 1, state} = refresh_batch(state, 1)
 
     assert {:superseded, state} =
              discovered(
@@ -479,23 +496,23 @@ defmodule Crawler.Store.ExportTest do
                []
              )
 
-    {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{})
+    {:ok, 2, state} = Export.candidate(state, target, 1, descriptor, %{}, nil)
     assert {:superseded, state} = discovered(state, target, 1, %{}, bound, %{})
     assert state.dirty_count == 1
-    {:ok, [^target], 1, state} = Export.refresh_batch(state, 1)
+    {:ok, [^target], 1, state} = refresh_batch(state, 1)
     assert {:ok, clean, _released} = discovered(state, target, 2, %{}, bound, %{})
     assert {:existing, ^clean} = discovered(clean, target, 2, %{}, bound, %{})
-    assert {:done, ^clean} = Export.refresh_batch(clean, 1)
+    assert {:done, ^clean} = refresh_batch(clean, 1)
   end
 
   test "initial discovery is skipped and successful settlement re-enrolls its dirty row", c do
     {state, target, _descriptor, _bound, _ack} = copy_target(c, c.state, 1, %{})
-    assert {:ok, [], 1, state} = Export.refresh_batch(state, 1, fn _ -> false end)
+    assert {:ok, [], 1, state} = refresh_batch(state, 1, fn _ -> false end)
     assert state.targets[target].dirty?
     refute state.targets[target].refreshing?
-    assert {:waiting, ^state} = Export.refresh_batch(state, 1)
+    assert {:waiting, ^state} = refresh_batch(state, 1)
     assert {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
-    assert {:ok, [^target], 1, _state} = Export.refresh_batch(state, 1)
+    assert {:ok, [^target], 1, _state} = refresh_batch(state, 1)
   end
 
   test "an abandoned refresh requeues only its exact owner and version", c do
@@ -541,9 +558,9 @@ defmodule Crawler.Store.ExportTest do
 
     # The refresh that has it gives it back, or finds it.
     assert {:ok, back} = Export.release_refresh(state, owner, [{target, 1}])
-    assert {:ok, [^target], 1, _state} = Export.refresh_batch(back, 1)
+    assert {:ok, [^target], 1, _state} = refresh_batch(back, 1)
     assert {:ok, clean, _released} = discovered(state, target, 1, %{}, bound, %{})
-    assert {:done, ^clean} = Export.refresh_batch(clean, 1)
+    assert {:done, ^clean} = refresh_batch(clean, 1)
   end
 
   # A bound version is staged under its number, which the first refresh can be writing.
@@ -575,6 +592,9 @@ defmodule Crawler.Store.ExportTest do
     assert state.dirty_count == 1
   end
 
+  defp refresh_batch(state, limit, eligible \\ fn _target -> true end),
+    do: Export.refresh_batch(state, limit, eligible, nil)
+
   defp drain_owned(state, owner), do: Export.refresh_batch(state, 16, fn _ -> true end, owner)
 
   test "failed targets stop refresh and are omitted from bounded preparation", c do
@@ -602,18 +622,6 @@ defmodule Crawler.Store.ExportTest do
     assert state.unsettled == 0
     assert state.unprepared == 0
     assert state.dirty_count == 0
-  end
-
-  test "owner terminal projection is monotonic and keeps helper debit", c do
-    {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
-    {:ok, _snapshot, state} = seal(state, token)
-    debit = state.charged_bytes
-    {:ok, ended} = Export.terminate(state, Outcome.new(:cancelled, :owner_revoked))
-    assert ended.manifest.state == :cancelled
-    assert ended.charged_bytes >= debit
-    assert ended.descriptor_bytes >= ended.charged_bytes
-    assert {:error, :closed_export} = Export.admit(ended, c.epoch, job(c))
-    assert {:error, :closed_export} = Export.terminate(ended, Outcome.new(:failed, :later))
   end
 
   test "owner rendering and readiness projections preserve sealed target bindings", c do
@@ -707,7 +715,7 @@ defmodule Crawler.Store.ExportTest do
     {:ok, state} = Export.settle(state, c.epoch, target, Outcome.new(:succeeded))
     {:ok, token, state} = Export.close(state, c.epoch, proof(state), c.finalizer)
     assert {:error, :pending_preparation} = seal(state, token)
-    assert {:error, :closed_export} = Export.candidate(state, target, 1, descriptor, %{})
+    assert {:error, :closed_export} = Export.candidate(state, target, 1, descriptor, %{}, nil)
     assert {:error, :closed_export} = discovered(state, target, 1, %{}, bound, %{})
 
     assert {:error, :closed_export} =
@@ -1015,7 +1023,7 @@ defmodule Crawler.Store.ExportTest do
       edges_digest: analysis.edges_digest
     }
 
-    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{})
+    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{}, nil)
     {:ok, state, []} = discovered(state, job.id, 1, %{}, bound, edges)
     {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(:succeeded))
     state
@@ -1057,7 +1065,7 @@ defmodule Crawler.Store.ExportTest do
     job = job(c, representation_id: representation)
     {:ok, state} = Export.admit(state, c.epoch, job)
     descriptor = %{descriptor | public_id: public_id(99)}
-    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{})
+    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{}, nil)
     {:ok, state, []} = discovered(state, job.id, 1, %{}, bound, %{})
     {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(:succeeded))
     state
@@ -1095,7 +1103,7 @@ defmodule Crawler.Store.ExportTest do
     assert {:error, {:limit, :max_manifest_bytes}} =
              Export.reserve(tight, c.epoch, make_ref(), plan, target)
 
-    assert {:ok, _} = Export.reserve(tight, c.epoch, make_ref(), plan)
+    assert {:ok, _} = Export.reserve(tight, c.epoch, make_ref(), plan, nil)
   end
 
   test "admission refuses a foreign run and a write plan without its digest", c do
@@ -1105,15 +1113,18 @@ defmodule Crawler.Store.ExportTest do
 
     {:ok, plan} = StagedIO.plan_source("one.bin", "one", make_ref(), :borrowed)
     unencoded = %{plan | digest: nil}
-    assert {:error, :unencoded_plan} = Export.reserve(c.state, c.epoch, make_ref(), unencoded)
-    assert {:error, :invalid_operation} = Export.reserve(c.state, c.epoch, :operation, plan)
+
+    assert {:error, :unencoded_plan} =
+             Export.reserve(c.state, c.epoch, make_ref(), unencoded, nil)
+
+    assert {:error, :invalid_operation} = Export.reserve(c.state, c.epoch, :operation, plan, nil)
   end
 
   test "a pending write blocks close, and a staged one keeps its bytes charged", c do
     limits = %{@limits | max_staged_bytes: 8}
     {:ok, state} = Export.new(c.state.manifest.id, c.state.run, c.epoch, limits)
     {:ok, plan} = StagedIO.plan_source("one.bin", "123456", make_ref(), :borrowed)
-    {:ok, state} = Export.reserve(state, c.epoch, make_ref(), plan)
+    {:ok, state} = Export.reserve(state, c.epoch, make_ref(), plan, nil)
     assert {:busy, ^state} = Export.close(state, c.epoch, proof(state), c.finalizer)
 
     [operation] = Map.keys(state.pending)
@@ -1123,12 +1134,12 @@ defmodule Crawler.Store.ExportTest do
     {:ok, next} = StagedIO.plan_source("two.bin", "123", make_ref(), :borrowed)
 
     assert {:error, {:limit, :max_staged_bytes}} =
-             Export.reserve(state, c.epoch, make_ref(), next)
+             Export.reserve(state, c.epoch, make_ref(), next, nil)
 
     assert {:ok, _token, _state} = Export.close(state, c.epoch, proof(state), c.finalizer)
   end
 
-  test "a finalizer cannot become ready without output coverage or after termination", c do
+  test "a finalizer cannot become ready without output coverage or after promotion", c do
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
     {:ok, snapshot, state} = seal(state, token)
     seal = snapshot.seal_token
@@ -1146,18 +1157,16 @@ defmodule Crawler.Store.ExportTest do
 
     # A manifest write that is still pending cannot be committed.
     {:ok, plan} = StagedIO.plan_bytes(:archive, "manifest.json", "{}")
-    {:ok, pending} = Export.reserve(state, c.epoch, make_ref(), plan)
+    {:ok, pending} = Export.reserve(state, c.epoch, make_ref(), plan, nil)
     [operation] = Map.keys(pending.pending)
     assert {:error, :pending_io} = validate.(pending, c.finalizer.id, operation)
     {:ok, written} = Export.written(pending, operation)
     assert :ok = validate.(written, c.finalizer.id, operation)
 
-    assert {:ok, cancelled} = Export.terminate(written, Outcome.new(:cancelled, :run_retired))
-    assert cancelled.finalizer_outcome.status == :cancelled
-    assert Export.status(cancelled).state == :cancelled
-    assert {:error, _} = Export.terminate(cancelled, Outcome.new(:failed))
-    assert {:error, :closed_finalizer} = Export.promoted(cancelled, operation, succeeded)
-    assert {:error, _} = validate.(cancelled, c.finalizer.id, operation)
+    assert {:ok, ended} = Export.promoted(written, operation, succeeded)
+    assert ended.finalizer_outcome.status == :succeeded
+    assert {:error, :closed_finalizer} = Export.promoted(ended, operation, succeeded)
+    assert {:error, _} = validate.(ended, c.finalizer.id, operation)
   end
 
   test "public status derives from the manifest and exposes no private authority", c do
@@ -1168,11 +1177,6 @@ defmodule Crawler.Store.ExportTest do
 
     for key <- [:epoch, :run, :finalizer, :close_proof, :seal_token],
         do: refute(Map.has_key?(public, key))
-
-    assert {:ok, limited} = Export.terminate(state, Outcome.limited(:max_control_documents))
-    assert limited.finalizer_outcome.status == :limited
-    assert Export.status(limited).state == :failed
-    assert Export.status(limited).reason == :limited
   end
 
   test "counting, requeueing, and settling never grow the charge, however often they run", c do
@@ -1224,7 +1228,7 @@ defmodule Crawler.Store.ExportTest do
   end
 
   test "invalid batch limits and cursors cannot persist an iterator or reopen state", c do
-    assert {:error, :invalid_batch_limit} = Export.refresh_batch(c.state, 0)
+    assert {:error, :invalid_batch_limit} = refresh_batch(c.state, 0)
     {:ok, token, state} = Export.close(c.state, c.epoch, proof(c.state), c.finalizer)
     assert {:error, :invalid_batch_limit} = Export.prepare(state, token, nil, 0)
     assert {:error, :invalid_cursor} = Export.prepare(state, token, :iterator, 1)
@@ -1287,7 +1291,7 @@ defmodule Crawler.Store.ExportTest do
       render_mode: :copy
     }
 
-    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, memberships)
+    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, memberships, nil)
 
     bound = %{
       operation: operation,
@@ -1363,7 +1367,7 @@ defmodule Crawler.Store.ExportTest do
       render_mode: :rewrite
     }
 
-    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{})
+    {:ok, 1, state} = Export.candidate(state, job.id, 0, descriptor, %{}, nil)
 
     bound = %{
       operation: metadata_operation,
@@ -1413,7 +1417,7 @@ defmodule Crawler.Store.ExportTest do
     do: flunk("bounded fixture refresh did not terminate")
 
   defp drain_refresh(state, limit, remaining, ids, visits) do
-    case Export.refresh_batch(state, limit) do
+    case refresh_batch(state, limit) do
       {:ok, batch, visited, next} ->
         assert visited <= limit
         drain_refresh(next, limit, remaining - 1, ids ++ batch, [visited | visits])

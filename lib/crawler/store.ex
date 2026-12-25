@@ -91,7 +91,7 @@ defmodule Crawler.Store do
   end
 
   @doc false
-  def complete_page(key, generation, queue, alias_url \\ nil, count? \\ true) do
+  def complete_page(key, generation, queue, alias_url, count?) do
     Protocol.complete_page(__MODULE__, key, generation, queue, alias_url, count?)
   end
 
@@ -150,20 +150,6 @@ defmodule Crawler.Store do
   def ops_count, do: Protocol.call(__MODULE__, :ops_count)
 
   @doc false
-  def ops_inc(scope \\ nil, generation \\ nil, queue \\ nil) do
-    Protocol.call(__MODULE__, {:ops_inc, scope, generation, queue})
-  end
-
-  @doc false
-  def ops_reset, do: Protocol.call(__MODULE__, :ops_reset)
-
-  @doc false
-  def inflight_count(scope), do: Protocol.call(__MODULE__, {:inflight_count, scope})
-
-  @doc false
-  def pending_count(scope), do: Protocol.call(__MODULE__, {:pending_count, scope})
-
-  @doc false
   def queue_record(queue) when is_pid(queue), do: Authority.queue_record(queue)
   def queue_record(_queue), do: nil
 
@@ -176,17 +162,17 @@ defmodule Crawler.Store do
   end
 
   @doc false
-  def publish_decoded(opts, token, body, checkpoint, ownership, held \\ nil) do
+  def publish_decoded(opts, token, body, checkpoint, ownership, held) do
     Protocol.publish_decoded(__MODULE__, opts, token, body, checkpoint, ownership, held)
   end
 
   @doc false
-  def acquire_analysis(opts, key, attempt, held \\ nil) do
+  def acquire_analysis(opts, key, attempt, held) do
     Protocol.acquire_analysis(__MODULE__, opts, key, attempt, held)
   end
 
   @doc false
-  def publish_analysis(opts, token, analysis, ownership, held \\ nil) do
+  def publish_analysis(opts, token, analysis, ownership, held) do
     Protocol.publish_analysis(__MODULE__, opts, token, analysis, ownership, held)
   end
 
@@ -266,17 +252,17 @@ defmodule Crawler.Store do
     do: Protocol.dispose_scope(__MODULE__, scope, generation, queue)
 
   @doc false
-  def claim_robots(scope, origin, generation, queue \\ nil, user_agent \\ nil, opts \\ %{}) do
+  def claim_robots(scope, origin, generation, queue, user_agent, opts) do
     Protocol.claim_robots(__MODULE__, scope, origin, generation, queue, user_agent, opts)
   end
 
   @doc false
-  def finish_robots(scope, origin, rules, generation, queue \\ nil, context \\ %{}) do
+  def finish_robots(scope, origin, rules, generation, queue, context) do
     Protocol.finish_robots(__MODULE__, scope, origin, rules, generation, queue, context)
   end
 
   @doc false
-  def forget_robots(scope, origin, rules, generation, queue \\ nil) do
+  def forget_robots(scope, origin, rules, generation, queue) do
     Protocol.forget_robots(__MODULE__, scope, origin, rules, generation, queue)
   end
 
@@ -284,16 +270,6 @@ defmodule Crawler.Store do
   def cache_robots_failure(scope, origin, rules, generation, queue, %{ttl: ttl} = kept)
       when is_integer(ttl) and ttl > 0 do
     Protocol.cache_robots_failure(__MODULE__, scope, origin, rules, generation, queue, kept)
-  end
-
-  @doc false
-  def save_cookies(scope, url, headers, generation \\ nil, context \\ %{}) do
-    Protocol.save_cookies(__MODULE__, scope, url, headers, generation, context)
-  end
-
-  @doc false
-  def cookie_header(scope, url, generation \\ nil, context \\ %{}) do
-    Protocol.cookie_header(__MODULE__, scope, url, generation, context)
   end
 
   @doc false
@@ -313,22 +289,18 @@ defmodule Crawler.Store do
   def release_queue(queue), do: Protocol.release_queue(__MODULE__, queue)
 
   @doc false
-  def admit_job(opts, prepared, kind \\ :fetch),
-    do: admit_job(opts, prepared, kind, :reference)
-
-  @doc false
   def admit_job(opts, prepared, kind, ingress),
     do: Protocol.admit_job(__MODULE__, opts, prepared, kind, ingress)
 
   @doc false
-  def admit_direct(opts, prepared, deadline, kind \\ :fetch, caller \\ nil),
+  def admit_direct(opts, prepared, deadline, kind, caller),
     do: Protocol.admit_direct(__MODULE__, opts, prepared, deadline, kind, caller)
 
   @doc false
   def checkout_job(queue), do: Protocol.checkout_job(__MODULE__, queue)
 
   @doc false
-  def complete_job(claim, outcome, origin \\ :completion),
+  def complete_job(claim, outcome, origin),
     do: Protocol.complete_job(__MODULE__, claim, outcome, origin)
 
   @doc false
@@ -347,17 +319,10 @@ defmodule Crawler.Store do
     do: Protocol.fund_copy(__MODULE__, opts, kind, bytes, copy, release)
 
   @doc false
-  def target_outcome(handle), do: Protocol.target_outcome(__MODULE__, handle)
-
-  @doc false
   def run_status(opts, paused?), do: Protocol.run_status(__MODULE__, opts, paused?)
 
   @doc false
   def report_run_limit(reason), do: Protocol.report_run_limit(__MODULE__, reason)
-
-  @doc false
-  def publish_source(opts, receipt, source),
-    do: Protocol.publish_source(__MODULE__, opts, receipt, source)
 
   @doc false
   def publish_source(opts, receipt, source, {bytes, copy}),
@@ -406,7 +371,7 @@ defmodule Crawler.Store do
     do: Protocol.validate_cookie_proof(__MODULE__, scope, generation, context, expected)
 
   @doc false
-  def cookie_outcome(scope, generation \\ nil, queue \\ nil),
+  def cookie_outcome(scope, generation, queue),
     do: Protocol.cookie_outcome(__MODULE__, scope, generation, queue)
 
   @doc false
@@ -468,7 +433,7 @@ defmodule Crawler.Store do
     do: Protocol.commit_response_resource(__MODULE__, receipt, bytes, copy_bytes)
 
   @doc false
-  def retain_resource(receipt, holder, opts \\ %{}),
+  def retain_resource(receipt, holder, opts),
     do: Protocol.retain_resource(__MODULE__, receipt, holder, opts)
 
   @doc false
@@ -480,19 +445,11 @@ defmodule Crawler.Store do
     do: Protocol.deliver_resource(__MODULE__, receipt, holder, payload)
 
   @doc false
-  def begin_execution(opts, deadline, observer \\ nil),
-    do: Protocol.begin_execution(__MODULE__, opts, deadline, observer)
-
-  @doc false
   def begin_preparation(opts, deadline, observer),
     do: Protocol.begin_preparation(__MODULE__, opts, deadline, observer)
 
   @doc false
   def end_preparation(lease), do: Protocol.end_preparation(__MODULE__, lease)
-
-  @doc false
-  def prepare_execution_return(opts, caller, credit),
-    do: Protocol.prepare_execution_return(__MODULE__, opts, caller, credit)
 
   @doc false
   def accept_execution_return(token), do: Protocol.accept_execution_return(__MODULE__, token)

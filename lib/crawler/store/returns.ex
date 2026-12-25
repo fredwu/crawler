@@ -115,14 +115,14 @@ defmodule Crawler.Store.Returns do
     end
   end
 
-  def references_for(state, token, caller) do
+  defp references_for(state, token, caller) do
     case state.execution_returns[token] do
       %{caller: ^caller, refs: refs} -> refs
       _ -> []
     end
   end
 
-  def release(state, token, caller) do
+  defp release(state, token, caller) do
     case state.execution_returns[token] do
       %{caller: ^caller} = record ->
         state = Enum.reduce(record.refs, state, &release_reference(&2, caller, &1))

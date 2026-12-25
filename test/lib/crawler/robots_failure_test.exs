@@ -151,7 +151,9 @@ defmodule Crawler.RobotsFailureTest do
     run = {c.scope, c.generation}
 
     adapter = fn request ->
-      assert :ok = Store.forget_robots(c.scope, @origin, Robots.Rules.allow_all(), c.generation)
+      assert :ok =
+               Store.forget_robots(c.scope, @origin, Robots.Rules.allow_all(), c.generation, nil)
+
       {request, Req.Response.new(status: 200, body: "User-agent: *\nAllow: /\n")}
     end
 
@@ -165,7 +167,13 @@ defmodule Crawler.RobotsFailureTest do
 
     adapter = fn request ->
       assert :ok =
-               Store.forget_robots(c.scope, @origin, Robots.Rules.disallow_all(), c.generation)
+               Store.forget_robots(
+                 c.scope,
+                 @origin,
+                 Robots.Rules.disallow_all(),
+                 c.generation,
+                 nil
+               )
 
       {request, Req.Response.new(status: 503)}
     end

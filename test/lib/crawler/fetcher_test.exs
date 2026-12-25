@@ -8,6 +8,7 @@ defmodule Crawler.FetcherTest do
   alias Crawler.Fetcher.Retrier
   alias Crawler.Fetcher.UrlFilter
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   doctest Fetcher
 
@@ -215,8 +216,8 @@ defmodule Crawler.FetcherTest do
     assert :counters.get(requests, 1) == 2
     assert Store.find_processed({url, scope}).body == "NEW BODY"
     assert Store.ops_count(scope) == 1
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   test "snap /fetcher/page.html", %{

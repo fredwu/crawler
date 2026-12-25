@@ -7,7 +7,6 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
   alias Crawler.Store
 
   alias Crawler.Store.Page
-  alias Crawler.StoreInspection
 
   test "prefetch, prerender, and next links stay on the site", context do
     page = context.url <> "/nav"
@@ -1028,15 +1027,13 @@ defmodule Crawler.CrawlDeclarativeLoadsTest do
   end
 
   defp ready_root(opts) do
-    result = StoreInspection.await_direct(opts.target_handle, Crawler.Deadline.after_ms(5_000))
-
-    assert {:terminal, %Crawler.Job.Outcome{status: :succeeded}, _} = result,
-           "root canonical outcome: #{inspect(result)}"
+    outcome = await_outcome(opts.target_handle)
+    assert outcome.status == :succeeded, "root canonical outcome: #{inspect(outcome)}"
 
     export = ready_export(opts)
 
     assert Enum.any?(export.manifest["resources"], &(&1["url"] == opts.url)),
-           "ready export omitted its root; canonical outcome: #{inspect(result)}"
+           "ready export omitted its root; canonical outcome: #{inspect(outcome)}"
 
     export
   end

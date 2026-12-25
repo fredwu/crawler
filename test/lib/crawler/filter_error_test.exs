@@ -6,6 +6,7 @@ defmodule Crawler.FilterErrorTest do
   alias Crawler.Options
   alias Crawler.Store
   alias Crawler.Store.Page
+  alias Crawler.StoreInspection
 
   @secret "private-filter-token"
   @userinfo "private-filter-user:private-filter-password"
@@ -199,8 +200,8 @@ defmodule Crawler.FilterErrorTest do
         await_idle(retry)
         assert %Page{body: "FILTER RETRY BODY"} = Store.find_processed({opts.url, opts.scope})
         assert Store.ops_count(opts.scope) == 1
-        assert Store.pending_count(opts.scope) == 0
-        assert Store.inflight_count(opts.scope) == 0
+        assert StoreInspection.pending_count(opts.scope) == 0
+        assert StoreInspection.inflight_count(opts.scope) == 0
         assert :counters.get(requests, 1) == 1
       end)
 
@@ -212,8 +213,8 @@ defmodule Crawler.FilterErrorTest do
   defp private_reason(opts), do: %{status: :unavailable, token: @secret, url: opts.url}
 
   defp assert_failed_settlement(opts, requests) do
-    assert Store.pending_count(opts.scope) == 0
-    assert Store.inflight_count(opts.scope) == 0
+    assert StoreInspection.pending_count(opts.scope) == 0
+    assert StoreInspection.inflight_count(opts.scope) == 0
     assert Store.ops_count(opts.scope) == 0
     refute Store.find({opts.url, opts.scope})
     assert :counters.get(requests, 1) == 0

@@ -6,6 +6,7 @@ defmodule Crawler.Store.CreditEffectsTest do
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Scheduler
+  alias Crawler.StoreCookieHelpers
   alias Crawler.StoreInspection
 
   defmodule Stubborn do
@@ -56,7 +57,7 @@ defmodule Crawler.Store.CreditEffectsTest do
       serve(fn conn -> html(Plug.Conn.put_resp_header(conn, "set-cookie", @cookie), "x") end)
       task = interrupted_fetch(c, false, [], &publishes?/1)
       generation = Store.generation(task.scope)
-      :ok = Store.save_cookies(task.scope, url("/a"), ["id=two"], generation)
+      :ok = StoreCookieHelpers.save_cookies(task.scope, url("/a"), ["id=two"], generation)
       assert %Store.Page{body: "x"} = finish(task)
       assert requests() == ["/a"]
     end

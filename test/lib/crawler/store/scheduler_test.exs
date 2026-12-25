@@ -14,7 +14,7 @@ defmodule Crawler.Store.SchedulerTest do
     {opts, prepared} = request()
     state = Scheduler.new()
     state = %{state | frontier: Frontier.new(max_representations: 1)}
-    {:accepted, target, state} = Scheduler.admit(state, opts, prepared)
+    {:accepted, target, state} = Scheduler.admit(state, opts, prepared, :fetch)
 
     state =
       Enum.reduce(1..100, state, fn _, state ->
@@ -34,17 +34,17 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "terminal response replay is claimed for proof validation without settling a waiter" do
     {opts, prepared} = request()
-    {:accepted, first, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, first, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
 
     {:accepted, second, state} =
-      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared)
+      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared, :fetch)
 
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     reuse = %{disposition: :candidate, dependency: {:redirect_jar, opts.cookie_proof}}
     state = Scheduler.note_response(state, claim, reuse)
     outcome = Outcome.new(:failed, :unauthorized)
     state = Scheduler.note_request_result(state, claim, outcome)
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     state = state |> Scheduler.release(claim) |> drain()
     assert Frontier.outcome(state.frontier, first) == outcome
     assert Frontier.outcome(state.frontier, second) == nil
@@ -55,29 +55,32 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "unknown failed attempts fork pending and late contexts but keep their own outcome" do
     {opts, prepared} = request()
-    {:accepted, first, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, first, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
 
     {:accepted, pending, state} =
-      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared)
+      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared, :fetch)
 
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     outcome = Outcome.new(:failed, :unauthorized)
     state = Scheduler.note_response(state, claim, nil)
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     state = state |> Scheduler.release(claim) |> drain()
     assert Frontier.outcome(state.frontier, first) == outcome
     assert Frontier.outcome(state.frontier, pending) == nil
     assert {:ok, ^pending, state} = Scheduler.take_fork(state)
-    {:accepted, late, state} = Scheduler.admit(state, Map.put(opts, :html_tag, "img"), prepared)
+
+    {:accepted, late, state} =
+      Scheduler.admit(state, Map.put(opts, :html_tag, "img"), prepared, :fetch)
+
     state = drain(state)
     assert {:ok, ^late, state} = Scheduler.take_fork(state)
     assert map_size(state.frontier.jobs) == 3
-    assert {:existing, ^first, _} = Scheduler.admit(state, opts, prepared)
+    assert {:existing, ^first, _} = Scheduler.admit(state, opts, prepared, :fetch)
   end
 
   test "a new idle root retries a failed target without changing its retained outcome" do
     {opts, prepared} = request()
-    {:accepted, failed, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, failed, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     outcome = Outcome.new(:failed, :callback)
     state = Scheduler.note_response(state, claim, nil)
@@ -86,13 +89,14 @@ defmodule Crawler.Store.SchedulerTest do
       Scheduler.admit(
         state,
         %{opts | url: "https://scheduler.test/other"},
-        %{prepared | equivalence: :other}
+        %{prepared | equivalence: :other},
+        :fetch
       )
 
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     assert {:existing, ^failed, _} = Scheduler.admit(state, opts, prepared, :fetch, :root)
     {:ok, other_claim, :fetch, %{id: ^other}, state} = checkout(state, opts.queue)
-    {:ok, state} = Scheduler.complete(state, other_claim, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, other_claim, Outcome.new(:succeeded), :completion)
     assert {:existing, ^failed, _} = Scheduler.admit(state, opts, prepared, :fetch, :root)
     state = state |> Scheduler.release(claim) |> Scheduler.release(other_claim) |> drain()
     assert {:existing, ^failed, _} = Scheduler.admit(state, opts, prepared, :fetch, :root)
@@ -111,11 +115,11 @@ defmodule Crawler.Store.SchedulerTest do
   test "idle retry keeps failed target accounting within the interpretation limit" do
     {opts, prepared} = request()
     state = %{Scheduler.new() | frontier: Frontier.new(max_interpretations: 1)}
-    {:accepted, target, state} = Scheduler.admit(state, opts, prepared)
+    {:accepted, target, state} = Scheduler.admit(state, opts, prepared, :fetch)
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     state = Scheduler.note_response(state, claim, nil)
     outcome = Outcome.new(:failed, :callback)
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     state = state |> Scheduler.release(claim) |> drain() |> acknowledge_notifications()
 
     assert {:limited, :max_interpretations, state} =
@@ -128,16 +132,16 @@ defmodule Crawler.Store.SchedulerTest do
   test "same-crawl admission preserves reusable terminal responses after idle" do
     for outcome <- [Outcome.new(:succeeded), Outcome.new(:failed, :status_503)] do
       {opts, prepared} = request()
-      {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
       {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
 
       state =
         Scheduler.note_response(state, claim, %{disposition: :candidate, dependency: :initial})
 
       state = Scheduler.note_request_result(state, claim, outcome)
-      {:ok, state} = Scheduler.complete(state, claim, outcome)
+      {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
       state = state |> Scheduler.release(claim) |> drain() |> acknowledge_notifications()
-      assert {:existing, ^target, _} = Scheduler.admit(state, opts, prepared)
+      assert {:existing, ^target, _} = Scheduler.admit(state, opts, prepared, :fetch)
 
       if outcome.status == :succeeded,
         do:
@@ -147,7 +151,7 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "a new idle root forks a rejected HTTP response into a fresh attempt" do
     {opts, prepared} = request()
-    {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     outcome = Outcome.new(:rejected, :status_404)
 
@@ -155,7 +159,7 @@ defmodule Crawler.Store.SchedulerTest do
       Scheduler.note_response(state, claim, %{disposition: :candidate, dependency: :initial})
 
     state = Scheduler.note_request_result(state, claim, outcome)
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     state = state |> Scheduler.release(claim) |> drain() |> acknowledge_notifications()
     {:accepted, retry, state} = Scheduler.admit(state, opts, prepared, :fetch, :root)
     state = drain(state)
@@ -168,7 +172,7 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "a new idle root retries a failed representation after its interpretation changes" do
     {opts, prepared} = request()
-    {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     outcome = Outcome.new(:failed, :status_503)
 
@@ -176,10 +180,10 @@ defmodule Crawler.Store.SchedulerTest do
       Scheduler.note_response(state, claim, %{disposition: :candidate, dependency: :initial})
 
     state = Scheduler.note_request_result(state, claim, outcome)
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     state = state |> Scheduler.release(claim) |> drain() |> acknowledge_notifications()
     changed = Map.put(opts, :store, Crawler.Store)
-    {:accepted, shared, sharing} = Scheduler.admit(state, changed, prepared)
+    {:accepted, shared, sharing} = Scheduler.admit(state, changed, prepared, :fetch)
     assert {:ok, _, :terminal, %{id: ^shared}, _} = checkout(drain(sharing), opts.queue)
     old = state.frontier.jobs[target]
     {:accepted, retry, state} = Scheduler.admit(state, changed, prepared, :fetch, :root)
@@ -196,7 +200,7 @@ defmodule Crawler.Store.SchedulerTest do
   test "a new idle root reinterprets a retained response after its earlier interpreter failed" do
     {opts, prepared} = request()
     opts = %{opts | scraper: __MODULE__}
-    {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, target, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
     {:ok, claim, :fetch, job, state} = checkout(state, opts.queue)
 
     source = %{
@@ -207,7 +211,7 @@ defmodule Crawler.Store.SchedulerTest do
 
     {:ok, state} = Scheduler.publish(state, claim, source)
     outcome = Outcome.new(:failed, :interpreter_down)
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     state = state |> Scheduler.release(claim) |> drain() |> acknowledge_notifications()
     changed = Map.put(opts, :scraper, Crawler.Scraper)
     {:accepted, retry, state} = Scheduler.admit(state, changed, prepared, :fetch, :root)
@@ -223,15 +227,15 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "a late interpretation of a private response receives a new bounded attempt" do
     {opts, prepared} = request()
-    {:accepted, first, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, first, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     state = private_response(state, claim)
-    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded), :completion)
     state = state |> Scheduler.release(claim) |> drain()
     assert Ring.size(state.outcomes) == 0
 
     {:accepted, target, state} =
-      Scheduler.admit(state, Map.put(opts, :javascript_goal, :module), prepared)
+      Scheduler.admit(state, Map.put(opts, :javascript_goal, :module), prepared, :fetch)
 
     assert first != target
     assert Ring.size(state.outcomes) == 1
@@ -240,7 +244,7 @@ defmodule Crawler.Store.SchedulerTest do
     state = Scheduler.reattempt(state, target, opts.cookie_proof) |> drain()
     assert {:ok, claim, :fetch, job, state} = checkout(state, opts.queue)
     assert job.id == target
-    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded), :completion)
     state = state |> Scheduler.release(claim) |> drain()
     assert frontier_counts(state.frontier, {opts.scope, opts.generation}).completed == 1
     assert map_size(state.frontier.jobs) == 2
@@ -249,22 +253,22 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "a reattempt that joins another private response wakes after its publication was drained" do
     {opts, prepared} = request()
-    {:accepted, _, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, _, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     state = private_response(state, claim)
-    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded), :completion)
     state = state |> Scheduler.release(claim) |> drain()
 
     other_opts = %{opts | cookie_proof: make_ref(), javascript_goal: :module}
-    {:accepted, target, state} = Scheduler.admit(state, other_opts, prepared)
+    {:accepted, target, state} = Scheduler.admit(state, other_opts, prepared, :fetch)
     {:ok, other_claim, :fetch, _, state} = checkout(state, opts.queue)
     state = private_response(state, other_claim)
-    {:ok, state} = Scheduler.complete(state, other_claim, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, other_claim, Outcome.new(:succeeded), :completion)
     state = state |> Scheduler.release(other_claim) |> drain()
 
     # A waiting interpretation whose proof changes can join an older private identity.
     waiting_opts = Map.put(other_opts, :javascript_goal, :script)
-    {:accepted, waiting, state} = Scheduler.admit(state, waiting_opts, prepared)
+    {:accepted, waiting, state} = Scheduler.admit(state, waiting_opts, prepared, :fetch)
     state = drain(state)
     {:ok, ^waiting, state} = Scheduler.take_fork(state)
     state = Scheduler.reattempt(state, waiting, opts.cookie_proof)
@@ -278,15 +282,15 @@ defmodule Crawler.Store.SchedulerTest do
     {opts, prepared} = request()
     y_opts = %{opts | url: "https://scheduler.test/first", max_pages: 1}
     y_prepared = %{prepared | equivalence: :first}
-    {:accepted, y, state} = Scheduler.admit(Scheduler.new(), y_opts, y_prepared)
+    {:accepted, y, state} = Scheduler.admit(Scheduler.new(), y_opts, y_prepared, :fetch)
     {:ok, held, :fetch, %{id: ^y}, state} = checkout(state, opts.queue)
-    {:accepted, owner, state} = Scheduler.admit(state, %{opts | max_pages: 1}, prepared)
+    {:accepted, owner, state} = Scheduler.admit(state, %{opts | max_pages: 1}, prepared, :fetch)
 
     {:accepted, waiter, state} =
-      Scheduler.admit(state, %{opts | max_pages: 2, javascript_goal: :module}, prepared)
+      Scheduler.admit(state, %{opts | max_pages: 2, javascript_goal: :module}, prepared, :fetch)
 
     representation = state.frontier.jobs[owner].job.representation_id
-    {:ok, state} = Scheduler.complete(state, held, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, held, Outcome.new(:succeeded), :completion)
     state = state |> Scheduler.release(held) |> drain()
 
     assert %{status: :limited, reason: {:limit, :max_pages}} =
@@ -302,7 +306,7 @@ defmodule Crawler.Store.SchedulerTest do
     {:ok, claim, :fetch, %{id: ^waiter, representation_id: ^representation}, state} =
       checkout(state, opts.queue)
 
-    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded), :completion)
     state = state |> Scheduler.release(claim) |> drain()
 
     assert %{completed: 2, reserved: 0} =
@@ -314,9 +318,9 @@ defmodule Crawler.Store.SchedulerTest do
   test "queue retirement transfers a response-less owner without another representation slot" do
     {opts, prepared} = request()
     state = %{Scheduler.new() | frontier: Frontier.new(max_representations: 1)}
-    {:accepted, owner, state} = Scheduler.admit(state, opts, prepared)
+    {:accepted, owner, state} = Scheduler.admit(state, opts, prepared, :fetch)
     sibling = %{opts | queue: nil, javascript_goal: :module}
-    {:accepted, waiter, state} = Scheduler.admit(state, sibling, prepared)
+    {:accepted, waiter, state} = Scheduler.admit(state, sibling, prepared, :fetch)
     representation = state.frontier.jobs[owner].job.representation_id
     {token, frontier} = Frontier.retire_queue(state.frontier, opts.queue)
     {:done, [], [^owner], frontier} = Frontier.retire_queue_batch(frontier, token)
@@ -328,7 +332,7 @@ defmodule Crawler.Store.SchedulerTest do
 
     assert state.frontier.representation_count == 1
     {:ok, claim, :fetch, %{id: ^waiter}, state} = checkout(state, sibling.queue)
-    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded))
+    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded), :completion)
     state = state |> Scheduler.release(claim) |> drain()
     assert %{status: :succeeded} = Frontier.outcome(state.frontier, waiter)
     assert state.frontier.claims == %{}
@@ -339,10 +343,10 @@ defmodule Crawler.Store.SchedulerTest do
     test "#{ending} never replays an earlier response as its owner's cancellation" do
       {opts, prepared} = request()
       state = %{Scheduler.new() | frontier: Frontier.new(max_representations: 2)}
-      {:accepted, owner, state} = Scheduler.admit(state, opts, prepared)
+      {:accepted, owner, state} = Scheduler.admit(state, opts, prepared, :fetch)
 
       {:accepted, waiter, state} =
-        Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared)
+        Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared, :fetch)
 
       {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
 
@@ -364,7 +368,7 @@ defmodule Crawler.Store.SchedulerTest do
       state = Scheduler.reattempt(state, waiter, opts.cookie_proof) |> drain()
       assert {:ok, next, :fetch, %{id: ^waiter}, state} = checkout(state, opts.queue)
       assert state.frontier.representation_count == 2
-      {:ok, state} = Scheduler.complete(state, next, Outcome.new(:succeeded))
+      {:ok, state} = Scheduler.complete(state, next, Outcome.new(:succeeded), :completion)
       assert state |> Scheduler.release(next) |> Map.fetch!(:claims) == %{}
     end
   end
@@ -374,10 +378,10 @@ defmodule Crawler.Store.SchedulerTest do
       {opts, prepared} = request()
       opts = %{opts | max_representations: unquote(ceiling)}
       state = %{Scheduler.new() | frontier: Frontier.new(max_representations: unquote(ceiling))}
-      {:accepted, owner, state} = Scheduler.admit(state, opts, prepared)
+      {:accepted, owner, state} = Scheduler.admit(state, opts, prepared, :fetch)
 
       {:accepted, waiter, state} =
-        Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared)
+        Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared, :fetch)
 
       {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
       physical = Outcome.new(:failed, :status_503)
@@ -421,13 +425,13 @@ defmodule Crawler.Store.SchedulerTest do
   test "a policy rejection before any transport leaves a reusable vacant request slot" do
     {opts, prepared} = request()
     state = %{Scheduler.new() | frontier: Frontier.new(max_representations: 1)}
-    {:accepted, owner, state} = Scheduler.admit(state, opts, prepared)
+    {:accepted, owner, state} = Scheduler.admit(state, opts, prepared, :fetch)
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
-    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:rejected, :robots))
+    {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:rejected, :robots), :completion)
     state = state |> Scheduler.release(claim) |> drain()
 
     {:accepted, waiter, state} =
-      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared)
+      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared, :fetch)
 
     state = drain(state)
     assert {:ok, _, :fetch, %{id: ^waiter}, state} = checkout(state, opts.queue)
@@ -438,10 +442,10 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "implicit executor death notifies its canonical target and preserves private attempt rules" do
     {opts, prepared} = request()
-    {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
 
     {:accepted, waiter, state} =
-      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared)
+      Scheduler.admit(state, %{opts | javascript_goal: :module}, prepared, :fetch)
 
     {:ok, claim, :fetch, _, state} = checkout(state, opts.queue)
     state = state |> Scheduler.release(claim) |> drain()
@@ -454,7 +458,7 @@ defmodule Crawler.Store.SchedulerTest do
 
   test "retired terminal records stay funded until the canonical notification is consumed" do
     {opts, prepared} = request()
-    {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+    {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
     key = {opts.scope, opts.generation}
     state = Scheduler.retire(state, key)
     {:done, [^owner], frontier} = Frontier.settle_batch(state.frontier, key)
@@ -471,21 +475,21 @@ defmodule Crawler.Store.SchedulerTest do
   describe "the source of a job that a limit ended" do
     setup do
       {opts, prepared} = request()
-      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
       {:ok, claim, :fetch, _job, state} = checkout(state, opts.queue)
       {:ok, state} = Scheduler.publish(state, claim, source())
       %{opts: opts, prepared: prepared, owner: owner, claim: claim, state: state}
     end
 
     test "is released when the execution has ended, and a later job requests it again", c do
-      {:ok, state} = Scheduler.complete(c.state, c.claim, limit())
+      {:ok, state} = Scheduler.complete(c.state, c.claim, limit(), :completion)
       assert {nil, state} = unused(state)
       state = Scheduler.release(state, c.claim)
       assert {%{receipt: :body}, state} = unused(state)
       assert {nil, state} = unused(state)
 
       {:accepted, later, state} =
-        Scheduler.admit(drain(state), %{c.opts | javascript_goal: :module}, c.prepared)
+        Scheduler.admit(drain(state), %{c.opts | javascript_goal: :module}, c.prepared, :fetch)
 
       assert {:ok, claim, :fetch, %{id: ^later}, state} = checkout(drain(state), c.opts.queue)
       assert {:ok, state} = Scheduler.publish(state, claim, source())
@@ -497,14 +501,14 @@ defmodule Crawler.Store.SchedulerTest do
         {second, state} =
           if unquote(join) == :before do
             {:accepted, second, state} =
-              Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+              Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared, :fetch)
 
             {second, finish(state, c.claim, limit())}
           else
             state = finish(c.state, c.claim, limit())
 
             {:accepted, second, state} =
-              Scheduler.admit(state, %{c.opts | javascript_goal: :module}, c.prepared)
+              Scheduler.admit(state, %{c.opts | javascript_goal: :module}, c.prepared, :fetch)
 
             {second, state}
           end
@@ -524,14 +528,14 @@ defmodule Crawler.Store.SchedulerTest do
         ending = Outcome.new(unquote(ending), :parser)
 
         {:accepted, _second, state} =
-          Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+          Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared, :fetch)
 
         state = finish(state, c.claim, limit())
         {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
         state = finish(state, claim, ending)
 
         {:accepted, _third, state} =
-          Scheduler.admit(state, %{c.opts | html_tag: "img"}, c.prepared)
+          Scheduler.admit(state, %{c.opts | html_tag: "img"}, c.prepared, :fetch)
 
         {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
         assert {nil, _state} = state |> finish(claim, limit()) |> unused()
@@ -541,7 +545,7 @@ defmodule Crawler.Store.SchedulerTest do
     # The sharer's cookies are no longer those that the response was sent for.
     test "goes when the job that could still use it requests its own response", c do
       {:accepted, second, state} =
-        Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+        Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared, :fetch)
 
       state = finish(state, c.claim, limit())
       assert {nil, state} = unused(state)
@@ -557,7 +561,7 @@ defmodule Crawler.Store.SchedulerTest do
 
     test "goes when the job that could still use it leaves for another response", c do
       {:accepted, second, state} =
-        Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared)
+        Scheduler.admit(c.state, %{c.opts | javascript_goal: :module}, c.prepared, :fetch)
 
       state = finish(state, c.claim, limit())
       {:ok, claim, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
@@ -570,13 +574,13 @@ defmodule Crawler.Store.SchedulerTest do
     # The unused entry is taken while the first one still reads it.
     test "goes with its last reader, which succeeds after another one invalidated it", c do
       other = %{c.opts | javascript_goal: :module}
-      {:accepted, second, state} = Scheduler.admit(c.state, other, c.prepared)
+      {:accepted, second, state} = Scheduler.admit(c.state, other, c.prepared, :fetch)
       {:ok, claim, :interpret, job, state} = checkout(drain(state), c.opts.queue)
       state = state |> Scheduler.invalidate(job.representation_id) |> Scheduler.park(claim)
       {:ok, ^second, state} = Scheduler.take_fork(state)
       state = Scheduler.reattempt(state, second, make_ref())
       assert {nil, state} = unused(state)
-      {:ok, state} = Scheduler.complete(state, c.claim, Outcome.new(:succeeded))
+      {:ok, state} = Scheduler.complete(state, c.claim, Outcome.new(:succeeded), :completion)
       assert {nil, state} = unused(state)
       assert {%{receipt: :body}, _state} = unused(Scheduler.release(state, c.claim))
     end
@@ -593,7 +597,7 @@ defmodule Crawler.Store.SchedulerTest do
   describe "a source that gave way" do
     setup do
       {opts, prepared} = request()
-      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
       {:ok, claim, :fetch, _job, state} = checkout(state, opts.queue)
       {:ok, state} = Scheduler.publish(state, claim, source())
       state = finish(state, claim, Outcome.new(:failed, :parser))
@@ -604,7 +608,7 @@ defmodule Crawler.Store.SchedulerTest do
     end
 
     test "is requested again by a new root, under the same representation", c do
-      assert {:existing, owner, _} = Scheduler.admit(c.state, c.opts, c.prepared)
+      assert {:existing, owner, _} = Scheduler.admit(c.state, c.opts, c.prepared, :fetch)
       assert owner == c.owner
       state = %{c.state | notifications: Ring.new(), notification_runs: %{}}
       {:accepted, root, state} = Scheduler.admit(state, c.opts, c.prepared, :fetch, :root)
@@ -616,20 +620,20 @@ defmodule Crawler.Store.SchedulerTest do
 
     test "keeps its identity when the cookies change, also while it is requested again", c do
       opts = %{c.opts | cookie_proof: make_ref()}
-      assert {:existing, owner, _} = Scheduler.admit(c.state, opts, c.prepared)
+      assert {:existing, owner, _} = Scheduler.admit(c.state, opts, c.prepared, :fetch)
       assert owner == c.owner
       other = %{opts | javascript_goal: :module}
-      {:accepted, second, state} = Scheduler.admit(c.state, other, c.prepared)
+      {:accepted, second, state} = Scheduler.admit(c.state, other, c.prepared, :fetch)
       assert {:ok, _claim, :fetch, %{id: ^second}, state} = checkout(drain(state), opts.queue)
-      assert {:existing, ^owner, _} = Scheduler.admit(state, opts, c.prepared)
-      assert {:existing, ^second, _} = Scheduler.admit(state, other, c.prepared)
+      assert {:existing, ^owner, _} = Scheduler.admit(state, opts, c.prepared, :fetch)
+      assert {:existing, ^second, _} = Scheduler.admit(state, other, c.prepared, :fetch)
     end
   end
 
   describe "the source of a job that gave way" do
     setup do
       {opts, prepared} = request()
-      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared)
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
       {:ok, claim, :fetch, job, state} = checkout(state, opts.queue)
       {:ok, state} = Scheduler.publish(state, claim, source())
       id = job.representation_id
@@ -647,7 +651,7 @@ defmodule Crawler.Store.SchedulerTest do
 
       # Another job for the same response waits for it.
       other = %{c.opts | javascript_goal: :module}
-      {:accepted, second, state} = Scheduler.admit(state, other, c.prepared)
+      {:accepted, second, state} = Scheduler.admit(state, other, c.prepared, :fetch)
       assert %{status: {:waiting, _}} = state.frontier.jobs[second]
       owner = c.owner
       assert {:ok, claim, :fetch, %{id: ^owner}, state} = checkout(drain(state), c.opts.queue)
@@ -679,14 +683,14 @@ defmodule Crawler.Store.SchedulerTest do
 
     test "stays when another job has it", c do
       other = %{c.opts | javascript_goal: :module}
-      {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared)
+      {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared, :fetch)
       {:ok, state} = restart(state, c.claim, :yield)
       refute Scheduler.idle_source?(state, c.id)
     end
 
     test "stays when several jobs that gave way have it", c do
       other = %{c.opts | javascript_goal: :module}
-      {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared)
+      {:accepted, _second, state} = Scheduler.admit(c.state, other, c.prepared, :fetch)
       {:ok, second, :interpret, _job, state} = checkout(drain(state), c.opts.queue)
       {:ok, state} = restart(state, second, :yield)
       {:ok, state} = restart(state, c.claim, :yield)
@@ -696,7 +700,7 @@ defmodule Crawler.Store.SchedulerTest do
     test "a job cannot run again from what it has not got, or when it has ended", c do
       private = Scheduler.invalidate(c.state, c.id)
       for point <- [:response, :source], do: refute(restart_source(private, c.claim, point))
-      {:ok, state} = Scheduler.complete(c.state, c.claim, limit())
+      {:ok, state} = Scheduler.complete(c.state, c.claim, limit(), :completion)
       for point <- [:start, :response], do: refute(restart_source(state, c.claim, point))
       refute restart_source(c.state, make_ref(), :start)
     end
@@ -713,7 +717,7 @@ defmodule Crawler.Store.SchedulerTest do
     end
 
     test "a response that no other job can use stays for the one that requested it", c do
-      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), c.opts, c.prepared)
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), c.opts, c.prepared, :fetch)
       {:ok, claim, :fetch, _job, state} = checkout(state, c.opts.queue)
       own = put_in(source().reuse.disposition, :private)
       {:ok, state} = Scheduler.publish(state, claim, own)
@@ -732,7 +736,7 @@ defmodule Crawler.Store.SchedulerTest do
     end
 
     test "a response of its own that gave way is requested again", c do
-      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), c.opts, c.prepared)
+      {:accepted, owner, state} = Scheduler.admit(Scheduler.new(), c.opts, c.prepared, :fetch)
       {:ok, claim, :fetch, job, state} = checkout(state, c.opts.queue)
       own = put_in(source().reuse.disposition, :private)
       {:ok, state} = Scheduler.publish(state, claim, own)
@@ -805,7 +809,7 @@ defmodule Crawler.Store.SchedulerTest do
 
   defp admit_other(c, state, name) do
     opts = %{c.opts | url: "https://scheduler.test/#{name}"}
-    Scheduler.admit(state, opts, %{c.prepared | equivalence: name})
+    Scheduler.admit(state, opts, %{c.prepared | equivalence: name}, :fetch)
   end
 
   defp restart_source(state, claim, point, cookies? \\ false, own \\ nil),
@@ -827,7 +831,7 @@ defmodule Crawler.Store.SchedulerTest do
     }
 
   defp finish(state, claim, outcome) do
-    {:ok, state} = Scheduler.complete(state, claim, outcome)
+    {:ok, state} = Scheduler.complete(state, claim, outcome, :completion)
     Scheduler.release(state, claim)
   end
 

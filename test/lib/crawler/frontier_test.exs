@@ -145,32 +145,6 @@ defmodule Crawler.FrontierTest do
     assert active.representation_id != pending.representation_id
   end
 
-  test "resetting completed counts wakes pending work and preserves active reservations",
-       context do
-    {kept, state} = admit(Frontier.new(), context, :kept, :anonymous, :module, max_pages: 2)
-    {:ok, kept_claim, _, state} = Frontier.checkout(state, context.queue)
-    {:ok, state} = Frontier.complete(state, kept_claim, Outcome.new(:succeeded))
-    {:ok, state} = Frontier.release(state, kept_claim)
-    {held, state} = admit(state, context, :held, :anonymous, :module, max_pages: 3)
-    {:ok, held_claim, _, state} = Frontier.checkout(state, context.queue)
-    {pending, state} = admit(state, context, :pending, :anonymous, :module, max_pages: 2)
-    key = Frontier.run_key(kept)
-    state = drain_maintenance(state, key)
-    assert Frontier.checkout(state, context.queue) == :empty
-    claims = state.claims
-    state = Frontier.reset_completed(state)
-    assert frontier_counts(state, key) == %{completed: 0, reserved: 1, controls: 0}
-    assert state.claims == claims
-    assert Frontier.outcome(state, kept.id) == Outcome.new(:succeeded)
-    assert Frontier.outcome(state, held.id) == nil
-    state = drain_maintenance(state, key)
-    assert {:ok, pending_claim, %{id: id}, state} = Frontier.checkout(state, context.queue)
-    assert id == pending.id
-    {:ok, state} = Frontier.complete(state, pending_claim, Outcome.new(:succeeded))
-    {:ok, state} = Frontier.complete(state, held_claim, Outcome.new(:failed))
-    assert frontier_counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
-  end
-
   test "all failed variants release a single slot and wake an eligible sibling", context do
     {one, state} = admit(Frontier.new(), context, :same, :anonymous, :module, max_pages: 1)
     {_two, state} = admit(state, context, :same, :credentialed, :module, max_pages: 1)
@@ -631,17 +605,6 @@ defmodule Crawler.FrontierTest do
       # Without its page, or after a failure, it counts as it did.
       key = Frontier.run_key(jobs.from)
       assert Frontier.count_once(state, key, make_ref(), :other, jobs.page.logical_key) == state
-      assert Frontier.completed(Frontier.reset_completed(state), key) == 0
-    end
-
-    test "a page that was counted before a reset is counted no more", context do
-      {1, state, jobs} = redirected(context, [:page])
-      key = Frontier.run_key(jobs.page)
-      state = Frontier.reset_completed(state)
-      {:ok, claim, _, state} = Frontier.claim_target(state, jobs.from.id)
-      {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
-      state = Frontier.count_once(state, key, claim, jobs.from.logical_key, jobs.page.logical_key)
-      assert Frontier.completed(state, key) == 1
     end
 
     test "a claim that did not earn the count of its page takes none away", context do

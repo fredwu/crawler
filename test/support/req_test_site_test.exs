@@ -188,10 +188,10 @@ defmodule Crawler.ReqTestSiteTest do
       )
 
     try do
-      assert Crawler.Store.pending_count(scope) == 1
+      assert Crawler.StoreInspection.pending_count(scope) == 1
       verifier = Task.async(fn -> ReqTestSite.verify!(site) end)
       assert :ok = Task.await(verifier, 5_000)
-      assert Crawler.Store.pending_count(scope) == 1
+      assert Crawler.StoreInspection.pending_count(scope) == 1
     after
       Crawler.stop(paused)
       Crawler.stop(completed)

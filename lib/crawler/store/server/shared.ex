@@ -225,9 +225,7 @@ defmodule Crawler.Store.Server.Shared do
 
   def count_completed_page(state, false, _scope), do: state
 
-  def count_completed_page(state, _count, scope), do: count_page(state, scope)
-
-  def count_page(state, scope) do
+  def count_completed_page(state, _count, scope) do
     key = {scope, State.generation(state, scope)}
     frontier = Crawler.Frontier.add_completed(state.scheduler.frontier, key, 1)
     %{state | scheduler: %{state.scheduler | frontier: frontier}}

@@ -53,7 +53,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
                assert {:decode, token} = Store.acquire_decoded(opts, make_ref())
                {body, checkpoint, ownership} = decode(response.body, opts)
                assert ownership == :retained
-               assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership)
+               assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership, nil)
                state = :sys.get_state(Store)
                row = state.source_caches[opts.source_revision]
                assert :gb_trees.is_empty(row.cache.slots)
@@ -152,7 +152,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
           assert {:decode, token} = Store.acquire_decoded(opts, make_ref())
           assert elem(token, 1) === target
           {body, checkpoint, ownership} = decode(response.body, opts)
-          assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership)
+          assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership, nil)
           :ok
         end)
       end)
@@ -163,7 +163,7 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
     Process.exit(executor, :kill)
     assert Task.await(producer) == :producer_down
     assert Task.await(waiter) == :ok
-    assert Store.target_outcome(target).status == :succeeded
+    assert StoreInspection.target_outcome(target).status == :succeeded
     wait(fn -> assert(leases_released?([producer_lease, waiter_lease])) end)
     assert map_size(representations(:sys.get_state(Store), c.scope)) == 1
     assert_receive :physical_request
@@ -180,9 +180,12 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
             {response, opts} = source(owned)
             assert {:decode, token} = Store.acquire_decoded(opts, make_ref())
             {body, checkpoint, ownership} = decode(response.body, opts)
-            assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership)
+            assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership, nil)
             analysis = analyze(body, checkpoint.budget, opts)
-            assert {:compute, _} = Store.acquire_analysis(opts, analysis.lexical_key, make_ref())
+
+            assert {:compute, _} =
+                     Store.acquire_analysis(opts, analysis.lexical_key, make_ref(), nil)
+
             send(parent, {:lexical_producer, self(), opts.source_revision, owned.execution_lease})
 
             receive do
@@ -203,7 +206,9 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
           assert {:decoded, root} = Store.acquire_decoded(opts, make_ref())
           analysis = analyze(root.body, root.decoder_seed, opts)
 
-          assert {:waiting, _} = Store.acquire_analysis(opts, analysis.lexical_key, make_ref())
+          assert {:waiting, _} =
+                   Store.acquire_analysis(opts, analysis.lexical_key, make_ref(), nil)
+
           target = owned.target_handle
           lease = owned.execution_lease
           send(parent, {:lexical_waiting, lease})
@@ -215,9 +220,9 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
           end
 
           assert {:compute, token} =
-                   Store.acquire_analysis(opts, analysis.lexical_key, make_ref())
+                   Store.acquire_analysis(opts, analysis.lexical_key, make_ref(), nil)
 
-          assert :ok = Store.publish_analysis(opts, token, analysis, :borrowed)
+          assert :ok = Store.publish_analysis(opts, token, analysis, :borrowed, nil)
           assert :sys.get_state(Store).source_caches[revision].decoded.status == :ready
           :ok
         end)
@@ -247,16 +252,17 @@ defmodule Crawler.Store.DecodedSourceManagerTest do
                           token,
                           body,
                           %{checkpoint | budget: %{checkpoint.budget | peak: 0}},
-                          ownership
+                          ownership,
+                          nil
                         )
 
                assert {:error, :stale_token} =
-                        Store.publish_decoded(opts, :malformed, body, checkpoint, ownership)
+                        Store.publish_decoded(opts, :malformed, body, checkpoint, ownership, nil)
 
-               assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership)
+               assert :ok = Store.publish_decoded(opts, token, body, checkpoint, ownership, nil)
 
                assert {:error, :already_published} =
-                        Store.publish_decoded(opts, token, body, checkpoint, ownership)
+                        Store.publish_decoded(opts, token, body, checkpoint, ownership, nil)
 
                assert Process.alive?(Process.whereis(Store))
 

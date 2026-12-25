@@ -60,7 +60,7 @@ defmodule Crawler.SettlementClaimHelpers do
   defp run_source(opts, parent) do
     assert {:ok, claim, :fetch, admitted} = Store.checkout_job(opts.queue)
     result = Execution.run(admitted, &fetch_source(&1, parent))
-    Store.complete_job(claim, Crawler.Job.Outcome.from_result(result))
+    Store.complete_job(claim, Crawler.Job.Outcome.from_result(result), :completion)
     result
   end
 

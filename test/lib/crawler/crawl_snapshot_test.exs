@@ -4,6 +4,7 @@ defmodule Crawler.CrawlSnapshotTest do
   import Crawler.ManagedSnapshotHelpers
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   test "a retired slower export cannot replace a newer complete archive", %{
     site: site,
@@ -256,8 +257,8 @@ defmodule Crawler.CrawlSnapshotTest do
         assert Process.alive?(store)
         assert Store.current?(scope, failed.generation, failed.queue)
         assert Store.generation(scope) == failed.generation
-        assert Store.pending_count(scope) == 0
-        assert Store.inflight_count(scope) == 0
+        assert StoreInspection.pending_count(scope) == 0
+        assert StoreInspection.inflight_count(scope) == 0
         assert Store.ops_count(scope) == 1
         assert :counters.get(requests, 1) == 1
         assert Store.find_processed({page, scope}).body == "COMPLETE BODY"
@@ -283,8 +284,8 @@ defmodule Crawler.CrawlSnapshotTest do
         assert resource["content_type"] == "application/octet-stream"
         assert read_resource(export, resource) == "COMPLETE BODY"
         assert Store.ops_count(scope) == 1
-        assert Store.pending_count(scope) == 0
-        assert Store.inflight_count(scope) == 0
+        assert StoreInspection.pending_count(scope) == 0
+        assert StoreInspection.inflight_count(scope) == 0
       end)
 
     refute log =~ "publication callback failed"

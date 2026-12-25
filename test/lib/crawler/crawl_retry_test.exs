@@ -5,6 +5,7 @@ defmodule Crawler.CrawlRetryTest do
 
   alias Crawler.RequestLog
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   defmodule StagedParser do
     @behaviour Crawler.Parser.Spec
@@ -116,8 +117,8 @@ defmodule Crawler.CrawlRetryTest do
       )
 
     assert_receive {:transport_timeout, request}
-    assert Store.inflight_count(scope) == 1
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.inflight_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     send(request, :return_timeout)
 
     wait(fn ->

@@ -70,7 +70,7 @@ defmodule Crawler.Store.RetainedTest do
     for size <- [32, 33, 1_000, @large, 200_000] do
       map = Map.new(1..size, &{&1, &1})
       largest = largest_batch(:maps.iterator(map), 0)
-      assert largest <= Retained.iterator_batch(), "#{size} entries: #{largest}"
+      assert largest <= 1_024, "#{size} entries: #{largest}"
     end
   end
 

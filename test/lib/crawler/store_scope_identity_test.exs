@@ -2,6 +2,7 @@ defmodule Crawler.StoreScopeIdentityTest do
   use Crawler.TestCase, async: true
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   for event <- [:stop, :force] do
     test "#{event} uses a tuple scope as an exact value and preserves the Store", context do
@@ -25,8 +26,8 @@ defmodule Crawler.StoreScopeIdentityTest do
     assert {:ok, _} = Store.add(float_key)
     assert {_, _} = Store.add_page_data(integer_key, "INTEGER", %{})
     assert {_, _} = Store.add_page_data(float_key, "FLOAT", %{})
-    assert :ok = Store.ops_inc(integer)
-    assert :ok = Store.ops_inc(float)
+    assert :ok = Store.complete_page(integer_key, nil, nil, nil, true)
+    assert :ok = Store.complete_page(float_key, nil, nil, nil, true)
     claim_url = url <> "/numeric-scope-claim"
 
     ReqTestSite.expect_once(site, "GET", "/numeric-scope-claim", fn conn ->
@@ -61,12 +62,12 @@ defmodule Crawler.StoreScopeIdentityTest do
     assert Store.generation(integer) == retired_integer
     assert Store.generation(float) == float_generation
     assert Process.whereis(Store) == store
-    assert Store.pending_count(float) == 1
-    assert Store.inflight_count(float) == 1
+    assert StoreInspection.pending_count(float) == 1
+    assert StoreInspection.inflight_count(float) == 1
     send(executor, :release_parser)
     await_idle(claim)
-    assert Store.pending_count(float) == 0
-    assert Store.inflight_count(float) == 0
+    assert StoreInspection.pending_count(float) == 0
+    assert StoreInspection.inflight_count(float) == 0
     assert Store.find(float_key).body == "FLOAT"
 
     refute Store.drop_scope(float) == float_generation
@@ -82,14 +83,7 @@ defmodule Crawler.StoreScopeIdentityTest do
       Store.drop_scope(scope)
       refute Store.find(key)
       assert Store.find(other_key)
-      assert [{_url, _page}] = Store.DB.pages(other)
-    end
-
-    test "listing the scope #{inspect(scope)} returns only its own pages", c do
-      {scope, {url, _}, other, _} = pattern_scopes(c, unquote(scope))
-
-      assert [{^url, _page}] = Store.DB.pages(scope)
-      assert [{^url, _page}] = Store.DB.pages(other)
+      assert [{_url, _page}] = StoreInspection.pages(other)
     end
   end
 
@@ -126,7 +120,7 @@ defmodule Crawler.StoreScopeIdentityTest do
 
     assert {:ok, _} = Store.add(unrelated_key)
     assert {_, _} = Store.add_page_data(unrelated_key, "UNRELATED", %{})
-    assert :ok = Store.ops_inc(unrelated)
+    assert :ok = Store.complete_page(unrelated_key, nil, nil, nil, true)
     unrelated_page = Store.find(unrelated_key)
     unrelated_generation = Store.generation(unrelated)
 
@@ -157,8 +151,8 @@ defmodule Crawler.StoreScopeIdentityTest do
     refute Process.alive?(opts[:queue])
     refute Store.find(key)
     assert Store.ops_count(opts[:scope]) == 0
-    assert Store.pending_count(opts[:scope]) == 0
-    assert Store.inflight_count(opts[:scope]) == 0
+    assert StoreInspection.pending_count(opts[:scope]) == 0
+    assert StoreInspection.inflight_count(opts[:scope]) == 0
     assert Agent.get(attempts, & &1) == 1
   end
 
@@ -171,8 +165,8 @@ defmodule Crawler.StoreScopeIdentityTest do
     assert Store.current?(forced[:scope], forced[:generation], forced[:queue])
     assert Store.find_processed(key).body == "version 2"
     assert Store.ops_count(opts[:scope]) == 1
-    assert Store.pending_count(opts[:scope]) == 0
-    assert Store.inflight_count(opts[:scope]) == 0
+    assert StoreInspection.pending_count(opts[:scope]) == 0
+    assert StoreInspection.inflight_count(opts[:scope]) == 0
     assert Agent.get(attempts, & &1) == 2
   end
 end

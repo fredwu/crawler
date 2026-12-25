@@ -5,8 +5,6 @@ defmodule Crawler.Snapper.StagingCollisionTest do
 
   alias Crawler.Store
 
-  alias Crawler.StoreInspection
-
   test "a URL named after an active staging file can publish before that file", context do
     parent_root = root()
     first_url = context.url <> "/first.bin"
@@ -59,10 +57,8 @@ defmodule Crawler.Snapper.StagingCollisionTest do
              )
 
     on_exit(fn -> Crawler.stop(second) end)
-    result = StoreInspection.await_direct(second.target_handle, Crawler.Deadline.after_ms(5_000))
-
-    assert {:terminal, %Crawler.Job.Outcome{status: :succeeded}, _} = result,
-           "second root canonical outcome: #{inspect(result)}"
+    outcome = await_outcome(second.target_handle)
+    assert outcome.status == :succeeded, "second root canonical outcome: #{inspect(outcome)}"
 
     export = ready_export(second)
     assert read_resource(export, resource_for_url(export, second_url)) == "SECOND"

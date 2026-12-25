@@ -3,9 +3,9 @@ defmodule Crawler.FetcherStoredAuthorityTest do
 
   alias Crawler.Fetcher
   alias Crawler.Options
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
   alias Crawler.StoreGate
-  alias Crawler.StoreInspection
 
   defmodule HeldStore do
     def add_page_data(key, body, opts) do
@@ -34,7 +34,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
       url = context.url <> "/response-metadata-authority"
       generation = Store.generation(scope)
       queue = self()
-      StoreInspection.note_enqueued(scope, generation, queue)
+      QueuedJobHelpers.claim_queued(scope, generation, queue)
 
       survivor =
         if unquote(retirement) == :queue_retirement, do: survivor_queue(scope, generation)
@@ -108,9 +108,8 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     seed = Map.put(options(context, scope, generation, url), :html_tag, "img")
 
     assert %Store.Page{body: "OLD SVG", opts: %{content_type: "image/svg+xml"}} =
-             page = Fetcher.fetch(seed)
+             Fetcher.fetch(seed)
 
-    assert :ok = StoreInspection.release_page(page)
     assert {_, _} = Store.processed({url, scope}, generation)
 
     opts =
@@ -147,7 +146,7 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     scope = unique_scope("stored-retired-queue")
     generation = Store.generation(scope)
     queue = self()
-    StoreInspection.note_enqueued(scope, generation, queue)
+    QueuedJobHelpers.claim_queued(scope, generation, queue)
     survivor = survivor_queue(scope, generation)
     on_exit(fn -> Store.dispose_scope(scope) end)
     url = context.url <> "/stored-retired-queue"
@@ -159,9 +158,8 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     seed = Map.merge(options(context, scope, generation, url), %{html_tag: "img", queue: queue})
 
     assert %Store.Page{body: "<svg/>", opts: %{queue: ^queue, content_type: "image/svg+xml"}} =
-             page = queued_fetch(seed)
+             queued_fetch(seed)
 
-    assert :ok = StoreInspection.release_page(page)
     assert {_, _} = Store.processed({url, scope}, generation)
     assert Store.find_processed({url, scope}).opts.queue == queue
 
@@ -170,9 +168,8 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     opts = Map.put(options(context, scope, generation, url), :queue, survivor)
 
     assert %Store.Page{body: "<svg/>", opts: %{queue: ^survivor, content_type: "image/svg+xml"}} =
-             page = queued_fetch(opts)
+             queued_fetch(opts)
 
-    assert :ok = StoreInspection.release_page(page)
     assert Store.find_processed({url, scope}).opts.html_tag == "a"
   end
 
@@ -180,14 +177,14 @@ defmodule Crawler.FetcherStoredAuthorityTest do
     assert {:ok, _} = Crawler.crawl(opts.url, opts)
     assert {:ok, claim, :fetch, admitted} = Store.checkout_job(opts.queue)
     result = Fetcher.fetch(admitted)
-    Store.complete_job(claim, Crawler.Job.Outcome.from_result(result))
+    Store.complete_job(claim, Crawler.Job.Outcome.from_result(result), :completion)
     result
   end
 
   defp survivor_queue(scope, generation) do
     queue = spawn(fn -> receive do: (:stop -> :ok) end)
     on_exit(fn -> Process.exit(queue, :kill) end)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    QueuedJobHelpers.claim_queued(scope, generation, queue)
     queue
   end
 

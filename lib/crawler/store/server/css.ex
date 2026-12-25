@@ -206,12 +206,6 @@ defmodule Crawler.Store.Server.Css do
   defp settlement(scope, generation),
     do: %{kind: :css_settlement, authority: {scope, generation, nil}}
 
-  @doc "Has a runner refresh what is left of one of `groups`, if the Store knows one."
-  defdelegate refresh(state, run, groups), to: CssState
-
-  @doc "Why the last revision of one of `groups` was not settled, if it was not."
-  defdelegate unsettled(state, run, groups), to: CssState
-
   defp index_css_run(state, {run, _group} = key),
     do:
       Map.update(

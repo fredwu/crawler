@@ -125,7 +125,7 @@ defmodule Crawler.Export.EmptyArchiveTest do
 
     :sys.replace_state(Crawler.Store, fn state ->
       groups = for {{^run, group}, _record} <- state.css_jobs, do: group
-      {:ok, state} = Crawler.Store.Server.Css.refresh(state, run, groups)
+      {:ok, state} = Crawler.Store.CssState.refresh(state, run, groups)
       state
     end)
 

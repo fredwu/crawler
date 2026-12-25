@@ -120,8 +120,8 @@ defmodule Crawler.TestHelpersTest do
   defp assert_scope_removed(url, scope) do
     refute Store.find({url, scope})
     assert Store.ops_count(scope) == 0
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
   end
 
   defp raw_options(scope) do

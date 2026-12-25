@@ -6,9 +6,9 @@ defmodule Crawler.FeedPipelineTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   alias Crawler.Store.Page
-  alias Crawler.StoreInspection
 
   test "UTF16 feeds and XML keep decode, lexical facts and control output on one ledger" do
     for {type, element, control?} <- [
@@ -57,7 +57,6 @@ defmodule Crawler.FeedPipelineTest do
       assert funded >= page.interpretation.collection.budget.retained - page.credit.unavailable
       assert state.scopes[scope].control_bytes == if(control?, do: byte_size(wire), else: 0)
       assert Store.ops_count(scope) == if(control?, do: 0, else: 1)
-      assert :ok = StoreInspection.release_page(page)
     end
   end
 
@@ -98,11 +97,11 @@ defmodule Crawler.FeedPipelineTest do
     assert_receive :feed_child_requested
 
     wait(fn ->
-      assert Store.pending_count(scope) == 0
+      assert StoreInspection.pending_count(scope) == 0
       assert Store.ops_count(scope) == 1
 
       assert %{status: :succeeded, reason: :control_document} =
-               Store.target_outcome(opts.target_handle)
+               StoreInspection.target_outcome(opts.target_handle)
     end)
   end
 

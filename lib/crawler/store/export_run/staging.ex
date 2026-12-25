@@ -82,7 +82,7 @@ defmodule Crawler.Store.ExportRun.Staging do
           logical_key: nil
       })
 
-    if job.kind in [:fetch, :interpret],
+    if job.kind == :fetch,
       do: {:ok, Map.put(payload, :assignment, Shared.assignment(record, job))},
       else: {:ok, payload}
   end
@@ -386,7 +386,7 @@ defmodule Crawler.Store.ExportRun.Staging do
     end
   end
 
-  def settle(state, %{kind: kind} = job, outcome) when kind in [:fetch, :interpret] do
+  def settle(state, %{kind: :fetch} = job, outcome) do
     key = Crawler.Frontier.run_key(job)
 
     case state.exports[key] do

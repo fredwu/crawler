@@ -8,13 +8,8 @@ defmodule Crawler.Store.SourceManager do
   alias Crawler.Store.SourceManager.Validation
 
   defdelegate request(state, opts, command, worker), to: Requests
-  defdelegate acquire_decoded(state, opts, attempt), to: Requests
-  defdelegate publish_decoded(state, opts, token, capsule), to: Requests
   defdelegate validate_decoder(body, checkpoint, ownership, limits), to: Validation
-  defdelegate acquire(state, opts, key, attempt), to: Requests
-  defdelegate publish(state, opts, token, entry), to: Requests
   defdelegate execution_ended(state, lease), to: Core
-  defdelegate retire_source(state, source), to: Core
   defdelegate release_source(state, source), to: Core
 
   @doc """
@@ -43,7 +38,7 @@ defmodule Crawler.Store.SourceManager do
   defdelegate release_unused(state, remaining), to: Eviction
 
   @doc "The plan and the head of a staged response, while its archive has it."
-  defdelegate staged_source(state, record, representation_id \\ nil), to: Eviction
+  defdelegate staged_source(state, record), to: Eviction
 
   @doc """
   Gives up every cache of `domain`, the Store or a run, that no execution uses, and

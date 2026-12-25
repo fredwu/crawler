@@ -125,7 +125,7 @@ defmodule Crawler.Store.ReturnsTest do
         assert :erlang.external_size(outcome) < 1_024
       end
 
-      assert Crawler.Store.Resources.bytes(state.resources) <= state.resources.limit
+      assert state.resources.used <= state.resources.limit
       monitor = Process.monitor(caller)
       send(caller, :finish)
       assert_receive {:DOWN, ^monitor, :process, ^caller, :normal}
@@ -261,6 +261,39 @@ defmodule Crawler.Store.ReturnsTest do
              {:limit, {:cached_analysis, :max_facts}}
   end
 
+  # Runs `fun` in a caller of its own, which keeps the returned value until it ends.
+  defp hold_return(fun) do
+    observer = self()
+
+    caller =
+      Task.async(fn ->
+        send(observer, {:held_return, self(), fun.()})
+
+        receive do
+          :finish -> :ok
+        end
+      end)
+
+    pid = caller.pid
+    assert_receive {:held_return, ^pid, result}, 5_000
+    {pid, result}
+  end
+
+  # The source cache can hold a returned backing for longer than the caller does.
+  defp end_caller(caller, copy, backing) do
+    send(caller, :finish)
+
+    wait(fn ->
+      state = :sys.get_state(Store)
+      refute Map.has_key?(state.return_callers, caller)
+      refute Map.has_key?(state.resources.receipts, copy)
+
+      for receipt <- backing, held = state.resources.receipts[receipt] do
+        refute Map.has_key?(held.holders, caller)
+      end
+    end)
+  end
+
   defp error_size({:error, {:copied_body, body}}), do: byte_size(body)
   defp error_size(other), do: other
 
@@ -297,12 +330,14 @@ defmodule Crawler.Store.ReturnsTest do
         req_options: [plug: {Req.Test, name}]
       })
 
-    assert %Page{body: body, credit: %{return_token: token}} = page = Crawler.crawl_now(opts)
+    {caller, page} = hold_return(fn -> Crawler.crawl_now(opts) end)
+    assert %Page{body: body, credit: %{return_token: token}} = page
     assert byte_size(body) == 65_536
     assert byte_size(page.opts.callback_binary) == 65_536
     state = :sys.get_state(Store)
-    assert state.resources.receipts[state.execution_returns[token].copy].actual >= 131_072
-    assert :ok = StoreInspection.release_page(page)
+    record = state.execution_returns[token]
+    assert state.resources.receipts[record.copy].actual >= 131_072
+    end_caller(caller, record.copy, record.refs)
   end
 
   defmodule ChangedCredit do
@@ -335,9 +370,11 @@ defmodule Crawler.Store.ReturnsTest do
         req_options: [plug: {Req.Test, name}]
       })
 
-    assert %Page{credit: %{backing: [backing]}} = page = Crawler.crawl_now(opts)
-    assert :sys.get_state(Store).resources.receipts[backing]
-    assert :ok = StoreInspection.release_page(page)
+    {caller, page} = hold_return(fn -> Crawler.crawl_now(opts) end)
+    assert %Page{credit: %{backing: [backing], return_token: token}} = page
+    state = :sys.get_state(Store)
+    assert Map.has_key?(state.resources.receipts[backing].holders, caller)
+    end_caller(caller, state.execution_returns[token].copy, [backing])
   end
 
   test "backing proof uses physical identity and bounds native iterator continuations" do
@@ -479,7 +516,7 @@ defmodule Crawler.Store.ReturnsTest do
 
         assert_receive {:amplified_return, ^index, {:error, {:limit, :max_retained_bytes}}}, 5_000
 
-        assert Crawler.Store.Resources.bytes(:sys.get_state(Store).resources) <=
+        assert :sys.get_state(Store).resources.used <=
                  options.max_retained_bytes
 
         {caller, scope}
@@ -496,7 +533,12 @@ defmodule Crawler.Store.ReturnsTest do
   test "an accepted Page stays charged after its producer and run end" do
     scope = make_ref()
     on_exit(fn -> Store.dispose_scope(scope) end)
-    page = Execution.run(%{scope: scope, prepared_request: :return_test}, &page/1)
+
+    {caller, page} =
+      hold_return(fn ->
+        Execution.run(%{scope: scope, prepared_request: :return_test}, &page/1)
+      end)
+
     assert %Page{credit: %{return_token: token, retained: [receipt]}} = page
     record = :sys.get_state(Store).execution_returns[token]
     assert record.state == :accepted
@@ -505,18 +547,17 @@ defmodule Crawler.Store.ReturnsTest do
     Store.dispose_scope(scope)
     wait(fn -> assert StoreInspection.owned_by(:sys.get_state(Store).executions, scope) == [] end)
     # The caller accepts before or after the executor's exit abandons the grant.
-    assert :sys.get_state(Store).resources.receipts[receipt].holders[self()].status in [
+    assert :sys.get_state(Store).resources.receipts[receipt].holders[caller].status in [
              :adopted,
              :retained
            ]
 
-    assert :ok = StoreInspection.release_page(page)
-    wait(fn -> refute :sys.get_state(Store).resources.receipts[receipt] end)
-    refute :sys.get_state(Store).resources.receipts[record.copy]
+    end_caller(caller, record.copy, [receipt])
+    refute Map.has_key?(:sys.get_state(Store).resources.receipts, receipt)
     refute :sys.get_state(Store).execution_returns[token]
   end
 
-  test "two returned Pages share backing custody until both return tokens are released" do
+  test "two returned Pages share backing custody until both returns are released" do
     scope = make_ref()
     on_exit(fn -> Store.dispose_scope(scope) end)
     caller = self()
@@ -551,17 +592,8 @@ defmodule Crawler.Store.ReturnsTest do
               assert {:ok, bytes} =
                        Crawler.Store.Retained.return_bytes(page, nil, opts.max_retained_bytes)
 
-              assert {:ok, copy} =
-                       Store.reserve_resource(opts, :return_copy, bytes, Process.whereis(Store))
-
-              assert :ok = Store.commit_resource(copy, bytes)
-
               assert {:ok, token} =
-                       Store.prepare_execution_return(
-                         opts,
-                         caller,
-                         Map.put(page.credit, :copy_receipt, copy)
-                       )
+                       Store.finish_execution(opts, caller, page.credit, bytes, [], [], false)
 
               send(
                 caller,
@@ -588,11 +620,13 @@ defmodule Crawler.Store.ReturnsTest do
     assert first.credit.return_token != second.credit.return_token
     assert :sys.get_state(Store).return_uses[{self(), receipt}] == 2
     Store.dispose_scope(scope)
-    assert :ok = StoreInspection.release_page(second)
-    assert :sys.get_state(Store).return_uses[{self(), receipt}] == 1
-    assert :sys.get_state(Store).resources.receipts[receipt].holders[self()]
-    assert :ok = StoreInspection.release_page(first)
+    # What the Store does for a caller that ended, one return in each turn.
+    release_one = &Crawler.Store.Returns.caller_down(&1, caller, 1)
+    state = :sys.replace_state(Store, release_one)
+    assert state.return_uses[{caller, receipt}] == 1
+    assert state.resources.receipts[receipt].holders[caller]
     wait(fn -> refute :sys.get_state(Store).resources.receipts[receipt] end)
+    refute Map.has_key?(:sys.get_state(Store).return_callers, caller)
   end
 
   test "return credit permits four retained and four distinct backing grants" do
@@ -628,7 +662,6 @@ defmodule Crawler.Store.ReturnsTest do
     assert length(page.credit.backing) == 4
     state = :sys.get_state(Store)
     assert length(state.execution_returns[page.credit.return_token].refs) == 8
-    assert :ok = StoreInspection.release_page(page)
   end
 
   test "return role ceilings and cross-role duplicate checks remain independent" do

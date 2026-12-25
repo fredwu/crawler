@@ -2,6 +2,7 @@ defmodule CrawlerTest do
   use Crawler.TestCase, async: false
 
   alias Crawler.Store
+  alias Crawler.StoreInspection
 
   doctest Crawler
 
@@ -350,8 +351,8 @@ defmodule CrawlerTest do
 
     wait(fn ->
       assert Store.ops_count(opts[:scope]) == 1
-      assert Store.inflight_count(opts[:scope]) == 0
-      assert Store.pending_count(opts[:scope]) == 1
+      assert StoreInspection.inflight_count(opts[:scope]) == 0
+      assert StoreInspection.pending_count(opts[:scope]) == 1
     end)
 
     queue = opts[:queue]

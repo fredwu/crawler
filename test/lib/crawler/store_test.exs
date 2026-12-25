@@ -4,6 +4,7 @@ defmodule Crawler.StoreTest do
   import Crawler.ManagedSnapshotHelpers
   import Crawler.TestHelpers, only: [wait: 1]
 
+  alias Crawler.QueuedJobHelpers
   alias Crawler.Store
 
   alias Crawler.StoreInspection
@@ -15,11 +16,11 @@ defmodule Crawler.StoreTest do
     generation = Store.drop_scope(scope)
     refute generation == stale
     assert Store.generation(scope) == generation
-    assert StoreInspection.note_enqueued(scope, stale, self()) == {:error, :stale}
-    assert StoreInspection.note_enqueued(scope, generation, self()) == :ok
-    assert Store.pending_count(scope) == 1
-    assert :ok = StoreInspection.finish_work(scope, generation, self())
-    assert Store.pending_count(scope) == 0
+    assert QueuedJobHelpers.admit_queued(scope, stale, self()) == {:error, :stale}
+    assert QueuedJobHelpers.admit_queued(scope, generation, self()) == :ok
+    assert StoreInspection.pending_count(scope) == 1
+    assert :ok = QueuedJobHelpers.finish_queued(self())
+    assert StoreInspection.pending_count(scope) == 0
   end
 
   test "a stale export leaves the newer archive and removes private staging" do
@@ -68,39 +69,39 @@ defmodule Crawler.StoreTest do
     generation = Store.generation(scope)
     queue = self()
 
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
     assert {:ok, _} = Store.add({"http://kept.example", scope}, generation, queue)
     Store.processed({"http://kept.example", scope}, generation, queue)
     assert {:ok, _} = Store.add({"http://dropped.example", scope}, generation, queue)
 
-    assert :ok = StoreInspection.finish_work(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.finish_queued(queue)
     assert Store.find({"http://dropped.example", scope})
 
-    assert :ok = StoreInspection.finish_work(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.finish_queued(queue)
     refute Store.find({"http://dropped.example", scope})
     assert Store.find({"http://kept.example", scope})
   end
 
-  test "counter reset preserves direct unprocessed registrations and bodies" do
-    scope = scope("counter-only")
+  test "a direct unprocessed registration and its body stay when other work ends" do
+    scope = scope("direct-registration")
     generation = Store.generation(scope)
-    key = {"http://open.example/counter-only", scope}
+    key = {"http://open.example/direct-registration", scope}
     opts = %{generation: generation, scope: scope}
 
     assert {:ok, _} = Store.add(key, generation)
     assert {_, _} = Store.add_page_data(key, "BODY", opts)
     page = Store.find(key)
-    assert :ok = Store.ops_inc(scope, generation)
+    count_page(scope, generation)
     assert Store.ops_count(scope) == 1
-    assert Store.find(key) == page
-
-    assert :ok = Store.ops_reset()
-    assert Store.ops_count(scope) == 0
     assert Store.find(key) == page
     refute Store.find_processed(key)
 
-    assert :ok = StoreInspection.finish_work(scope, generation)
+    direct = Map.merge(opts, %{url: "http://open.example/direct-registration-ended", queue: nil})
+
+    assert {:warn, :fixture_rejection} =
+             Crawler.Execution.run_job(direct, fn _owned -> {:warn, :fixture_rejection} end)
+
     assert Store.find(key) == page
   end
 
@@ -112,20 +113,19 @@ defmodule Crawler.StoreTest do
 
     assert {:ok, _} = Store.add(key, generation)
     assert {_, _} = Store.add_page_data(key, "NEW", %{generation: generation})
-    assert :ok = StoreInspection.note_enqueued(scope, generation, self())
-    assert :ok = Store.ops_inc(scope, generation)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, self())
+    count_page(scope, generation)
 
     assert {:error, :stale} = Store.add(key, stale)
     assert {:error, :stale} = Store.add_page_data(key, "OLD", %{generation: stale})
     assert {:error, :stale} = Store.processed(key, stale)
     assert {:error, :stale} = Store.delete(key, stale)
-    assert {:error, :stale} = StoreInspection.note_enqueued(scope, stale, self())
-    assert {:error, :stale} = StoreInspection.finish_work(scope, stale)
-    assert :ok = Store.ops_inc(scope, stale)
+    assert {:error, :stale} = QueuedJobHelpers.admit_queued(scope, stale, self())
+    assert {:error, :stale} = Store.complete_page(key, stale, nil, nil, true)
 
     assert Store.find(key).body == "NEW"
     refute Store.find_processed(key)
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     assert Store.ops_count(scope) == 1
   end
 
@@ -138,10 +138,9 @@ defmodule Crawler.StoreTest do
 
     assert :ok = Store.attach_owner(queue, self(), scope)
     assert Store.queue_record(queue) == %{owner: self(), scope: scope}
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
-    assert :ok = Store.ops_inc(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
     assert {:ok, _} = Store.add(kept, generation, queue)
-    Store.processed(kept, generation, queue)
+    assert :ok = Store.complete_page(kept, generation, queue, nil, true)
     assert {:ok, _} = Store.add(open, generation, queue)
 
     assert :ok = Store.release_queue(queue)
@@ -149,8 +148,8 @@ defmodule Crawler.StoreTest do
     assert Store.queue_record(queue) == nil
     assert StoreInspection.queue_scopes(queue) == []
     refute Store.generation(scope) == generation
-    assert Store.inflight_count(scope) == 0
-    assert Store.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
     assert Store.ops_count(scope) == 1
     assert Store.find_processed(kept)
     refute Store.find(open)
@@ -176,8 +175,8 @@ defmodule Crawler.StoreTest do
     lost = {"http://open.example/shared-queues-lost", scope}
     kept = {"http://open.example/shared-queues-kept", scope}
 
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, other_queue)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, queue)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, other_queue)
     assert {:ok, _} = Store.add(lost, generation, queue)
     assert {:ok, _} = Store.add(kept, generation, other_queue)
 
@@ -186,7 +185,7 @@ defmodule Crawler.StoreTest do
     assert StoreInspection.queue_scopes(queue) == []
     assert StoreInspection.queue_scopes(other_queue) == [scope]
     assert Store.generation(scope) == generation
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     refute Store.find(lost)
     assert Store.find(kept)
 
@@ -197,17 +196,16 @@ defmodule Crawler.StoreTest do
     assert {:error, :stale} =
              Store.add_page_data(lost, "late", %{generation: generation, queue: queue})
 
-    assert {:error, :stale} = StoreInspection.note_enqueued(scope, generation, queue)
-    assert {:error, :stale} = StoreInspection.finish_work(scope, generation, queue)
-    assert :ok = Store.ops_inc(scope, generation, queue)
+    assert {:error, :stale} = QueuedJobHelpers.admit_queued(scope, generation, queue)
+    assert {:error, :stale} = Store.complete_page(lost, generation, queue, nil, true)
     assert Store.ops_count(scope) == 0
-    assert Store.pending_count(scope) == 1
+    assert StoreInspection.pending_count(scope) == 1
     assert Store.find(lost)
 
     assert :ok = Store.release_queue(other_queue)
     refute Store.generation(scope) == generation
-    assert Store.inflight_count(scope) == 0
-    assert Store.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
+    assert StoreInspection.pending_count(scope) == 0
     refute Store.find(lost)
     refute Store.find(kept)
   end
@@ -228,12 +226,8 @@ defmodule Crawler.StoreTest do
     root = Path.join([File.cwd!(), "test", "tmp", unique_dir()])
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf(root) end)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, queue)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, survivor)
+    assert :ok = QueuedJobHelpers.enroll_queues(scope, [queue, survivor])
     assert {:ok, opts} = stage_copy(copy_options(scope, "NEW", Path.join(root, "archive")))
-
-    assert :ok = StoreInspection.finish_work(scope, generation, queue)
-    assert :ok = StoreInspection.finish_work(scope, generation, survivor)
 
     assert {:ok, :committed} =
              finalize_copy(opts, fn context ->
@@ -282,36 +276,49 @@ defmodule Crawler.StoreTest do
     alias_key = {alias_url, scope}
     lost = {"http://lost.example/completion", scope}
 
-    assert :ok = StoreInspection.note_enqueued(scope, generation, retired)
-    assert :ok = StoreInspection.note_enqueued(scope, generation, live)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, retired)
+    assert :ok = QueuedJobHelpers.admit_queued(scope, generation, live)
     assert {:ok, _} = Store.add(lost, generation, retired)
     assert {:ok, _} = Store.add(requested, generation, live)
     assert {:ok, _} = Store.add(alias_key, generation, live)
 
     assert :ok =
-             Store.complete_page({"http://missing.example", scope}, generation, live, alias_url)
+             Store.complete_page(
+               {"http://missing.example", scope},
+               generation,
+               live,
+               alias_url,
+               true
+             )
 
     assert Store.ops_count(scope) == 0
     refute Store.find_processed(alias_key)
 
-    assert :ok = Store.complete_page(requested, generation, live, alias_url)
-    assert :ok = Store.complete_page(requested, generation, live, alias_url)
+    assert :ok = Store.complete_page(requested, generation, live, alias_url, true)
+    assert :ok = Store.complete_page(requested, generation, live, alias_url, true)
     assert Store.ops_count(scope) == 1
     assert Store.find_processed(requested)
     assert Store.find_processed(alias_key)
 
     assert :ok = Store.release_queue(retired)
-    assert {:error, :stale} = Store.complete_page(requested, generation, retired, alias_url)
+    assert {:error, :stale} = Store.complete_page(requested, generation, retired, alias_url, true)
     assert Store.generation(scope) == generation
     assert Store.ops_count(scope) == 1
     assert Store.find_processed(requested)
     assert Store.find_processed(alias_key)
     refute Store.find(lost)
 
-    assert :ok = StoreInspection.finish_work(scope, generation, live)
-    assert Store.pending_count(scope) == 0
-    assert Store.inflight_count(scope) == 0
+    assert :ok = QueuedJobHelpers.finish_queued(live)
+    assert StoreInspection.pending_count(scope) == 0
+    assert StoreInspection.inflight_count(scope) == 0
     assert Store.ops_count(scope) == 1
+  end
+
+  # Completes a page of its own, as a crawl of one URL does.
+  defp count_page(scope, generation) do
+    key = {"http://counted.example/#{System.unique_integer([:positive])}", scope}
+    assert {:ok, _} = Store.add(key, generation)
+    assert :ok = Store.complete_page(key, generation, nil, nil, true)
   end
 
   defp copy_options(scope, body, destination) do

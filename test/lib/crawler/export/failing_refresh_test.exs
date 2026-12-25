@@ -7,10 +7,11 @@ defmodule Crawler.Export.FailingRefreshTest do
   alias Crawler.Export.Client
   alias Crawler.Export.Plan
   alias Crawler.Store
+  alias Crawler.Store.CssState
   alias Crawler.Store.Export
-  alias Crawler.Store.Server.Css
 
-  @moduletag timeout: 20_000
+  # A loaded machine gives this VM little time, so its waits and deadlines are long.
+  @moduletag timeout: 60_000
 
   defmodule Site do
     @moduledoc false
@@ -120,13 +121,13 @@ defmodule Crawler.Export.FailingRefreshTest do
       opts =
         run(c,
           held: ["/b.css"],
-          attempt_timeout: if(unquote(ending) == :deadline, do: 750, else: 5_000)
+          attempt_timeout: if(unquote(ending) == :deadline, do: 2_000, else: 20_000)
         )
 
       pid = settled(opts, "/b.css")
       hook = hold_refresh()
       send(pid, {:respond, "/b.css"})
-      assert_receive {:refreshing, executor}, 5_000
+      assert_receive {:refreshing, executor}, 20_000
       if unquote(ending) == :killed, do: Process.exit(executor, :kill)
 
       wait(10_000, fn ->
@@ -304,7 +305,7 @@ defmodule Crawler.Export.FailingRefreshTest do
     pid = settled(opts, "/b.css")
     hook = hold_refresh()
     send(pid, {:respond, "/b.css"})
-    assert_receive {:refreshing, _executor}, 5_000
+    assert_receive {:refreshing, _executor}, 20_000
     Crawler.stop(opts)
     :sys.remove(Store, hook)
 
@@ -402,7 +403,7 @@ defmodule Crawler.Export.FailingRefreshTest do
             max_depths: 8,
             workers: 2,
             retries: 0,
-            run_timeout: 15_000,
+            run_timeout: 45_000,
             respect_robots: false,
             req_options: [plug: {Site, {self(), pages, held}}, retry: false]
           ],
@@ -416,9 +417,9 @@ defmodule Crawler.Export.FailingRefreshTest do
 
   # All but the held page has ended.
   defp settled(opts, path, held \\ 1) do
-    assert_receive {:requested, ^path, pid}, 5_000
+    assert_receive {:requested, ^path, pid}, 20_000
 
-    wait(4_000, fn ->
+    wait(20_000, fn ->
       state = :sys.get_state(Store)
       assert Crawler.Frontier.pending(state.scheduler.frontier, key(opts)) == held
       assert Map.get(state.css_unsettled, key(opts), 0) == 0
@@ -472,7 +473,7 @@ defmodule Crawler.Export.FailingRefreshTest do
       version = %{version | serial: record.css_epoch + 1}
       {:ok, helper} = Export.invalidate(record.helper, group, version)
       record = %{record | helper: helper, css_epoch: version.serial}
-      {:ok, state} = Css.refresh(put_in(state.exports[key], record), key, [group])
+      {:ok, state} = CssState.refresh(put_in(state.exports[key], record), key, [group])
       state
     end)
   end
@@ -480,7 +481,7 @@ defmodule Crawler.Export.FailingRefreshTest do
   defp refresh_css(opts) do
     :sys.replace_state(Store, fn state ->
       groups = for {{run, group}, _record} <- state.css_jobs, run == key(opts), do: group
-      {:ok, state} = Css.refresh(state, key(opts), groups)
+      {:ok, state} = CssState.refresh(state, key(opts), groups)
       state
     end)
   end

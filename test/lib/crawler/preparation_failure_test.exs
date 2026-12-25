@@ -7,6 +7,8 @@ defmodule Crawler.PreparationFailureTest do
   alias Crawler.QueueTicketHelpers
   alias Crawler.QueueTickets
   alias Crawler.Store
+  alias Crawler.StoreCookieHelpers
+  alias Crawler.StoreInspection
 
   defmodule FailingModifier do
     def opts(opts) do
@@ -138,7 +140,7 @@ defmodule Crawler.PreparationFailureTest do
         end)
       end
 
-      assert Crawler.Store.Resources.bytes(state.resources) <= state.resources.limit
+      assert state.resources.used <= state.resources.limit
       monitor = Process.monitor(caller)
       send(caller, :finish)
       assert_receive {:DOWN, ^monitor, :process, ^caller, :normal}
@@ -269,7 +271,7 @@ defmodule Crawler.PreparationFailureTest do
 
     wait(fn ->
       assert Store.ops_count(scope) == 9
-      assert Store.pending_count(scope) == 0
+      assert StoreInspection.pending_count(scope) == 0
       refute Crawler.running?(bound)
     end)
   end
@@ -280,7 +282,9 @@ defmodule Crawler.PreparationFailureTest do
     generation = Store.generation(scope)
     observer = self()
     on_exit(fn -> Store.dispose_scope(scope) end)
-    assert :ok = Store.save_cookies(scope, url, ["id=one; Path=/; Secure"], generation)
+
+    assert :ok =
+             StoreCookieHelpers.save_cookies(scope, url, ["id=one; Path=/; Secure"], generation)
 
     opts =
       Crawler.Options.assign_defaults(%{

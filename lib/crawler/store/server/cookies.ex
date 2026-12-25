@@ -138,29 +138,6 @@ defmodule Crawler.Store.Server.Cookies do
     end)
   end
 
-  def handle(
-        {:save_cookies, scope, url, headers, generation, context},
-        {worker, _},
-        state,
-        lease
-      ) do
-    state = bind_cookie_write(state, scope, generation, context)
-
-    case cookie_write(state, lease, scope, url, headers, generation, context, :unbound, worker) do
-      {:reply, {:ok, _}, state} -> {:reply, :ok, state}
-      other -> other
-    end
-  end
-
-  def handle({:cookie_header, scope, url, generation, context}, _from, state, lease) do
-    {header, state} =
-      if Shared.current_work?(state, lease, scope, generation, context[:queue]),
-        do: State.cookie_header(state, scope, url, generation, context),
-        else: {nil, state}
-
-    {:reply, header, state}
-  end
-
   defp bind_cookie_write(state, scope, nil, context) when not is_nil(scope) do
     if is_nil(context[:queue]) and is_nil(context[:execution_lease]) and
          not Map.has_key?(state.scopes, scope) do
