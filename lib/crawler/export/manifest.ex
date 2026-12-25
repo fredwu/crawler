@@ -451,13 +451,6 @@ defmodule Crawler.Export.Manifest do
   end
 
   @doc "The artifacts that a snapshot is of, without those that only an edge names."
-  def artifacts(%Snapshot{} = snapshot) do
-    snapshot
-    |> unsorted_artifacts()
-    |> Enum.sort_by(fn {_, artifact} -> artifact.path end)
-  end
-
-  @doc false
   def unsorted_artifacts(%Snapshot{} = snapshot) do
     for {source, _edges} <- snapshot.edges,
         {:ok, artifact} <- [Map.fetch(snapshot.artifacts, source)],

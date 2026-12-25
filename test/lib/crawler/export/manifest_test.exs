@@ -5,6 +5,7 @@ defmodule Crawler.Export.ManifestTest do
   alias Crawler.Export.Manifest
   alias Crawler.Export.Paths
   alias Crawler.Job.Outcome
+  alias Crawler.StageHelpers
 
   @id String.duplicate("e", 24)
   @limits %{
@@ -401,7 +402,7 @@ defmodule Crawler.Export.ManifestTest do
   end
 
   defp public(snapshot) do
-    artifacts = Manifest.artifacts(snapshot)
+    artifacts = StageHelpers.artifacts(snapshot)
     resources = for {_, artifact} <- artifacts, do: Manifest.resource(artifact)
 
     references =

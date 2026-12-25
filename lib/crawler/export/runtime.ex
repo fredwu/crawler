@@ -47,13 +47,6 @@ defmodule Crawler.Export.Runtime do
     }
   end
 
-  def stage_source(runtime, path, bytes, source_revision, root_mode, %Funding{} = funding) do
-    with {:ok, operation, _plan} <-
-           stage_source_plan(runtime, path, bytes, source_revision, root_mode, funding),
-         do: {:ok, operation}
-  end
-
-  @doc false
   def stage_source_plan(runtime, path, bytes, source_revision, root_mode, %Funding{} = funding) do
     with {:ok, plan} <- StagedIO.plan_source(path, bytes, source_revision, root_mode),
          {:ok, operation} <- write_plan(runtime, plan, bytes, funding),
@@ -82,31 +75,16 @@ defmodule Crawler.Export.Runtime do
   for the output as its overlap; the executor holds it, and has already
   narrowed it to the output size. `mode` is the credit mode.
   """
-  def stage_output(runtime, %Plan{kind: :archive} = plan, bytes, credit, rendered, mode \\ :wait) do
+  def stage_output(runtime, %Plan{kind: :archive} = plan, bytes, credit, rendered, mode) do
     with :ok <- finalizer(runtime), do: write_credit(runtime, plan, bytes, credit, rendered, mode)
   end
 
   @doc """
-  Stage one copied artifact as a hard link to its staged source. `funding`
-  covers the source bytes in case the filesystem must fall back to a copy.
-  `mode` is the credit mode.
+  Take custody of one copied artifact as a hard link to its staged source.
+  `funding` covers the source bytes in case the filesystem must fall back to a
+  copy. `mode` is the credit mode. `finish_link/4` confirms the link that
+  `Filesystem.link/6` makes from the result.
   """
-  def link(runtime, snapshot, target, staged, rendered, %Funding{} = funding, mode \\ :wait) do
-    with {:ok, link_spec} <-
-           begin_link(runtime, snapshot, target, staged, rendered, funding, mode) do
-      runtime.filesystem
-      |> Filesystem.link(
-        link_spec.operation,
-        {:source, link_spec.source_path},
-        {:archive, link_spec.archive_path},
-        link_spec.bytes,
-        timeout(runtime)
-      )
-      |> finish_link(runtime, link_spec.operation, rendered)
-    end
-  end
-
-  @doc false
   def begin_link(
         runtime,
         snapshot,
@@ -114,7 +92,7 @@ defmodule Crawler.Export.Runtime do
         staged,
         rendered,
         %Funding{} = funding,
-        mode \\ :wait
+        mode
       ) do
     with :ok <- finalizer(runtime),
          %{source_handle: handle, path: path} <- snapshot.artifacts[target],

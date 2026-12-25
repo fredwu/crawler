@@ -98,13 +98,7 @@ defmodule Crawler.Export.Plan do
   @doc "The precomputed digest of an empty edges map (`%{}`)."
   def empty_edge_digest, do: @empty_edge_digest
 
-  @doc """
-  The digest of the edges that `Crawler.Export.Manifest.edges/2` makes.
-  Accepts either an edges map or an already-computed 32-byte SHA-256 digest.
-  """
-  def edge_digest(digest) when is_binary(digest) and byte_size(digest) == 32,
-    do: digest
-
+  @doc "The digest of the edges that `Crawler.Export.Manifest.edges/2` makes."
   def edge_digest(edges) when is_map(edges) and map_size(edges) == 0,
     do: @empty_edge_digest
 

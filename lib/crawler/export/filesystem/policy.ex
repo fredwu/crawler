@@ -16,8 +16,6 @@ defmodule Crawler.Export.Filesystem.Policy do
 
   def prefix, do: @prefix
   def areas, do: @areas
-  def defaults, do: @defaults
-
   def area_path(receipt, :root), do: receipt.root
   def area_path(receipt, :stage), do: receipt.stage
   def area_path(receipt, area), do: Path.join(receipt.stage, Atom.to_string(area))

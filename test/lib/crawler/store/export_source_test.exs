@@ -5,9 +5,9 @@ defmodule Crawler.Store.ExportSourceTest do
 
   alias Crawler.Execution
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Stage
   alias Crawler.Fetcher
   alias Crawler.Frontier.Ring
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.ExportRun
   alias Crawler.Store.Page
@@ -334,7 +334,7 @@ defmodule Crawler.Store.ExportSourceTest do
 
       send(observer, {barrier, :ready, label, info})
       assert_receive {^barrier, :stage}, 10_000
-      result = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      result = StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
       stage_result(result, runtime, page, export, barrier, label, observer)
     after
       Store.release_resource(export.context_receipt)
@@ -348,7 +348,7 @@ defmodule Crawler.Store.ExportSourceTest do
     Store.release_resource(receipt)
 
     assert {:ok, 1} =
-             Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+             StageHelpers.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
 
     send(observer, {barrier, :staged, label, :ok, operation})
     assert_receive {^barrier, :finish}, 10_000

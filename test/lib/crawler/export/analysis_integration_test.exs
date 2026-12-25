@@ -7,6 +7,7 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
   alias Crawler.Analysis.Occurrence
   alias Crawler.Export.Manifest
   alias Crawler.Job.Outcome
+  alias Crawler.StageHelpers
 
   @opts %{
     url: "https://user:password@example.test/page",
@@ -156,7 +157,7 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
   end
 
   defp public(snapshot) do
-    artifacts = Manifest.artifacts(snapshot)
+    artifacts = StageHelpers.artifacts(snapshot)
     resources = for {_, artifact} <- artifacts, do: Manifest.resource(artifact)
 
     references =

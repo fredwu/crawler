@@ -2,13 +2,13 @@ defmodule Crawler.Export.Stage do
   @moduledoc false
   # Producer staging under one existing canonical Job and Runtime.
   #
-  # Call `source/4`, obtain a fresh funded export context, then call `emit_bound`
-  # once with the owner's dispatch context. Pass its prepaid occurrence-ID to
-  # canonical-target index to `stage/5`. Missing or rejected observations have
+  # Call `source_with_context/5`, obtain a fresh funded export context, then call
+  # `emit_bound` once with the owner's dispatch context. Pass its prepaid occurrence-ID
+  # to canonical-target index to `stage_with_context/7`. Missing or rejected observations have
   # no target. This module never repeats callbacks or associates targets by URL.
   # The caller retains Prepared, binding-index and Page credit through these calls.
   #
-  # `refresh/3` consumes one prepaid owner batch. Its producer-local callback
+  # `refresh_with_epoch/4` consumes one prepaid owner batch. Its producer-local callback
   # receives `(row, replay, credit, consume)`. It calls
   # `consume.(prepared, current_credit, bindings)` synchronously inside its funded
   # frames and returns the Stage scalar result. It releases additional credit only
@@ -44,15 +44,6 @@ defmodule Crawler.Export.Stage do
 
   @walk_workspace 98_304
 
-  def source(%Runtime{} = runtime, %Prepared{} = prepared, credit, assignment) do
-    with_context(runtime, fn export ->
-      with {:ok, _source_info} <-
-             source_with_context(runtime, export, prepared, credit, assignment),
-           do: :ok
-    end)
-  end
-
-  @doc false
   def source_with_context(
         %Runtime{} = runtime,
         export,
@@ -65,24 +56,6 @@ defmodule Crawler.Export.Stage do
          do: register_source(runtime, export, prepared, credit, assignment)
   end
 
-  def stage(%Runtime{} = runtime, %Prepared{} = prepared, credit, assignment, bindings)
-      when is_map(bindings) do
-    with_context(runtime, fn export ->
-      with :ok <- assigned(runtime, export, assignment),
-           :ok <- physical_source(prepared) do
-        with_source(runtime, export.epoch, fn info ->
-          with :ok <- matching_source(info, prepared),
-               true <-
-                 not is_nil(export.assignment.dispatch_context) or
-                   {:error, :missing_target_source} do
-            normal(runtime, export, prepared, credit, assignment, bindings, info)
-          end
-        end)
-      end
-    end)
-  end
-
-  @doc false
   def stage_with_context(
         %Runtime{} = runtime,
         export,
@@ -99,21 +72,6 @@ defmodule Crawler.Export.Stage do
       normal(runtime, export, prepared, credit, assignment, bindings, source_info)
     end
   end
-
-  def refresh(_runtime, status, _prepare_and_admit) when status in [:waiting, :done], do: status
-
-  def refresh(%Runtime{} = runtime, {:batch, rows, visited} = batch, prepare_and_admit)
-      when is_list(rows) and length(rows) <= 16 and is_integer(visited) and visited >= 0 and
-             is_function(prepare_and_admit, 4) do
-    with_context(runtime, fn export ->
-      refresh_with_epoch(runtime, export.epoch, batch, prepare_and_admit)
-    end)
-  end
-
-  @doc false
-  def refresh_with_epoch(_runtime, _epoch, status, _prepare_and_admit)
-      when status in [:waiting, :done],
-      do: status
 
   def refresh_with_epoch(%Runtime{} = runtime, epoch, {:batch, rows, visited}, prepare_and_admit)
       when is_list(rows) and length(rows) <= 16 and is_integer(visited) and visited >= 0 and
@@ -139,23 +97,6 @@ defmodule Crawler.Export.Stage do
          assignment.candidate === row.descriptor and assignment.bound === row.bound_descriptor,
        do: refresh_row(runtime, epoch, row, prepare_and_admit),
        else: {:error, :stale_refresh}
-  end
-
-  defp with_context(runtime, consume) do
-    case Client.context(runtime.opts) do
-      {:ok, %{context_receipt: receipt} = export} ->
-        try do
-          consume.(export)
-        after
-          Store.release_resource(receipt)
-        end
-
-      {:ok, nil} ->
-        {:error, :missing_export}
-
-      error ->
-        error
-    end
   end
 
   defp assigned(runtime, export, assignment) do

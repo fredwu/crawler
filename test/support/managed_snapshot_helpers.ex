@@ -2,6 +2,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   @moduledoc false
 
   import ExUnit.Assertions
+  import Crawler.StageHelpers, only: [with_context: 2]
   import Crawler.TestHelpers, only: [wait: 2]
 
   alias Crawler.Deadline
@@ -9,13 +10,13 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.Export.Finalizer
   alias Crawler.Export.Paths
   alias Crawler.Export.Runtime
-  alias Crawler.Export.Stage
   alias Crawler.Fetcher
   alias Crawler.Fetcher.HeaderPreparer
   alias Crawler.Fetcher.Recorder
   alias Crawler.Options
   alias Crawler.Parser
   alias Crawler.Parser.Prepared
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.StoreInspection
 
@@ -191,7 +192,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
     with {:ok, filesystem} <- Crawler.Export.Client.filesystem(owned, export.epoch) do
       runtime = transform.(Runtime.new(owned, export.epoch, export.job, filesystem))
 
-      with :ok <- Stage.source(runtime, prepared, credit, export.assignment) do
+      with :ok <- StageHelpers.source(runtime, prepared, credit, export.assignment) do
         with_context(owned, &stage_copy_current(runtime, prepared, credit, &1))
       end
     end
@@ -202,7 +203,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
              flunk("opaque observation")
            end) == []
 
-    case Stage.stage(runtime, prepared, credit, current.assignment, %{}) do
+    case StageHelpers.stage(runtime, prepared, credit, current.assignment, %{}) do
       {:ok, _version} -> :ok
       error -> error
     end
@@ -291,7 +292,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
       case workspace(
              owned,
              bytes,
-             &Runtime.link(runtime, snapshot, target, payload.staged, rendered, &1)
+             &StageHelpers.link(runtime, snapshot, target, payload.staged, rendered, &1)
            ) do
         {:ok, _operation} -> {:cont, :ok}
         error -> {:halt, error}
@@ -317,16 +318,6 @@ defmodule Crawler.ManagedSnapshotHelpers do
         with {:ok, funding} <- Store.resource_funding(owned, credit), do: consume.(funding)
       after
         Store.release_resource(receipt)
-      end
-    end
-  end
-
-  defp with_context(opts, consume) do
-    with {:ok, export} <- Crawler.Export.Client.context(opts) do
-      try do
-        consume.(export)
-      after
-        Store.release_resource(export.context_receipt)
       end
     end
   end

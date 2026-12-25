@@ -14,6 +14,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
   alias Crawler.Export.StagedIO
   alias Crawler.Job
   alias Crawler.Job.Outcome
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.Authority
   alias Crawler.Store.Funding
@@ -649,7 +650,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
       seal = make_ref()
       {:ok, snapshot, manifest} = seal(pipeline.manifest, c.epoch, seal)
       pipeline = %{pipeline | manifest: manifest}
-      assert length(Manifest.artifacts(snapshot)) == 2
+      assert length(StageHelpers.artifacts(snapshot)) == 2
       refute File.exists?(Path.join(c.root, "archive"))
 
       pipeline =
@@ -831,7 +832,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
           {:ok, bound} = Analysis.bind(original, fn _ -> nil end)
 
           {:ok, plan} =
-            StagedIO.plan_metadata(
+            StageHelpers.plan_metadata(
               letter <> ".etf",
               source_plan,
               analysis,
@@ -962,7 +963,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
     {analysis, original, bound} = analyze(source, type, resolver)
 
     {:ok, plan} =
-      StagedIO.plan_metadata(
+      StageHelpers.plan_metadata(
         letter <> ".etf",
         source_plan,
         analysis,
@@ -994,7 +995,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
     {:ok, source_plan} = StagedIO.plan_source(name, source, make_ref(), :borrowed)
     {:ok, _ticket} = write(source_plan, source, c.fs)
     lineage = lineage || %{unavailable: 0, root: :borrowed}
-    StagedIO.plan_metadata(path, source_plan, analysis, original, bound, css, lineage)
+    StageHelpers.plan_metadata(path, source_plan, analysis, original, bound, css, lineage)
   end
 
   defp write(plan, bytes, fs) do

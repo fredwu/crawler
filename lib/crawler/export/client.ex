@@ -115,9 +115,7 @@ defmodule Crawler.Export.Client do
         {:refresh_candidate, epoch, target, version, descriptor, memberships}
       )
 
-  def refresh_discovered(opts, epoch, target, version, groups, bound, edges, digest \\ nil) do
-    digest = edge_digest(edges, digest)
-
+  def refresh_discovered(opts, epoch, target, version, groups, bound, edges, digest) do
     command(
       opts,
       {:refresh_discovered, epoch, target, version, groups, bound, edges, digest}
@@ -212,19 +210,19 @@ defmodule Crawler.Export.Client do
 
   @doc false
   # `rendered` is the `{seal, target}` whose output the write stages, if any.
-  def write(opts, epoch, operation, plan, credit, rendered \\ nil),
+  def write(opts, epoch, operation, plan, credit, rendered),
     do: request(opts, {:write, epoch, operation, plan, credit, rendered})
 
   @doc false
   # Like `write/6`, without the credit wait, for a caller that holds credit it
   # can release before it sends the write again.
-  def try_write(opts, epoch, operation, plan, credit, rendered \\ nil),
+  def try_write(opts, epoch, operation, plan, credit, rendered),
     do:
       Store.request({:export, options(opts), {:write, epoch, operation, plan, credit, rendered}})
 
   @doc false
   # Confirms a write. The write prepaid it, so it never waits for credit.
-  def written(opts, epoch, operation, ticket, rendered \\ nil),
+  def written(opts, epoch, operation, ticket, rendered),
     do: Store.request({:export, options(opts), {:written, epoch, operation, ticket, rendered}})
 
   # A request that other work's credit blocks is not applied and is sent again
@@ -268,14 +266,9 @@ defmodule Crawler.Export.Client do
   def candidate(opts, epoch, version, descriptor, memberships),
     do: command(opts, {:candidate, epoch, version, descriptor, memberships})
 
-  def discovered(opts, epoch, version, groups, bound, edges, digest \\ nil) do
-    digest = edge_digest(edges, digest)
+  def discovered(opts, epoch, version, groups, bound, edges, digest) do
     command(opts, {:discovered, epoch, version, groups, bound, edges, digest})
   end
-
-  defp edge_digest(_edges, digest) when is_binary(digest) and byte_size(digest) == 32, do: digest
-  defp edge_digest(edges, _digest) when is_map(edges), do: Crawler.Export.Plan.edge_digest(edges)
-  defp edge_digest(_edges, _digest), do: nil
 
   defp target_reply(opts, command),
     do: Store.with_credit(opts, fn _retry? -> target_reply_once(opts, command) end)

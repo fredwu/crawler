@@ -7,6 +7,7 @@ defmodule Crawler.Export.CustodyTest do
   alias Crawler.Execution
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.Holds
   alias Crawler.Store.Resources
@@ -242,13 +243,13 @@ defmodule Crawler.Export.CustodyTest do
     case mode do
       mode when mode in [:write, :write_source] ->
         result =
-          Runtime.stage_source(runtime, "custody.bin", @body, make_ref(), :borrowed, funding)
+          StageHelpers.stage_source(runtime, "custody.bin", @body, make_ref(), :borrowed, funding)
 
         send(controller, {:write_result, result})
 
       :reserve_only ->
         {:ok, plan} = StagedIO.plan_source("custody.bin", @body, make_ref(), :borrowed)
-        :ok = Crawler.Export.Client.write(opts, export.epoch, make_ref(), plan, credit)
+        :ok = Crawler.Export.Client.write(opts, export.epoch, make_ref(), plan, credit, nil)
         send(controller, {:custody, self()})
         receive do: (:never -> :ok)
     end

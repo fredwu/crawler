@@ -33,7 +33,6 @@ defmodule Crawler.Export.StagedIO do
   alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.Export.Filesystem
-  alias Crawler.Export.Manifest
   alias Crawler.Export.Paths
   alias Crawler.Export.Plan
   alias Crawler.Store.Funding
@@ -110,17 +109,6 @@ defmodule Crawler.Export.StagedIO do
 
   def plan_metadata(
         path,
-        source,
-        analysis,
-        original,
-        bound,
-        css_revision,
-        lineage,
-        edges_digest \\ nil
-      )
-
-  def plan_metadata(
-        path,
         %Plan{kind: :source} = source,
         %Analysis{} = analysis,
         original,
@@ -153,8 +141,7 @@ defmodule Crawler.Export.StagedIO do
          {:ok, _} <- Budget.reserve(budget, bytes),
          replacement = decoded_bytes + bytes,
          {:ok, empty} <- Budget.refund(budget, budget.retained - unavailable),
-         {:ok, _} <- Budget.reserve(empty, replacement + 1),
-         {:ok, edges_digest} <- resolved_edges_digest(bound, analysis.revision, edges_digest) do
+         {:ok, _} <- Budget.reserve(empty, replacement + 1) do
       {:ok,
        %Plan{
          kind: :metadata,
@@ -181,15 +168,6 @@ defmodule Crawler.Export.StagedIO do
 
   def plan_metadata(_path, _source, _analysis, _original, _bound, _css, _lineage, _edges_digest),
     do: {:error, :invalid_lineage}
-
-  defp resolved_edges_digest(_bound, _revision, digest)
-       when is_binary(digest) and byte_size(digest) == 32,
-       do: {:ok, digest}
-
-  defp resolved_edges_digest(bound, revision, _digest) do
-    with {:ok, edges} <- Manifest.edges(bound.occurrences, revision),
-         do: {:ok, Plan.edge_digest(edges)}
-  end
 
   @doc "Encode the planned bundle; the caller passes the same inputs it planned."
   def encode(%Plan{kind: :metadata} = plan, analysis, original, bound, funding) do

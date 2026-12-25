@@ -10,6 +10,7 @@ defmodule Crawler.Store.ExportFundingTest do
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Frontier
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.ResourceManager
   alias Crawler.StoreInspection
@@ -380,7 +381,7 @@ defmodule Crawler.Store.ExportFundingTest do
     path = export.assignment.source_path
 
     {:ok, operation} =
-      Runtime.stage_source(runtime, path, response.body, revision, :borrowed, funding)
+      StageHelpers.stage_source(runtime, path, response.body, revision, :borrowed, funding)
 
     :ok = Client.source(owned, export.epoch, operation, "image/png", owned.url)
 
@@ -465,7 +466,7 @@ defmodule Crawler.Store.ExportFundingTest do
           overlap = committed(owned, :snapshot, 0)
           credit = %{retained: [], backing: [backing], overlap: overlap, unavailable: 0}
           {:ok, plan} = StagedIO.plan_source("held.bin", @body, make_ref(), :borrowed)
-          :ok = Client.write(owned, export.epoch, make_ref(), plan, credit)
+          :ok = Client.write(owned, export.epoch, make_ref(), plan, credit, nil)
           send(test, {:held, backing, filesystem})
 
           receive do

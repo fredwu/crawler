@@ -7,6 +7,7 @@ defmodule Crawler.Store.ExportTest do
   alias Crawler.Export.StagedIO
   alias Crawler.Job
   alias Crawler.Job.Outcome
+  alias Crawler.StageHelpers
   alias Crawler.Store.Export
   alias Crawler.Store.Retained
 
@@ -1330,7 +1331,7 @@ defmodule Crawler.Store.ExportTest do
     css_stamp = make_ref()
 
     {:ok, metadata_plan} =
-      StagedIO.plan_metadata(
+      StageHelpers.plan_metadata(
         "metadata/#{public_id(number)}.bin",
         source_plan,
         analysis,

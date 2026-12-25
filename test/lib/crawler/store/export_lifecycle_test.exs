@@ -812,7 +812,8 @@ defmodule Crawler.Store.ExportLifecycleTest do
                      export.epoch,
                      operation,
                      plan,
-                     write_credit(owned)
+                     write_credit(owned),
+                     nil
                    )
 
           send(parent, {:reserved_write, owned, export.epoch, operation, filesystem})

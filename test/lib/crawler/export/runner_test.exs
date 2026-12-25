@@ -12,6 +12,7 @@ defmodule Crawler.Export.RunnerTest do
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
   alias Crawler.Options
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.Authority
   alias Crawler.Store.Retained
@@ -1018,7 +1019,7 @@ defmodule Crawler.Export.RunnerTest do
     assert {:ok, funding} = Store.resource_funding(owned, credit)
 
     assert {:ok, source_operation} =
-             Runtime.stage_source(
+             StageHelpers.stage_source(
                runtime,
                export.assignment.source_path,
                source.body,
@@ -1065,7 +1066,17 @@ defmodule Crawler.Export.RunnerTest do
         edges_digest: Plan.edge_digest(%{})
       }
 
-      assert :ok = Crawler.Export.Client.discovered(owned, export.epoch, version, %{}, bound, %{})
+      assert :ok =
+               Crawler.Export.Client.discovered(
+                 owned,
+                 export.epoch,
+                 version,
+                 %{},
+                 bound,
+                 %{},
+                 Plan.empty_edge_digest()
+               )
+
       :ok
     else
       produce_rewrite(owned, export, runtime, source, resolver, overlap, source_operation)
@@ -1131,7 +1142,7 @@ defmodule Crawler.Export.RunnerTest do
     Store.release_resource(info_receipt)
 
     assert {:ok, plan} =
-             StagedIO.plan_metadata(
+             StageHelpers.plan_metadata(
                export.assignment.lexical_path,
                info.plan,
                page.analysis,
@@ -1175,7 +1186,15 @@ defmodule Crawler.Export.RunnerTest do
     }
 
     assert :ok =
-             Crawler.Export.Client.discovered(owned, export.epoch, version, %{}, frozen, edges)
+             Crawler.Export.Client.discovered(
+               owned,
+               export.epoch,
+               version,
+               %{},
+               frozen,
+               edges,
+               Plan.edge_digest(edges)
+             )
 
     :ok
   end

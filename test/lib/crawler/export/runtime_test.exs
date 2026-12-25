@@ -12,6 +12,7 @@ defmodule Crawler.Export.RuntimeTest do
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.Resources
   alias Crawler.Store.Retained
@@ -81,10 +82,10 @@ defmodule Crawler.Export.RuntimeTest do
       rendered = {make_ref(), runtime.job.id}
 
       assert {:error, :wrong_job_kind} =
-               Runtime.stage_output(runtime, plan, @body, credit, rendered)
+               Runtime.stage_output(runtime, plan, @body, credit, rendered, :wait)
 
       assert {:error, :wrong_job_kind} =
-               Runtime.link(runtime, nil, runtime.job.id, %{}, rendered, funding)
+               StageHelpers.link(runtime, nil, runtime.job.id, %{}, rendered, funding)
 
       assert {:error, :wrong_job_kind} = Runtime.public_manifest(runtime, nil, nil, funding)
       assert {:error, :wrong_job_kind} = Runtime.prepare(runtime)
@@ -102,7 +103,7 @@ defmodule Crawler.Export.RuntimeTest do
       before = :sys.get_state(Store)
 
       assert {:error, :stale_resource} =
-               Runtime.stage_source(
+               StageHelpers.stage_source(
                  runtime,
                  "revoked.bin",
                  @body,
@@ -309,7 +310,7 @@ defmodule Crawler.Export.RuntimeTest do
       send(Store, {:crawler_filesystem_staged, runtime.filesystem, make_ref(), forged})
 
       assert {:error, :stale_export} =
-               Client.written(runtime.opts, make_ref(), operation, make_ref())
+               Client.written(runtime.opts, make_ref(), operation, make_ref(), nil)
 
       assert_same_ledger(before, :sys.get_state(Store), run(runtime))
       assert record(runtime) == before.exports[run(runtime)]
@@ -319,7 +320,7 @@ defmodule Crawler.Export.RuntimeTest do
       refute held?(backing)
       completed = :sys.get_state(Store)
       send(Store, {:crawler_filesystem_staged, runtime.filesystem, operation, forged})
-      assert :ok = Client.written(runtime.opts, export.epoch, operation, make_ref())
+      assert :ok = Client.written(runtime.opts, export.epoch, operation, make_ref(), nil)
       assert_same_ledger(completed, :sys.get_state(Store), run(runtime))
       assert record(runtime) == completed.exports[run(runtime)]
     end)
@@ -438,7 +439,7 @@ defmodule Crawler.Export.RuntimeTest do
 
                stage = fn runtime, overlap ->
                  credit = %{retained: [], backing: [], overlap: overlap, unavailable: 0}
-                 Runtime.stage_output(runtime, plan, @body, credit, rendered)
+                 Runtime.stage_output(runtime, plan, @body, credit, rendered, :wait)
                end
 
                refused = fn runtime, overlap, reason ->
@@ -666,20 +667,20 @@ defmodule Crawler.Export.RuntimeTest do
 
   defp stage(runtime, path, credit) do
     {:ok, funding} = Store.resource_funding(runtime.opts, credit)
-    Runtime.stage_source(runtime, path, @body, make_ref(), :borrowed, funding)
+    StageHelpers.stage_source(runtime, path, @body, make_ref(), :borrowed, funding)
   end
 
-  # The steps of `Runtime.stage_source/6`, taken one at a time.
+  # The steps of `Runtime.stage_source_plan/6`, taken one at a time.
   defp reserve(runtime, export, operation, path, credit) do
     {:ok, plan} = source_plan(path)
-    Client.write(runtime.opts, export.epoch, operation, plan, credit)
+    Client.write(runtime.opts, export.epoch, operation, plan, credit, nil)
   end
 
   defp complete(runtime, export, operation, path) do
     {:ok, ticket} =
       Filesystem.stage(runtime.filesystem, operation, :source, path, @body, 5_000)
 
-    Client.written(runtime.opts, export.epoch, operation, ticket)
+    Client.written(runtime.opts, export.epoch, operation, ticket, nil)
   end
 
   defp run(runtime), do: {runtime.opts.scope, runtime.opts.generation}

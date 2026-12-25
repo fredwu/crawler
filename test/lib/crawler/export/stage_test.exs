@@ -12,6 +12,7 @@ defmodule Crawler.Export.StageTest do
   alias Crawler.Fetcher
   alias Crawler.Parser
   alias Crawler.Parser.Prepared
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.Export
   alias Crawler.Store.ExportRun
@@ -58,7 +59,9 @@ defmodule Crawler.Export.StageTest do
 
   test "opaque source and copy metadata use the canonical assignment and real operations", c do
     with_page(c, "/copy", fn runtime, page, export ->
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
       assert {:ok, fresh} = Crawler.Export.Client.context(runtime.opts)
       assert fresh.assignment.dispatch_context.depth == runtime.opts.depth + 1
       assert fresh.assignment.dispatch_context.force == false
@@ -66,7 +69,13 @@ defmodule Crawler.Export.StageTest do
       Store.release_resource(fresh.context_receipt)
 
       assert {:ok, 1} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+               StageHelpers.stage(
+                 runtime,
+                 page.interpretation,
+                 page.credit,
+                 export.assignment,
+                 %{}
+               )
 
       row = row(runtime)
       assert row.descriptor.public_id == export.assignment.public_id
@@ -85,9 +94,9 @@ defmodule Crawler.Export.StageTest do
   test "authoritative collection stages one metadata ETF as its lexical and bound version", c do
     with_page(c, "/html", fn runtime, page, export ->
       prepared = %{page.interpretation | occurrences: []}
-      assert :ok = Stage.source(runtime, prepared, page.credit, export.assignment)
+      assert :ok = StageHelpers.source(runtime, prepared, page.credit, export.assignment)
       before = owned_receipts()
-      assert {:ok, 1} = Stage.stage(runtime, prepared, page.credit, export.assignment, %{})
+      assert {:ok, 1} = StageHelpers.stage(runtime, prepared, page.credit, export.assignment, %{})
       assert owned_receipts() == before
       row = row(runtime)
       assert row.bound.operation === row.descriptor.lexical_operation
@@ -120,10 +129,18 @@ defmodule Crawler.Export.StageTest do
       "/copy",
       fn runtime, page, export ->
         opts = runtime.opts
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
         assert {:ok, 1} =
-                 Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+                 StageHelpers.stage(
+                   runtime,
+                   page.interpretation,
+                   page.credit,
+                   export.assignment,
+                   %{}
+                 )
 
         resources = fn ->
           state = :sys.get_state(Store)
@@ -152,10 +169,18 @@ defmodule Crawler.Export.StageTest do
   test "a funded command fits one measurement workspace under retained arena pressure", c do
     with_page(c, "/copy", fn runtime, page, export ->
       opts = runtime.opts
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
       assert {:ok, 1} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+               StageHelpers.stage(
+                 runtime,
+                 page.interpretation,
+                 page.credit,
+                 export.assignment,
+                 %{}
+               )
 
       assert {:ok, retained, capacity} =
                Store.reserve_resource_up_to(opts, :scratch, opts.max_retained_bytes)
@@ -209,10 +234,23 @@ defmodule Crawler.Export.StageTest do
           witness = :sys.get_state(Store).executions[runtime.opts.execution_lease]
           assert witness.physical_witness.digest === :crypto.hash(:sha256, wire)
           assert witness.decoded_witness.digest === :crypto.hash(:sha256, text)
-          assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+          assert :ok =
+                   StageHelpers.source(
+                     runtime,
+                     page.interpretation,
+                     page.credit,
+                     export.assignment
+                   )
 
           assert {:ok, 1} =
-                   Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+                   StageHelpers.stage(
+                     runtime,
+                     page.interpretation,
+                     page.credit,
+                     export.assignment,
+                     %{}
+                   )
 
           source = helper(runtime).staged[row(runtime).descriptor.source_operation]
           assert read(runtime, source) === text
@@ -227,11 +265,13 @@ defmodule Crawler.Export.StageTest do
 
   test "foreign occurrence bindings fail before lexical metadata is written", c do
     with_page(c, "/html", fn runtime, page, export ->
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
       before = owned_receipts()
 
       assert {:error, :invalid_bindings} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{
+               StageHelpers.stage(runtime, page.interpretation, page.credit, export.assignment, %{
                  make_ref() => make_ref()
                })
 
@@ -246,7 +286,9 @@ defmodule Crawler.Export.StageTest do
     key = make_ref()
 
     with_page(c, "/html", fn runtime, page, export ->
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
       [occurrence | _] = page.interpretation.collection.occurrences
       invalid = %{occurrence.id => fn -> send(observer, {key, :invoked}) end}
       before = owned_receipts()
@@ -255,7 +297,7 @@ defmodule Crawler.Export.StageTest do
 
       try do
         assert {:error, :invalid_bindings} =
-                 Stage.stage(
+                 StageHelpers.stage(
                    runtime,
                    page.interpretation,
                    page.credit,
@@ -289,7 +331,7 @@ defmodule Crawler.Export.StageTest do
       prepared = %{page.interpretation | source: <<2, 3, 4, 5>>}
 
       assert {:error, :source_witness_mismatch} =
-               Stage.source(runtime, prepared, page.credit, export.assignment)
+               StageHelpers.source(runtime, prepared, page.credit, export.assignment)
 
       assert {:ok, nil, receipt} = Crawler.Export.Client.source_info(runtime.opts, export.epoch)
       Store.release_resource(receipt)
@@ -300,10 +342,16 @@ defmodule Crawler.Export.StageTest do
   test "missing source and changed owner assignment refuse before candidate writes", c do
     with_page(c, "/html", fn runtime, page, export ->
       assert {:error, :missing_target_source} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+               StageHelpers.stage(
+                 runtime,
+                 page.interpretation,
+                 page.credit,
+                 export.assignment,
+                 %{}
+               )
 
       assert {:error, :stale_assignment} =
-               Stage.source(runtime, page.interpretation, page.credit, %{
+               StageHelpers.source(runtime, page.interpretation, page.credit, %{
                  export.assignment
                  | public_id: String.duplicate("a", 24)
                })
@@ -318,18 +366,14 @@ defmodule Crawler.Export.StageTest do
     key = make_ref()
 
     with_page(c, "/copy", fn runtime, page, export ->
-      assert :waiting =
-               Stage.refresh(runtime, :waiting, fn _, _, _, _ -> flunk("unexpected callback") end)
-
-      assert :done =
-               Stage.refresh(runtime, :done, fn _, _, _, _ -> flunk("unexpected callback") end)
-
       assert {:ok, 1} =
-               Stage.refresh(runtime, {:batch, [], 1}, fn _, _, _, _ ->
+               Stage.refresh_with_epoch(runtime, runtime.epoch, {:batch, [], 1}, fn _, _, _, _ ->
                  flunk("unexpected callback")
                end)
 
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
       assert {:ok, info, receipt} = Crawler.Export.Client.source_info(runtime.opts, export.epoch)
 
       descriptor = %{
@@ -374,7 +418,10 @@ defmodule Crawler.Export.StageTest do
 
                      try do
                        assert {:ok, 1} =
-                                Stage.refresh(runtime, batch, fn _, _, _, _ ->
+                                Stage.refresh_with_epoch(runtime, runtime.epoch, batch, fn _,
+                                                                                           _,
+                                                                                           _,
+                                                                                           _ ->
                                   flunk("copy must not reparse")
                                 end)
 
@@ -411,7 +458,9 @@ defmodule Crawler.Export.StageTest do
       c,
       "/html",
       fn runtime, page, export ->
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
         assert {:ok, fresh} = Crawler.Export.Client.context(runtime.opts)
 
         assert {:ok, index_receipt} =
@@ -454,7 +503,7 @@ defmodule Crawler.Export.StageTest do
           assert bindings[missing.id] == nil
 
           assert {:ok, 1} =
-                   Stage.stage(
+                   StageHelpers.stage(
                      runtime,
                      page.interpretation,
                      page.credit,
@@ -497,8 +546,11 @@ defmodule Crawler.Export.StageTest do
         prepared = page.interpretation
         assert [_] = prepared.css_collection.groups
         assert [_] = prepared.css_revision
-        assert :ok = Stage.source(runtime, prepared, page.credit, export.assignment)
-        assert {:ok, 1} = Stage.stage(runtime, prepared, page.credit, export.assignment, %{})
+        assert :ok = StageHelpers.source(runtime, prepared, page.credit, export.assignment)
+
+        assert {:ok, 1} =
+                 StageHelpers.stage(runtime, prepared, page.credit, export.assignment, %{})
+
         assert row(runtime).bound.css_stamp === prepared.css_revision
         [group] = prepared.css_collection.groups
 
@@ -525,10 +577,17 @@ defmodule Crawler.Export.StageTest do
       c,
       "/cached.js",
       fn runtime, page, export ->
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
         assert {:ok, 1} =
-                 Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+                 StageHelpers.stage(
+                   runtime,
+                   page.interpretation,
+                   page.credit,
+                   export.assignment,
+                   %{}
+                 )
 
         send(
           owner,
@@ -553,10 +612,18 @@ defmodule Crawler.Export.StageTest do
 
         assert info.response.source_handle === operation
         Store.release_resource(receipt)
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
         assert {:ok, 1} =
-                 Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+                 StageHelpers.stage(
+                   runtime,
+                   page.interpretation,
+                   page.credit,
+                   export.assignment,
+                   %{}
+                 )
 
         assert row(runtime).descriptor.source_operation === operation
         :ok
@@ -575,10 +642,18 @@ defmodule Crawler.Export.StageTest do
       "/subbinary",
       fn runtime, page, export ->
         assert page.body === body
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
         assert {:ok, 1} =
-                 Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+                 StageHelpers.stage(
+                   runtime,
+                   page.interpretation,
+                   page.credit,
+                   export.assignment,
+                   %{}
+                 )
 
         source = helper(runtime).staged[row(runtime).descriptor.source_operation]
         assert source.root_bytes == :binary.referenced_byte_size(page.body)
@@ -601,7 +676,7 @@ defmodule Crawler.Export.StageTest do
       before = owned_receipts()
 
       assert {:error, {:limit, :backing_capacity}} =
-               Stage.source(
+               StageHelpers.source(
                  runtime,
                  page.interpretation,
                  %{page.credit | backing: []},
@@ -618,15 +693,28 @@ defmodule Crawler.Export.StageTest do
   test "a stale assignment refuses a repeated stage without overwriting acknowledged metadata",
        c do
     with_page(c, "/html", fn runtime, page, export ->
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
       assert {:ok, 1} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+               StageHelpers.stage(
+                 runtime,
+                 page.interpretation,
+                 page.credit,
+                 export.assignment,
+                 %{}
+               )
 
       staged = helper(runtime).staged
 
       assert {:error, :stale_assignment} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+               StageHelpers.stage(
+                 runtime,
+                 page.interpretation,
+                 page.credit,
+                 export.assignment,
+                 %{}
+               )
 
       assert helper(runtime).staged === staged
       :ok
@@ -635,10 +723,17 @@ defmodule Crawler.Export.StageTest do
 
   test "a fresh owner assignment reuses exact acknowledged lexical and bound operations", c do
     with_page(c, "/html", fn runtime, page, export ->
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
       assert {:ok, 1} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+               StageHelpers.stage(
+                 runtime,
+                 page.interpretation,
+                 page.credit,
+                 export.assignment,
+                 %{}
+               )
 
       staged = helper(runtime).staged
       acknowledged = row(runtime).bound
@@ -647,10 +742,18 @@ defmodule Crawler.Export.StageTest do
       try do
         assert fresh.assignment.candidate === row(runtime).descriptor
         assert fresh.assignment.bound === acknowledged
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, fresh.assignment)
+
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, fresh.assignment)
 
         assert {:ok, 1} =
-                 Stage.stage(runtime, page.interpretation, page.credit, fresh.assignment, %{})
+                 StageHelpers.stage(
+                   runtime,
+                   page.interpretation,
+                   page.credit,
+                   fresh.assignment,
+                   %{}
+                 )
 
         assert row(runtime).bound === acknowledged
         assert helper(runtime).staged === staged
@@ -665,7 +768,10 @@ defmodule Crawler.Export.StageTest do
   test "four occupied retained roles refuse unfunded binding copies before metadata IO", c do
     with_page(c, "/html", fn runtime, page, export ->
       assert length(page.credit.retained) == 3
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
       assert {:ok, extra} = Store.reserve_resource(runtime.opts, :analysis, 1)
 
       try do
@@ -673,7 +779,7 @@ defmodule Crawler.Export.StageTest do
         before = owned_receipts()
 
         assert {:error, :unfunded} =
-                 Stage.stage(runtime, page.interpretation, credit, export.assignment, %{})
+                 StageHelpers.stage(runtime, page.interpretation, credit, export.assignment, %{})
 
         assert owned_receipts() == before
         assert map_size(helper(runtime).staged) == 1
@@ -700,8 +806,12 @@ defmodule Crawler.Export.StageTest do
         assert length(page.interpretation.css_revision) == 12
         stamp_bytes = :erlang.external_size(page.interpretation.css_revision)
         assert stamp_bytes > 256
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
-        result = Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
+        result =
+          StageHelpers.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
 
         assert result == {:ok, 1},
                "Stage.stage returned #{inspect(result)} for #{stamp_bytes}-byte exact CSS vector"
@@ -731,11 +841,20 @@ defmodule Crawler.Export.StageTest do
       fn runtime, page, export ->
         assert length(page.interpretation.css_collection.groups) == 17
         assert length(page.interpretation.css_revision) == 17
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
         before = owned_receipts()
 
         assert {:ok, 1} =
-                 Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+                 StageHelpers.stage(
+                   runtime,
+                   page.interpretation,
+                   page.credit,
+                   export.assignment,
+                   %{}
+                 )
 
         assert owned_receipts() == before
         assert map_size(row(runtime).memberships) == 17
@@ -764,7 +883,7 @@ defmodule Crawler.Export.StageTest do
       fn runtime, page, export ->
         prepared = page.interpretation
         assert [group] = prepared.css_collection.groups
-        assert :ok = Stage.source(runtime, prepared, page.credit, export.assignment)
+        assert :ok = StageHelpers.source(runtime, prepared, page.credit, export.assignment)
 
         css =
           Map.merge(runtime.opts, %{mode: :stylesheet, style_group: group.style_group})
@@ -774,7 +893,9 @@ defmodule Crawler.Export.StageTest do
         assert {:ok, _} =
                  resolve_stylesheet(css, changed)
 
-        assert :superseded = Stage.stage(runtime, prepared, page.credit, export.assignment, %{})
+        assert :superseded =
+                 StageHelpers.stage(runtime, prepared, page.credit, export.assignment, %{})
+
         assert row(runtime).dirty? == true
         assert is_reference(row(runtime).descriptor.lexical_operation)
         assert row(runtime).bound == nil
@@ -787,7 +908,9 @@ defmodule Crawler.Export.StageTest do
 
   test "a no-member CSS fanout returns empty progress before waiting for source metadata", c do
     with_page(c, "/copy", fn runtime, page, export ->
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
+
       css = Map.merge(runtime.opts, %{mode: :stylesheet, style_group: make_ref()})
       body = "a{background:var(--fallback,url(image.png))}"
 
@@ -799,7 +922,9 @@ defmodule Crawler.Export.StageTest do
 
       try do
         assert {:ok, 1} =
-                 Stage.refresh(runtime, batch, fn _, _, _, _ -> flunk("empty fanout callback") end)
+                 Stage.refresh_with_epoch(runtime, runtime.epoch, batch, fn _, _, _, _ ->
+                   flunk("empty fanout callback")
+                 end)
       after
         Store.release_resource(receipt)
       end
@@ -827,10 +952,15 @@ defmodule Crawler.Export.StageTest do
 
           with_runtime(context(owned, export, filesystem), fn runtime ->
             assert :ok =
-                     Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+                     StageHelpers.source(
+                       runtime,
+                       page.interpretation,
+                       page.credit,
+                       export.assignment
+                     )
 
             assert {:ok, 1} =
-                     Stage.stage(
+                     StageHelpers.stage(
                        runtime,
                        page.interpretation,
                        page.credit,
@@ -958,7 +1088,8 @@ defmodule Crawler.Export.StageTest do
                                         :overlap,
                                         :unavailable
                                       ]),
-                                      {snapshot.seal_token, target}
+                                      {snapshot.seal_token, target},
+                                      :wait
                                     )
 
                            output =
@@ -1021,14 +1152,14 @@ defmodule Crawler.Export.StageTest do
       assert [group] = page.interpretation.css_collection.groups
       assignment = export.assignment
       prepared = page.interpretation
-      assert :ok = Stage.source(runtime, prepared, page.credit, assignment)
+      assert :ok = StageHelpers.source(runtime, prepared, page.credit, assignment)
       send(caller, {key, :sourced, self(), runtime.opts.generation, group.style_group})
 
       receive do
         {^key, :stage} -> :ok
       end
 
-      assert :superseded = Stage.stage(runtime, prepared, page.credit, assignment, %{})
+      assert :superseded = StageHelpers.stage(runtime, prepared, page.credit, assignment, %{})
       assert row(runtime).bound == nil
       assert row(runtime).version == 1
       lexical = row(runtime).descriptor.lexical_operation
@@ -1114,7 +1245,10 @@ defmodule Crawler.Export.StageTest do
       before = owned_receipts()
 
       assert {:ok, ^visited} =
-               Stage.refresh(runtime, batch, fn row, replay, credit, consume ->
+               Stage.refresh_with_epoch(runtime, runtime.epoch, batch, fn row,
+                                                                          replay,
+                                                                          credit,
+                                                                          consume ->
                  refresh_row(owned, key, row, replay, credit, consume)
                end)
 
@@ -1248,10 +1382,17 @@ defmodule Crawler.Export.StageTest do
       c,
       "/html",
       fn runtime, page, export ->
-        assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+        assert :ok =
+                 StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
         assert {:ok, 1} =
-                 Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+                 StageHelpers.stage(
+                   runtime,
+                   page.interpretation,
+                   page.credit,
+                   export.assignment,
+                   %{}
+                 )
 
         key = {runtime.opts.scope, runtime.opts.generation}
         target = runtime.job.id
@@ -1337,9 +1478,12 @@ defmodule Crawler.Export.StageTest do
       fn runtime, page, export ->
         assert [%{style_group: group}] = page.interpretation.css_collection.groups
         prepared = page.interpretation
-        assert :ok = Stage.source(runtime, prepared, page.credit, export.assignment)
+        assert :ok = StageHelpers.source(runtime, prepared, page.credit, export.assignment)
         resolve_group(runtime.opts, group, "two.png")
-        assert :superseded = Stage.stage(runtime, prepared, page.credit, export.assignment, %{})
+
+        assert :superseded =
+                 StageHelpers.stage(runtime, prepared, page.credit, export.assignment, %{})
+
         send(test, {key, {runtime.opts.generation, runtime.job.id, group}})
         :ok
       end,
@@ -1423,10 +1567,17 @@ defmodule Crawler.Export.StageTest do
     key = make_ref()
 
     with_page(c, "/html", fn runtime, page, export ->
-      assert :ok = Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+      assert :ok =
+               StageHelpers.source(runtime, page.interpretation, page.credit, export.assignment)
 
       assert {:ok, 1} =
-               Stage.stage(runtime, page.interpretation, page.credit, export.assignment, %{})
+               StageHelpers.stage(
+                 runtime,
+                 page.interpretation,
+                 page.credit,
+                 export.assignment,
+                 %{}
+               )
 
       assert :superseded =
                Crawler.Export.Client.discovered(
@@ -1435,7 +1586,8 @@ defmodule Crawler.Export.StageTest do
                  0,
                  %{},
                  row(runtime).bound,
-                 []
+                 [],
+                 Plan.empty_edge_digest()
                )
 
       send(caller, {key, runtime.opts.generation})
@@ -1460,7 +1612,10 @@ defmodule Crawler.Export.StageTest do
                        before = owned_receipts()
 
                        assert_raise RuntimeError, "refresh callback", fn ->
-                         Stage.refresh(runtime, batch, fn row, replay, credit, _consume ->
+                         Stage.refresh_with_epoch(runtime, runtime.epoch, batch, fn row,
+                                                                                    replay,
+                                                                                    credit,
+                                                                                    _consume ->
                            assert replay.source_revision === row.descriptor.source_revision
                            assert replay.analysis.revision === row.descriptor.analysis_revision
                            assert replay.original_budget.limit === row.lexical.limit
@@ -1515,13 +1670,18 @@ defmodule Crawler.Export.StageTest do
         receive do
           {^key, child} ->
             assert :ok =
-                     Stage.source(runtime, page.interpretation, page.credit, export.assignment)
+                     StageHelpers.source(
+                       runtime,
+                       page.interpretation,
+                       page.credit,
+                       export.assignment
+                     )
 
             assert {:ok, receipt} = Store.reserve_resource(runtime.opts, :scratch, 65_536)
 
             try do
               assert {:ok, 1} =
-                       Stage.stage(
+                       StageHelpers.stage(
                          runtime,
                          page.interpretation,
                          page.credit,

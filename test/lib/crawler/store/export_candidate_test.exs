@@ -10,6 +10,7 @@ defmodule Crawler.Store.ExportCandidateTest do
   alias Crawler.Export.Runtime
   alias Crawler.Export.StagedIO
   alias Crawler.Fetcher
+  alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.Store.Retained
   alias Crawler.StoreInspection
@@ -87,7 +88,7 @@ defmodule Crawler.Store.ExportCandidateTest do
 
                with_runtime(context(export, filesystem, owned), fn runtime ->
                  assert {:ok, operation} =
-                          Runtime.stage_source(
+                          StageHelpers.stage_source(
                             runtime,
                             "sources/root",
                             response.body,
@@ -113,7 +114,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                  end
 
                  assert {:ok, wrong} =
-                          Runtime.stage_source(
+                          StageHelpers.stage_source(
                             runtime,
                             "sources/wrong-bytes",
                             "bad bytes",
@@ -210,7 +211,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                             1,
                             %{},
                             bound,
-                            %{}
+                            %{},
+                            Plan.empty_edge_digest()
                           )
 
                  assert :superseded =
@@ -220,7 +222,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                             0,
                             %{},
                             bound,
-                            %{}
+                            %{},
+                            Plan.empty_edge_digest()
                           )
 
                  assert :ok =
@@ -230,7 +233,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                             1,
                             %{},
                             bound,
-                            %{}
+                            %{},
+                            Plan.empty_edge_digest()
                           )
 
                  record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
@@ -244,7 +248,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                             1,
                             %{},
                             bound,
-                            %{}
+                            %{},
+                            Plan.empty_edge_digest()
                           )
 
                  assert :superseded =
@@ -254,7 +259,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                             0,
                             %{},
                             bound,
-                            %{}
+                            %{},
+                            Plan.empty_edge_digest()
                           )
 
                  send(
@@ -328,7 +334,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                                 1,
                                 %{},
                                 bound,
-                                %{}
+                                %{},
+                                Plan.empty_edge_digest()
                               )
 
                      record = :sys.get_state(Store).exports[{owned.scope, owned.generation}]
@@ -342,7 +349,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                                 1,
                                 %{},
                                 bound,
-                                %{}
+                                %{},
+                                Plan.empty_edge_digest()
                               )
                    after
                      assert {:ok, true} =
@@ -544,7 +552,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                            info.response.source_handle
                          else
                            assert {:ok, operation} =
-                                    Runtime.stage_source(
+                                    StageHelpers.stage_source(
                                       runtime,
                                       export.assignment.source_path,
                                       text,
@@ -634,7 +642,7 @@ defmodule Crawler.Store.ExportCandidateTest do
 
                with_runtime(context(export, filesystem, owned), fn runtime ->
                  assert {:ok, operation} =
-                          Runtime.stage_source(
+                          StageHelpers.stage_source(
                             runtime,
                             "sources/unrelated",
                             response.body,
@@ -771,7 +779,7 @@ defmodule Crawler.Store.ExportCandidateTest do
 
                    with_runtime(context(export, filesystem, owned), fn runtime ->
                      assert {:ok, operation} =
-                              Runtime.stage_source(
+                              StageHelpers.stage_source(
                                 runtime,
                                 "sources/converted",
                                 text,
@@ -816,7 +824,7 @@ defmodule Crawler.Store.ExportCandidateTest do
                try do
                  with_runtime(context(export, filesystem, owned), fn runtime ->
                    assert {:ok, operation} =
-                            Runtime.stage_source(
+                            StageHelpers.stage_source(
                               runtime,
                               export.assignment.source_path,
                               response.body,
@@ -891,7 +899,8 @@ defmodule Crawler.Store.ExportCandidateTest do
                version,
                %{},
                bound,
-               %{}
+               %{},
+               Plan.empty_edge_digest()
              )
   end
 
