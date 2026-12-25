@@ -7,7 +7,7 @@ defmodule Crawler.Frontier.Claims do
   alias Crawler.Frontier.Sharing
   alias Crawler.Job.Outcome
 
-  def checkout(state, queue, budget \\ 64) when is_integer(budget) and budget > 0,
+  def checkout(state, queue, budget) when is_integer(budget) and budget > 0,
     do: checkout_queue(state, queue, budget, false)
 
   def claim_target(state, id) do
@@ -83,7 +83,7 @@ defmodule Crawler.Frontier.Claims do
     end
   end
 
-  def resume(state, id, kind \\ nil) do
+  def resume(state, id, kind) do
     case state.jobs[id] do
       %{status: {:waiting, _}} = record ->
         key = Core.run_key(record.job)
@@ -126,7 +126,7 @@ defmodule Crawler.Frontier.Claims do
     end
   end
 
-  def take_wakeups(state, batch \\ 64) when is_integer(batch) and batch > 0,
+  def take_wakeups(state, batch) when is_integer(batch) and batch > 0,
     do: take_wakeups(state, batch, [])
 
   def ready?(state, queue), do: count_ready(state, queue, 1) > 0

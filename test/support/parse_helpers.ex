@@ -304,10 +304,16 @@ defmodule Crawler.ParseHelpers do
   end
 
   def xml_decode_with_spans(value, offset \\ 0, context \\ :text) do
-    case XMLSpans.decode_with_spans_result(value, offset, context, Budget.unlimited()) do
+    case xml_decode_result(value, offset, context, Budget.unlimited()) do
       {:ok, decoded, segments, _budget} -> {:ok, decoded, segments}
       {:error, _reason} -> :error
     end
+  end
+
+  def xml_decode_result(value, offset, context, budget) do
+    XMLSpans.decode(value, offset, context, budget)
+  catch
+    {:xml_budget_error, reason} -> {:error, reason}
   end
 
   def xml_decode(value) do

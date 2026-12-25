@@ -135,7 +135,7 @@ defmodule Crawler.WorkerAuthorityTest do
 
       assert {:paused, %OPQ.Queue{data: pending}, _} = OPQ.info(queue)
       assert [%Crawler.QueueTickets.Ticket{queue: ^queue} = ticket] = :queue.to_list(pending)
-      assert %{outstanding: 1} = Crawler.QueueTickets.status(queue)
+      assert %{outstanding: 1} = Crawler.QueueTicketHelpers.status(queue)
       old_generation = old.generation
       assert Store.current?(scope, old_generation, queue)
       Store.drop_scope(scope)
@@ -145,7 +145,7 @@ defmodule Crawler.WorkerAuthorityTest do
 
       assert {:paused, %OPQ.Queue{data: pending}, _} = OPQ.info(queue)
       assert [^ticket] = :queue.to_list(pending)
-      assert %{outstanding: 1} = Crawler.QueueTickets.status(queue)
+      assert %{outstanding: 1} = Crawler.QueueTicketHelpers.status(queue)
       refute Store.current?(scope, old_generation, queue)
       assert Crawler.Store.Authority.current?(scope, fresh.generation, queue)
       assert Process.alive?(queue)

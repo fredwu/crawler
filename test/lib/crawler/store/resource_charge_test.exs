@@ -3,6 +3,7 @@ defmodule Crawler.Store.ResourceChargeTest do
 
   alias Crawler.Execution
   alias Crawler.Frontier
+  alias Crawler.Frontier.Core
   alias Crawler.Store
   alias Crawler.Store.Holds
   alias Crawler.Store.Page
@@ -81,7 +82,7 @@ defmodule Crawler.Store.ResourceChargeTest do
 
       binaries = unquote(if size > 64, do: size, else: 0)
       taken = @word * (:ets.info(rows, :memory) - empty + :erts_debug.size_shared(pages))
-      paid = Frontier.page_bytes(%{logical_key: String.duplicate("u", unquote(size))})
+      paid = Core.page_bytes(%{logical_key: String.duplicate("u", unquote(size))})
       assert div(taken, unquote(count)) + binaries <= paid
     end
   end

@@ -1,6 +1,7 @@
 defmodule Crawler.QueueAtomLifetimeTest do
   use ExUnit.Case, async: false
 
+  alias Crawler.QueueTicketHelpers
   alias Crawler.QueueTickets
   alias Crawler.Store
 
@@ -228,7 +229,7 @@ defmodule Crawler.QueueAtomLifetimeTest do
 
     # A receive trace precedes its callback; these calls wait for callback completion.
     Enum.each([store, partition, Process.whereis(QueueTickets)], &:sys.get_state/1)
-    assert QueueTickets.status(queue) == :untracked
+    assert QueueTicketHelpers.status(queue) == :untracked
     assert Store.queue_record(queue) == nil
     assert Registry.lookup(OPQ.Registry, queue) == []
   end
@@ -239,7 +240,7 @@ defmodule Crawler.QueueAtomLifetimeTest do
       processes: :erlang.system_info(:process_count),
       registry: Registry.select(OPQ.Registry, [{{:"$1", :_, :_}, [], [:"$1"]}]),
       queues: DynamicSupervisor.which_children(Crawler.QueueSupervisor),
-      tickets: QueueTickets.stats().tracked
+      tickets: QueueTicketHelpers.tracked()
     }
   end
 

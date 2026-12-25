@@ -160,12 +160,6 @@ defmodule Crawler.XMLSpans do
     {Map.put(bases, number, effective), budget}
   end
 
-  def decode_with_spans_result(value, offset, context, budget) do
-    decode(value, offset, context, budget)
-  catch
-    {:xml_budget_error, reason} -> {:error, reason}
-  end
-
   defp summarize_token(state, bytes) do
     count = state.tokens + 1
 
@@ -1060,7 +1054,8 @@ defmodule Crawler.XMLSpans do
 
   # Decodes a value to a new binary only when a reference or a line ending changes
   # it. With `:counted`, the value is checked, and no part of it is kept.
-  defp decode(value, source_offset, context, budget, out \\ {<<>>, []}) do
+  @doc false
+  def decode(value, source_offset, context, budget, out \\ {<<>>, []}) do
     patterns = patterns(context)
 
     cond do

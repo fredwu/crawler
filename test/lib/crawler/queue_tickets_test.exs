@@ -1,6 +1,7 @@
 defmodule Crawler.QueueTicketsTest do
   use ExUnit.Case, async: true
 
+  alias Crawler.QueueTicketHelpers
   alias Crawler.QueueTickets
   alias Crawler.QueueTickets.Ticket
 
@@ -51,10 +52,10 @@ defmodule Crawler.QueueTicketsTest do
   test "actual submitted events stay capped until acknowledgement", %{opts: opts} do
     {:ok, server} = QueueTickets.start_link(opts)
     queue = queue()
-    assert QueueTickets.attach(queue, 3, server) == :ok
+    assert QueueTicketHelpers.attach(queue, 3, server) == :ok
 
     for _ <- 1..500 do
-      assert {:ok, _issued} = QueueTickets.ensure(queue, 100, server)
+      assert {:ok, _issued} = QueueTicketHelpers.ensure(queue, 100, server)
     end
 
     tickets = queued(queue)
@@ -65,9 +66,9 @@ defmodule Crawler.QueueTicketsTest do
     assert take(queue) == first
     assert QueueTickets.ack(first, server) == :ok
     assert QueueTickets.ack(first, server) == {:error, :stale_ticket}
-    assert QueueTickets.ensure(queue, 100, server) == {:ok, 1}
+    assert QueueTicketHelpers.ensure(queue, 100, server) == {:ok, 1}
     assert length(queued(queue)) == 3
-    assert QueueTickets.status(queue, server).outstanding == 3
+    assert QueueTicketHelpers.status(queue, server).outstanding == 3
     stop(server)
   end
 
@@ -76,29 +77,29 @@ defmodule Crawler.QueueTicketsTest do
   } do
     queue = queue()
     {:ok, server} = QueueTickets.start_link(opts)
-    :ok = QueueTickets.attach(queue, 2, server)
-    assert QueueTickets.ensure(queue, 2, server) == {:ok, 2}
+    :ok = QueueTicketHelpers.attach(queue, 2, server)
+    assert QueueTicketHelpers.ensure(queue, 2, server) == {:ok, 2}
     tickets = queued(queue)
     stop(server)
 
     for _ <- 1..5 do
       {:ok, restarted} = QueueTickets.start_link(opts)
       expected = {:error, {:queue_unusable, :ticket_authority_lost}}
-      assert QueueTickets.attach(queue, 2, restarted) == expected
-      assert QueueTickets.ensure(queue, 2, restarted) == expected
-      assert QueueTickets.status(queue, restarted).outstanding == :unknown
+      assert QueueTicketHelpers.attach(queue, 2, restarted) == expected
+      assert QueueTicketHelpers.ensure(queue, 2, restarted) == expected
+      assert QueueTicketHelpers.status(queue, restarted).outstanding == :unknown
       assert QueueTickets.ack(hd(tickets), restarted) == {:error, :stale_ticket}
       assert queued(queue) == tickets
       assert Process.alive?(queue)
 
       fresh_queue = queue()
-      assert QueueTickets.attach(fresh_queue, 2, restarted) == :ok
-      assert QueueTickets.ensure(fresh_queue, 2, restarted) == {:ok, 2}
+      assert QueueTicketHelpers.attach(fresh_queue, 2, restarted) == :ok
+      assert QueueTicketHelpers.ensure(fresh_queue, 2, restarted) == {:ok, 2}
       assert length(queued(fresh_queue)) == 2
       kill(fresh_queue)
 
       assert {:error, {:queue_unavailable, ^fresh_queue}} =
-               QueueTickets.attach(fresh_queue, 2, restarted)
+               QueueTicketHelpers.attach(fresh_queue, 2, restarted)
 
       stop(restarted)
     end
@@ -115,21 +116,21 @@ defmodule Crawler.QueueTicketsTest do
     first = queue()
     second = queue()
     spare = queue()
-    assert QueueTickets.attach(first, 1, server) == :ok
-    assert QueueTickets.attach(second, 1, server) == :ok
-    assert QueueTickets.attach(spare, 1, server) == {:error, {:limit, :max_tracked_queues}}
+    assert QueueTicketHelpers.attach(first, 1, server) == :ok
+    assert QueueTicketHelpers.attach(second, 1, server) == :ok
+    assert QueueTicketHelpers.attach(spare, 1, server) == {:error, {:limit, :max_tracked_queues}}
     assert map_size(QueueTickets.roster(table)) == 2
     assert :persistent_term.get(key, :absent) == :absent
     stop(server)
     kill(first)
     kill(second)
     {:ok, restarted} = QueueTickets.start_link(opts)
-    assert QueueTickets.sweep(restarted) == :ok
-    assert QueueTickets.stats(restarted).tracked == 0
+    assert QueueTicketHelpers.await_recovery(restarted) == :ok
+    assert QueueTicketHelpers.tracked(restarted) == 0
     assert QueueTickets.roster(table) == %{}
     assert :persistent_term.get(key, :absent) == :absent
-    assert QueueTickets.attach(spare, 1, restarted) == :ok
-    assert QueueTickets.ensure(spare, 1, restarted) == {:ok, 1}
+    assert QueueTicketHelpers.attach(spare, 1, restarted) == :ok
+    assert QueueTicketHelpers.ensure(spare, 1, restarted) == {:ok, 1}
     stop(restarted)
   end
 
@@ -137,12 +138,12 @@ defmodule Crawler.QueueTicketsTest do
     opts = Keyword.put(opts, :transport, UncertainTransport)
     {:ok, server} = QueueTickets.start_link(opts)
     queue = queue()
-    assert QueueTickets.attach(queue, 2, server) == :ok
+    assert QueueTicketHelpers.attach(queue, 2, server) == :ok
 
     assert {:error, {:queue_unusable, :transport_delivery_unknown}} =
-             QueueTickets.ensure(queue, 2, server)
+             QueueTicketHelpers.ensure(queue, 2, server)
 
-    assert QueueTickets.status(queue, server) == %{
+    assert QueueTicketHelpers.status(queue, server) == %{
              status: :quarantined,
              reason: :transport_delivery_unknown,
              cap: 2,
@@ -150,7 +151,7 @@ defmodule Crawler.QueueTicketsTest do
            }
 
     assert length(queued(queue)) == 1
-    assert {:error, {:queue_unusable, _}} = QueueTickets.ensure(queue, 2, server)
+    assert {:error, {:queue_unusable, _}} = QueueTicketHelpers.ensure(queue, 2, server)
     assert length(queued(queue)) == 1
     stop(server)
   end
@@ -160,13 +161,13 @@ defmodule Crawler.QueueTicketsTest do
   } do
     {:ok, server} = QueueTickets.start_link(opts)
     queue = queue()
-    assert QueueTickets.attach(queue, 2, server) == :ok
-    assert QueueTickets.attach(queue, 3, server) == {:error, {:queue_capacity_conflict, 2}}
-    assert QueueTickets.attach(queue, 33, server) == {:error, {:limit, :max_queue_tickets}}
-    assert QueueTickets.ensure(queue, 2, server) == {:ok, 2}
+    assert QueueTicketHelpers.attach(queue, 2, server) == :ok
+    assert QueueTicketHelpers.attach(queue, 3, server) == {:error, {:queue_capacity_conflict, 2}}
+    assert QueueTicketHelpers.attach(queue, 33, server) == {:error, {:limit, :max_queue_tickets}}
+    assert QueueTicketHelpers.ensure(queue, 2, server) == {:ok, 2}
     [ticket | _] = queued(queue)
     assert QueueTickets.ack(%{ticket | ref: make_ref()}, server) == {:error, :stale_ticket}
-    assert QueueTickets.status(queue, server).outstanding == 2
+    assert QueueTicketHelpers.status(queue, server).outstanding == 2
     stop(server)
   end
 
@@ -176,8 +177,8 @@ defmodule Crawler.QueueTicketsTest do
     queue = queue()
     {:ok, server} = QueueTickets.start_link(opts)
     Process.unlink(server)
-    :ok = QueueTickets.attach(queue, 2, server)
-    assert QueueTickets.ensure(queue, 2, server) == {:ok, 2}
+    :ok = QueueTicketHelpers.attach(queue, 2, server)
+    assert QueueTicketHelpers.ensure(queue, 2, server) == {:ok, 2}
 
     other_table = :ets.new(:queue_tickets_other_roster, [:set, :public])
 
@@ -188,21 +189,21 @@ defmodule Crawler.QueueTicketsTest do
 
     {:ok, other} = QueueTickets.start_link(other_opts)
     other_queue = queue()
-    :ok = QueueTickets.attach(other_queue, 1, other)
+    :ok = QueueTicketHelpers.attach(other_queue, 1, other)
     kill(server)
 
     {:ok, restarted} = QueueTickets.start_link(opts)
 
     assert {:error, {:queue_unusable, :ticket_authority_lost}} =
-             QueueTickets.ensure(queue, 2, restarted)
+             QueueTicketHelpers.ensure(queue, 2, restarted)
 
     assert length(queued(queue)) == 2
-    assert QueueTickets.ensure(other_queue, 1, other) == {:ok, 1}
+    assert QueueTicketHelpers.ensure(other_queue, 1, other) == {:ok, 1}
     assert length(queued(other_queue)) == 1
     kill(other_queue)
 
     assert {:error, {:queue_unavailable, ^other_queue}} =
-             QueueTickets.attach(other_queue, 1, other)
+             QueueTicketHelpers.attach(other_queue, 1, other)
 
     stop(other)
     stop(restarted)
@@ -214,14 +215,14 @@ defmodule Crawler.QueueTicketsTest do
   } do
     {:ok, server} = QueueTickets.start_link(Keyword.put(opts, :max_tracked_queues, 130))
     queues = for _ <- 1..130, do: queue()
-    Enum.each(queues, &assert(QueueTickets.attach(&1, 1, server) == :ok))
+    Enum.each(queues, &assert(QueueTicketHelpers.attach(&1, 1, server) == :ok))
     assert map_size(QueueTickets.roster(table)) == 130
     stop(server)
     Enum.each(queues, &kill/1)
 
     {:ok, restarted} = QueueTickets.start_link(Keyword.put(opts, :max_tracked_queues, 130))
-    Enum.each(1..3, fn _ -> assert QueueTickets.sweep(restarted) == :ok end)
-    assert QueueTickets.stats(restarted).tracked == 0
+    assert QueueTicketHelpers.await_recovery(restarted) == :ok
+    assert QueueTicketHelpers.tracked(restarted) == 0
     assert QueueTickets.roster(table) == %{}
     stop(restarted)
   end
@@ -244,15 +245,15 @@ defmodule Crawler.QueueTicketsTest do
           )
           {:ok, _} = Application.ensure_all_started(:crawler)
           {:ok, borrowed} = OPQ.init(worker: Crawler.Dispatcher.Worker, workers: 1)
-          :ok = Crawler.QueueTickets.attach(borrowed, 2)
-          {:ok, 1} = Crawler.QueueTickets.ensure(borrowed, 1)
+          :ok = Crawler.QueueTicketHelpers.attach(borrowed, 2)
+          {:ok, 1} = Crawler.QueueTicketHelpers.ensure(borrowed, 1)
           before_stop = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
           :ok = Application.stop(:crawler)
           after_stop = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
           {:ok, _} = Application.ensure_all_started(:crawler)
           after_start = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
-          attach_result = Crawler.QueueTickets.attach(borrowed, 2)
-          ensure_result = Crawler.QueueTickets.ensure(borrowed, 1)
+          attach_result = Crawler.QueueTicketHelpers.attach(borrowed, 2)
+          ensure_result = Crawler.QueueTicketHelpers.ensure(borrowed, 1)
           {before_stop, map_size(after_stop), after_start, attach_result, ensure_result}
           """,
           []
@@ -282,8 +283,8 @@ defmodule Crawler.QueueTicketsTest do
           )
           {:ok, _} = Application.ensure_all_started(:crawler)
           {:ok, borrowed} = OPQ.init(worker: Crawler.Dispatcher.Worker, workers: 1)
-          :ok = Crawler.QueueTickets.attach(borrowed, 2)
-          {:ok, 1} = Crawler.QueueTickets.ensure(borrowed, 1)
+          :ok = Crawler.QueueTicketHelpers.attach(borrowed, 2)
+          {:ok, 1} = Crawler.QueueTicketHelpers.ensure(borrowed, 1)
           :ok = Application.stop(:crawler)
           blocker = spawn(fn -> receive do :stop -> :ok end end)
           Process.register(blocker, Crawler.Store)
@@ -293,8 +294,8 @@ defmodule Crawler.QueueTicketsTest do
           send(blocker, :stop)
           {:ok, _} = Application.ensure_all_started(:crawler)
           after_success = :persistent_term.get({Crawler.QueueTickets, :enrollments}, :absent)
-          attach_result = Crawler.QueueTickets.attach(borrowed, 2)
-          ensure_result = Crawler.QueueTickets.ensure(borrowed, 1)
+          attach_result = Crawler.QueueTicketHelpers.attach(borrowed, 2)
+          ensure_result = Crawler.QueueTicketHelpers.ensure(borrowed, 1)
           {failed_start, map_size(after_failure), after_success, attach_result, ensure_result}
           """,
           []
@@ -389,13 +390,13 @@ defmodule Crawler.QueueTicketsTest do
   } do
     {:ok, server} = QueueTickets.start_link(Keyword.put(opts, :credit_target, self()))
     queue = queue()
-    assert QueueTickets.attach(queue, 3, server) == :ok
-    assert QueueTickets.ensure(queue, 3, server) == {:ok, 3}
+    assert QueueTicketHelpers.attach(queue, 3, server) == :ok
+    assert QueueTicketHelpers.ensure(queue, 3, server) == {:ok, 3}
     assert QueueTickets.ack(take(queue), server) == :ok
     assert QueueTickets.ack(take(queue), server) == :ok
     assert_receive {:crawler_queue_credit, ^queue}
     refute_received {:crawler_queue_credit, ^queue}
-    assert QueueTickets.ensure(queue, 3, server) == {:ok, 2}
+    assert QueueTicketHelpers.ensure(queue, 3, server) == {:ok, 2}
     assert QueueTickets.ack(take(queue), server) == :ok
     assert_receive {:crawler_queue_credit, ^queue}
     assert length(queued(queue)) == 2

@@ -326,7 +326,7 @@ defmodule Crawler.RunDispatchAuthorityTest do
 
     assert {:paused, %OPQ.Queue{data: pending}, _} = OPQ.info(queue)
     assert [%Crawler.QueueTickets.Ticket{queue: ^queue}] = :queue.to_list(pending)
-    assert %{outstanding: 1} = Crawler.QueueTickets.status(queue)
+    assert %{outstanding: 1} = Crawler.QueueTicketHelpers.status(queue)
 
     assert %{job: job} = :sys.get_state(Store).scheduler.frontier.jobs[bound.target_handle]
     queued = Crawler.Job.options(job)

@@ -1,6 +1,8 @@
 defmodule Crawler.Store.SchedulerTest do
   use ExUnit.Case, async: true
 
+  import Crawler.FrontierHelpers
+
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
   alias Crawler.HTTP.PreparedRequest
@@ -240,7 +242,7 @@ defmodule Crawler.Store.SchedulerTest do
     assert job.id == target
     {:ok, state} = Scheduler.complete(state, claim, Outcome.new(:succeeded))
     state = state |> Scheduler.release(claim) |> drain()
-    assert Frontier.counts(state.frontier, {opts.scope, opts.generation}).completed == 1
+    assert frontier_counts(state.frontier, {opts.scope, opts.generation}).completed == 1
     assert map_size(state.frontier.jobs) == 2
     assert Ring.size(state.forks) == 0
   end
@@ -304,7 +306,7 @@ defmodule Crawler.Store.SchedulerTest do
     state = state |> Scheduler.release(claim) |> drain()
 
     assert %{completed: 2, reserved: 0} =
-             Frontier.counts(state.frontier, {opts.scope, opts.generation})
+             frontier_counts(state.frontier, {opts.scope, opts.generation})
 
     assert state.claims == %{}
   end

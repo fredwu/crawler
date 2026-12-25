@@ -22,7 +22,6 @@ defmodule Crawler.Options do
     customizable behaviour modules
   """
 
-  alias Crawler.DispatchPort
   alias Crawler.Mixfile
   alias Crawler.URL
 
@@ -101,6 +100,7 @@ defmodule Crawler.Options do
   """
   def assign_defaults(opts) do
     env = Map.new(Application.get_all_env(:crawler))
+    default_modules = env.default_modules
 
     Map.merge(
       %{
@@ -120,12 +120,12 @@ defmodule Crawler.Options do
         force: Map.get(env, :force, @force),
         scope: scope(opts, env),
         user_agent: Map.get(env, :user_agent, @user_agent),
-        url_filter: Map.get(env, :url_filter, DispatchPort.default_module(:url_filter, env)),
-        retrier: Map.get(env, :retrier, DispatchPort.default_module(:retrier, env)),
-        modifier: Map.get(env, :modifier, DispatchPort.default_module(:modifier, env)),
+        url_filter: Map.get(env, :url_filter, default_modules.url_filter),
+        retrier: Map.get(env, :retrier, default_modules.retrier),
+        modifier: Map.get(env, :modifier, default_modules.modifier),
         req_options: Map.get(env, :req_options, @req_options),
-        scraper: Map.get(env, :scraper, DispatchPort.default_module(:scraper, env)),
-        parser: Map.get(env, :parser, DispatchPort.default_module(:parser, env)),
+        scraper: Map.get(env, :scraper, default_modules.scraper),
+        parser: Map.get(env, :parser, default_modules.parser),
         encode_uri: Map.get(env, :encode_uri, @encode_uri),
         queue: Map.get(env, :queue, @queue),
         respect_robots: Map.get(env, :respect_robots, @respect_robots),

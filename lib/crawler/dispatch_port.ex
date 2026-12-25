@@ -1,10 +1,10 @@
 defmodule Crawler.DispatchPort do
   @moduledoc false
 
-  # Inward runtime port for crawl-recursion callbacks and default callback
-  # modules. Registered once by `Crawler.start/2` so lower layers (`Options`,
-  # `Dispatcher`, `Dispatcher.Worker`, `Sitemap`, `Export.Producer`) never depend
-  # upward on `Crawler`, `QueueHandler`, `Parser`, `Scraper`, or `Fetcher.*`.
+  # Inward runtime port for crawl-recursion callbacks. Registered once by
+  # `Crawler.start/2` so lower layers (`Dispatcher`, `Dispatcher.Worker`,
+  # `Fetcher.Requester`, `Sitemap`) never depend upward on `Crawler`,
+  # `QueueHandler`, `Execution`, `Fetcher`, or `Robots`.
 
   @handlers_key {__MODULE__, :handlers}
 
@@ -14,13 +14,11 @@ defmodule Crawler.DispatchPort do
   end
 
   def crawl_reference(url, opts) do
-    handler = opts[:dispatch_crawl_reference] || fetch_handler(:crawl_reference)
-    handler.(url, opts)
+    fetch_handler(:crawl_reference).(url, opts)
   end
 
   def enqueue_control(url, opts) do
-    handler = opts[:dispatch_enqueue_control] || fetch_handler(:enqueue_control)
-    handler.(url, opts)
+    fetch_handler(:enqueue_control).(url, opts)
   end
 
   def crawl_now(opts) do
@@ -37,37 +35,6 @@ defmodule Crawler.DispatchPort do
 
   def robots_permitted(opts) do
     fetch_handler(:robots_permitted).(opts)
-  end
-
-  def default_module(key, env \\ %{}) do
-    case Map.get(env, :default_modules) do
-      %{^key => mod} ->
-        mod
-
-      _ ->
-        fetch_default_module(key)
-    end
-  end
-
-  defp fetch_default_module(key) do
-    case :persistent_term.get(@handlers_key, nil) do
-      %{default_modules: %{^key => mod}} ->
-        mod
-
-      _ ->
-        env_default_module(key)
-    end
-  end
-
-  defp env_default_module(key) do
-    case Application.get_env(:crawler, :default_modules) do
-      %{^key => mod} ->
-        mod
-
-      _ ->
-        _ = Application.load(:crawler)
-        :crawler |> Application.get_env(:default_modules, %{}) |> Map.fetch!(key)
-    end
   end
 
   defp fetch_handler(key) do

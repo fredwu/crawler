@@ -4,6 +4,7 @@ defmodule Crawler.PreparationFailureTest do
   import Crawler.TestHelpers, only: [wait: 1]
 
   alias Crawler.Queue
+  alias Crawler.QueueTicketHelpers
   alias Crawler.QueueTickets
   alias Crawler.Store
 
@@ -184,7 +185,7 @@ defmodule Crawler.PreparationFailureTest do
       assert Process.alive?(owner)
       assert Process.alive?(feeder)
       assert %{owner: ^owner} = Store.queue_record(feeder)
-      assert %{status: :active} = QueueTickets.status(feeder)
+      assert %{status: :active} = QueueTicketHelpers.status(feeder)
     end
   end
 
@@ -368,7 +369,7 @@ defmodule Crawler.PreparationFailureTest do
     end
 
     wait(fn ->
-      assert QueueTickets.status(feeder) == :untracked
+      assert QueueTicketHelpers.status(feeder) == :untracked
       assert Store.queue_record(feeder) == nil
       assert Registry.lookup(OPQ.Registry, feeder) == []
       refute Map.has_key?(QueueTickets.roster(), feeder)

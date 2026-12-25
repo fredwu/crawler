@@ -331,7 +331,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       })
       |> Crawler.Options.assign_defaults()
 
-    assert :ok = Crawler.QueueTickets.attach(context.queue, opts.max_queue_tickets)
+    assert :ok = Crawler.QueueTicketHelpers.attach(context.queue, opts.max_queue_tickets)
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
     prepared = %{prepared | context: %{prepared.context | opaque?: true}}
     assert {:ok, first} = Store.admit_job(opts, prepared, :fetch)
@@ -384,7 +384,7 @@ defmodule Crawler.Store.RepresentationIntegrationTest do
       })
       |> Crawler.Options.assign_defaults()
 
-    assert :ok = Crawler.QueueTickets.attach(context.queue, opts.max_queue_tickets)
+    assert :ok = Crawler.QueueTicketHelpers.attach(context.queue, opts.max_queue_tickets)
     assert {:ok, prepared} = Crawler.Fetcher.Requester.prepare(opts)
     assert prepared.context.opaque?
     OPQ.pause(context.queue)

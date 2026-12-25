@@ -29,7 +29,7 @@ defmodule Crawler.QueueTickets do
   @default_roster_table :crawler_queue_tickets_roster
   @recovery_batch 64
 
-  def start_link(opts \\ []) do
+  def start_link(opts) do
     server_opts =
       case Keyword.get(opts, :name, __MODULE__) do
         nil -> []
@@ -46,14 +46,10 @@ defmodule Crawler.QueueTickets do
     |> Map.to_list()
   end
 
-  def attach(queue, cap, server \\ __MODULE__, tracked_limit \\ nil)
-      when is_pid(queue) and is_integer(cap) and cap > 0 and
-             (is_nil(tracked_limit) or (is_integer(tracked_limit) and tracked_limit > 0)),
+  def attach(queue, cap, server, tracked_limit)
+      when is_pid(queue) and is_integer(cap) and cap > 0 and is_integer(tracked_limit) and
+             tracked_limit > 0,
       do: GenServer.call(server, {:attach, queue, cap, tracked_limit})
-
-  def ensure(queue, desired, server \\ __MODULE__)
-      when is_pid(queue) and is_integer(desired) and desired >= 0,
-      do: GenServer.call(server, {:ensure, queue, desired})
 
   def ensure_async(queue, desired, server \\ __MODULE__)
       when is_pid(queue) and is_integer(desired) and desired >= 0,
@@ -61,12 +57,6 @@ defmodule Crawler.QueueTickets do
 
   def ack(%Ticket{} = ticket, server \\ __MODULE__),
     do: GenServer.call(server, {:ack, ticket})
-
-  def status(queue, server \\ __MODULE__), do: GenServer.call(server, {:status, queue})
-  def stats(server \\ __MODULE__), do: GenServer.call(server, :stats)
-
-  @doc false
-  def sweep(server \\ __MODULE__), do: GenServer.call(server, :sweep)
 
   @doc false
   def roster(table \\ @default_roster_table) do
@@ -177,7 +167,7 @@ defmodule Crawler.QueueTickets do
 
         {:reply, reply, state}
 
-      map_size(state.entries) >= min(tracked_limit || state.max_queues, state.max_queues) ->
+      map_size(state.entries) >= min(tracked_limit, state.max_queues) ->
         {:reply, {:error, {:limit, :max_tracked_queues}}, state}
 
       true ->
@@ -197,11 +187,6 @@ defmodule Crawler.QueueTickets do
     end
   end
 
-  def handle_call({:ensure, queue, desired}, _from, state) do
-    {reply, state} = do_ensure(state, queue, desired)
-    {:reply, reply, state}
-  end
-
   def handle_call({:ack, %Ticket{queue: queue, ref: ref, issuer: issuer}}, _from, state) do
     case state.entries[queue] do
       %{issuer: ^issuer} = entry ->
@@ -218,69 +203,21 @@ defmodule Crawler.QueueTickets do
     end
   end
 
-  def handle_call({:status, queue}, _from, state) do
-    reply =
-      case state.entries[queue] do
-        nil ->
-          :untracked
-
-        entry ->
-          %{
-            status: entry.status,
-            reason: entry.reason,
-            cap: entry.cap,
-            outstanding: outstanding(entry)
-          }
-      end
-
-    {:reply, reply, state}
-  end
-
-  def handle_call(:stats, _from, state) do
-    counts =
-      Enum.reduce(
-        state.entries,
-        %{active: 0, quarantined: 0, outstanding: 0, unknown_queues: 0},
-        fn {_queue, entry}, acc ->
-          acc = Map.update!(acc, entry.status, &(&1 + 1))
-
-          case outstanding(entry) do
-            :unknown -> Map.update!(acc, :unknown_queues, &(&1 + 1))
-            count -> Map.update!(acc, :outstanding, &(&1 + count))
-          end
-        end
-      )
-
-    {:reply, Map.put(counts, :tracked, map_size(state.entries)), state}
-  end
-
-  def handle_call(:sweep, _from, state) do
-    {:reply, :ok, recover(state)}
-  end
-
   @impl true
   def handle_cast({:ensure, queue, desired}, state) do
-    {_reply, state} = do_ensure(state, queue, desired)
-    {:noreply, state}
-  end
-
-  defp do_ensure(state, queue, desired) do
     case state.entries[queue] do
       %{status: :active} = entry ->
         if Process.alive?(queue) do
           entry = %{entry | credit_pending?: false}
           state = put_entry(state, queue, entry)
           needed = max(min(desired, entry.cap) - MapSet.size(entry.outstanding), 0)
-          issue(state, queue, entry, needed)
+          {:noreply, issue(state, queue, entry, needed)}
         else
-          {{:error, {:queue_unavailable, queue}}, retire(state, queue)}
+          {:noreply, retire(state, queue)}
         end
 
-      %{status: :quarantined, reason: reason} ->
-        {unusable(reason), state}
-
-      nil ->
-        {{:error, :queue_not_attached}, state}
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -298,7 +235,7 @@ defmodule Crawler.QueueTickets do
     end
   end
 
-  defp issue(state, _queue, _entry, 0), do: {{:ok, 0}, state}
+  defp issue(state, _queue, _entry, 0), do: state
 
   defp issue(state, queue, entry, needed) do
     tickets = for _ <- 1..needed, do: %Ticket{queue: queue, ref: make_ref(), issuer: entry.issuer}
@@ -320,13 +257,11 @@ defmodule Crawler.QueueTickets do
 
     case result do
       :ok ->
-        {{:ok, needed}, state}
+        state
 
       :uncertain ->
-        reason = :transport_delivery_unknown
-
-        {unusable(reason),
-         put_entry(state, queue, %{entry | status: :quarantined, reason: reason})}
+        entry = %{entry | status: :quarantined, reason: :transport_delivery_unknown}
+        put_entry(state, queue, entry)
     end
   end
 
@@ -428,9 +363,6 @@ defmodule Crawler.QueueTickets do
       entry
     end
   end
-
-  defp outstanding(%{reason: :ticket_authority_lost}), do: :unknown
-  defp outstanding(entry), do: MapSet.size(entry.outstanding)
 
   defp unusable(reason), do: {:error, {:queue_unusable, reason}}
 end

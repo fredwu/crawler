@@ -1,6 +1,8 @@
 defmodule Crawler.FrontierTest do
   use ExUnit.Case, async: true
 
+  import Crawler.FrontierHelpers
+
   alias Crawler.Frontier
   alias Crawler.Job
   alias Crawler.Job.Identity
@@ -24,7 +26,7 @@ defmodule Crawler.FrontierTest do
         same
       end)
 
-    assert Frontier.pending(state) == 1
+    assert state.pending == 1
     assert map_size(state.jobs) == 1
     assert Frontier.bytes(state).metadata > 16
     assert Frontier.bytes(state).payload == 32
@@ -106,11 +108,11 @@ defmodule Crawler.FrontierTest do
       assert {:ok, claim_one, _, state} = Frontier.checkout(state, context.queue)
       assert {:ok, claim_two, _, state} = Frontier.checkout(state, context.queue)
       key = Frontier.run_key(one)
-      assert Frontier.counts(state, key).reserved == 1
+      assert frontier_counts(state, key).reserved == 1
       assert {:ok, state} = Frontier.complete(state, claim_one, Outcome.new(unquote(first)))
       second = if unquote(first) == :succeeded, do: :failed, else: :succeeded
       assert {:ok, state} = Frontier.complete(state, claim_two, Outcome.new(second))
-      assert Frontier.counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
+      assert frontier_counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
       assert {:stale, ^state} = Frontier.complete(state, claim_one, Outcome.new(:failed))
     end
   end
@@ -123,13 +125,13 @@ defmodule Crawler.FrontierTest do
     {:ok, active_claim, _, state} = Frontier.checkout(state, context.queue)
     {pending, state} = admit(state, context, :landing, :credentialed, :module, max_pages: 1)
     key = Frontier.run_key(source)
-    assert Frontier.counts(state, key) == %{completed: 0, reserved: 2, controls: 0}
+    assert frontier_counts(state, key) == %{completed: 0, reserved: 2, controls: 0}
     claims = state.claims
     state = Frontier.seed(state, key, :landing, true)
     assert state.claims == claims
     assert Frontier.outcome(state, active.id) == nil
     assert Frontier.outcome(state, pending.id) == nil
-    assert Frontier.counts(state, key) == %{completed: 0, reserved: 1, controls: 0}
+    assert frontier_counts(state, key) == %{completed: 0, reserved: 1, controls: 0}
     assert Frontier.seed(state, key, :landing, true) == state
     state = drain_maintenance(state, key)
     assert {:ok, pending_claim, %{id: id}, state} = Frontier.checkout(state, context.queue)
@@ -137,7 +139,7 @@ defmodule Crawler.FrontierTest do
     {:ok, state} = Frontier.complete(state, source_claim, Outcome.new(:succeeded))
     {:ok, state} = Frontier.complete(state, active_claim, Outcome.new(:failed, :status_503))
     {:ok, state} = Frontier.complete(state, pending_claim, Outcome.new(:succeeded))
-    assert Frontier.counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
+    assert frontier_counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
     assert Frontier.outcome(state, active.id) == Outcome.new(:failed, :status_503)
     assert Frontier.outcome(state, pending.id) == Outcome.new(:succeeded)
     assert active.representation_id != pending.representation_id
@@ -156,8 +158,8 @@ defmodule Crawler.FrontierTest do
     state = drain_maintenance(state, key)
     assert Frontier.checkout(state, context.queue) == :empty
     claims = state.claims
-    state = Frontier.reset_completed(state, key)
-    assert Frontier.counts(state, key) == %{completed: 0, reserved: 1, controls: 0}
+    state = Frontier.reset_completed(state)
+    assert frontier_counts(state, key) == %{completed: 0, reserved: 1, controls: 0}
     assert state.claims == claims
     assert Frontier.outcome(state, kept.id) == Outcome.new(:succeeded)
     assert Frontier.outcome(state, held.id) == nil
@@ -166,7 +168,7 @@ defmodule Crawler.FrontierTest do
     assert id == pending.id
     {:ok, state} = Frontier.complete(state, pending_claim, Outcome.new(:succeeded))
     {:ok, state} = Frontier.complete(state, held_claim, Outcome.new(:failed))
-    assert Frontier.counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
+    assert frontier_counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
   end
 
   test "all failed variants release a single slot and wake an eligible sibling", context do
@@ -177,10 +179,10 @@ defmodule Crawler.FrontierTest do
     {:ok, second, _, state} = Frontier.checkout(state, context.queue)
     assert Frontier.checkout(state, context.queue) == :empty
     {:ok, state} = Frontier.complete(state, first, Outcome.new(:failed))
-    assert Frontier.counts(state, Frontier.run_key(one)).reserved == 1
+    assert frontier_counts(state, Frontier.run_key(one)).reserved == 1
     assert Frontier.checkout(state, context.queue) == :empty
     {:ok, state} = Frontier.complete(state, second, Outcome.new(:failed))
-    assert Frontier.counts(state, Frontier.run_key(one)).reserved == 0
+    assert frontier_counts(state, Frontier.run_key(one)).reserved == 0
     assert {:ok, _, %{id: id}, _state} = Frontier.checkout(state, context.queue)
     assert id == other.id
   end
@@ -194,7 +196,7 @@ defmodule Crawler.FrontierTest do
     assert {:ok, _, %{id: id}, state} = Frontier.checkout(state, context.queue)
     assert id == variant.id
 
-    assert Frontier.counts(state, Frontier.run_key(one)) == %{
+    assert frontier_counts(state, Frontier.run_key(one)) == %{
              completed: 1,
              reserved: 0,
              controls: 0
@@ -218,7 +220,7 @@ defmodule Crawler.FrontierTest do
     {:ok, _interpret_claim, %{kind: :interpret}, state} = Frontier.checkout(state, context.queue)
     {:ok, _control_claim, %{kind: :sitemap}, state} = Frontier.checkout(state, context.queue)
 
-    assert Frontier.counts(state, Frontier.run_key(root)) == %{
+    assert frontier_counts(state, Frontier.run_key(root)) == %{
              completed: 0,
              reserved: 1,
              controls: 1
@@ -259,7 +261,7 @@ defmodule Crawler.FrontierTest do
     assert {:limited, :max_frontier_bytes, state} =
              Frontier.admit(state, candidate, identity(:two, :anonymous, :module), charge())
 
-    assert Frontier.pending(state) == 0
+    assert state.pending == 0
     {:ok, state} = Frontier.release(state, claim)
     assert Frontier.bytes(state).metadata > 16
     assert Frontier.bytes(state).payload == 0
@@ -302,7 +304,7 @@ defmodule Crawler.FrontierTest do
     {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
     assert {:more, settled, state} = Frontier.settle_batch(state, Frontier.run_key(root))
     assert length(settled) == 64
-    assert Frontier.pending(state) == 36
+    assert state.pending == 36
 
     scope = make_ref()
     other = %{context | authority: {scope, {make_ref(), scope, make_ref()}, self()}}
@@ -332,7 +334,7 @@ defmodule Crawler.FrontierTest do
     assert {:limited, :max_control_documents, _state} =
              Frontier.admit(state, candidate, identity(:three, :anonymous, :catalog), charge())
 
-    assert Frontier.counts(state, Frontier.run_key(one)) == %{
+    assert frontier_counts(state, Frontier.run_key(one)) == %{
              completed: 0,
              reserved: 0,
              controls: 2
@@ -392,10 +394,10 @@ defmodule Crawler.FrontierTest do
     assert {:retired, state} = Frontier.retire_run(state, key)
     assert {:more, settled, state} = Frontier.settle_batch(state, key, 1)
     assert length(settled) == 1
-    assert Frontier.pending(state) == 1
+    assert state.pending == 1
     assert {:done, settled, state} = Frontier.settle_batch(state, key, 1)
     assert length(settled) == 1
-    assert Frontier.pending(state) == 0
+    assert state.pending == 0
     assert Frontier.outcome(state, first.id).status == :cancelled
     assert {:more, 1, state} = Frontier.dispose_batch(state, key, 1)
     assert {:more, 1, state} = Frontier.dispose_batch(state, key, 1)
@@ -482,7 +484,7 @@ defmodule Crawler.FrontierTest do
     {:ok, claim, job, state} = Frontier.checkout(state, first)
     assert state.stats.group_updates - before == 1
     key = Frontier.run_key(job)
-    assert Frontier.counts(state, key).reserved == 1
+    assert frontier_counts(state, key).reserved == 1
     assert {:more, 64, state} = Frontier.maintain_batch(state, key, 64)
 
     scope = make_ref()
@@ -500,13 +502,13 @@ defmodule Crawler.FrontierTest do
     state = drain_maintenance(state, key)
     second = Enum.at(queues, 80)
     assert {:ok, second_claim, _, state} = Frontier.checkout(state, second)
-    assert Frontier.counts(state, key).reserved == 1
+    assert frontier_counts(state, key).reserved == 1
     before = state.stats.group_updates
     {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
     assert state.stats.group_updates - before == 1
     {:ok, state} = Frontier.complete(state, second_claim, Outcome.new(:failed))
     state = drain_maintenance(state, key)
-    assert Frontier.counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
+    assert frontier_counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
     assert {:ok, _, _, _} = Frontier.checkout(state, Enum.at(queues, 140))
   end
 
@@ -534,7 +536,7 @@ defmodule Crawler.FrontierTest do
     assert {:stale, ^state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
     assert {:more, cancelled, state} = Frontier.retire_claims_batch(state, key, 17)
     assert length(cancelled) == 17
-    assert Frontier.pending(state) == 113
+    assert state.pending == 113
     assert {:more, 13, state} = Frontier.maintain_batch(state, key, 13)
     assert state.stats.group_updates - before.group_updates <= 30
     assert Frontier.checkout(state, List.last(queues), 1) == :empty
@@ -629,13 +631,13 @@ defmodule Crawler.FrontierTest do
       # Without its page, or after a failure, it counts as it did.
       key = Frontier.run_key(jobs.from)
       assert Frontier.count_once(state, key, make_ref(), :other, jobs.page.logical_key) == state
-      assert Frontier.completed(Frontier.reset_completed(state, key), key) == 0
+      assert Frontier.completed(Frontier.reset_completed(state), key) == 0
     end
 
     test "a page that was counted before a reset is counted no more", context do
       {1, state, jobs} = redirected(context, [:page])
       key = Frontier.run_key(jobs.page)
-      state = Frontier.reset_completed(state, key)
+      state = Frontier.reset_completed(state)
       {:ok, claim, _, state} = Frontier.claim_target(state, jobs.from.id)
       {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
       state = Frontier.count_once(state, key, claim, jobs.from.logical_key, jobs.page.logical_key)
@@ -683,7 +685,7 @@ defmodule Crawler.FrontierTest do
                Map.delete(before.runs[key].dirs[context.queue].groups[:same].entries, target.id)
 
       assert state.queue_jobs == before.queue_jobs
-      assert Frontier.pending(state) == Frontier.pending(before)
+      assert state.pending == before.pending
       assert state.stats.selected == before.stats.selected + 1
       assert {:waiting, ^state} = Frontier.claim_target(state, target.id)
       assert {:ok, _, %{id: first_id}, state} = Frontier.checkout(state, context.queue)
@@ -717,13 +719,13 @@ defmodule Crawler.FrontierTest do
         key = Frontier.run_key(one)
         assert {:ok, first_claim, ^one, state} = Frontier.claim_target(state, one.id)
         assert {:ok, second_claim, ^two, state} = Frontier.claim_target(state, two.id)
-        assert Frontier.counts(state, key).reserved == 1
+        assert frontier_counts(state, key).reserved == 1
         assert {:waiting, ^state} = Frontier.claim_target(state, other.id)
         {:ok, state} = Frontier.complete(state, first_claim, Outcome.new(unquote(first)))
         assert {:waiting, ^state} = Frontier.claim_target(state, two.id)
         second = if unquote(first) == :succeeded, do: :failed, else: :succeeded
         {:ok, state} = Frontier.complete(state, second_claim, Outcome.new(second))
-        assert Frontier.counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
+        assert frontier_counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
         assert {:maintenance, ^state} = Frontier.claim_target(state, other.id)
       end
     end
@@ -738,7 +740,7 @@ defmodule Crawler.FrontierTest do
       assert state.jobs[eligible.id].status == :pending
       {:ok, state} = Frontier.release(state, claim)
       assert Frontier.outcome(state, held.id) == Outcome.new(:cancelled, :executor_down)
-      assert Frontier.counts(state, Frontier.run_key(held)).reserved == 0
+      assert frontier_counts(state, Frontier.run_key(held)).reserved == 0
       assert {:ok, _, ^blocked, _} = Frontier.claim_target(state, blocked.id)
     end
 
@@ -775,7 +777,7 @@ defmodule Crawler.FrontierTest do
       {variant, state} = admit(state, context, :same, :credentialed, :script, max_pages: 0)
       assert {:ok, _, ^variant, state} = Frontier.claim_target(state, variant.id)
 
-      assert Frontier.counts(state, Frontier.run_key(first)) ==
+      assert frontier_counts(state, Frontier.run_key(first)) ==
                %{completed: 1, reserved: 0, controls: 0}
     end
 
@@ -801,11 +803,11 @@ defmodule Crawler.FrontierTest do
       assert state.runs[key].dirs[one_queue] == before.runs[key].dirs[one_queue]
       assert state.runs[key].dirs[three_queue] == before.runs[key].dirs[three_queue]
       assert {:ok, _, ^two, state} = Frontier.claim_target(state, two.id)
-      assert Frontier.counts(state, key).reserved == 1
+      assert frontier_counts(state, key).reserved == 1
       {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
       assert {:maintenance, state} = Frontier.claim_target(state, three.id)
       assert {:ok, _, ^three, state} = Frontier.claim_target(state, three.id)
-      assert Frontier.counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
+      assert frontier_counts(state, key) == %{completed: 1, reserved: 0, controls: 0}
     end
 
     test "does not select work from other queues or runs, including nil queue work", context do
@@ -839,7 +841,7 @@ defmodule Crawler.FrontierTest do
           admit(state, context, :target, :anonymous, :module, kind: unquote(kind), max_pages: 0)
 
         assert {:ok, _, ^target, state} = Frontier.claim_target(state, target.id)
-        assert Frontier.counts(state, Frontier.run_key(page)).reserved == 1
+        assert frontier_counts(state, Frontier.run_key(page)).reserved == 1
       end
     end
 
@@ -851,7 +853,7 @@ defmodule Crawler.FrontierTest do
         Frontier.admit(Frontier.new(), target, identity(:asset, :anonymous, :module), charge())
 
       assert {:ok, _, ^target, state} = Frontier.claim_target(state, target.id)
-      assert Frontier.counts(state, Frontier.run_key(target)).reserved == 0
+      assert frontier_counts(state, Frontier.run_key(target)).reserved == 0
     end
 
     for dependency <- [:cookie_proof, :representation] do
@@ -872,7 +874,7 @@ defmodule Crawler.FrontierTest do
       {:ok, claim, ^target, state} = Frontier.claim_target(state, target.id)
       {:ok, state} = Frontier.park_claim(state, claim, :cookie_proof)
       assert {:waiting, ^state} = Frontier.claim_target(state, target.id)
-      assert Frontier.counts(state, Frontier.run_key(target)).reserved == 0
+      assert frontier_counts(state, Frontier.run_key(target)).reserved == 0
 
       assert {:ok, rebound, state} =
                Frontier.rebind(
@@ -898,7 +900,7 @@ defmodule Crawler.FrontierTest do
       assert Frontier.bytes(state).payload == 32
       {:ok, state} = Frontier.release(state, claim)
       assert Frontier.bytes(state).payload == 0
-      assert Frontier.counts(state, Frontier.run_key(target)).reserved == 0
+      assert frontier_counts(state, Frontier.run_key(target)).reserved == 0
       assert {:stale, ^state} = Frontier.release(state, claim)
     end
 
@@ -1115,7 +1117,7 @@ defmodule Crawler.FrontierTest do
         state
       end)
 
-    assert Frontier.pending(state) == 0
+    assert state.pending == 0
     state.stats
   end
 
@@ -1130,7 +1132,7 @@ defmodule Crawler.FrontierTest do
       {:retired, state} = Frontier.retire_run(state, Frontier.run_key(job), outcome)
       {:ok, state} = Frontier.release(state, claim)
       assert Frontier.outcome(state, job.id) == outcome
-      assert Frontier.pending(state) == 0
+      assert state.pending == 0
       assert Frontier.inflight(state, Frontier.run_key(job)) == 0
       assert Frontier.bytes(state).payload == 0
       assert state.claims == %{}

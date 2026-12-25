@@ -69,7 +69,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
         req_options: [plug: plug]
       })
 
-    assert :ok = Crawler.QueueTickets.attach(queue, opts.max_queue_tickets)
+    assert :ok = Crawler.QueueTicketHelpers.attach(queue, opts.max_queue_tickets)
     assert {:ok, prepared} = Requester.prepare(opts)
     assert {:ok, first} = Store.admit_job(opts, prepared, :fetch)
     wait(fn -> assert %{status: :rejected} = Store.target_outcome(first.target_handle) end)

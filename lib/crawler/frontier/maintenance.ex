@@ -26,18 +26,6 @@ defmodule Crawler.Frontier.Maintenance do
     end
   end
 
-  def reset_completed(state, key) do
-    case state.runs[key] do
-      %{retired?: false} = run ->
-        # What was counted before is counted no more.
-        run = %{run | completed: 0, count: run.count + 1}
-        Core.refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
-
-      _ ->
-        state
-    end
-  end
-
   def reset_completed(state) do
     Enum.reduce(state.runs, state, fn
       {key, %{retired?: false}}, state -> reset_completed(state, key)
@@ -70,11 +58,23 @@ defmodule Crawler.Frontier.Maintenance do
     end
   end
 
-  def maintain_batch(state, key, batch \\ 64) when is_integer(batch) and batch > 0,
+  def maintain_batch(state, key, batch) when is_integer(batch) and batch > 0,
     do: maintain(state, key, batch, 0)
 
-  def settle_batch(state, key, batch \\ 64) when is_integer(batch) and batch > 0,
+  def settle_batch(state, key, batch) when is_integer(batch) and batch > 0,
     do: settle(state, key, batch, [])
+
+  defp reset_completed(state, key) do
+    case state.runs[key] do
+      %{retired?: false} = run ->
+        # What was counted before is counted no more.
+        run = %{run | completed: 0, count: run.count + 1}
+        Core.refresh_run(%{state | runs: Map.put(state.runs, key, run)}, key)
+
+      _ ->
+        state
+    end
+  end
 
   defp seed_succeeded(run, logical) do
     case run.groups[logical] do

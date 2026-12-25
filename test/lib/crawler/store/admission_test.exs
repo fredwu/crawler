@@ -143,7 +143,7 @@ defmodule Crawler.Store.AdmissionTest do
           {:messages, notifications} = Process.info(Process.whereis(Store), :messages)
           assert Enum.count(notifications, &(&1 == :frontier_transition)) <= 1
           assert Enum.count(notifications, &match?({:crawler_queue_credit, ^queue}, &1)) <= 1
-          assert %{outstanding: outstanding} = Crawler.QueueTickets.status(queue)
+          assert %{outstanding: outstanding} = Crawler.QueueTicketHelpers.status(queue)
           assert outstanding <= 1
           opts
         end)

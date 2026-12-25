@@ -203,7 +203,7 @@ defmodule Crawler.XMLBudgetTest do
     assert {:ok, expected, expected_segments} = xml_decode_with_spans(value, 11, :attribute)
 
     assert {:ok, ^expected, ^expected_segments, ledger} =
-             XMLSpans.decode_with_spans_result(value, 11, :attribute, budget())
+             xml_decode_result(value, 11, :attribute, budget())
 
     assert expected == "a b c\nd&"
     assert ledger.scratch == 0
@@ -214,7 +214,7 @@ defmodule Crawler.XMLBudgetTest do
     source = String.duplicate("x", 1_024)
 
     assert {:ok, ^source, [{0, 1_024, 0, 1_024}], ledger} =
-             XMLSpans.decode_with_spans_result(source, 0, :text, budget())
+             xml_decode_result(source, 0, :text, budget())
 
     assert :binary.referenced_byte_size(source) == 1_024
     assert ledger.retained == Budget.heap(9)
@@ -227,23 +227,23 @@ defmodule Crawler.XMLBudgetTest do
     decoded = plain <> "&"
 
     assert {:ok, ^decoded, [_literal, _reference], ledger} =
-             XMLSpans.decode_with_spans_result(source, 0, :text, budget())
+             xml_decode_result(source, 0, :text, budget())
 
     assert ledger.scratch == 0
     assert ledger.retained == Budget.heap(2 * 9) + Budget.heap_binary(byte_size(decoded))
     assert ledger.peak >= ledger.retained + 3 * byte_size(source)
 
-    assert XMLSpans.decode_with_spans_result(source, 0, :text, budget(ledger.peak - 1)) ==
+    assert xml_decode_result(source, 0, :text, budget(ledger.peak - 1)) ==
              {:error, {:limit, :analysis_bytes}}
   end
 
   test "newline heavy input stops as the shared segment allowance is exhausted" do
     input = String.duplicate("\r\n", 128)
 
-    assert XMLSpans.decode_with_spans_result(input, 0, :text, budget(1_000_000, 2)) ==
+    assert xml_decode_result(input, 0, :text, budget(1_000_000, 2)) ==
              {:error, {:limit, :lexical_facts}}
 
-    assert XMLSpans.decode_with_spans_result(input, 0, :text, budget(1_024)) ==
+    assert xml_decode_result(input, 0, :text, budget(1_024)) ==
              {:error, {:limit, :analysis_bytes}}
   end
 
@@ -320,7 +320,7 @@ defmodule Crawler.XMLBudgetTest do
              {:error, :invalid_xml}
 
     for value <- ["&nbsp;", "&#0;", "&#xD800;", "&#x110000;"] do
-      assert XMLSpans.decode_with_spans_result(value, 0, :text, budget()) ==
+      assert xml_decode_result(value, 0, :text, budget()) ==
                {:error, :invalid_xml}
     end
   end
@@ -360,7 +360,7 @@ defmodule Crawler.XMLBudgetTest do
     assert resolved.counts == scanned.counts
 
     assert {:ok, "&", _segments, decoded} =
-             XMLSpans.decode_with_spans_result("&amp;", 0, :text, resolved)
+             xml_decode_result("&amp;", 0, :text, resolved)
 
     assert decoded.scratch == 777
     assert decoded.counts.facts == 6

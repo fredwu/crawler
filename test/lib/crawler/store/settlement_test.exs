@@ -4,6 +4,7 @@ defmodule Crawler.Store.SettlementTest do
   alias Crawler.SettlementClaimHelpers
 
   alias Crawler.Queue
+  alias Crawler.QueueTicketHelpers
   alias Crawler.QueueTickets
   alias Crawler.Store
   alias Crawler.StoreInspection
@@ -71,7 +72,7 @@ defmodule Crawler.Store.SettlementTest do
     assert Store.ops_count(context.scope) == length(rigs)
     assert_released(receipts)
     assert_idle(context.scope)
-    wait(fn -> assert %{outstanding: 0} = QueueTickets.status(context.queue) end)
+    wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(context.queue) end)
     assert_ticket_cap(context.queue)
   end
 
@@ -89,20 +90,20 @@ defmodule Crawler.Store.SettlementTest do
       end)
 
       assert paused_ticket(context.queue) == ticket
-      assert %{outstanding: 1} = QueueTickets.status(context.queue)
+      assert %{outstanding: 1} = QueueTicketHelpers.status(context.queue)
       assert Store.ops_count(context.scope) == 0
 
       case unquote(release) do
         :acknowledgement ->
           OPQ.resume(context.queue)
-          wait(fn -> assert %{outstanding: 0} = QueueTickets.status(context.queue) end)
+          wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(context.queue) end)
           assert {:normal, %OPQ.Queue{data: data}, _} = OPQ.info(context.queue)
           assert :queue.is_empty(data)
           assert Process.alive?(context.queue)
 
         :queue_death ->
           Process.exit(context.queue, :kill)
-          wait(fn -> assert QueueTickets.status(context.queue) == :untracked end)
+          wait(fn -> assert QueueTicketHelpers.status(context.queue) == :untracked end)
       end
 
       assert QueueTickets.ack(ticket) == {:error, :stale_ticket}
@@ -130,9 +131,9 @@ defmodule Crawler.Store.SettlementTest do
     assert Store.generation(context.scope) == context.generation
     assert Process.alive?(context.queue)
     assert paused_ticket(context.queue) == ticket
-    assert %{outstanding: 1} = QueueTickets.status(context.queue)
+    assert %{outstanding: 1} = QueueTicketHelpers.status(context.queue)
     OPQ.resume(context.queue)
-    wait(fn -> assert %{outstanding: 0} = QueueTickets.status(context.queue) end)
+    wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(context.queue) end)
     assert QueueTickets.ack(ticket) == {:error, :stale_ticket}
     refute_receive {:fallback_stored, _, _}
   end
@@ -184,7 +185,7 @@ defmodule Crawler.Store.SettlementTest do
     end
 
     assert paused_ticket(context.queue) == ticket
-    assert %{outstanding: 1} = QueueTickets.status(context.queue)
+    assert %{outstanding: 1} = QueueTicketHelpers.status(context.queue)
     monitor = Process.monitor(actor)
     send(actor, :release_claim)
     assert_receive {:settlement_released, ^actor}
@@ -193,7 +194,7 @@ defmodule Crawler.Store.SettlementTest do
     assert_released(receipts)
     assert_idle(context.scope)
     OPQ.resume(context.queue)
-    wait(fn -> assert %{outstanding: 0} = QueueTickets.status(context.queue) end)
+    wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(context.queue) end)
     assert QueueTickets.ack(ticket) == {:error, :stale_ticket}
     refute_receive {:fallback_stored, _, _}
   end
@@ -257,7 +258,7 @@ defmodule Crawler.Store.SettlementTest do
     end)
 
     OPQ.resume(context.queue)
-    wait(fn -> assert %{outstanding: 0} = QueueTickets.status(context.queue) end)
+    wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(context.queue) end)
     refute_receive {:fallback_stored, _}
   end
 
@@ -555,7 +556,7 @@ defmodule Crawler.Store.SettlementTest do
       assert Store.ops_count(context.scope) == 1
       assert_released(receipts)
       assert_idle(context.scope)
-      wait(fn -> assert %{outstanding: 0} = QueueTickets.status(context.queue) end)
+      wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(context.queue) end)
     end
   end
 
@@ -603,7 +604,7 @@ defmodule Crawler.Store.SettlementTest do
       assert Store.find_processed({landing, context.scope})
       assert_released(receipts)
       assert_idle(context.scope)
-      wait(fn -> assert %{outstanding: 0} = QueueTickets.status(context.queue) end)
+      wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(context.queue) end)
     end
   end
 
@@ -779,7 +780,7 @@ defmodule Crawler.Store.SettlementTest do
     assert Store.find_processed({current.landing, context.scope}) == page
     assert Store.ops_count(context.scope) == before_ops + 1
     assert_idle(context.scope)
-    wait(fn -> assert %{outstanding: 0} = QueueTickets.status(current_context.queue) end)
+    wait(fn -> assert %{outstanding: 0} = QueueTicketHelpers.status(current_context.queue) end)
   end
 
   defp retire_competitor(context, :reset, _landing) do
@@ -803,7 +804,7 @@ defmodule Crawler.Store.SettlementTest do
 
     wait(fn ->
       assert Store.queue_record(context.queue) == nil
-      assert QueueTickets.status(context.queue) == :untracked
+      assert QueueTicketHelpers.status(context.queue) == :untracked
     end)
 
     assert Store.generation(context.scope) == context.generation
@@ -931,7 +932,7 @@ defmodule Crawler.Store.SettlementTest do
     Process.exit(context.queue, :kill)
 
     wait(fn ->
-      assert QueueTickets.status(context.queue) == :untracked
+      assert QueueTicketHelpers.status(context.queue) == :untracked
       assert Store.queue_record(context.queue) == nil
     end)
 
@@ -1183,7 +1184,7 @@ defmodule Crawler.Store.SettlementTest do
   end
 
   defp queued_fallbacks(context, count \\ 3) do
-    assert :ok = QueueTickets.attach(context.queue, 1)
+    assert :ok = QueueTicketHelpers.attach(context.queue, 1)
 
     for index <- 1..count do
       context =
@@ -1216,7 +1217,7 @@ defmodule Crawler.Store.SettlementTest do
 
     assert Store.pending_count(context.scope) == length(rigs)
     assert Store.inflight_count(context.scope) == 0
-    assert %{cap: 1, outstanding: 1} = QueueTickets.status(context.queue)
+    assert %{cap: 1, outstanding: 1} = QueueTicketHelpers.status(context.queue)
     paused_ticket(context.queue)
   end
 
@@ -1227,7 +1228,7 @@ defmodule Crawler.Store.SettlementTest do
   end
 
   defp assert_ticket_cap(queue) do
-    assert %{cap: 1, outstanding: outstanding} = QueueTickets.status(queue)
+    assert %{cap: 1, outstanding: outstanding} = QueueTicketHelpers.status(queue)
     assert outstanding <= 1
     assert {_, %OPQ.Queue{data: data}, _} = OPQ.info(queue)
     assert :queue.len(data) <= 1

@@ -62,7 +62,7 @@ defmodule Crawler.Frontier.Admission do
     end
   end
 
-  def rebind(state, id, %Identity{} = identity, opts, prepared \\ nil, payload \\ nil) do
+  def rebind(state, id, %Identity{} = identity, opts, prepared, payload) do
     case state.jobs[id] do
       %{status: {:waiting, _}} = record ->
         rebind_waiting(state, id, record, identity, opts, prepared, payload)

@@ -2,6 +2,7 @@ defmodule Crawler.Frontier.ChargeTest do
   use ExUnit.Case, async: true
 
   alias Crawler.Frontier
+  alias Crawler.Frontier.Sharing
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.Job
   alias Crawler.Job.Identity
@@ -62,7 +63,7 @@ defmodule Crawler.Frontier.ChargeTest do
 
       without = put_in(state.representations[id].sharers, [])
       places = shared_size(state) - shared_size(without)
-      assert places <= unquote(count) * Frontier.sharer_bytes()
+      assert places <= unquote(count) * Sharing.sharer_bytes()
     end
   end
 
@@ -90,7 +91,7 @@ defmodule Crawler.Frontier.ChargeTest do
 
       {:ok, next} = Frontier.resume(next, two)
       next = %{state | frontier: next}
-      assert charge.(next) >= charge.(state) + Frontier.sharer_bytes()
+      assert charge.(next) >= charge.(state) + Sharing.sharer_bytes()
       next
     end)
   end

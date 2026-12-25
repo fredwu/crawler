@@ -1,6 +1,7 @@
 defmodule Crawler.QueueTickets.RosterOptionsTest do
   use ExUnit.Case, async: false
 
+  alias Crawler.QueueTicketHelpers
   alias Crawler.QueueTickets
 
   defmodule Transport do
@@ -49,7 +50,7 @@ defmodule Crawler.QueueTickets.RosterOptionsTest do
     assert QueueTickets.attach(second, 1, server, 100) == :ok
     assert QueueTickets.attach(first, 1, server, 1) == :ok
     assert QueueTickets.attach(spare, 1, server, 100) == {:error, {:limit, :max_tracked_queues}}
-    assert QueueTickets.stats(server).tracked == 2
+    assert QueueTicketHelpers.tracked(server) == 2
   end
 
   test "acknowledgement and reenrollment preserve the live physical roster until queue DOWN" do
@@ -58,12 +59,12 @@ defmodule Crawler.QueueTickets.RosterOptionsTest do
     spare = queue()
 
     assert QueueTickets.attach(first, 1, server, 1) == :ok
-    assert QueueTickets.ensure(first, 1, server) == {:ok, 1}
+    assert QueueTicketHelpers.ensure(first, 1, server) == {:ok, 1}
     ref = make_ref()
     send(first, {:take, self(), ref})
     assert_receive {^ref, ticket}
     assert QueueTickets.ack(ticket, server) == :ok
-    assert QueueTickets.status(first, server).outstanding == 0
+    assert QueueTicketHelpers.status(first, server).outstanding == 0
 
     for _ <- 1..10 do
       assert QueueTickets.attach(first, 1, server, 1) == :ok
@@ -77,7 +78,7 @@ defmodule Crawler.QueueTickets.RosterOptionsTest do
     assert_receive {:trace, ^server, :receive, {:DOWN, _, :process, ^first, :killed}}
     :erlang.trace(server, false, [:receive])
     assert QueueTickets.attach(spare, 1, server, 1) == :ok
-    assert QueueTickets.stats(server).tracked == 1
+    assert QueueTicketHelpers.tracked(server) == 1
   end
 
   test "existing queue ticket capacity conflicts and quarantines precede roster ceilings" do

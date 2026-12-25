@@ -9,8 +9,8 @@ defmodule Crawler.Frontier.Retirement do
   def retire_run(
         state,
         key,
-        outcome \\ Outcome.new(:cancelled, :run_retired),
-        dispose? \\ true
+        outcome,
+        dispose?
       ) do
     case state.runs[key] do
       nil ->
@@ -51,10 +51,10 @@ defmodule Crawler.Frontier.Retirement do
     end
   end
 
-  def retire_queue_batch(state, token, batch \\ 32),
+  def retire_queue_batch(state, token, batch),
     do: retire_queue_jobs(state, token, batch, [], [])
 
-  def retire_claims_batch(state, key, batch \\ 64) when is_integer(batch) and batch > 0 do
+  def retire_claims_batch(state, key, batch) when is_integer(batch) and batch > 0 do
     case state.runs[key] do
       %{retired?: true} -> retire_claims(state, key, batch, [])
       nil -> {:done, [], state}
@@ -62,7 +62,7 @@ defmodule Crawler.Frontier.Retirement do
     end
   end
 
-  def dispose_batch(state, key, batch \\ 64) when is_integer(batch) and batch > 0 do
+  def dispose_batch(state, key, batch) when is_integer(batch) and batch > 0 do
     case state.runs[key] do
       nil -> {:done, 0, state}
       %{retired?: false} -> {:error, :active_run, state}

@@ -38,14 +38,7 @@ defmodule Crawler do
       crawl_now: &__MODULE__.crawl_now/1,
       control_request: &Crawler.Fetcher.control_request/1,
       run_execution: &Crawler.Execution.run/2,
-      robots_permitted: &Crawler.Robots.permitted_result/1,
-      default_modules: %{
-        url_filter: Crawler.Fetcher.UrlFilter,
-        retrier: Crawler.Fetcher.Retrier,
-        modifier: Crawler.Fetcher.Modifier,
-        scraper: Crawler.Scraper,
-        parser: Crawler.Parser
-      }
+      robots_permitted: &Crawler.Robots.permitted_result/1
     })
 
     roster_table =

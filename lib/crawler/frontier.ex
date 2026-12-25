@@ -7,7 +7,6 @@ defmodule Crawler.Frontier do
   alias Crawler.Frontier.Maintenance
   alias Crawler.Frontier.Retirement
   alias Crawler.Frontier.Ring
-  alias Crawler.Frontier.Sharing
   alias Crawler.Job.Outcome
   alias Crawler.Limits
 
@@ -32,10 +31,6 @@ defmodule Crawler.Frontier do
             stats: %{selected: 0, settled: 0, group_updates: 0, retired: 0}
 
   defdelegate claim_bytes, to: Core
-  defdelegate sharer_bytes, to: Sharing
-
-  @doc "What the Store keeps of a job that ran, beside what the frontier has of it."
-  defdelegate page_bytes(job), to: Core
 
   def new(opts \\ %{}), do: %__MODULE__{limits: Limits.validate!(opts)}
 
@@ -61,8 +56,6 @@ defmodule Crawler.Frontier do
   claim that did not earn the count of its page changes nothing.
   """
   defdelegate count_once(state, key, claim, logical, landing), to: Maintenance
-
-  defdelegate reset_completed(state, key), to: Maintenance
 
   @doc "Resets the completed-page count of every active run."
   defdelegate reset_completed(state), to: Maintenance
@@ -90,20 +83,13 @@ defmodule Crawler.Frontier do
   defdelegate resume(state, id, kind \\ nil), to: Claims
   defdelegate settle_job(state, id, outcome), to: Claims
   defdelegate park_claim(state, claim, dependency), to: Claims
-  defdelegate take_wakeups(state, batch \\ 64), to: Claims
+  defdelegate take_wakeups(state, batch), to: Claims
   defdelegate ready?(state, queue), to: Claims
   defdelegate ready_count(state, queue), to: Claims
   defdelegate settle_batch(state, key, batch \\ 64), to: Maintenance
   defdelegate await_notification(state, id), to: Claims
   defdelegate acknowledge_notification(state, id), to: Claims
   defdelegate retry_unsuccessful(state, target), to: Admission
-
-  def counts(state, key) do
-    run = Map.get(state.runs, key, Core.new_run())
-    %{completed: run.completed, reserved: run.reserved, controls: run.controls}
-  end
-
-  def pending(state), do: state.pending
 
   def pending(state, key) do
     case state.runs[key] do
@@ -153,6 +139,6 @@ defmodule Crawler.Frontier do
   defdelegate retire_queue(state, queue), to: Retirement
   defdelegate retire_queue_batch(state, token, batch \\ 32), to: Retirement
   defdelegate retire_claims_batch(state, key, batch \\ 64), to: Retirement
-  defdelegate maintain_batch(state, key, batch \\ 64), to: Maintenance
+  defdelegate maintain_batch(state, key, batch), to: Maintenance
   defdelegate dispose_batch(state, key, batch \\ 64), to: Retirement
 end

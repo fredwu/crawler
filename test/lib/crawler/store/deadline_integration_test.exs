@@ -67,7 +67,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
       end)
 
     before = admission_state(bound)
-    tickets = Crawler.QueueTickets.status(queue)
+    tickets = Crawler.QueueTicketHelpers.status(queue)
     assert %{outstanding: 1} = tickets
 
     task =
@@ -90,7 +90,7 @@ defmodule Crawler.Store.DeadlineIntegrationTest do
     assert Crawler.Deadline.check(bound.run_deadline) == :ok
     assert admission_state(bound) == before
     assert {:paused, %OPQ.Queue{data: ^queued}, _} = OPQ.info(queue)
-    assert Crawler.QueueTickets.status(queue) == tickets
+    assert Crawler.QueueTicketHelpers.status(queue) == tickets
     assert Process.alive?(queue)
     assert Process.alive?(owner)
     refute_received :unexpected_preparation_request
