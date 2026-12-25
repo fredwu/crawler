@@ -212,12 +212,12 @@ defmodule Crawler.FrontierTest do
     assert id == large.id
   end
 
-  test "interpretation and control work do not reserve more page slots", context do
+  test "settlement and control work do not reserve more page slots", context do
     {root, state} = admit(Frontier.new(), context, :root, :anonymous, :module, max_pages: 1)
     {:ok, _held, _, state} = Frontier.checkout(state, context.queue)
-    {_interpret, state} = admit(state, context, :root, :anonymous, :script, kind: :interpret)
+    {_css, state} = admit(state, context, :root, :anonymous, :script, kind: :css_settlement)
     {_sitemap, state} = admit(state, context, :map, :anonymous, :catalog, kind: :sitemap)
-    {:ok, _interpret_claim, %{kind: :interpret}, state} = Frontier.checkout(state, context.queue)
+    {:ok, _css_claim, %{kind: :css_settlement}, state} = Frontier.checkout(state, context.queue)
     {:ok, _control_claim, %{kind: :sitemap}, state} = Frontier.checkout(state, context.queue)
 
     assert frontier_counts(state, Frontier.run_key(root)) == %{
@@ -832,7 +832,7 @@ defmodule Crawler.FrontierTest do
       assert {:ok, _, ^queued, _} = Frontier.checkout(state, context.queue)
     end
 
-    for kind <- [:interpret, :robots, :sitemap, :css_settlement, :alias_settlement, :finalize] do
+    for kind <- [:sitemap, :css_settlement, :finalize] do
       test "#{kind} targets retain page-free eligibility", context do
         {page, state} = admit(Frontier.new(), context, :page, :anonymous, :module, max_pages: 1)
         {:ok, _, ^page, state} = Frontier.claim_target(state, page.id)

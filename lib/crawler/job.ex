@@ -18,7 +18,7 @@ defmodule Crawler.Job do
     def all(opts), do: opts
   end
 
-  @kinds [:fetch, :interpret, :robots, :sitemap, :css_settlement, :alias_settlement, :finalize]
+  @kinds [:fetch, :sitemap, :css_settlement, :finalize]
   @enforce_keys [:id, :kind, :authority]
   @derive {Inspect,
            only: [:id, :kind, :logical_id, :representation_id, :interpretation_id, :control_depth]}

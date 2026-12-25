@@ -6,7 +6,6 @@ defmodule Crawler.Sitemap do
   alias Crawler.Charset
   alias Crawler.Deadline
   alias Crawler.DispatchPort
-  alias Crawler.Fetcher.Requester
   alias Crawler.Fetcher.Retrier
   alias Crawler.Fetcher.Retryable
   alias Crawler.HTMLReferences
@@ -45,13 +44,13 @@ defmodule Crawler.Sitemap do
 
   def follow(_opts, _origin, _rules), do: :ok
 
-  def execute(opts, prepared) do
+  def execute(opts) do
     opts = document_opts(opts)
     retrier = opts[:retrier] || Retrier
 
     with :ok <- check_deadline(opts),
          {:ok, response} <-
-           Retryable.unwrap(retrier.perform(fn -> request(opts, prepared) end, opts)),
+           Retryable.unwrap(retrier.perform(fn -> request(opts) end, opts)),
          {:ok, body, source_receipt} <- inflate_response(response.body, opts) do
       try do
         with :ok <- Store.account_control_bytes(account_opts(opts, response), byte_size(body)),
@@ -257,14 +256,9 @@ defmodule Crawler.Sitemap do
   defp control_type?(opts),
     do: MediaType.feed?(opts[:content_type]) or MediaType.xml?(opts[:content_type])
 
-  defp request(opts, prepared) do
+  defp request(opts) do
     with :ok <- check_deadline(opts) do
-      response =
-        if opts[:scheduler_kind] == :sitemap,
-          do: DispatchPort.control_request(opts),
-          else: Requester.send(prepared, Map.put(opts, :control_accounting, true))
-
-      case response do
+      case DispatchPort.control_request(opts) do
         {:ok, %{status: status, body: body} = response}
         when status in 200..299 and is_binary(body) ->
           {:ok, response}

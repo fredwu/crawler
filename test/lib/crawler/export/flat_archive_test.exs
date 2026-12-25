@@ -110,7 +110,7 @@ defmodule Crawler.Export.FlatArchiveTest do
       end
 
       # They can have the options of a page.
-      for kind <- [:robots, :sitemap, :css_settlement, :alias_settlement, :finalize],
+      for kind <- [:sitemap, :css_settlement, :finalize],
           opts <- [%{html_tag: "a"}, %{html_tag: nil}, %{}] do
         refute noted?.(kind, opts)
       end
@@ -132,7 +132,7 @@ defmodule Crawler.Export.FlatArchiveTest do
       assert %{limit: nil, document_limit: ^reason} = judged.(:css_settlement, opts)
     end
 
-    for kind <- [:fetch, :interpret, :robots, :sitemap] do
+    for kind <- [:fetch, :interpret, :sitemap] do
       assert %{limit: ^reason, document_limit: nil} = judged.(kind, %{html_tag: nil})
     end
   end

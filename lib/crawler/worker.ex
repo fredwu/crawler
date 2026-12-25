@@ -85,7 +85,7 @@ defmodule Crawler.Worker do
   defp run_admitted(:sitemap, opts) do
     with {:ok, true} <- Crawler.Robots.permitted_result(opts),
          :ok <- Store.account_control_document(opts) do
-      Crawler.Sitemap.execute(opts, opts.prepared_request)
+      Crawler.Sitemap.execute(opts)
     else
       {:ok, false} -> {:warn, :robots_blocked}
       error -> error

@@ -454,15 +454,18 @@ defmodule Crawler.Fetcher.BodyFundingTest do
       })
 
     assert :ok =
-             Execution.run(opts, fn owned ->
+             Execution.run_job(opts, fn owned ->
                assert :ok = Store.account_control_document(owned)
                {:ok, prepared} = Fetcher.Requester.prepare(owned)
-               assert :ok = Crawler.Sitemap.execute(owned, prepared)
+               assert :ok = Crawler.Sitemap.execute(control_job(owned, prepared))
                assert executor_receipts(self(), [:analysis, :source]) == []
 
                bad_opts = Map.put(owned, :req_options, plug: bad_gzip_plug)
                {:ok, bad_prepared} = Fetcher.Requester.prepare(bad_opts)
-               assert {:error, :invalid_gzip} = Crawler.Sitemap.execute(bad_opts, bad_prepared)
+
+               assert {:error, :invalid_gzip} =
+                        Crawler.Sitemap.execute(control_job(bad_opts, bad_prepared))
+
                assert executor_receipts(self(), [:analysis, :source]) == []
 
                :ok
@@ -483,6 +486,10 @@ defmodule Crawler.Fetcher.BodyFundingTest do
                :ok
              end)
   end
+
+  # The options that an execution of a sitemap job has.
+  defp control_job(opts, prepared),
+    do: Map.merge(opts, %{scheduler_kind: :sitemap, prepared_request: prepared})
 
   defp store_held_receipts(scope, generation) do
     store = Process.whereis(Store)

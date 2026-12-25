@@ -9,7 +9,7 @@ defmodule Crawler.SitemapLimitsTest do
   test "expired control execution stops before using the prepared request" do
     for kind <- [:attempt, :run] do
       opts = opts(%{crawler_deadline: Deadline.after_ms(0, kind)})
-      assert Sitemap.execute(opts, nil) == {:error, {:deadline, kind}}
+      assert Sitemap.execute(opts) == {:error, {:deadline, kind}}
     end
   end
 

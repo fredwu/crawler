@@ -168,11 +168,11 @@ defmodule Crawler.SitemapAccountingTest do
         max_control_bytes: 7
       })
 
-    execute_owned(opts, fn owned ->
+    execute_direct(opts, fn owned ->
       assert Sitemap.ingest(owned, "<ordinary/>") == false
     end)
 
-    execute_owned(opts, fn owned ->
+    execute_direct(opts, fn owned ->
       assert Sitemap.ingest(owned, "<feed/>") == true
     end)
   end
@@ -185,23 +185,29 @@ defmodule Crawler.SitemapAccountingTest do
         max_control_bytes: 7
       })
 
-    execute_owned(opts, fn owned ->
+    execute_direct(opts, fn owned ->
       assert Sitemap.ingest(owned, "<feed/>") == true
       assert Sitemap.ingest(owned, "<feed/>") == true
     end)
 
-    execute_owned(opts, fn owned ->
+    execute_direct(opts, fn owned ->
       assert Sitemap.ingest(owned, "<feed/>") == {:error, {:limit, :max_control_documents}}
     end)
   end
 
-  defp execute_owned(opts, callback) do
-    assert :ok =
-             Execution.run(opts, fn owned ->
-               callback.(owned)
-               :ok
-             end)
+  defp execute_owned(opts, callback), do: assert(:ok = Execution.run_job(opts, done(callback)))
+  defp execute_direct(opts, callback), do: assert(:ok = Execution.run(opts, done(callback)))
+
+  defp done(callback) do
+    fn owned ->
+      callback.(owned)
+      :ok
+    end
   end
+
+  # The options that an execution of a sitemap job has.
+  defp control_job(opts, prepared),
+    do: Map.merge(opts, %{scheduler_kind: :sitemap, prepared_request: prepared})
 
   defp response(body), do: Req.Response.new(status: 200, body: body)
 
@@ -211,7 +217,7 @@ defmodule Crawler.SitemapAccountingTest do
 
     with :ok <- Store.account_control_document(opts),
          {:ok, prepared} <- Requester.prepare(opts) do
-      Sitemap.execute(opts, prepared)
+      Sitemap.execute(control_job(opts, prepared))
     end
   end
 end

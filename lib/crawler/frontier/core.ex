@@ -26,7 +26,7 @@ defmodule Crawler.Frontier.Core do
   def run_key(%{authority: {scope, generation, _queue}}), do: {scope, generation}
   def queue(%{authority: {_scope, _generation, queue}}), do: queue
   def page?(job), do: job.kind == :fetch and Job.option(job, :count_page) != false
-  def control?(job), do: job.kind in [:robots, :sitemap]
+  def control?(job), do: job.kind == :sitemap
   def bool(true), do: 1
   def bool(false), do: 0
 
