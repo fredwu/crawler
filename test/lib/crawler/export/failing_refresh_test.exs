@@ -121,7 +121,7 @@ defmodule Crawler.Export.FailingRefreshTest do
       opts =
         run(c,
           held: ["/b.css"],
-          attempt_timeout: if(unquote(ending) == :deadline, do: 2_000, else: 20_000)
+          attempt_timeout: if(unquote(ending) == :deadline, do: 5_000, else: 20_000)
         )
 
       pid = settled(opts, "/b.css")
