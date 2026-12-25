@@ -38,15 +38,8 @@ defmodule Crawler.Execution do
 
   defp associated_outcome(result, _), do: Crawler.Job.Outcome.from_result(result)
 
-  @doc "Notes that this execution gave way, and whether it did."
-  def give_way, do: Process.put(:crawler_gave_way, true)
+  @doc "Whether a Store call of this execution gave way."
   def gave_way?, do: Process.get(:crawler_gave_way, false)
-
-  @doc "The execution lease that Store calls from this process carry."
-  defdelegate current_lease, to: Crawler.HTTP.Context
-
-  @doc "Runs `callback` with Store calls carrying `lease`, then restores the previous lease."
-  defdelegate with_lease(lease, callback), to: Crawler.HTTP.Context
 
   def funded_page(%Crawler.Store.Page{} = page) do
     Process.put(:crawler_funded_page, page)

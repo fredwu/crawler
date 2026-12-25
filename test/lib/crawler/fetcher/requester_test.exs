@@ -1,6 +1,7 @@
 defmodule Crawler.Fetcher.RequesterTest do
   use Crawler.TestCase, async: true
 
+  alias Crawler.DirectRequest
   alias Crawler.Fetcher.Modifier
   alias Crawler.Fetcher.Requester
 
@@ -51,7 +52,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, %Req.Response{status: 200, body: "{\"ok\":true}"}} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "http://example.com/path",
                user_agent: "Crawler Test",
                timeout: 123,
@@ -85,7 +86,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, %Req.Response{status: 200}} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "http://example.com/slow",
                user_agent: "Crawler Test",
                timeout: :infinity,
@@ -110,7 +111,7 @@ defmodule Crawler.Fetcher.RequesterTest do
           %{"X-ORDER" => ["explicit"], "x-explicit" => "new", "user-agent" => "Caller Agent"}
         ] do
       assert {:ok, _response} =
-               Requester.make(%{
+               DirectRequest.make(%{
                  url: "http://example.com/headers",
                  user_agent: "Default Agent",
                  modifier: PrecedenceModifier,
@@ -143,7 +144,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, _response} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "http://example.com/headers",
                user_agent: "Default Agent",
                modifier: PrecedenceModifier,
@@ -168,22 +169,18 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     for follow_redirects <- [true, false] do
-      assert_raise ArgumentError,
-                   ":follow_redirects is not supported; use :redirect instead",
-                   fn ->
-                     Requester.make(%{
-                       url: "http://example.com/start",
-                       user_agent: "Crawler Test",
-                       modifier: Modifier,
-                       url_filter: RejectForeignHost,
-                       test_pid: owner,
-                       req_options: [
-                         adapter: adapter,
-                         redirect: false,
-                         follow_redirects: follow_redirects
-                       ]
-                     })
-                   end
+      assert Requester.prepare(%{
+               url: "http://example.com/start",
+               user_agent: "Crawler Test",
+               modifier: Modifier,
+               url_filter: RejectForeignHost,
+               test_pid: owner,
+               req_options: [
+                 adapter: adapter,
+                 redirect: false,
+                 follow_redirects: follow_redirects
+               ]
+             }) == {:error, {:request_preparation, :unsupported_follow_redirects}}
     end
 
     refute_received {:requested, _}
@@ -209,13 +206,13 @@ defmodule Crawler.Fetcher.RequesterTest do
     }
 
     assert {:ok, %Req.Response{status: 302}} =
-             Requester.make(Map.put(opts, :req_options, adapter: adapter, redirect: false))
+             DirectRequest.make(Map.put(opts, :req_options, adapter: adapter, redirect: false))
 
     assert_received {:requested, "http://example.com/start"}
     refute_received {:policy, _}
 
     assert {:error, {:redirect_rejected, "http://blocked.test/private"}} =
-             Requester.make(Map.put(opts, :req_options, adapter: adapter, redirect: true))
+             DirectRequest.make(Map.put(opts, :req_options, adapter: adapter, redirect: true))
 
     assert_received {:requested, "http://example.com/start"}
     assert_received {:policy, "http://blocked.test/private"}
@@ -235,7 +232,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, %Req.Response{body: ~s({"ok":true})}} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "http://example.com/json",
                user_agent: "Crawler Test",
                timeout: 100,
@@ -254,7 +251,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, %Req.Response{status: 500}} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "http://example.com/transient",
                user_agent: "Crawler Test",
                timeout: 100,
@@ -340,7 +337,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, %Req.Response{status: 200}} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "https://cdn.test/app.js",
                site: "http://example.com/start",
                user_agent: "Crawler Test",
@@ -370,7 +367,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, %Req.Response{status: 200}} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "https://example.com:8443/port",
                site: "https://example.com:8443/start",
                user_agent: "Crawler Test",
@@ -412,7 +409,7 @@ defmodule Crawler.Fetcher.RequesterTest do
     end
 
     assert {:ok, %Req.Response{status: 200}} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "http://example.com/start",
                site: "http://example.com/start",
                user_agent: "Crawler Test",
@@ -445,7 +442,7 @@ defmodule Crawler.Fetcher.RequesterTest do
 
     opts = if site, do: Map.put(opts, :site, site), else: opts
 
-    assert {:ok, %Req.Response{status: 200}} = Requester.make(opts)
+    assert {:ok, %Req.Response{status: 200}} = DirectRequest.make(opts)
     assert_received {:request, request}
     request
   end

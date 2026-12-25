@@ -15,6 +15,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.Fetcher.Recorder
   alias Crawler.Options
   alias Crawler.Parser
+  alias Crawler.Parser.Prepared
   alias Crawler.Store
   alias Crawler.StoreInspection
 
@@ -197,7 +198,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   end
 
   defp stage_copy_current(runtime, prepared, credit, current) do
-    assert Parser.emit_bound(prepared, fn _, _ -> flunk("opaque callback") end, fn _, _ ->
+    assert Prepared.emit_bound(prepared, fn _, _ -> flunk("opaque callback") end, fn _, _ ->
              flunk("opaque observation")
            end) == []
 

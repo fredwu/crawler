@@ -1,7 +1,7 @@
 defmodule Crawler.DirectRequest do
   @moduledoc false
 
-  # Drives the HTTP boundary with raw Req options, outside crawl options.
+  # Drives the HTTP boundary outside a crawl.
 
   alias Crawler.Cookies
   alias Crawler.Fetcher.Requester
@@ -9,6 +9,15 @@ defmodule Crawler.DirectRequest do
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.Limits
 
+  @execution_fields [:scope, :generation, :queue, :execution_lease, :deadline, :crawler_deadline]
+
+  @doc "Prepares and sends the request of crawl options."
+  def make(opts) do
+    with {:ok, prepared} <- Requester.prepare(opts),
+         do: Requester.send(prepared, opts |> Map.new() |> Map.take(@execution_fields))
+  end
+
+  @doc "Sends a request of raw Req options."
   def get(url, headers, options, allow_redirect \\ fn _url -> true end) do
     case prepare(url, headers, options, allow_redirect) do
       {:ok, prepared} ->

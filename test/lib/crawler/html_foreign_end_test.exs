@@ -1,6 +1,8 @@
 defmodule Crawler.HTMLForeignEndTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ParseHelpers
+
   alias Crawler.HTMLSpans
   alias Crawler.HTMLSpans.Context
 
@@ -34,7 +36,7 @@ defmodule Crawler.HTMLForeignEndTest do
       assert [script] = scripts
       assert HTMLSpans.slice(source, script.content_span) == literal
       assert [anchor] = anchors(source)
-      assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+      assert html_value(anchor, "href") == "next"
       assert anchor.namespace == :html
     end
 
@@ -99,7 +101,7 @@ defmodule Crawler.HTMLForeignEndTest do
     assert script.namespace == :svg
     assert script.content_span == nil
     assert [anchor] = anchors(source)
-    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+    assert html_value(anchor, "href") == "next"
   end
 
   defp anchors(source) do

@@ -3,23 +3,25 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
   import Crawler.ParseHelpers
 
+  alias Crawler.Analysis
   alias Crawler.Analysis.Budget
   alias Crawler.HTMLSpans
   alias Crawler.HTMLSpans.CharacterReferences
   alias Crawler.HTMLSpans.Markup
   alias Crawler.HTMLSpans.Tags
+  alias Crawler.HTMLSpans.Util
 
   @segment_words 9
   @reference {CharacterReferences, :attribute_reference, 2}
 
   test "tag and attribute quotas stop the canonical reader before later values" do
     source = "<div " <> Enum.map_join(1..128, " ", &"data-#{&1}='&amp;'") <> "></div>"
-    {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(2)) end)
+    {result, calls} = traced(fn -> html_tags_result(source, [], budget(2)) end)
     assert result == {:error, {:limit, :lexical_facts}}
     assert calls[{Markup, :read_attribute, 3}] == 1
     assert calls[@reference] == 1
 
-    {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(1)) end)
+    {result, calls} = traced(fn -> html_tags_result(source, [], budget(1)) end)
     assert result == {:error, {:limit, :lexical_facts}}
     assert calls[{Markup, :read_attribute, 3}] == 0
     assert calls[@reference] == 0
@@ -27,7 +29,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
   test "a byte limit rejects a large attribute before entity decoder allocation" do
     source = "<img src='" <> String.duplicate("&amp;", 1024) <> "'>"
-    {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(100, 8192)) end)
+    {result, calls} = traced(fn -> html_tags_result(source, [], budget(100, 8192)) end)
     assert result == {:error, {:limit, :analysis_bytes}}
     assert calls[@reference] == 0
     assert calls[{Markup, :read_attribute, 3}] == 1
@@ -35,13 +37,13 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
   test "tag quotas stop before reading another tag" do
     source = String.duplicate("<i>", 128)
-    {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(2)) end)
+    {result, calls} = traced(fn -> html_tags_result(source, [], budget(2)) end)
     assert result == {:error, {:limit, :lexical_facts}}
     assert calls[{Markup, :read_result, 4}] == 2
   end
 
   test "quotas are aggregate across calls and standalone attribute reads" do
-    assert {:ok, [tag], remaining} = HTMLSpans.tags_result("<i a='x'>", [], budget(3))
+    assert {:ok, [tag], remaining} = html_tags_result("<i a='x'>", [], budget(3))
     assert html_value(tag, "a") == "x"
     assert remaining.counts.facts == 2
 
@@ -49,12 +51,12 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
              HTMLSpans.attributes_result("<i b='y'>", 0, [], remaining)
 
     assert remaining.counts.facts == 3
-    assert {:error, {:limit, :lexical_facts}} = HTMLSpans.tags_result("<br>", [], remaining)
+    assert {:error, {:limit, :lexical_facts}} = html_tags_result("<br>", [], remaining)
   end
 
   test "context and self closing decisions reuse the same attribute read" do
     source = "<math><annotation-xml encoding='TEXT&#47;HTML'><svg><font color=red/>"
-    {result, calls} = traced(fn -> HTMLSpans.tags_result(source, [], budget(20)) end)
+    {result, calls} = traced(fn -> html_tags_result(source, [], budget(20)) end)
     assert {:ok, tags, remaining} = result
     assert Enum.map(tags, & &1.namespace) == [:math, :math, :svg, :html]
     assert remaining.counts.facts == 6
@@ -65,7 +67,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     assert HTMLSpans.tags(source) == tags
 
     assert {:ok, projected, _remaining} =
-             HTMLSpans.tags_result(source, [attributes: false], budget(20))
+             html_tags_result(source, [attributes: false], budget(20))
 
     assert Enum.all?(projected, &(&1.attributes == []))
     assert Enum.map(projected, & &1.namespace) == Enum.map(tags, & &1.namespace)
@@ -76,7 +78,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     capacity = Budget.cost(:binary) + CharacterReferences.decoded_capacity(byte_size(value))
     bytes = capacity + Budget.heap(@segment_words, 4)
 
-    {result, calls} = traced(fn -> HTMLSpans.decode_result(value, budget(20, bytes)) end)
+    {result, calls} = traced(fn -> Util.decode_result(value, budget(20, bytes)) end)
 
     assert result == {:error, {:limit, :analysis_bytes}}
     assert calls[@reference] == 3
@@ -95,7 +97,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
        ]}
 
     assert {:ok, ^expected, remaining} =
-             HTMLSpans.decode_result("a&amp;b&#x20;c&copy=tail", budget(20))
+             Util.decode_result("a&amp;b&#x20;c&copy=tail", budget(20))
 
     assert remaining.counts.facts == 0
     assert remaining.scratch == 0
@@ -105,7 +107,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
 
   test "a value without a reference keeps its bytes and reserves no decoder work" do
     value = String.duplicate("x", 64)
-    {result, calls} = traced(fn -> HTMLSpans.decode_result(value, budget(20, 1)) end)
+    {result, calls} = traced(fn -> Util.decode_result(value, budget(20, 1)) end)
 
     assert {:ok, {^value, nil}, remaining} = result
     assert remaining.peak == 0
@@ -115,7 +117,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
   test "decoder reserves overlapping decoder work before decoding" do
     value = String.duplicate("x", 64) <> "&amp;"
 
-    {result, calls} = traced(fn -> HTMLSpans.decode_result(value, budget(20, 128)) end)
+    {result, calls} = traced(fn -> Util.decode_result(value, budget(20, 128)) end)
 
     assert result == {:error, {:limit, :analysis_bytes}}
     assert calls[@reference] == 0
@@ -126,7 +128,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
       "<a href='early'><template><base href='/ignored/'></template>" <>
         "<base href='/first/'><base href='/later/'><svg><script>literal</script></svg>"
 
-    assert {:ok, tags, remaining} = HTMLSpans.tags_result(source, [], budget(100))
+    assert {:ok, tags, remaining} = html_tags_result(source, [], budget(100))
     assert tags == HTMLSpans.tags(source)
     assert [first, later] = html_base_tags(source)
     assert html_value(first, "href") == "/first/"
@@ -143,7 +145,7 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
           "<!--->",
           "<?" <> String.duplicate("x", 8192) <> ">"
         ] do
-      assert {:ok, tags, remaining} = HTMLSpans.tags_result(source, [], budget(100))
+      assert {:ok, tags, remaining} = html_tags_result(source, [], budget(100))
       assert tags == HTMLSpans.tags(source)
       assert remaining.scratch == 0
     end
@@ -239,7 +241,8 @@ defmodule Crawler.Analysis.BoundedHTMLTest do
     [part, copy] =
       for letter <- ["a", "A"] do
         source = "<" <> String.duplicate(letter, size) <> " href=x></a>"
-        assert {:ok, tags, _budget} = HTMLSpans.reference_tags_result(source, budget(10))
+        assert {:ok, analysis} = Analysis.analyze(source, %{content_type: "text/html"})
+        tags = analysis.regions[analysis.root].facts.tags
         assert [%{name: name}] = Enum.to_list(Tags.stream(tags, source))
         assert name == String.duplicate("a", size)
         tags.read

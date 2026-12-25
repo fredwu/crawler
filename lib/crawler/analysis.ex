@@ -374,9 +374,6 @@ defmodule Crawler.Analysis do
   def continuation_budget(_analysis, _continuation), do: {:error, :invalid_budget_continuation}
 
   @doc false
-  defdelegate policy_scratch(tag), to: Core
-
-  @doc false
   defdelegate adopt(budget, term), to: Core
 
   defp revision(source, options, budget) do
@@ -420,11 +417,6 @@ defmodule Crawler.Analysis do
 
   @doc false
   def context_key(context), do: Interpretation.context_key(Map.new(context))
-
-  @doc false
-  def css_facts(%__MODULE__{} = analysis) do
-    for {id, %{kind: :css, facts: facts}} <- analysis.regions, into: %{}, do: {id, facts}
-  end
 
   @doc """
   Renders `analysis` by applying `resolver.(occurrence)` to each occurrence in

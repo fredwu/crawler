@@ -6,11 +6,8 @@ defmodule Crawler.Analysis.Render do
   alias Crawler.Analysis.Limits
   alias Crawler.Analysis.Regions
   alias Crawler.Analysis.Render.Edits
-  alias Crawler.Analysis.Render.Escape
   alias Crawler.Analysis.Render.Structural
   alias Crawler.Analysis.SourceRegion
-
-  defdelegate safe_online(url), to: Escape
 
   def run(analysis, occurrences, resolver, opts) when is_function(resolver, 1) do
     words = Core.live_heap(analysis, occurrences)

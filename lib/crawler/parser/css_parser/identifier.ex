@@ -4,9 +4,9 @@ defmodule Crawler.Parser.CssParser.Identifier do
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.CssParser.Buffer
 
-  defguard name_byte(byte)
-           when byte in ?a..?z or byte in ?A..?Z or byte in ?0..?9 or byte in [?_, ?-] or
-                  byte >= 128
+  defguardp name_byte(byte)
+            when byte in ?a..?z or byte in ?A..?Z or byte in ?0..?9 or byte in [?_, ?-] or
+                   byte >= 128
 
   defguardp hex_byte(byte) when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F
 

@@ -60,28 +60,8 @@ defmodule Crawler.Cookies.Jar do
   end
 
   def get(jar, cookie), do: Map.get(jar.entries, identity(cookie))
-  def entries(jar), do: Enum.map(:gb_trees.values(jar.order), &Map.fetch!(jar.entries, &1))
 
   def prune(jar, now), do: expire(jar, DateTime.to_unix(now, :microsecond), 0)
-
-  @doc false
-  def shift_expiry(%__MODULE__{} = jar, seconds) when is_integer(seconds) do
-    {entries, expiry} =
-      Enum.reduce(jar.entries, {%{}, :gb_trees.empty()}, &shift_entry(&1, &2, seconds))
-
-    %{jar | entries: entries, expiry: expiry}
-  end
-
-  defp shift_entry({identity, cookie}, {entries, tree}, seconds) do
-    cookie = shift_cookie_expiry(cookie, seconds)
-    {Map.put(entries, identity, cookie), insert_expiry(tree, cookie, identity)}
-  end
-
-  defp shift_cookie_expiry(%{expires_at: nil} = cookie, _seconds), do: cookie
-
-  defp shift_cookie_expiry(%{expires_at: expires_at} = cookie, seconds) do
-    %{cookie | expires_at: DateTime.add(expires_at, seconds, :second)}
-  end
 
   defp expire(jar, now, removed) do
     if :gb_trees.is_empty(jar.expiry) do
@@ -221,8 +201,6 @@ defmodule Crawler.Cookies.Jar do
 
   defp limited(limits, true, name), do: MapSet.put(limits, name)
   defp limited(limits, false, _name), do: limits
-
-  def candidates(jar, host), do: candidates_normalized(jar, PublicSuffix.normalize(host))
 
   @doc false
   def candidates_normalized(%__MODULE__{domains: domains}, _host) when map_size(domains) == 0,

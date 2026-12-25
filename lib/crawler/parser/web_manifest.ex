@@ -3,8 +3,6 @@ defmodule Crawler.Parser.WebManifest do
   alias Crawler.Analysis.Budget
   alias Crawler.URL
 
-  def reduce_located(decoded, base, budget, acc, emit, images? \\ true)
-
   def reduce_located({:object, pairs}, base, budget, acc, emit, images?) when is_binary(base) do
     with {:ok, acc, budget} <-
            reference(field(pairs, "start_url"), base, :page, budget, acc, emit),

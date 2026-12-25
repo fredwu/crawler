@@ -2,6 +2,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
   # Advances cookie expiry per scope so tests stay async-isolated without sleeping.
   use ExUnit.Case, async: true
 
+  import Crawler.CookieHelpers
   import Crawler.TestHelpers, only: [unique_scope: 1, wait: 1]
 
   alias Crawler.Cookies.Jar
@@ -166,7 +167,7 @@ defmodule Crawler.Fetcher.CookieExpiryTest do
     :sys.replace_state(Store, fn state ->
       case Map.get(state.cookies, scope) do
         %Jar{} = jar ->
-          %{state | cookies: Map.put(state.cookies, scope, Jar.shift_expiry(jar, -seconds))}
+          %{state | cookies: Map.put(state.cookies, scope, shift_expiry(jar, -seconds))}
 
         _ ->
           state

@@ -56,7 +56,7 @@ defmodule Crawler.Parser.CssParser.Value do
     {token(offset, consumed, value, ""), tail, offset + consumed, budget}
   end
 
-  def url(body, offset, budget, comments \\ <<>>) do
+  def url(body, offset, budget, comments) do
     {body, offset} = whitespace(body, offset)
     quoted? = quote_info(body) != nil
 
@@ -102,8 +102,6 @@ defmodule Crawler.Parser.CssParser.Value do
     budget = take!(Budget.release(budget, token_bytes(token)))
     {nil, rest, finish + byte_size(tail) - byte_size(rest), comments, budget}
   end
-
-  def trivia(body, offset, budget, comments \\ <<>>)
 
   def trivia(<<"/*", rest::binary>>, offset, budget, comments) do
     budget = take!(Budget.grow(budget, 0, Spans.record_bytes(), facts: 1))

@@ -5,50 +5,16 @@ defmodule Crawler.HTMLSpans do
   alias Crawler.HTMLSpans.Context
   alias Crawler.HTMLSpans.Markup
   alias Crawler.HTMLSpans.ScriptData
-  alias Crawler.HTMLSpans.Tags
   alias Crawler.HTMLSpans.Util
 
   @text_elements ~w(script style textarea title xmp iframe noembed noframes plaintext)
   @end_tag_stop ~c"\t\n\f\r />"
 
-  def tags(body, opts \\ []), do: collect(body, 0, [], opts, Context.new())
-
-  def tags_result(body, opts, budget),
-    do: collect_result(body, 0, [], opts, Context.new(), budget)
-
-  @doc """
-  Returns the tags that reference policy reads, in source order.
-
-  Closing tags, tags in a template, and tags that carry no reference are left
-  out, and each tag has only the attributes that policy reads. Every tag and
-  attribute still counts as a fact.
-  """
-  def reference_tags_result(body, budget) do
-    keep = fn tag, tags, budget ->
-      case Util.reference_attributes(tag) do
-        nil ->
-          {:cont, tags, budget}
-
-        attributes ->
-          with {:ok, budget} <- Budget.grow(budget, 0, Tags.record_bytes()) do
-            tags = %{
-              tags
-              | index: Tags.put(tags.index, tag),
-                policy: max(tags.policy, policy_scratch(attributes)),
-                read: max(tags.read, Util.read_scratch(tag, attributes))
-            }
-
-            {:cont, tags, budget}
-          end
-      end
-    end
-
-    with {:ok, tags, budget} <- reduce_tags_result(body, [], budget, %Tags{}, keep),
-         do: {:ok, %{tags | index: :binary.copy(tags.index)}, budget}
+  def tags(body, opts \\ []) do
+    collect = fn tag, tags, budget -> {:cont, [tag | tags], budget} end
+    {:ok, tags, _budget} = reduce_tags_result(body, opts, Budget.unlimited(), [], collect)
+    Enum.reverse(tags)
   end
-
-  @doc "Reads one tag of `reference_tags_result/2` again."
-  defdelegate reference_tag_at(body, span, facts), to: Util
 
   @doc "The heap words, and the bytes beside the heap, of a tag that is read again."
   defdelegate reference_tag_size(tag), to: Util
@@ -75,45 +41,24 @@ defmodule Crawler.HTMLSpans do
   defp policy_bytes("language"), do: 256
   defp policy_bytes(_name), do: 0
 
-  defp collect(body, offset, acc, opts, context) do
-    {:ok, tags, _budget} = collect_result(body, offset, acc, opts, context, Budget.unlimited())
-    tags
-  end
-
   @doc """
   Reduces canonical tags without retaining their scanner records.
 
   The callback receives a borrowed tag and returns `{:cont, acc, budget}`,
   `{:halt, acc, budget}`, or an error. It must charge any retained projections
   separately. Tag and attribute storage is released after the callback. Live
-  scanner context stays charged until its element closes or the reduction ends,
-  in both modes.
+  scanner context stays charged until its element closes or the reduction ends.
   """
   def reduce_tags_result(body, opts, budget, acc, fun) do
-    reduce_tags(body, 0, opts, Context.new(), budget, acc, fun, :borrow, {0, 0})
+    reduce_tags(body, 0, opts, Context.new(), budget, acc, fun, {0, 0})
   end
 
-  defp collect_result(body, offset, acc, opts, context, budget) do
-    collect = fn tag, tags, budget -> {:cont, [tag | tags], budget} end
-
-    with {:ok, acc, budget} <-
-           reduce_tags(body, offset, opts, context, budget, acc, collect, :retain, {0, 0}) do
-      scratch = Budget.cost(:list_cell, length(acc))
-
-      with {:ok, budget} <- Budget.reserve(budget, scratch) do
-        tags = Enum.reverse(acc)
-        with {:ok, budget} <- Budget.release(budget, scratch), do: {:ok, tags, budget}
-      end
-    end
-  end
-
-  defp reduce_tags(body, offset, opts, context, budget, acc, fun, mode, held) do
+  defp reduce_tags(body, offset, opts, context, budget, acc, fun, held) do
     before = budget
 
     case next_tag(body, offset, opts, context, budget) do
       {:ok, nil, budget} ->
-        with {:ok, budget} <-
-               release_tag(mode, Budget.growth(budget, before), held, budget),
+        with {:ok, budget} <- release_tag(Budget.growth(budget, before), held, budget),
              do: {:ok, acc, budget}
 
       {:ok, {tag, next, context}, budget} ->
@@ -123,12 +68,12 @@ defmodule Crawler.HTMLSpans do
         with {:ok, budget} <- hold_context(budget, next_held, held) do
           case fun.(tag, acc, budget) do
             {:cont, acc, budget} ->
-              with {:ok, budget} <- release_tag(mode, allocated, {0, 0}, budget) do
-                reduce_tags(body, next, opts, context, budget, acc, fun, mode, next_held)
+              with {:ok, budget} <- release_tag(allocated, {0, 0}, budget) do
+                reduce_tags(body, next, opts, context, budget, acc, fun, next_held)
               end
 
             {:halt, acc, budget} ->
-              with {:ok, budget} <- release_tag(mode, allocated, next_held, budget),
+              with {:ok, budget} <- release_tag(allocated, next_held, budget),
                    do: {:ok, acc, budget}
 
             {:error, _reason} = error ->
@@ -161,11 +106,9 @@ defmodule Crawler.HTMLSpans do
   defp release_context(budget, {words, bytes}),
     do: Budget.shrink(budget, {Budget.heap(words) + bytes, words})
 
-  defp release_tag(:retain, _allocated, held, budget), do: release_context(budget, held)
+  defp release_tag({0, 0}, held, budget), do: release_context(budget, held)
 
-  defp release_tag(:borrow, {0, 0}, held, budget), do: release_context(budget, held)
-
-  defp release_tag(:borrow, allocated, held, budget) do
+  defp release_tag(allocated, held, budget) do
     with {:ok, budget} <- Budget.shrink(budget, allocated),
          do: release_context(budget, held)
   end
@@ -300,7 +243,7 @@ defmodule Crawler.HTMLSpans do
     end
   end
 
-  def attributes(source, offset \\ 0, opts \\ []) do
+  def attributes(source, offset, opts) do
     {:ok, attributes, _budget} = attributes_result(source, offset, opts, Budget.unlimited())
     attributes
   end
@@ -312,21 +255,6 @@ defmodule Crawler.HTMLSpans do
 
     Markup.attributes_result(source, project, budget)
   end
-
-  @doc """
-  The heap words, and the bytes beside the heap, of the name of a read tag that is
-  neither a part of the source nor one that policy reads.
-  """
-  defdelegate copied_name(tag), to: Util
-
-  @doc """
-  Decodes the HTML character references of an attribute value.
-
-  Returns `{decoded, segments}`. Each segment is `{decoded_at, decoded_length,
-  source_at, source_length}`, relative to the value. Segments are `nil` when
-  no reference was decoded, so the decoded value is the value itself.
-  """
-  defdelegate decode_result(value, budget), to: Util
 
   @doc """
   The `{name, decoded}` pairs of a tag that reference policy reads. A tag of a
@@ -382,8 +310,8 @@ defmodule Crawler.HTMLSpans do
   end
 
   @doc false
-  def active_attributes(tag, kind \\ nil) do
-    if active_attribute_mode(tag, kind) == :html do
+  def active_attributes(tag, kind) do
+    if kind == :html or tag[:header?] do
       unique_html_attributes(tag.attributes)
     else
       Enum.flat_map(tag.attributes, &active_xml_attribute/1)
@@ -407,22 +335,17 @@ defmodule Crawler.HTMLSpans do
   end
 
   @doc false
-  def active_attribute(tag, name, kind \\ nil) do
-    kind = active_attribute_mode(tag, kind)
+  def active_attribute(tag, name) do
+    kind = active_attribute_mode(tag)
     Enum.find(tag.attributes, &(active_attribute_name(&1, kind) == name))
   end
 
-  defp active_attribute_mode(tag, kind) do
+  defp active_attribute_mode(tag) do
     cond do
       tag[:header?] -> :html
-      kind != nil -> kind
       Map.has_key?(tag, :namespace_uri) -> :xml
       true -> :html
     end
-  end
-
-  def attribute(tag, name) do
-    Enum.find(tag.attributes, &(&1.name == name))
   end
 
   @doc """

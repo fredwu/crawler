@@ -6,6 +6,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
   alias Crawler.HTMLSpans
   alias Crawler.Parser
   alias Crawler.Parser.Callbacks
+  alias Crawler.Parser.Prepared
   alias Crawler.StandaloneRewriteHelpers
   alias Crawler.TraceHelpers
 
@@ -39,7 +40,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
              {"link", "next", "href", "https://example.test/dir/next"}
            ]
 
-    assert Parser.emit_bound(prepared, handler, fn ref, _raw ->
+    assert Prepared.emit_bound(prepared, handler, fn ref, _raw ->
              assert ref.value in ["valid", "next"]
              :ok
            end) == public
@@ -84,7 +85,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
              nil
            ]
 
-    assert Parser.emit_bound(
+    assert Prepared.emit_bound(
              prepared,
              fn _, _ -> flunk("inert XML emitted a bound callback") end,
              fn _, _ -> flunk("inert XML emitted an observer") end
@@ -117,7 +118,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     TraceHelpers.count_calls({Budget, :new, 1})
 
     try do
-      assert Parser.emit_bound(prepared, handler, observer) === public
+      assert Prepared.emit_bound(prepared, handler, observer) === public
       assert TraceHelpers.counted_calls({Budget, :new, 1}) == 0
     after
       TraceHelpers.stop_counting({Budget, :new, 1})
@@ -177,7 +178,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
 
     expected = Parser.emit(prepared, handler)
     public_events = bridge_events()
-    assert Parser.emit_bound(prepared, handler, observer) === expected
+    assert Prepared.emit_bound(prepared, handler, observer) === expected
     events = bridge_events()
     assert Enum.filter(events, &match?({:handler, _, _}, &1)) == public_events
     observed = for {:observed, occurrence, raw} <- events, do: {occurrence, raw}
@@ -192,7 +193,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     assert {:ok, prepared} = Parser.prepare_for_parse(scripts, @opts)
     assert prepared.callback_members == %{}
 
-    assert Parser.emit_bound(prepared, handler, observer) ===
+    assert Prepared.emit_bound(prepared, handler, observer) ===
              Parser.emit(prepared, fn _element, opts ->
                {:ok,
                 %{
@@ -226,7 +227,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
       handler = fn _element, _opts -> raw end
       expected = Parser.emit(prepared, handler)
 
-      assert Parser.emit_bound(prepared, handler, fn occurrence, actual ->
+      assert Prepared.emit_bound(prepared, handler, fn occurrence, actual ->
                send(self(), {:bridge_event, {:observed, occurrence, actual}})
                :ok
              end) === expected
@@ -252,18 +253,18 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
       if occurrence.id == failed, do: {:error, :record_failed}, else: :ok
     end
 
-    assert Parser.emit_bound(prepared, handler, observer) == {:error, :record_failed}
+    assert Prepared.emit_bound(prepared, handler, observer) == {:error, :record_failed}
     events = bridge_events()
     assert Enum.count(events, &match?({:handler, _, _}, &1)) == 1
     assert for({:observed, occurrence, :raw} <- events, do: occurrence.id) == [first, failed]
 
-    assert Parser.emit_bound(prepared, handler, fn _, _ -> :invalid end) ==
+    assert Prepared.emit_bound(prepared, handler, fn _, _ -> :invalid end) ==
              {:error, :invalid_observer_result}
 
     assert Enum.count(bridge_events(), &match?({:handler, _, _}, &1)) == 1
     missing = %{prepared | callback_members: nil}
 
-    assert Parser.emit_bound(
+    assert Prepared.emit_bound(
              missing,
              fn _, _ -> flunk("missing membership must not dispatch") end,
              fn _, _ -> flunk("missing membership must not observe") end
@@ -279,7 +280,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
 
     raw = {:ok, %{target_handle: {:canonical_job, 17}}}
 
-    assert Parser.emit_bound(prepared, fn _, _ -> raw end, fn occurrence, actual ->
+    assert Prepared.emit_bound(prepared, fn _, _ -> raw end, fn occurrence, actual ->
              send(self(), {:bridge_event, {:observed, occurrence, actual}})
              :ok
            end) === Parser.emit(prepared, fn _, _ -> raw end)
@@ -308,7 +309,7 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     assert {:ok, opaque} =
              Parser.prepare_for_parse(<<255>>, %{content_type: "image/png", html_tag: "img"})
 
-    assert Parser.emit_bound(opaque, fn _, _ -> flunk("opaque dispatch") end, fn _, _ ->
+    assert Prepared.emit_bound(opaque, fn _, _ -> flunk("opaque dispatch") end, fn _, _ ->
              flunk("opaque observation")
            end) == []
   end
@@ -343,13 +344,12 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
 
     for count <- [1, 100, 1_000] do
       source = Enum.map_join(1..count, &~s|<a href="page#{&1}">#{&1}</a>|)
-      TraceHelpers.count_calls({HTMLSpans, :tags_result, 3})
       TraceHelpers.count_calls({HTMLSpans, :reduce_tags_result, 5})
       TraceHelpers.count_calls({HTMLSpans, :tags, 2})
 
       try do
         assert {:ok, analysis} = Analysis.analyze(source, @opts)
-        assert {:ok, prepared} = Parser.prepare(analysis, @opts, %{})
+        assert {:ok, prepared} = Parser.prepare_for_parse(analysis, @opts)
         TraceHelpers.count_calls({Analysis, :occurrences_result, 2})
         TraceHelpers.count_calls({Analysis, :occurrences_result, 3})
         TraceHelpers.count_calls({Crawler.Analysis.Render, :run, 4})
@@ -376,19 +376,12 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
 
         assert TraceHelpers.counted_calls({Crawler.Analysis.Render, :run, 4}) == 1
 
-        retained_scans = TraceHelpers.counted_calls({HTMLSpans, :tags_result, 3})
-
-        reduced_scans = TraceHelpers.counted_calls({HTMLSpans, :reduce_tags_result, 5})
-
-        assert retained_scans <= 1
-        assert reduced_scans <= 1
-        assert max(retained_scans, reduced_scans) == 1
+        assert TraceHelpers.counted_calls({HTMLSpans, :reduce_tags_result, 5}) == 1
         assert TraceHelpers.counted_calls({HTMLSpans, :tags, 2}) == 0
       after
         TraceHelpers.stop_counting({Analysis, :occurrences_result, 2})
         TraceHelpers.stop_counting({Analysis, :occurrences_result, 3})
         TraceHelpers.stop_counting({Crawler.Analysis.Render, :run, 4})
-        TraceHelpers.stop_counting({HTMLSpans, :tags_result, 3})
         TraceHelpers.stop_counting({HTMLSpans, :reduce_tags_result, 5})
         TraceHelpers.stop_counting({HTMLSpans, :tags, 2})
       end
@@ -541,16 +534,17 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     assert {:ok, analysis} = Analysis.analyze(source, @opts)
     opts = Map.put(@opts, :generation, make_ref())
 
-    assert Parser.prepare(analysis, opts, %{}) == {:error, :missing_managed_css_snapshot}
+    assert {:ok, groups} =
+             Analysis.css_groups_result(analysis, Map.put(opts, :style_group, opts.url))
 
-    assert Parser.prepare(analysis, opts, %{css_tokens: %{}}) == {:error, :missing_css_revision}
+    assert Parser.prepare_collection(analysis, opts, %{}, groups) ==
+             {:error, :missing_managed_css_snapshot}
 
-    assert {:ok, prepared} =
-             Parser.prepare(analysis, opts, %{
-               css_tokens: %{},
-               css_references: %{},
-               css_revision: :pending
-             })
+    assert Parser.prepare_collection(analysis, opts, %{css_tokens: %{}}, groups) ==
+             {:error, :missing_css_revision}
+
+    snapshot = %{css_tokens: %{}, css_references: %{}, css_revision: :pending}
+    assert {:ok, prepared} = Parser.prepare_collection(analysis, opts, snapshot, groups)
 
     assert prepared.occurrences == []
     assert prepared.css_collection.groups != []
@@ -712,9 +706,9 @@ defmodule Crawler.Parser.FacadeAnalysisTest do
     source = ~s|<a href="next">N</a>|
     opts = Map.put(@opts, :headers, [{"Link", "<map.json>; rel=modulepreload"}])
     assert {:ok, analysis} = Analysis.analyze(source, opts)
-    assert {:ok, _prepared} = Parser.prepare(analysis, opts, %{})
+    assert {:ok, _prepared} = Parser.prepare_for_parse(analysis, opts)
 
-    assert Parser.prepare(analysis, Map.put(opts, :headers, []), %{}) ==
+    assert Parser.prepare_for_parse(analysis, Map.put(opts, :headers, [])) ==
              {:error, :incompatible_source_options}
   end
 

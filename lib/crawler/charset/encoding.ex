@@ -46,11 +46,6 @@ defmodule Crawler.Charset.Encoding do
   def bom(<<@utf16le_bom, rest::binary>>), do: {:utf16, :little, rest}
   def bom(_body), do: :none
 
-  def decode_label(body, label) do
-    {:ok, decoded, _budget, _owned} = decode_result(body, encoding(label), Budget.unlimited())
-    decoded
-  end
-
   def decode_result(body, encoding, budget) do
     cond do
       encoding in [:utf8, :unknown] and String.valid?(body) -> unchanged(body, budget)
@@ -74,13 +69,6 @@ defmodule Crawler.Charset.Encoding do
   def encoding("utf-16be"), do: {:utf16, :big}
   def encoding("utf-16le"), do: {:utf16, :little}
   def encoding(_label), do: :unknown
-
-  def to_utf8(body), do: decode_label(body, "utf-8")
-
-  def to_utf16(body, endian) do
-    {:ok, decoded, _budget, _owned} = decode_result(body, {:utf16, endian}, Budget.unlimited())
-    decoded
-  end
 
   defp convert(body, offset, _encoding, [single], size, 1, owned, budget)
        when offset == byte_size(body) do

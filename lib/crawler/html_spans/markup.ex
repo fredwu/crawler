@@ -31,21 +31,10 @@ defmodule Crawler.HTMLSpans.Markup do
     {finish, complete?}
   end
 
-  @doc "The attributes of the tag that starts here."
-  def tag_result(body, start, project, budget) do
-    with {:ok, {_finish, _complete?, attributes, _closing?, _name_span}, budget} <-
-           read_result(body, start, project, budget),
-         do: {:ok, attributes, budget}
-  end
-
-  @doc "The attributes, closing flag, and name span of the tag that starts here."
-  def tag_info_result(body, start, project, budget) do
-    with {:ok, {_finish, _complete?, attributes, closing?, name_span}, budget} <-
-           read_result(body, start, project, budget),
-         do: {:ok, {attributes, closing?, name_span}, budget}
-  end
-
-  @doc "Fast unbudgeted variant of `tag_info_result/4` for already-budgeted tag replays."
+  @doc """
+  The attributes, closing flag, and name span of the tag that starts here,
+  without a budget, for tag replays that are already budgeted.
+  """
   def tag_info_fast(body, start, project) do
     closing? = starts_with?(body, start, "</")
     after_opening = if closing?, do: start + 2, else: start + 1

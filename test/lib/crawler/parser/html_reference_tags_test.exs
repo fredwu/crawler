@@ -49,11 +49,7 @@ defmodule Crawler.Parser.HTMLReferenceTagsTest do
     |> HTMLSpans.tags()
     |> Enum.reject(&(&1.closing? or &1.in_template?))
     |> Enum.map(fn tag ->
-      attrs =
-        tag.attributes
-        |> Enum.map(&{&1.name, &1.decoded})
-        |> HTMLReferences.active_attributes()
-
+      attrs = HTMLSpans.policy_attributes(tag)
       content = if tag.content_span, do: HTMLSpans.slice(body, tag.content_span), else: ""
       %{tag: tag, name: tag.name, attrs: attrs, content: content}
     end)

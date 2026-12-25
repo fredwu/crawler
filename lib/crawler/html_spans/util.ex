@@ -46,8 +46,6 @@ defmodule Crawler.HTMLSpans.Util do
   @reference_words 18
   @kept_attribute_words 18
 
-  @tag_name_stop ~c" \t\n\f\r/>"
-
   def intern(name), do: Map.get(@names, name, name)
 
   def policy_attribute?(name), do: is_map_key(@attribute_names, name)
@@ -122,13 +120,6 @@ defmodule Crawler.HTMLSpans.Util do
     end)
   end
 
-  def tag(source, start, opts, attributes, budget) do
-    closing? = byte_size(source) >= 2 and :binary.at(source, 1) == ?/
-    name_start = if closing?, do: 2, else: 1
-    name_length = tag_name_end(source, name_start, byte_size(source)) - name_start
-    tag(source, start, opts, attributes, {closing?, name_length}, budget)
-  end
-
   def tag(source, start, opts, attributes, {closing?, name_length}, budget) do
     name_start = if closing?, do: 2, else: 1
 
@@ -178,6 +169,10 @@ defmodule Crawler.HTMLSpans.Util do
     end
   end
 
+  @doc """
+  The heap words, and the bytes beside the heap, of the name of a read tag that is
+  neither a part of the source nor one that policy reads.
+  """
   def copied_name(%{name: name, source: source, closing?: closing?}) do
     size = byte_size(name)
     start = if closing?, do: 2, else: 1
@@ -187,6 +182,13 @@ defmodule Crawler.HTMLSpans.Util do
       else: {Budget.binary_words(size), Budget.binary_bytes(size)}
   end
 
+  @doc """
+  Decodes the HTML character references of an attribute value.
+
+  Returns `{decoded, segments}`. Each segment is `{decoded_at, decoded_length,
+  source_at, source_length}`, relative to the value. Segments are `nil` when
+  no reference was decoded, so the decoded value is the value itself.
+  """
   def decode_result(value, budget) do
     case :binary.match(value, "&") do
       :nomatch ->
@@ -308,14 +310,6 @@ defmodule Crawler.HTMLSpans.Util do
     with {:ok, budget} <-
            Budget.settle(budget, capacity, Budget.cost(:binary) + byte_size(decoded)),
          do: {:ok, {decoded, segments}, budget}
-  end
-
-  defp tag_name_end(_source, offset, size) when offset >= size, do: offset
-
-  defp tag_name_end(source, offset, size) do
-    if :binary.at(source, offset) in @tag_name_stop,
-      do: offset,
-      else: tag_name_end(source, offset + 1, size)
   end
 
   # A decoded value is a new binary.

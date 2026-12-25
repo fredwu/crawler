@@ -8,7 +8,7 @@ defmodule Crawler.Parser.JsParser.ContextualKeywords do
 
   @white_space [0x09, 0x0B, 0x0C, 0x20, 0xA0, 0x1680, 0x202F, 0x205F, 0x3000, 0xFEFF]
 
-  def new(goal \\ :module) when goal in [:script, :module] do
+  def new(goal) when goal in [:script, :module] do
     root = scope(:root, 0, if(goal == :module, do: ["await"], else: []))
 
     %{

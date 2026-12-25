@@ -11,6 +11,7 @@ defmodule Crawler.Export.StageTest do
   alias Crawler.Export.Stage
   alias Crawler.Fetcher
   alias Crawler.Parser
+  alias Crawler.Parser.Prepared
   alias Crawler.Store
   alias Crawler.Store.Export
   alias Crawler.Store.ExportRun
@@ -439,7 +440,7 @@ defmodule Crawler.Export.StageTest do
           end
 
           results =
-            Parser.emit_bound(page.interpretation, handler, fn occurrence, raw ->
+            Prepared.emit_bound(page.interpretation, handler, fn occurrence, raw ->
               send(owner, {observed, occurrence.id, raw})
               :ok
             end)
@@ -1549,7 +1550,7 @@ defmodule Crawler.Export.StageTest do
     end
 
     results =
-      Parser.emit_bound(prepared, handler, fn occurrence, raw ->
+      Prepared.emit_bound(prepared, handler, fn occurrence, raw ->
         send(owner, {observed, occurrence.id, raw})
         :ok
       end)

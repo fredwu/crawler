@@ -3,6 +3,7 @@ defmodule Crawler.HTMLCharacterReferencesTest do
 
   alias Crawler.Analysis.Budget
   alias Crawler.HTMLSpans
+  alias Crawler.HTMLSpans.Util
   alias Crawler.Parser
 
   @url "https://example.test/index.html"
@@ -48,13 +49,13 @@ defmodule Crawler.HTMLCharacterReferencesTest do
 
     test "segments map each decoded reference to its source bytes" do
       assert {:ok, {"a&b", [{0, 1, 0, 1}, {1, 1, 1, 5}, {2, 1, 6, 1}]}, _budget} =
-               HTMLSpans.decode_result("a&amp;b", Budget.unlimited())
+               Util.decode_result("a&amp;b", Budget.unlimited())
 
       assert {:ok, {"a& b", [{0, 1, 0, 1}, {1, 1, 1, 4}, {2, 2, 5, 2}]}, _budget} =
-               HTMLSpans.decode_result("a&amp b", Budget.unlimited())
+               Util.decode_result("a&amp b", Budget.unlimited())
 
       assert {:ok, {"a&ampb", nil}, _budget} =
-               HTMLSpans.decode_result("a&ampb", Budget.unlimited())
+               Util.decode_result("a&ampb", Budget.unlimited())
     end
   end
 

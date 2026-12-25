@@ -404,7 +404,7 @@ defmodule Crawler.Analysis.MemoryWorkTest do
     assert long - short > 900_000
 
     attribute = %{name: "language", decoded: String.duplicate("a", 10_000)}
-    assert Analysis.policy_scratch(%{attributes: [attribute]}) > 100_000
+    assert Crawler.Analysis.Core.policy_scratch(%{attributes: [attribute]}) > 100_000
   end
 
   # A script that nothing reads has no policy to read again.

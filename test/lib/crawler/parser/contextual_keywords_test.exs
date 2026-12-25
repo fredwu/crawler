@@ -226,10 +226,10 @@ defmodule Crawler.Parser.ContextualKeywordsTest do
     )
   end
 
-  test "identifier tokens keep decoded names separate from raw byte lengths" do
-    assert {:ok, ~S|\u0061wait|, "await", " / 2"} = Identifier.take(~S|\u0061wait / 2|)
-    assert {:ok, ~S|\u{79}ield|, "yield", ";"} = Identifier.take(~S|\u{79}ield;|)
-    assert {:ok, "π", "π", ";"} = Identifier.take("π;")
+  test "identifier tokens tell an escaped name by its raw byte length" do
+    assert Identifier.span(~S|\u0061wait / 2|) == {:ok, 10, true}
+    assert Identifier.span(~S|\u{79}ield;|) == {:ok, 10, true}
+    assert Identifier.span("π;") == {:ok, 2, false}
   end
 
   test "escaped contextual identifiers retain raw source spans" do

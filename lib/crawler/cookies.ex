@@ -18,14 +18,7 @@ defmodule Crawler.Cookies do
   # bound retained values independently of the cookie count.
   def limits, do: Jar.defaults()
 
-  def entries(jar), do: jar |> Jar.new(%{}) |> Jar.entries()
-
-  def store(jar, request_url, headers, context \\ %{}) do
-    {jar, _outcome} = store_result(jar, request_url, headers, context)
-    jar
-  end
-
-  def store_result(jar, request_url, headers, context \\ %{}) do
+  def store_result(jar, request_url, headers, context) do
     uri = URI.parse(to_string(request_url))
     context = normalize_context(context)
     {jar, expired} = jar |> Jar.new(context) |> Jar.prune(DateTime.utc_now())
@@ -85,14 +78,9 @@ defmodule Crawler.Cookies do
     store_headers(rest, jar, uri, context, outcome, remaining - 1)
   end
 
-  def header(jar, request_url, context \\ %{}) do
-    {header, _jar, _work} = header_result(jar, request_url, context)
-    header
-  end
-
   # The state owner retains the returned jar so read-only traffic also releases
   # expired records. Candidate work excludes cookies from unrelated domains.
-  def header_result(jar, request_url, context \\ %{}) do
+  def header_result(jar, request_url, context) do
     uri = URI.parse(to_string(request_url))
     context = normalize_context(context)
     now = DateTime.utc_now()

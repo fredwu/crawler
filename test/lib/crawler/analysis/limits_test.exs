@@ -727,7 +727,7 @@ defmodule Crawler.Analysis.SharedBudgetTest do
       emit = fn _entry, acc, budget -> {:ok, acc, budget} end
 
       assert {:error, {:limit, :occurrences}} =
-               Crawler.Parser.WebManifest.reduce_located(manifest, @opts.url, b, [], emit)
+               Crawler.Parser.WebManifest.reduce_located(manifest, @opts.url, b, [], emit, true)
 
       assert {:error, {:limit, :occurrences}} =
                Crawler.Parser.SpeculationRules.reduce_located(rules, @opts, b, [], emit)

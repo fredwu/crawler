@@ -3,10 +3,12 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
 
   alias Crawler.Deadline
   alias Crawler.DirectRequest
+  alias Crawler.Fetcher
   alias Crawler.Fetcher.Requester
   alias Crawler.HTTP
   alias Crawler.HTTP.PreparedRequest
   alias Crawler.Limits
+  alias Crawler.Options
   alias Crawler.Store
 
   test "control accounting charges inflated entity bytes and keeps receipt sequences across sends in one lease" do
@@ -196,19 +198,27 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     end)
   end
 
-  test "make does not accept a caller control-accounting flag" do
-    with_control_context(3, 4, fn context ->
-      adapter = fn request -> {request, Req.Response.new(status: 200, body: "abc")} end
+  test "a page fetch does not accept a caller control-accounting flag" do
+    scope = "page-control-flag-#{System.unique_integer([:positive])}"
+    body = "<html>longer than the control budget</html>"
 
-      opts =
-        Map.merge(context, %{url: "https://seed.test/start", req_options: [adapter: adapter]})
+    adapter = fn request ->
+      {request,
+       Req.Response.new(status: 200, body: body, headers: [{"content-type", "text/html"}])}
+    end
 
-      assert {:ok, direct} = Requester.make(opts)
-      assert Req.Response.get_private(direct, :crawler_control_sequence) == nil
-      assert {:ok, prepared} = control_prepare(context, adapter)
-      assert {:ok, _response} = Requester.send(prepared, context)
-      assert {:error, {:limit, :max_control_bytes}} = Requester.send(prepared, context)
-    end)
+    opts =
+      Options.assign_defaults(%{
+        scope: scope,
+        url: "https://seed.test/start",
+        max_control_bytes: 3,
+        control_accounting: true,
+        respect_robots: false,
+        req_options: [adapter: adapter]
+      })
+
+    assert %Store.Page{body: ^body} = Fetcher.fetch(opts)
+    assert control_bytes(scope) == 0
   end
 
   test "expiry charges only the current active first or second redirect transport" do
@@ -343,7 +353,8 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
                  assert {:ok, prepared} = control_prepare(context, adapter)
                  Requester.send(prepared, context)
                end,
-               &Store.expire_execution/1
+               &Store.expire_execution/1,
+               fn _executor -> :ok end
              )
 
     assert_receive {:control_interval, _worker}
@@ -443,7 +454,7 @@ defmodule Crawler.HTTP.PreparedBoundaryTest do
     adapter = fn request -> {request, Req.Response.new(status: 200, body: "OK")} end
 
     assert {:ok, response} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "https://seed.test/",
                req_options: [adapter: adapter, plugins: [plugin]]
              })

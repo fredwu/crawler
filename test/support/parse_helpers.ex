@@ -28,6 +28,11 @@ defmodule Crawler.ParseHelpers do
   def css_list(facts, field),
     do: Enum.to_list(CssParser.Facts.stream(facts[field], @css_kinds[field]))
 
+  @doc "The facts of each stylesheet region of an analysis."
+  def css_facts(analysis) do
+    for {id, %{kind: :css, facts: facts}} <- analysis.regions, into: %{}, do: {id, facts}
+  end
+
   def css_comment_spans(body), do: spans(css_scan(body).comments)
 
   defp spans(spans), do: for(<<at::32, size::32 <- spans>>, do: {at, size})
@@ -68,7 +73,9 @@ defmodule Crawler.ParseHelpers do
   end
 
   def css_trivia(body, offset) do
-    {tail, finish, comments, _budget} = CssParser.Value.trivia(body, offset, Budget.unlimited())
+    {tail, finish, comments, _budget} =
+      CssParser.Value.trivia(body, offset, Budget.unlimited(), <<>>)
+
     {tail, finish, spans(comments)}
   end
 
@@ -213,11 +220,14 @@ defmodule Crawler.ParseHelpers do
     case json_decode_located(body) do
       {:ok, decoded} ->
         {:ok, entries, _budget} =
-          WebManifest.reduce_located(decoded, base, Budget.unlimited(), [], fn entry,
-                                                                               acc,
-                                                                               budget ->
-            {:ok, [entry | acc], budget}
-          end)
+          WebManifest.reduce_located(
+            decoded,
+            base,
+            Budget.unlimited(),
+            [],
+            fn entry, acc, budget -> {:ok, [entry | acc], budget} end,
+            true
+          )
 
         Enum.reverse(entries)
 
@@ -316,8 +326,19 @@ defmodule Crawler.ParseHelpers do
     end)
   end
 
+  @doc "The tags of `body` as the budgeted reader gives them, or its error."
+  def html_tags_result(body, opts, budget) do
+    collect = fn tag, tags, budget -> {:cont, [tag | tags], budget} end
+
+    with {:ok, tags, budget} <-
+           Crawler.HTMLSpans.reduce_tags_result(body, opts, budget, [], collect),
+         do: {:ok, Enum.reverse(tags), budget}
+  end
+
+  def html_attribute(tag, name), do: Enum.find(tag.attributes, &(&1.name == name))
+
   def html_value(tag, name) do
-    case Crawler.HTMLSpans.attribute(tag, name) do
+    case html_attribute(tag, name) do
       nil -> nil
       attribute -> attribute.decoded
     end

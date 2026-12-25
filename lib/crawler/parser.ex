@@ -166,19 +166,6 @@ defmodule Crawler.Parser do
   end
 
   @doc false
-  def prepare(%Analysis{} = analysis, opts, css_context) do
-    opts = Prepared.source_options(analysis, opts)
-
-    if parseable?(opts) do
-      with {:ok, groups} <- stylesheet_groups(analysis, opts) do
-        Prepared.do_prepare_collection(analysis, opts, css_context, groups)
-      end
-    else
-      {:ok, Prepared.opaque(Prepared.original_source(analysis), opts, analysis)}
-    end
-  end
-
-  @doc false
   def prepare_for_parse(source_or_analysis, opts) do
     if parseable?(opts) do
       with {:ok, analysis, opts} <- lexical_analysis(source_or_analysis, opts),
@@ -197,9 +184,6 @@ defmodule Crawler.Parser do
 
   @doc false
   defdelegate emit(prepared, handler), to: Prepared
-
-  @doc false
-  defdelegate emit_bound(prepared, handler, observer), to: Prepared
 
   @doc false
   defdelegate opaque(source, opts, analysis \\ nil), to: Prepared

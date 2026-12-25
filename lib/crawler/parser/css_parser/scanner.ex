@@ -799,7 +799,7 @@ defmodule Crawler.Parser.CssParser.Scanner do
     %{state | import_rule: ImportRule.function(state.import_rule, name)}
   end
 
-  # Value.url/2 consumes the closing parenthesis, so url() must not push paren depth.
+  # Value.url/4 consumes the closing parenthesis, so url() must not push paren depth.
   defp feed_url(%{import_rule: nil} = state), do: state
 
   defp feed_url(state) do

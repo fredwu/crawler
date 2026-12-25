@@ -50,7 +50,7 @@ defmodule Crawler.HTMLReferences do
 
   defp text_source?(_name, _attrs, _opts, _namespace), do: false
 
-  def attributes(tag, attrs, opts, namespace \\ :html) do
+  defp attributes(tag, attrs, opts, namespace) do
     names = element_attributes(tag, attrs, opts, namespace)
     names = if style_attribute?(attrs, opts), do: names ++ ["style"], else: names
 
@@ -159,8 +159,6 @@ defmodule Crawler.HTMLReferences do
     end
   end
 
-  def credentials(tag, attr, attrs, namespace \\ :html)
-
   def credentials(_tag, attr, _attrs, :math) when attr in ["href", "xlink:href"], do: :include
 
   def credentials("link", attr, attrs, :html) when attr in ["href", "imagesrcset"] do
@@ -254,8 +252,6 @@ defmodule Crawler.HTMLReferences do
   end
 
   def integrity_resource?(_tag, _attrs), do: false
-
-  def active_attributes(attrs), do: Enum.uniq_by(attrs, &elem(&1, 0))
 
   def attribute([], _name), do: nil
   def attribute([{name, value} | _rest], name), do: value

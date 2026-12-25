@@ -58,7 +58,7 @@ defmodule Crawler.HTMLBoundariesTest do
       assert script.content_span == {10, byte_size(content)}
       assert HTMLSpans.slice(source, script.content_span) == content
       assert anchor.name == "a"
-      assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+      assert html_value(anchor, "href") == "next"
       assert closing.closing?
     end
   end
@@ -78,7 +78,7 @@ defmodule Crawler.HTMLBoundariesTest do
       source = "<script>" <> content <> ~s|</script><a href="next">real</a>|
       assert [script, anchor, _closing] = HTMLSpans.tags(source)
       assert HTMLSpans.slice(source, script.content_span) == content
-      assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+      assert html_value(anchor, "href") == "next"
     end
   end
 
@@ -94,7 +94,7 @@ defmodule Crawler.HTMLBoundariesTest do
     source = ~s|<script>js</SCRIPT title=">"><a href="next">real</a>|
     assert [script, anchor, _closing] = HTMLSpans.tags(source)
     assert HTMLSpans.slice(source, script.content_span) == "js"
-    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+    assert html_value(anchor, "href") == "next"
 
     source = ~s|<script>js</script title="unterminated><a href='literal'>|
     assert [script] = HTMLSpans.tags(source)
@@ -109,7 +109,7 @@ defmodule Crawler.HTMLBoundariesTest do
 
     assert [script, anchor, closing] = HTMLSpans.tags(source)
     assert HTMLSpans.slice(source, script.content_span) == "js"
-    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+    assert html_value(anchor, "href") == "next"
     assert closing.closing?
   end
 
@@ -117,7 +117,7 @@ defmodule Crawler.HTMLBoundariesTest do
     source = ~s|<style><!--<script></style><a href="next">real</a>|
     assert [style, anchor, _closing] = HTMLSpans.tags(source)
     assert HTMLSpans.slice(source, style.content_span) == "<!--<script>"
-    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+    assert html_value(anchor, "href") == "next"
   end
 
   test "foreign script tags and HTML integration points keep their own boundaries" do
@@ -133,6 +133,6 @@ defmodule Crawler.HTMLBoundariesTest do
     assert script.namespace == :html
     assert HTMLSpans.slice(source, script.content_span) == content
     assert [anchor] = Enum.filter(tags, &(&1.name == "a" and not &1.closing?))
-    assert HTMLSpans.attribute(anchor, "href").decoded == "next"
+    assert html_value(anchor, "href") == "next"
   end
 end

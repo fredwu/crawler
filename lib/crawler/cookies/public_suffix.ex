@@ -220,12 +220,6 @@ defmodule Crawler.Cookies.PublicSuffix do
 
   defp suffix(domain), do: suffix_for(domain, @exact, @wildcard, @exception)
 
-  @doc false
-  def suffix(domain, %{exact: exact, wildcard: wildcard, exception: exception})
-      when is_binary(domain) do
-    suffix_for(normalize(domain), exact, wildcard, exception)
-  end
-
   defp suffix_for("", _exact, _wildcard, _exception), do: ""
 
   defp suffix_for(domain, exact, wildcard, exception) do

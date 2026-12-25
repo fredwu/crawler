@@ -91,7 +91,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       Req.default_options(defaults)
 
       assert {:ok, _} =
-               Requester.make(%{
+               DirectRequest.make(%{
                  url: "https://foreign.test/first",
                  site: "https://seed.test/",
                  reference_tag: "script",
@@ -121,7 +121,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     end
 
     assert {:ok, _} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "https://seed.test/first",
                site: "https://seed.test/",
                reference_tag: "script",
@@ -276,8 +276,8 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     end
 
     opts = %{url: "https://seed.test/", req_options: [plug: plug]}
-    assert {:ok, %Req.Response{body: "chunked body"}} = Requester.make(opts)
-    assert {:error, {:limit, :max_body}} = Requester.make(Map.put(opts, :max_body, 11))
+    assert {:ok, %Req.Response{body: "chunked body"}} = DirectRequest.make(opts)
+    assert {:error, {:limit, :max_body}} = DirectRequest.make(Map.put(opts, :max_body, 11))
   end
 
   test "deferred adapters, lazy bodies and response callbacks stay private on repeated sends" do
@@ -568,7 +568,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
       end
 
       assert {:ok, _} =
-               Requester.make(%{
+               DirectRequest.make(%{
                  url: "https://seed.test/",
                  cookie_site: document,
                  credentials: credentials,
@@ -598,7 +598,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
 
     for credentials <- [:include, :same_origin] do
       assert {:ok, _} =
-               Requester.make(%{
+               DirectRequest.make(%{
                  url: "https://seed.test/first",
                  credentials: credentials,
                  req_options: [
@@ -640,7 +640,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
     end
 
     assert {:ok, _} =
-             Requester.make(%{
+             DirectRequest.make(%{
                url: "https://seed.test/first",
                reference_tag: "script",
                req_options: [
@@ -1486,7 +1486,7 @@ defmodule Crawler.Fetcher.PreparedRequestTest do
   end
 
   defp proof_mutate(opts, value),
-    do: Requester.make(%{opts | url: "https://seed.test/mutate/" <> value})
+    do: DirectRequest.make(%{opts | url: "https://seed.test/mutate/" <> value})
 
   defp proof_context(opts) do
     %{site: opts.cookie_site, navigation: false, credentials: opts[:credentials] || :include}

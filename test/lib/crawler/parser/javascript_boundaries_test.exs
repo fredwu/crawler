@@ -89,7 +89,7 @@ defmodule Crawler.Parser.JavascriptBoundariesTest do
       assert binary_part(source, at, length) == ".#{escape}real.js"
 
       raw = "\\u{" <> String.duplicate("0", zeros) <> "61}wait"
-      assert {:ok, ^raw, "await", ";"} = Identifier.take(raw <> ";")
+      assert Identifier.span(raw <> ";") == {:ok, byte_size(raw), true}
       assert_specs("const #{raw}=4;const n=await / 2;" <> @real, ["./real.js"])
     end
 
@@ -104,7 +104,7 @@ defmodule Crawler.Parser.JavascriptBoundariesTest do
           ~S|\u{000000000000zz}|
         ] do
       assert StringLiteral.decode(invalid) == :error
-      assert Identifier.take(invalid) == :none
+      assert Identifier.span(invalid) == :none
     end
   end
 

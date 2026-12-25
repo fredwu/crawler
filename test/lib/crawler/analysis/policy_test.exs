@@ -736,7 +736,7 @@ defmodule Crawler.Analysis.CSSGroupsTest do
       ~s|<div fill="--image:url(ignored.png)"></div><style>.x{background:var(--image)}</style>|
 
     analysis = analyze(source)
-    assert map_size(Analysis.css_facts(analysis)) == 2
+    assert map_size(css_facts(analysis)) == 2
     assert {:ok, [%{sheets: [sheet]}]} = Analysis.css_groups(analysis, @opts)
     assert sheet.order == 1
     assert sheet.bindings == []
@@ -1556,8 +1556,8 @@ defmodule Crawler.Analysis.SrcdocBaseDependencyTest do
     source = ~s|<base href="http://user:secret@other.test/assets/">| <> @local <> frame(child)
     {analysis, bound, opts} = prepare(source)
     [_, kept, online] = bound.occurrences
-    assert {:ok, safe_kept} = Render.safe_online(kept.url)
-    assert {:ok, safe_online} = Render.safe_online(online.url)
+    assert {:ok, safe_kept} = Render.Escape.safe_online(kept.url)
+    assert {:ok, safe_online} = Render.Escape.safe_online(online.url)
 
     assert {:ok, output} =
              Analysis.render(analysis, bound, fn ref ->

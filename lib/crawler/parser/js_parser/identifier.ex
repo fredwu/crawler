@@ -10,18 +10,6 @@ defmodule Crawler.Parser.JsParser.Identifier do
   @other_parts [0x00B7, 0x0387, 0x19DA, 0x200C, 0x200D, 0x30FB, 0xFF65]
   @escape ~r/^\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})/
 
-  # Returns the spelling, the name without its escapes, and the text after it.
-  def take(source) do
-    case span(source) do
-      {:ok, size, escaped?} ->
-        <<raw::binary-size(size), rest::binary>> = source
-        {:ok, raw, if(escaped?, do: decode(raw, <<>>), else: raw), rest}
-
-      :none ->
-        :none
-    end
-  end
-
   # Returns the size of the spelling, and whether it has an escape.
   def span(source) do
     with {:ok, size, char} <- unit(source),
@@ -43,13 +31,6 @@ defmodule Crawler.Parser.JsParser.Identifier do
     else
       _ -> {:ok, size, escaped?}
     end
-  end
-
-  defp decode(<<>>, name), do: name
-
-  defp decode(raw, name) do
-    {:ok, size, char} = unit(raw)
-    decode(skip(raw, size), <<name::binary, char::utf8>>)
   end
 
   defp escape?(source), do: match?(<<?\\, _rest::binary>>, source)

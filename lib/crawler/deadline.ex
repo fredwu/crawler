@@ -22,10 +22,6 @@ defmodule Crawler.Deadline do
     if run.at <= attempt.at, do: run, else: attempt
   end
 
-  def run(%__MODULE__{} = deadline, fun, on_expire \\ fn _executor -> :ok end)
-      when is_function(fun, 0) and is_function(on_expire, 1),
-      do: run(deadline, fun, on_expire, fn _executor -> :ok end)
-
   def run(%__MODULE__{} = deadline, fun, on_expire, on_discard)
       when is_function(fun, 0) and is_function(on_expire, 1) and is_function(on_discard, 1) do
     caller = self()

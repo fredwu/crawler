@@ -21,11 +21,11 @@ defmodule Crawler.Fetcher.Requester do
   @execution_fields [:scope, :generation, :queue, :execution_lease, :deadline, :crawler_deadline]
 
   @doc """
-  Makes HTTP requests via `Crawler.HTTP`.
+  Prepares a request of `Crawler.HTTP` from crawl options.
 
   Header names are case-insensitive. Default headers are overridden by
   modifier headers, modifier options, and `:req_options` headers, in that order.
-  Use `:redirect` to control redirects; `:follow_redirects` is not supported.
+  Use `:redirect` to control redirects; `:follow_redirects` returns an error.
   Caller `Authorization`, other custom headers, and the caller `Cookie` stay
   only while the scheme, host, and effective port match the seed origin. The
   caller `Cookie` also needs a credential mode that allows the request. Another
@@ -39,25 +39,17 @@ defmodule Crawler.Fetcher.Requester do
       iex> adapter = fn request ->
       iex>   {request, Req.Response.new(status: 200, body: "ok")}
       iex> end
-      iex> {:ok, response} = Requester.make(
+      iex> {:ok, prepared} = Requester.prepare(
       iex>   url: "http://example.com",
       iex>   user_agent: "Crawler",
       iex>   timeout: 100,
       iex>   modifier: Crawler.Fetcher.Modifier,
       iex>   req_options: [adapter: adapter]
       iex> )
+      iex> {:ok, response} = Requester.send(prepared)
       iex> response.status
       200
   """
-  def make(opts) do
-    case prepare(opts) do
-      {:ok, prepared} -> send(prepared, opts |> Map.new() |> Map.take(@execution_fields))
-      {:error, {:request_preparation, :unsupported_follow_redirects}} -> unsupported_redirect!()
-      error -> error
-    end
-  end
-
-  @doc false
   def prepare(opts) do
     opts = Map.new(opts)
     cookie_limits = cookie_limits(opts)
@@ -167,11 +159,6 @@ defmodule Crawler.Fetcher.Requester do
 
   defp unwrap_options(%Crawler.Job.Options{} = opts), do: Crawler.Job.Options.all(opts)
   defp unwrap_options(opts), do: opts
-
-  @spec unsupported_redirect!() :: no_return()
-  defp unsupported_redirect! do
-    raise ArgumentError, ":follow_redirects is not supported; use :redirect instead"
-  end
 
   defp user_agent(%{user_agent: agent}) when is_binary(agent), do: [{"user-agent", agent}]
   defp user_agent(_opts), do: []

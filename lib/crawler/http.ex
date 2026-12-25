@@ -68,7 +68,7 @@ defmodule Crawler.HTTP do
   def resolve_url(url), do: Prepare.resolve_url(url)
 
   @doc false
-  def send(%PreparedRequest{} = prepared, execution_context \\ %{}) do
+  def send(%PreparedRequest{} = prepared, execution_context) do
     {result, _transported?} = send_traced(prepared, execution_context)
     result
   end

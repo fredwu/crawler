@@ -1,7 +1,8 @@
 defmodule Crawler.Store.CookieProofTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Cookies
+  import Crawler.CookieHelpers
+
   alias Crawler.Cookies.Jar
   alias Crawler.Store.CookieProof
   alias Crawler.Store.CookieProof.Observation
@@ -240,7 +241,7 @@ defmodule Crawler.Store.CookieProofTest do
     backing = String.duplicate("x", 2_000_000) <> source
     header = binary_part(backing, 2_000_000, byte_size(source))
     {_written, state} = save(state, [header], initial.proof)
-    [cookie] = Cookies.entries(state.cookies[@scope])
+    [cookie] = cookie_entries(state.cookies[@scope])
 
     assert :binary.referenced_byte_size(cookie.value) == 160
     assert state.cookie_bytes == other_bytes + Jar.retained_cost(state.cookies[@scope])
@@ -317,7 +318,7 @@ defmodule Crawler.Store.CookieProofTest do
 
   defp expire_fixture(state) do
     jar = state.cookies[@scope]
-    [cookie] = Cookies.entries(jar)
+    [cookie] = cookie_entries(jar)
 
     {expired, 0, _limits} =
       Jar.put(jar, %{cookie | expires_at: DateTime.add(DateTime.utc_now(), -1, :second)})

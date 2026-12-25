@@ -14,7 +14,7 @@ defmodule Crawler.DeadlineTest do
   test "returns callback values without changing caller exit trapping" do
     before = Process.info(self(), :trap_exit)
 
-    assert Deadline.run(Deadline.after_ms(1_000), fn -> {:error, :ordinary_value} end) ==
+    assert run(Deadline.after_ms(1_000), fn -> {:error, :ordinary_value} end) ==
              {:ok, {:error, :ordinary_value}}
 
     assert Process.info(self(), :trap_exit) == before
@@ -22,13 +22,13 @@ defmodule Crawler.DeadlineTest do
 
   test "preserves callback errors, throws and exits" do
     assert_raise ArgumentError, "callback failure", fn ->
-      Deadline.run(Deadline.after_ms(1_000), fn -> raise ArgumentError, "callback failure" end)
+      run(Deadline.after_ms(1_000), fn -> raise ArgumentError, "callback failure" end)
     end
 
-    assert catch_throw(Deadline.run(Deadline.after_ms(1_000), fn -> throw(:thrown) end)) ==
+    assert catch_throw(run(Deadline.after_ms(1_000), fn -> throw(:thrown) end)) ==
              :thrown
 
-    assert catch_exit(Deadline.run(Deadline.after_ms(1_000), fn -> exit(:custom_exit) end)) ==
+    assert catch_exit(run(Deadline.after_ms(1_000), fn -> exit(:custom_exit) end)) ==
              :custom_exit
   end
 
@@ -56,7 +56,7 @@ defmodule Crawler.DeadlineTest do
 
     task =
       Task.async(fn ->
-        Deadline.run(
+        run(
           Deadline.after_ms(100),
           fn ->
             send(parent, {:started, self()})
@@ -80,7 +80,7 @@ defmodule Crawler.DeadlineTest do
   test "already expired executions do not invoke the callback" do
     parent = self()
 
-    assert Deadline.run(Deadline.after_ms(0), fn -> send(parent, :executed) end) ==
+    assert run(Deadline.after_ms(0), fn -> send(parent, :executed) end) ==
              {:error, {:deadline, :attempt}}
 
     refute_received :executed
@@ -90,7 +90,7 @@ defmodule Crawler.DeadlineTest do
     parent = self()
 
     assert_raise ArgumentError, "settlement failed", fn ->
-      Deadline.run(Deadline.after_ms(0), fn -> :never end, fn executor ->
+      run(Deadline.after_ms(0), fn -> :never end, fn executor ->
         send(parent, {:executor, executor})
         raise ArgumentError, "settlement failed"
       end)
@@ -105,7 +105,7 @@ defmodule Crawler.DeadlineTest do
 
     caller =
       spawn(fn ->
-        Deadline.run(Deadline.after_ms(10_000), fn ->
+        run(Deadline.after_ms(10_000), fn ->
           send(parent, {:owned, self()})
 
           receive do
@@ -126,6 +126,9 @@ defmodule Crawler.DeadlineTest do
     end
   end
 
+  defp run(deadline, fun, on_expire \\ fn _executor -> :ok end),
+    do: Deadline.run(deadline, fun, on_expire, fn _executor -> :ok end)
+
   defp held_terminal(terminal) do
     parent = self()
     deadline = Deadline.after_ms(1_000)
@@ -134,7 +137,7 @@ defmodule Crawler.DeadlineTest do
       spawn(fn ->
         result =
           try do
-            Deadline.run(
+            run(
               deadline,
               fn ->
                 send(parent, {:held_executor, self()})
