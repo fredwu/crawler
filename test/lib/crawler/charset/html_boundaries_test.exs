@@ -4,26 +4,18 @@ defmodule Crawler.Charset.HTMLBoundariesTest do
   alias Crawler.Charset
   alias Crawler.Charset.HTMLScanner
 
-  for comment <- [
-        "<!-->",
-        "<!--->",
-        ~s|<!-- <meta charset="utf-8"><a href="next">literal</a> --!>|,
-        "<!-- outer <!-- nested --!>"
-      ] do
-    test "#{comment} exposes the following Latin-1 declaration" do
-      comment = unquote(comment)
+  # `Crawler.HTMLBoundariesTest` has the other forms of a comment.
+  test "a declaration in a comment is skipped, and the one after it selects Latin-1" do
+    comment = ~s|<!-- <meta charset="utf-8"><a href="next">literal</a> --!>|
 
-      source =
-        comment <>
-          ~s|<meta charset="latin1"><a href="caf| <> <<0xE9>> <> ~s|">caf| <> <<0xE9>> <> "</a>"
+    source =
+      comment <>
+        ~s|<meta charset="latin1"><a href="caf| <> <<0xE9>> <> ~s|">caf| <> <<0xE9>> <> "</a>"
 
-      expected =
-        comment <>
-          ~s|<meta charset="utf-8"><a href="café">café</a>|
+    expected = comment <> ~s|<meta charset="utf-8"><a href="café">café</a>|
 
-      assert Charset.decode(source, %{content_type: "text/html"}) == expected
-      assert HTMLScanner.meta_spans(source) == [{byte_size(comment), 23}]
-    end
+    assert Charset.decode(source, %{content_type: "text/html"}) == expected
+    assert HTMLScanner.meta_spans(source) == [{byte_size(comment), 23}]
   end
 
   test "a double-escaped literal meta neither selects Latin-1 nor changes its source" do

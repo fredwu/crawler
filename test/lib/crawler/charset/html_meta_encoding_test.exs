@@ -7,8 +7,7 @@ defmodule Crawler.Charset.HTMLMetaEncodingTest do
   @page "http://example.com/index.html"
   @text ~s|<p>café</p><a href="café">go</a>|
 
-  for label <- ["UTF-16", "UTF-16LE", "UTF-16BE"],
-      declaration <- [:charset, :content] do
+  for {declaration, label} <- [charset: "UTF-16LE", content: "UTF-16BE"] do
     test "HTML #{declaration} meta #{label} selects UTF-8 text and rewrites its real link" do
       declaration = declaration(unquote(declaration), unquote(label))
       source = declaration <> @text

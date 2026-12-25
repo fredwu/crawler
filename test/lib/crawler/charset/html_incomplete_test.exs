@@ -5,20 +5,12 @@ defmodule Crawler.Charset.HTMLIncompleteTest do
   alias Crawler.Charset.HTML
   alias Crawler.Charset.HTMLScanner
 
-  for incomplete <- [
-        "<meta charset=latin1",
-        ~s|<meta charset="latin1"|,
-        ~s|<meta charset="latin1|,
-        ~s|<meta charset='latin1|,
-        ~s|<meta http-equiv="content-type" content="text/html; charset=latin1"|,
-        ~s|<meta charset="latin1><meta charset='latin1'>|
-      ] do
-    test "#{incomplete} neither selects a charset nor changes its unfinished source" do
-      source = "café" <> unquote(incomplete)
-      assert HTML.charset(source) == nil
-      assert HTMLScanner.meta_spans(source) == []
-      assert Charset.decode(source, %{content_type: "text/html"}) == source
-    end
+  # `Crawler.HTMLTokenScopeTest` has the other places where a tag can end early.
+  test "an unfinished declaration neither selects a charset nor changes its source" do
+    source = ~s|café<meta charset="latin1><meta charset='latin1'>|
+    assert HTML.charset(source) == nil
+    assert HTMLScanner.meta_spans(source) == []
+    assert Charset.decode(source, %{content_type: "text/html"}) == source
   end
 
   test "a preceding complete Latin-1 meta is used while a trailing incomplete meta is unchanged" do

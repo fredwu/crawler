@@ -11,25 +11,18 @@ defmodule Crawler.Snapper.HTMLBoundariesTest do
   alias Crawler.Parser
   alias Crawler.Snapper
 
-  for comment <- [
-        "<!-->",
-        "<!--->",
-        ~s|<!-- <base href="/wrong/"><a href="next">literal</a> --!>|,
-        ~s|<!-- outer <!-- <a href="next">literal</a> --!>|
-      ] do
-    test "#{comment} preserves its source and exposes the real base and link" do
-      comment = unquote(comment)
-      source = comment <> ~s|<base href="/docs/"><a href="next">real</a>|
-      target = "http://example.com/docs/next"
-      href = target
+  # `Crawler.HTMLBoundariesTest` has the other forms of a comment.
+  test "a comment preserves its source and exposes the real base and link" do
+    comment = ~s|<!-- <base href="/wrong/"><a href="next">literal</a> --!>|
+    source = comment <> ~s|<base href="/docs/"><a href="next">real</a>|
+    target = "http://example.com/docs/next"
 
-      assert discovered(source) == [target]
+    assert discovered(source) == [target]
 
-      assert [%{name: "a", attributes: [%{name: "href", decoded: "next"}]}] =
-               source |> HTMLSpans.tags() |> Enum.filter(&(&1.name == "a" and not &1.closing?))
+    assert [%{name: "a", attributes: [%{name: "href", decoded: "next"}]}] =
+             source |> HTMLSpans.tags() |> Enum.filter(&(&1.name == "a" and not &1.closing?))
 
-      assert rewrite(source, @page) == comment <> ~s|<base><a href="#{href}">real</a>|
-    end
+    assert rewrite(source, @page) == comment <> ~s|<base><a href="#{target}">real</a>|
   end
 
   test "double-escaped base and link literals neither affect discovery nor change their source" do

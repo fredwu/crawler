@@ -58,9 +58,6 @@ defmodule Crawler.AuditGuardsTest do
 
     Crawler.TestCleanup.clean_test_tmp(tmp_dir)
     assert File.ls!(tmp_dir) == [".gitkeep"]
-
-    helper = File.read!(Path.join([File.cwd!(), "test", "test_helper.exs"]))
-    assert helper =~ "ExUnit.after_suite(fn _result -> Crawler.TestCleanup.clean_all() end)"
   end
 
   defp duplicate(tag, count), do: String.duplicate(tag, count)

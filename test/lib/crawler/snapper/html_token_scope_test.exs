@@ -5,25 +5,16 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
 
   alias Crawler.Parser
 
-  for incomplete <- [
-        "<a href=next",
-        ~s|<a href="next"|,
-        ~s|<a href="next|,
-        "<img src=next.png",
-        ~s|<img src='next.png|,
-        "<base href=/wrong/",
-        ~s|<script src="app.js"|
-      ] do
-    test "#{incomplete} is neither discovered nor rewritten at EOF" do
-      source = unquote(incomplete)
-      assert discovered(source) == []
-      assert rewrite(source, @page) == source
+  # `Crawler.HTMLTokenScopeTest` has the other places where a tag can end early.
+  test "an unfinished tag is neither discovered nor rewritten at EOF" do
+    source = ~s|<a href="next|
+    assert discovered(source) == []
+    assert rewrite(source, @page) == source
 
-      prefix = ~s|<a href="real">Real</a>|
-      target = "http://example.com/blog/real"
-      assert discovered(prefix <> source) == [target]
-      assert rewrite(prefix <> source, @page) == ~s|<a href="#{target}">Real</a>| <> source
-    end
+    prefix = ~s|<a href="real">Real</a>|
+    target = "http://example.com/blog/real"
+    assert discovered(prefix <> source) == [target]
+    assert rewrite(prefix <> source, @page) == ~s|<a href="#{target}">Real</a>| <> source
   end
 
   test "an unfinished base cannot change the preceding real anchor destination" do
@@ -34,26 +25,17 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
     assert rewrite(source, @page) == ~s|<a href="#{target}">Real</a><base href="/wrong/"|
   end
 
-  for prefix <- [
-        "<div><template></div>",
-        "<section><template></section>",
-        "<html><body><template></body></html>",
-        "<svg><foreignObject><template></foreignObject></svg>",
-        ~s|<math><annotation-xml encoding="text/html"><template></annotation-xml></math>|
-      ] do
-    test "#{prefix} keeps its following links and base inert until the template closes" do
-      prefix = unquote(prefix)
+  # `Crawler.HTMLTokenScopeTest` has the other ancestors that cannot close a template.
+  test "links and a base stay inert until their template closes" do
+    inert =
+      ~s|<div><template></div><base href="/wrong/"><a href="next">In</a><img src="wrong.png">|
 
-      inert =
-        prefix <> ~s|<base href="/wrong/"><a href="next">In</a><img src="wrong.png">|
+    source = inert <> ~s|</template><a href="next">Out</a>|
+    target = "http://example.com/blog/next"
 
-      source = inert <> ~s|</template><a href="next">Out</a>|
-      target = "http://example.com/blog/next"
-
-      assert discovered(source) == [target]
-      assert html_base_tags(source) == []
-      assert rewrite(source, @page) == inert <> ~s|</template><a href="#{target}">Out</a>|
-    end
+    assert discovered(source) == [target]
+    assert html_base_tags(source) == []
+    assert rewrite(source, @page) == inert <> ~s|</template><a href="#{target}">Out</a>|
   end
 
   test "malformed ancestor closes cannot expose either nested template's references" do
