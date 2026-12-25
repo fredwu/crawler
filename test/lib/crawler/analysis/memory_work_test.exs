@@ -458,14 +458,14 @@ defmodule Crawler.Analysis.MemoryWorkTest do
   # The reservation of a tag fails before the tag is read.
   quiet_test "a tag of a page is read only when its memory is reserved" do
     value = String.duplicate("&amp;", 2_000)
-    policy = {Crawler.HTMLSpans, :reference_tag_at, 3}
+    policy = {Crawler.HTMLSpans.Util, :reference_tag_at, 3}
 
     for source <- ["<base href='#{value}'>", "<meta name=robots content='#{value}'>"] do
       {:ok, analysis} = Analysis.analyze(source, options(@html))
       budget = analysis.budget
       limit = budget.retained + 300_000
       analysis = %{analysis | budget: %{budget | limit: limit, peak: budget.retained}}
-      :erlang.trace_pattern(policy, true, [:local, :call_count])
+      assert :erlang.trace_pattern(policy, true, [:local, :call_count]) == 1
 
       assert Analysis.occurrences_result(analysis, options(@html)) ==
                {:error, {:limit, :analysis_bytes}}

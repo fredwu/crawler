@@ -41,6 +41,37 @@ jobs:
       - name: Build documentation with warnings as errors
         run: mix docs --warnings-as-errors
 
+  dialyzer:
+    name: Dialyzer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MIX_ENV: dev
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Set up Elixir and dependencies
+        id: setup
+        uses: ./.github/actions/setup
+        with:
+          environments: dev
+          save-cache: 'false'
+      - name: Restore Dialyzer PLTs
+        id: plt-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: _build/dev/dialyxir_*.plt*
+          key: ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.setup.outputs.otp-version }}-elixir-${{ steps.setup.outputs.elixir-version }}-plt-${{ hashFiles('.tool-versions', 'mix.exs', 'mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.setup.outputs.otp-version }}-elixir-${{ steps.setup.outputs.elixir-version }}-plt-
+      - name: Run Dialyzer
+        run: mix dialyzer
+      - name: Save Dialyzer PLTs
+        if: steps.plt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: _build/dev/dialyxir_*.plt*
+          key: ${{ steps.plt-cache.outputs.cache-primary-key }}
+
   # Each partition is a job of its own: the result of a matrix can be a success
   # although one of its jobs was cancelled before it started.
   test-1:
@@ -85,52 +116,33 @@ jobs:
   # The required check. It fails when a gate fails, is cancelled, or is skipped.
   quality:
     name: Quality gates
-    needs: [static, test-1, test-2, test-3]
+    needs: [static, dialyzer, test-1, test-2, test-3]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every gate
         env:
-          RESULTS: ${{ needs.static.result }} ${{ needs.test-1.result }} ${{ needs.test-2.result }} ${{ needs.test-3.result }}
+          RESULTS: ${{ needs.static.result }} ${{ needs.dialyzer.result }} ${{ needs.test-1.result }} ${{ needs.test-2.result }} ${{ needs.test-3.result }}
         run: |
-          printf 'Static checks and tests: %s\n' "$RESULTS"
-          [[ "$RESULTS" == 'success success success success' ]]
+          printf 'Static checks, Dialyzer and tests: %s\n' "$RESULTS"
+          [[ "$RESULTS" == 'success success success success success' ]]
 
   long:
-    name: Dialyzer and ten seeded suites
+    name: Ten seeded suites
     needs: quality
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      MIX_ENV: dev
+      MIX_ENV: test
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Set up Elixir and dependencies
-        id: setup
         uses: ./.github/actions/setup
         with:
-          environments: dev test
-      - name: Restore Dialyzer PLTs
-        id: plt-cache
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: _build/dev/dialyxir_*.plt*
-          key: ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.setup.outputs.otp-version }}-elixir-${{ steps.setup.outputs.elixir-version }}-plt-${{ hashFiles('.tool-versions', 'mix.exs', 'mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-otp-${{ steps.setup.outputs.otp-version }}-elixir-${{ steps.setup.outputs.elixir-version }}-plt-
-      - name: Run Dialyzer
-        run: mix dialyzer
-      - name: Save Dialyzer PLTs
-        if: steps.plt-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: _build/dev/dialyxir_*.plt*
-          key: ${{ steps.plt-cache.outputs.cache-primary-key }}
+          environments: test
       - name: Run ten fresh seeded suites
-        env:
-          MIX_ENV: test
         run: |
           for seed in {1..10}; do
             printf 'Running fresh suite with seed %s\n' "$seed"

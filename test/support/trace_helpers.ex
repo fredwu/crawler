@@ -47,6 +47,19 @@ defmodule Crawler.TraceHelpers do
     if calls == [], do: stop_tracer(tracer)
   end
 
+  @doc "Runs `fun`, and returns its result with the number of calls that it made to one function."
+  def calls_to(module, function, arity, fun) do
+    call = {module, function, arity}
+    count_calls(call)
+
+    try do
+      result = fun.()
+      {result, counted_calls(call)}
+    after
+      stop_counting(call)
+    end
+  end
+
   defp start_tracer do
     tracer = spawn_link(fn -> count_traces(%{}) end)
     assert :erlang.trace(self(), true, [{:tracer, tracer} | @traced]) == 1

@@ -2,9 +2,9 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
   use ExUnit.Case, async: false
 
   import Crawler.ParseHelpers
+  import Crawler.TraceHelpers, only: [calls_to: 4]
 
   alias Crawler.Analysis.Budget
-  alias Crawler.Parser.JsBudgetTraceTest
   alias Crawler.Parser.JsParser.Scanner
   alias Crawler.Parser.ScriptReferences
   alias Crawler.Parser.SourceMap
@@ -66,7 +66,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     scan = js_scan(source)
 
     {result, calls} =
-      JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
+      calls_to(URL, :resolve_result, 3, fn ->
         ScriptReferences.reduce(source, @opts, scan, budget(max_occurrences: 1), [], &collect/3)
       end)
 
@@ -80,7 +80,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     {:ok, b} = Budget.count(budget(max_occurrences: 1), :occurrences)
 
     {result, calls} =
-      JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
+      calls_to(URL, :resolve_result, 3, fn ->
         ScriptReferences.reduce(source, @opts, scan, b, [], &collect/3)
       end)
 
@@ -94,7 +94,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     {:ok, b} = Budget.count(budget(max_occurrences: 1), :occurrences)
 
     {result, calls} =
-      JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
+      calls_to(URL, :resolve_result, 3, fn ->
         ScriptReferences.reduce(source, @opts, scan, b, [], &collect/3)
       end)
 
@@ -107,7 +107,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     scan = js_scan(source)
 
     {result, calls} =
-      JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
+      calls_to(URL, :resolve_result, 3, fn ->
         ScriptReferences.reduce(source, @opts, scan, budget(), [], fn _ref, _acc, _budget ->
           {:error, {:limit, :edits}}
         end)
@@ -151,7 +151,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     scan = js_scan(source)
 
     {{:ok, refs, _}, calls} =
-      JsBudgetTraceTest.calls_to(Scanner, :scan, 2, fn ->
+      calls_to(Scanner, :scan_result, 3, fn ->
         ScriptReferences.reduce(source, @opts, scan, budget(), [], &collect/3)
       end)
 
@@ -165,7 +165,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     scan = js_scan(source)
 
     {result, calls} =
-      JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
+      calls_to(URL, :resolve_result, 3, fn ->
         ScriptReferences.reduce(source, @opts, scan, budget(max_occurrences: 1), [], &collect/3)
       end)
 
@@ -181,7 +181,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     opts = Map.put(@opts, :source_map_regions, %{url => :already_scanned})
 
     {{:ok, [note], b}, calls} =
-      JsBudgetTraceTest.calls_to(
+      calls_to(
         Crawler.ImportMap.JSON,
         :decode_located_result,
         3,
@@ -209,7 +209,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     opts = Map.put(@opts, :source_map_note, nil)
 
     {{:ok, [], _}, calls} =
-      JsBudgetTraceTest.calls_to(SourceMap, :javascript_result, 4, fn ->
+      calls_to(SourceMap, :javascript_result, 4, fn ->
         ScriptReferences.reduce(source, opts, scan, budget(), [], &collect/3)
       end)
 
@@ -223,7 +223,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     opts = Map.put(@opts, :source_map_note, note)
 
     {{:ok, [ref], _}, calls} =
-      JsBudgetTraceTest.calls_to(SourceMap, :javascript_result, 4, fn ->
+      calls_to(SourceMap, :javascript_result, 4, fn ->
         ScriptReferences.reduce(source, opts, scan, b, [], &collect/3)
       end)
 
@@ -237,7 +237,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     scan = js_scan(source)
 
     {{:ok, [_], _}, calls} =
-      JsBudgetTraceTest.calls_to(SourceMap, :javascript_result, 4, fn ->
+      calls_to(SourceMap, :javascript_result, 4, fn ->
         ScriptReferences.reduce(source, @opts, scan, budget(), [], &collect/3)
       end)
 
@@ -257,7 +257,7 @@ defmodule Crawler.Parser.ScriptReferencesBudgetTest do
     opts = Map.put(opts, :source_map_notes, notes)
 
     {{:ok, [ref], _}, calls} =
-      JsBudgetTraceTest.calls_to(URL, :resolve_result, 3, fn ->
+      calls_to(URL, :resolve_result, 3, fn ->
         with {:ok, note, b} <- SourceMap.javascript_result(source, opts, scan, b) do
           ScriptReferences.reduce(
             source,

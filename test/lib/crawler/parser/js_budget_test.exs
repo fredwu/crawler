@@ -155,6 +155,7 @@ defmodule Crawler.Parser.JsBudgetTraceTest do
   use ExUnit.Case, async: false
 
   import Crawler.ParseHelpers
+  import Crawler.TraceHelpers, only: [calls_to: 4]
 
   alias Crawler.Analysis.Budget
   alias Crawler.Parser.JsParser
@@ -170,34 +171,6 @@ defmodule Crawler.Parser.JsBudgetTraceTest do
       max_occurrences: 100,
       max_edits: 100
     })
-  end
-
-  def calls_to(module, function, arity, fun) do
-    owner = self()
-    tracer = spawn(fn -> collect(owner, 0) end)
-    :erlang.trace_pattern({module, function, arity}, true, [:local])
-    :erlang.trace(self(), true, [:call, {:tracer, tracer}])
-
-    try do
-      result = fun.()
-      :erlang.trace(self(), false, [:call])
-      delivered = :erlang.trace_delivered(self())
-      assert_receive {:trace_delivered, _pid, ^delivered}
-      send(tracer, :report)
-      assert_receive {:calls, count}
-      {result, count}
-    after
-      :erlang.trace(self(), false, [:call])
-      :erlang.trace_pattern({module, function, arity}, false, [:local])
-      Process.exit(tracer, :kill)
-    end
-  end
-
-  defp collect(owner, count) do
-    receive do
-      {:trace, _pid, :call, _call} -> collect(owner, count + 1)
-      :report -> send(owner, {:calls, count})
-    end
   end
 
   test "scanner stops before inserting the first comment beyond the cap" do

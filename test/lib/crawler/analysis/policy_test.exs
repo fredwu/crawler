@@ -1152,7 +1152,7 @@ defmodule Crawler.Analysis.SyntheticPictureAndXHTMLBaseTest do
 
     calls = [
       {Crawler.XMLSpans, :analyze_result, 3},
-      {Crawler.HTMLSpans, :tags_result, 3},
+      {Crawler.HTMLSpans, :reduce_tags_result, 5},
       {Crawler.XMLSpans, :resolve_bases_result, 3},
       {Budget, :new, 1}
     ]
@@ -1179,7 +1179,7 @@ defmodule Crawler.Analysis.SyntheticPictureAndXHTMLBaseTest do
 
       assert TraceHelpers.counted_calls({Crawler.XMLSpans, :analyze_result, 3}) == 1
 
-      assert TraceHelpers.counted_calls({Crawler.HTMLSpans, :tags_result, 3}) == 0
+      assert TraceHelpers.counted_calls({Crawler.HTMLSpans, :reduce_tags_result, 5}) == 0
 
       assert TraceHelpers.counted_calls({Crawler.XMLSpans, :resolve_bases_result, 3}) == 1
 

@@ -24,6 +24,7 @@
 
 - Break all module dependency cycles and eliminate `compile-connected` dependency edges.
 - Restructure `README.md` into a concise landing page and split detailed reference and policy documentation into six guides under `guides/`.
+- Make Dialyzer and `--warnings-as-errors` for tests part of the required CI gate, and make every test file pass alone.
 - Eliminate test sleeps, isolate temporary test directories, retire Store test-only routes, and increase test suite parallelism.
 
 ### Fixed

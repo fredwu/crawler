@@ -925,7 +925,7 @@ defmodule Crawler.Analysis.CachedAllocationTest do
     assert {:ok, cached} = Analysis.analyze("plain", opts)
 
     calls = [
-      {Crawler.HTMLSpans, :tags_result, 3},
+      {Crawler.HTMLSpans, :reduce_tags_result, 5},
       {Crawler.XMLSpans, :analyze_result, 3},
       {Crawler.Parser.JsParser.Scanner, :scan_result, 3},
       {Crawler.Parser.CssParser.Scanner, :analyze_result, 3},
