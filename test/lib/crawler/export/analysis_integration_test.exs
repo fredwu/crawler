@@ -1,6 +1,7 @@
 defmodule Crawler.Export.AnalysisIntegrationTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ManifestHelpers
   import Crawler.ParseHelpers
 
   alias Crawler.Analysis
@@ -138,21 +139,6 @@ defmodule Crawler.Export.AnalysisIntegrationTest do
                Analysis.render(analysis, refs, &Manifest.resolve(snapshot, goal, &1))
 
       assert output == ~s|import("https://example.test/child.js");|
-    end
-  end
-
-  defp put_edges(state, source, occurrences) do
-    revision = state.interpretations[source].analysis_revision
-
-    with {:ok, edges} <- Manifest.edges(occurrences, revision),
-         do: Manifest.put_edges(state, source, edges)
-  end
-
-  # The snapshot of every artifact, with the sealed manifest.
-  defp seal(state, epoch, token) do
-    with {:ok, sealed} <- Manifest.seal(state, epoch, token) do
-      targets = for {target, %{outcome: :succeeded}} <- sealed.targets, do: target
-      {:ok, Manifest.snapshot(sealed, targets), sealed}
     end
   end
 

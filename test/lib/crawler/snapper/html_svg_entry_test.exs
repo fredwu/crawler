@@ -4,7 +4,6 @@ defmodule Crawler.Snapper.HTMLSVGEntryTest do
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
   import Crawler.TestHelpers, only: [tmp: 1]
 
-  alias Crawler.Parser
   alias Crawler.Snapper
 
   for {opening, closing} <- [
@@ -20,7 +19,7 @@ defmodule Crawler.Snapper.HTMLSVGEntryTest do
 
       root = tmp("snapshot-svg-entry-math-#{System.unique_integer([:positive])}")
       on_exit(fn -> File.rm_rf(root) end)
-      assert discovered(source) == []
+      assert discovered(source, ["images"]) == []
       assert rewrite(source, @page) == source
       artifact = save(source, root)
       assert File.read!(saved_artifact(root, artifact)) == <<0xEF, 0xBB, 0xBF>> <> source
@@ -46,7 +45,7 @@ defmodule Crawler.Snapper.HTMLSVGEntryTest do
       href = target
       expected = String.replace(source, ~s|href="image.png"|, ~s|href="#{href}"|)
 
-      assert discovered(source) == [target]
+      assert discovered(source, ["images"]) == [target]
       assert rewrite(source, @page) == expected
       artifact = save(source, root)
       assert File.read!(saved_artifact(root, artifact)) == <<0xEF, 0xBB, 0xBF>> <> expected
@@ -61,7 +60,7 @@ defmodule Crawler.Snapper.HTMLSVGEntryTest do
     target = "http://example.com/blog/image.png"
     href = target
 
-    assert discovered(inert <> active) == [target]
+    assert discovered(inert <> active, ["images"]) == [target]
     assert rewrite(inert <> active, @page) == inert <> ~s|<svg><image href="#{href}"/></svg>|
   end
 
@@ -70,7 +69,7 @@ defmodule Crawler.Snapper.HTMLSVGEntryTest do
     source = inert <> ~s|<a href="next">Out</a>|
     target = "http://example.com/blog/next"
     href = target
-    assert discovered(source) == [target]
+    assert discovered(source, ["images"]) == [target]
     assert rewrite(source, @page) == inert <> ~s|<a href="#{href}">Out</a>|
   end
 
@@ -88,26 +87,5 @@ defmodule Crawler.Snapper.HTMLSVGEntryTest do
              })
 
     artifact
-  end
-
-  defp discovered(source) do
-    source
-    |> Parser.parse_links(
-      %{
-        url: @page,
-        referrer_url: @page,
-        content_type: "text/html",
-        html_tag: "a",
-        assets: ["images"],
-        depth: 1,
-        max_depths: 3
-      },
-      fn
-        {_attribute, url}, _opts -> url
-        {"link", _raw, _attribute, url}, _opts -> url
-      end
-    )
-    |> List.flatten()
-    |> Enum.reject(&is_nil/1)
   end
 end

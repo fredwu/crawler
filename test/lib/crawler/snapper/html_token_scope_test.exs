@@ -3,24 +3,24 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
 
   import Crawler.ParseHelpers
 
-  alias Crawler.Parser
+  @assets ["images", "js", "css"]
 
   # `Crawler.HTMLTokenScopeTest` has the other places where a tag can end early.
   test "an unfinished tag is neither discovered nor rewritten at EOF" do
     source = ~s|<a href="next|
-    assert discovered(source) == []
+    assert discovered(source, @assets) == []
     assert rewrite(source, @page) == source
 
     prefix = ~s|<a href="real">Real</a>|
     target = "http://example.com/blog/real"
-    assert discovered(prefix <> source) == [target]
+    assert discovered(prefix <> source, @assets) == [target]
     assert rewrite(prefix <> source, @page) == ~s|<a href="#{target}">Real</a>| <> source
   end
 
   test "an unfinished base cannot change the preceding real anchor destination" do
     source = ~s|<a href="next">Real</a><base href="/wrong/"|
     target = "http://example.com/blog/next"
-    assert discovered(source) == [target]
+    assert discovered(source, @assets) == [target]
     assert html_base_tags(source) == []
     assert rewrite(source, @page) == ~s|<a href="#{target}">Real</a><base href="/wrong/"|
   end
@@ -33,7 +33,7 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
     source = inert <> ~s|</template><a href="next">Out</a>|
     target = "http://example.com/blog/next"
 
-    assert discovered(source) == [target]
+    assert discovered(source, @assets) == [target]
     assert html_base_tags(source) == []
     assert rewrite(source, @page) == inert <> ~s|</template><a href="#{target}">Out</a>|
   end
@@ -46,7 +46,7 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
     source = inert <> ~s|</template><a href="next">Out</a>|
     target = "http://example.com/blog/next"
 
-    assert discovered(source) == [target]
+    assert discovered(source, @assets) == [target]
     assert rewrite(source, @page) == inert <> ~s|</template><a href="#{target}">Out</a>|
   end
 
@@ -57,28 +57,7 @@ defmodule Crawler.Snapper.HTMLTokenScopeTest do
     source = inert <> ~s|<a href="next">Out</a>|
     target = "http://example.com/blog/next"
 
-    assert discovered(source) == [target]
+    assert discovered(source, @assets) == [target]
     assert rewrite(source, @page) == inert <> ~s|<a href="#{target}">Out</a>|
-  end
-
-  defp discovered(source) do
-    source
-    |> Parser.parse_links(
-      %{
-        url: @page,
-        referrer_url: @page,
-        content_type: "text/html",
-        html_tag: "a",
-        assets: ["images", "js", "css"],
-        depth: 1,
-        max_depths: 3
-      },
-      fn
-        {_attribute, url}, _opts -> url
-        {"link", _raw, _attribute, url}, _opts -> url
-      end
-    )
-    |> List.flatten()
-    |> Enum.reject(&is_nil/1)
   end
 end

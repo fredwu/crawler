@@ -4,7 +4,6 @@ defmodule Crawler.Snapper.HTMLForeignEndTest do
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
   import Crawler.TestHelpers, only: [tmp: 1]
 
-  alias Crawler.Parser
   alias Crawler.Snapper
 
   # `Crawler.HTMLForeignEndTest` has the other foreign roots and end tags.
@@ -51,26 +50,5 @@ defmodule Crawler.Snapper.HTMLForeignEndTest do
 
     assert discovered(source) == [target]
     assert rewrite(source, @page) == inert <> ~s|<a href="#{target}">Out</a>|
-  end
-
-  defp discovered(source) do
-    source
-    |> Parser.parse_links(
-      %{
-        url: @page,
-        referrer_url: @page,
-        content_type: "text/html",
-        html_tag: "a",
-        assets: [],
-        depth: 1,
-        max_depths: 3
-      },
-      fn
-        {_attribute, url}, _opts -> url
-        {"link", _raw, _attribute, url}, _opts -> url
-      end
-    )
-    |> List.flatten()
-    |> Enum.reject(&is_nil/1)
   end
 end

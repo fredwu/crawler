@@ -4,6 +4,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
   use ExUnit.Case, async: false
 
   import Crawler.FilesystemHelpers
+  import Crawler.ManifestHelpers
 
   alias Crawler.Analysis
   alias Crawler.Execution
@@ -909,21 +910,6 @@ defmodule Crawler.Export.StagedFinalizerTest do
       assert Manifest.status(c.pipeline.manifest).state == :admitting
       refute File.exists?(Path.join(c.root, "archive"))
     end)
-  end
-
-  defp put_edges(state, source, occurrences) do
-    revision = state.interpretations[source].analysis_revision
-
-    with {:ok, edges} <- Manifest.edges(occurrences, revision),
-         do: Manifest.put_edges(state, source, edges)
-  end
-
-  # The snapshot of every artifact, with the sealed manifest.
-  defp seal(state, epoch, token) do
-    with {:ok, sealed} <- Manifest.seal(state, epoch, token) do
-      targets = for {target, %{outcome: :succeeded}} <- sealed.targets, do: target
-      {:ok, Manifest.snapshot(sealed, targets), sealed}
-    end
   end
 
   defp analyze(source, type, resolver, unavailable \\ 0) do

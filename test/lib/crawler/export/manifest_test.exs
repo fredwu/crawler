@@ -1,6 +1,8 @@
 defmodule Crawler.Export.ManifestTest do
   use ExUnit.Case, async: true
 
+  import Crawler.ManifestHelpers
+
   alias Crawler.Analysis.Occurrence
   alias Crawler.Export.Manifest
   alias Crawler.Export.Paths
@@ -383,21 +385,6 @@ defmodule Crawler.Export.ManifestTest do
 
       assert {:error, :closed_export} =
                Manifest.reserve(state, :archive, :archive, "manifest.json", 1)
-    end
-  end
-
-  defp put_edges(state, source, occurrences) do
-    revision = state.interpretations[source].analysis_revision
-
-    with {:ok, edges} <- Manifest.edges(occurrences, revision),
-         do: Manifest.put_edges(state, source, edges)
-  end
-
-  # The snapshot of every artifact, with the sealed manifest.
-  defp seal(state, epoch, token) do
-    with {:ok, sealed} <- Manifest.seal(state, epoch, token) do
-      targets = for {target, %{outcome: :succeeded}} <- sealed.targets, do: target
-      {:ok, Manifest.snapshot(sealed, targets), sealed}
     end
   end
 

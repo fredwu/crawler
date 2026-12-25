@@ -1,6 +1,8 @@
 defmodule Crawler.ParseHelpers do
   @moduledoc false
 
+  import ExUnit.Assertions
+
   alias Crawler.Analysis.Budget
   alias Crawler.Analysis.DocumentHeaders
   alias Crawler.Charset.Labels
@@ -113,6 +115,15 @@ defmodule Crawler.ParseHelpers do
 
   def js_specs(body, goal \\ :module) do
     body |> js_spans(goal) |> Enum.map(fn {_at, _len, spec} -> spec end) |> Enum.uniq()
+  end
+
+  @doc "Asserts that `./real.js` is the only module that `source` names."
+  def assert_specs(source, goal \\ :script) do
+    assert js_specs(source, goal) == ["./real.js"], source
+    assert [{at, length, "./real.js"}] = js_spans(source, goal)
+    assert binary_part(source, at, length) == "./real.js"
+    {masked, _strings, _comments} = js_scan(source, goal)
+    assert byte_size(masked) == byte_size(source)
   end
 
   def js_call_spans(source, goal, scan \\ nil) do

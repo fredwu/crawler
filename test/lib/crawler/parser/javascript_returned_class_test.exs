@@ -68,12 +68,4 @@ defmodule Crawler.Parser.JavascriptReturnedClassTest do
     source = "var await=4;const text=`${async()=>class{m(){const n=await / 2;#{@real}}}}`;"
     assert_specs(source, :script)
   end
-
-  defp assert_specs(source, goal) do
-    assert js_specs(source, goal) == ["./real.js"], source
-    assert [{at, length, "./real.js"}] = js_spans(source, goal)
-    assert binary_part(source, at, length) == "./real.js"
-    {masked, _strings, _comments} = js_scan(source, goal)
-    assert byte_size(masked) == byte_size(source)
-  end
 end

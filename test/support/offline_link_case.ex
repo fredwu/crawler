@@ -5,7 +5,10 @@ defmodule Crawler.OfflineLinkCase do
 
   import ExUnit.Assertions
 
+  alias Crawler.Parser
   alias Crawler.StandaloneRewriteHelpers
+
+  @page "http://example.com/blog/post"
 
   using do
     quote do
@@ -30,6 +33,28 @@ defmodule Crawler.OfflineLinkCase do
              })
 
     rewritten
+  end
+
+  @doc "The URLs that the anchors and `assets` of `body` lead to, as a crawl finds them."
+  def discovered(body, assets \\ []) do
+    body
+    |> Parser.parse_links(
+      %{
+        url: @page,
+        referrer_url: @page,
+        content_type: "text/html",
+        html_tag: "a",
+        assets: assets,
+        depth: 1,
+        max_depths: 3
+      },
+      fn
+        {_attribute, url}, _opts -> url
+        {"link", _raw, _attribute, url}, _opts -> url
+      end
+    )
+    |> List.flatten()
+    |> Enum.reject(&is_nil/1)
   end
 
   def assert_points(body, _from_url, target_url, fragment \\ "") do

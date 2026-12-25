@@ -2,8 +2,9 @@ defmodule Crawler.ManagedSnapshotHelpers do
   @moduledoc false
 
   import ExUnit.Assertions
+  import ExUnit.Callbacks, only: [on_exit: 1]
   import Crawler.StageHelpers, only: [with_context: 2]
-  import Crawler.TestHelpers, only: [wait: 2]
+  import Crawler.TestHelpers, only: [unique_scope: 1, wait: 2]
 
   alias Crawler.Deadline
   alias Crawler.Execution
@@ -16,6 +17,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   alias Crawler.Options
   alias Crawler.Parser
   alias Crawler.Parser.Prepared
+  alias Crawler.RequestLog
   alias Crawler.StageHelpers
   alias Crawler.Store
   alias Crawler.StoreInspection
@@ -42,6 +44,55 @@ defmodule Crawler.ManagedSnapshotHelpers do
     end
 
     def parse(other), do: Crawler.Parser.parse(other)
+  end
+
+  @doc "The finished archive of `page`, whose targets are each requested once."
+  def export(root, page, source, targets) do
+    File.rmdir!(root)
+    root = root <> "-#{System.pid()}-#{System.unique_integer([:positive])}"
+    requests = RequestLog.new()
+
+    route_key = fn url ->
+      uri = url |> Crawler.URL.canonical() |> URI.parse()
+      URI.to_string(%{uri | query: uri.query || ""})
+    end
+
+    routes =
+      Map.new([{page, source, "text/html"} | targets], fn {url, body, type} ->
+        {route_key.(url), {body, type}}
+      end)
+
+    plug = fn conn ->
+      key = conn |> Plug.Conn.request_url() |> route_key.()
+      RequestLog.record(requests, key)
+      {body, type} = Map.fetch!(routes, key)
+      conn |> Plug.Conn.put_resp_header("content-type", type) |> Plug.Conn.resp(200, body)
+    end
+
+    assert {:ok, opts} =
+             Crawler.crawl(page,
+               scope: unique_scope("managed-snapshot"),
+               save_to: root,
+               store: nil,
+               workers: 1,
+               max_body: 1_048_576,
+               max_analysis_bytes: 16_777_216,
+               max_depths: 3,
+               respect_robots: false,
+               req_options: [plug: plug, retry: false]
+             )
+
+    on_exit(fn ->
+      Crawler.stop(opts)
+      File.rm_rf!(root)
+    end)
+
+    export = ready_export(opts)
+
+    assert RequestLog.frequencies(requests) ==
+             Map.new(routes, fn {url, _} -> {url, 1} end)
+
+    export
   end
 
   def ready_export(opts) do

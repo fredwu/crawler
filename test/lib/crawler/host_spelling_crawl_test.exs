@@ -71,7 +71,7 @@ defmodule Crawler.HostSpellingCrawlTest do
             max_css_pictures: 1_000,
             save_to: root <> "-#{group_index}",
             respect_robots: false,
-            req_options: plug_options(adapter)
+            req_options: Crawler.StubPlug.req_options(adapter)
           )
 
         export = ready_export(opts)
@@ -147,7 +147,7 @@ defmodule Crawler.HostSpellingCrawlTest do
         max_css_pictures: 1_000,
         save_to: root,
         respect_robots: false,
-        req_options: plug_options(adapter)
+        req_options: Crawler.StubPlug.req_options(adapter)
       )
 
     export = ready_export(opts)
@@ -157,28 +157,5 @@ defmodule Crawler.HostSpellingCrawlTest do
     html = read_resource(export, resource_for_url(export, page))
     for link <- invalid, do: assert(html =~ link)
     assert Floki.attribute(Floki.parse_document!(html), "a", "href") == invalid
-  end
-
-  defp plug_options(adapter) do
-    plug =
-      Crawler.StubPlug.new(fn conn ->
-        request =
-          Req.new(
-            url: %URI{
-              scheme: Atom.to_string(conn.scheme),
-              host: conn.host,
-              port: conn.port,
-              path: conn.request_path,
-              query: if(conn.query_string == "", do: nil, else: conn.query_string)
-            },
-            headers: conn.req_headers
-          )
-
-        {_request, response} = adapter.(request)
-        conn = %{conn | resp_headers: Req.get_headers_list(response)}
-        Plug.Conn.send_resp(conn, response.status, response.body || "")
-      end)
-
-    [plug: plug, retry: false]
   end
 end

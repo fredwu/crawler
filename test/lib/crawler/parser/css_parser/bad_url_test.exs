@@ -3,8 +3,6 @@ defmodule Crawler.Parser.CssParser.BadUrlTest do
 
   import Crawler.CssReferenceHelpers
 
-  alias Crawler.Analysis
-
   test "invalid unquoted URL values stay opaque and preserve their original bytes" do
     values =
       [~S|foo(bar.png|, ~S|foo"bar.png|, ~S|foo'bar.png|, "foo bar.png"] ++
@@ -66,30 +64,4 @@ defmodule Crawler.Parser.CssParser.BadUrlTest do
   defp resources(source), do: Enum.map(css_tokens(source), & &1.value)
 
   defp attribute(source), do: ~s|<div style="#{source}"></div>|
-
-  defp render_css(source, value, path, type \\ "text/css") do
-    opts = %{
-      url: "https://example.test/styles/main.css",
-      content_type: type,
-      assets: ["css", "images"]
-    }
-
-    assert {:ok, analysis} = Analysis.analyze(source, opts)
-    assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
-
-    assert {:ok, bound} =
-             Analysis.bind(collection, fn ref ->
-               if ref.source_role == :css and ref.context.html_tag == "link" and
-                    ref.value == value,
-                  do: %{fixture: :css_resource, path: path}
-             end)
-
-    assert {:ok, rendered} =
-             Analysis.render(analysis, bound, fn
-               %{target: %{fixture: :css_resource, path: path}} -> {:local, path}
-               _ref -> :keep
-             end)
-
-    rendered
-  end
 end

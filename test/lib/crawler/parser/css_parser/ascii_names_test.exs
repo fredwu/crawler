@@ -2,10 +2,7 @@ defmodule Crawler.Parser.CssParser.AsciiNamesTest do
   use ExUnit.Case, async: true
 
   import Crawler.CssReferenceHelpers
-
   import Crawler.ParseHelpers
-
-  alias Crawler.Analysis
 
   test "Unicode lookalike function names remain unknown after escape decoding" do
     for name <- ["-webKit-image-set", ~S|-web\212A it-image-set|, "image-ſet", "ＵＲＬ"] do
@@ -57,31 +54,5 @@ defmodule Crawler.Parser.CssParser.AsciiNamesTest do
       assert css_values(source) == []
       assert render_css(source, "theme.css", "saved.css") == source
     end
-  end
-
-  defp render_css(source, value, path) do
-    opts = %{
-      url: "https://example.test/styles/main.css",
-      content_type: "text/css",
-      assets: ["css", "images"]
-    }
-
-    assert {:ok, analysis} = Analysis.analyze(source, opts)
-    assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
-
-    assert {:ok, bound} =
-             Analysis.bind(collection, fn ref ->
-               if ref.source_role == :css and ref.context.html_tag == "link" and
-                    ref.value == value,
-                  do: %{fixture: :css_resource, path: path}
-             end)
-
-    assert {:ok, rendered} =
-             Analysis.render(analysis, bound, fn
-               %{target: %{fixture: :css_resource, path: path}} -> {:local, path}
-               _ref -> :keep
-             end)
-
-    rendered
   end
 end

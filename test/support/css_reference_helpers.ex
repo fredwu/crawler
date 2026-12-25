@@ -1,6 +1,8 @@
 defmodule Crawler.CssReferenceHelpers do
   @moduledoc false
 
+  import ExUnit.Assertions
+
   alias Crawler.Analysis
 
   @base "https://example.test/styles/main.css"
@@ -41,6 +43,29 @@ defmodule Crawler.CssReferenceHelpers do
   @doc "Returns the distinct CSS reference values that discovery emits for `source`."
   def css_values(source, opts \\ []) do
     source |> css_tokens(opts) |> Enum.map(& &1.value) |> Enum.uniq()
+  end
+
+  @doc "Renders `source` with the linked CSS reference `value` saved at `path`."
+  def render_css(source, value, path, type \\ "text/css") do
+    opts = %{url: @base, content_type: type, assets: ["css", "images"]}
+
+    assert {:ok, analysis} = Analysis.analyze(source, opts)
+    assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
+
+    assert {:ok, bound} =
+             Analysis.bind(collection, fn ref ->
+               if ref.source_role == :css and ref.context.html_tag == "link" and
+                    ref.value == value,
+                  do: %{fixture: :css_resource, path: path}
+             end)
+
+    assert {:ok, rendered} =
+             Analysis.render(analysis, bound, fn
+               %{target: %{fixture: :css_resource, path: path}} -> {:local, path}
+               _ref -> :keep
+             end)
+
+    rendered
   end
 
   defp token(%{span: {start, length}, encoding: {:css, quote, closed?}} = occurrence) do

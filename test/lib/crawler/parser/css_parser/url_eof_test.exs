@@ -129,30 +129,4 @@ defmodule Crawler.Parser.CssParser.UrlEofTest do
   end
 
   defp xml_style(source), do: ~s|<style xmlns="http://www.w3.org/1999/xhtml">#{source}</style>|
-
-  defp render_css(source, value, path, type \\ "text/css") do
-    opts = %{
-      url: "https://example.test/styles/main.css",
-      content_type: type,
-      assets: ["css", "images"]
-    }
-
-    assert {:ok, analysis} = Analysis.analyze(source, opts)
-    assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
-
-    assert {:ok, bound} =
-             Analysis.bind(collection, fn ref ->
-               if ref.source_role == :css and ref.context.html_tag == "link" and
-                    ref.value == value,
-                  do: %{fixture: :css_resource, path: path}
-             end)
-
-    assert {:ok, rendered} =
-             Analysis.render(analysis, bound, fn
-               %{target: %{fixture: :css_resource, path: path}} -> {:local, path}
-               _ref -> :keep
-             end)
-
-    rendered
-  end
 end

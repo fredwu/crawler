@@ -75,12 +75,4 @@ defmodule Crawler.Parser.JavascriptAsiTest do
       assert_specs(source, goal)
     end
   end
-
-  defp assert_specs(source, goal) do
-    assert js_specs(source, goal) == ["./real.js"], source
-    assert [{at, length, "./real.js"}] = js_spans(source, goal)
-    assert binary_part(source, at, length) == "./real.js"
-    {masked, _strings, _comments} = js_scan(source, goal)
-    assert byte_size(masked) == byte_size(source)
-  end
 end

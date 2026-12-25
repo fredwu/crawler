@@ -1,11 +1,12 @@
 defmodule Crawler.Parser.DocumentScopeTest do
   use ExUnit.Case, async: true
 
+  import Crawler.PageLinkHelpers
+
   alias Crawler.Linker
   alias Crawler.Parser
   alias Crawler.StandaloneRewriteHelpers
 
-  @page "http://example.com/dir/page"
   @start "http://example.com/start"
   @diagram "http://example.com/diagram.svg"
   @embed "http://example.com/embed.svg"
@@ -608,32 +609,4 @@ defmodule Crawler.Parser.DocumentScopeTest do
       assets: ["css"]
     }
   end
-
-  defp found(source, opts) do
-    source
-    |> Parser.parse_links(page_opts(opts), fn
-      {_, raw, _, url}, link_opts -> link_tuple(raw, url, link_opts)
-      {_, url}, link_opts -> link_tuple(url, url, link_opts)
-    end)
-    |> List.flatten()
-    |> Enum.reject(&is_nil/1)
-  end
-
-  defp link_tuple(raw, url, opts) do
-    {raw, url, opts.html_tag, opts[:javascript_goal], opts.reference_tag}
-  end
-
-  defp page_opts(opts) do
-    Map.merge(%{url: @page, content_type: "text/html", html_tag: "a"}, opts)
-  end
-
-  defp rewrite(source, opts) do
-    opts = page_opts(opts)
-    opts = Map.put_new(opts, :referrer_url, opts.url)
-
-    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts)
-    body
-  end
-
-  defp asset(name), do: "http://example.com/dir/" <> name
 end

@@ -8,7 +8,6 @@ defmodule Crawler.Snapper.HTMLBoundariesTest do
 
   alias Crawler.Charset
   alias Crawler.HTMLSpans
-  alias Crawler.Parser
   alias Crawler.Snapper
 
   # `Crawler.HTMLBoundariesTest` has the other forms of a comment.
@@ -103,26 +102,5 @@ defmodule Crawler.Snapper.HTMLBoundariesTest do
     assert File.read!(saved_artifact(root, page_artifact)) ==
              <<0xEF, 0xBB, 0xBF>> <>
                comment <> script <> ~s|<meta charset="utf-8"><base><a href="#{href}">real</a>|
-  end
-
-  defp discovered(source) do
-    source
-    |> Parser.parse_links(
-      %{
-        url: @page,
-        referrer_url: @page,
-        content_type: "text/html",
-        html_tag: "a",
-        assets: [],
-        depth: 1,
-        max_depths: 3
-      },
-      fn
-        {_attribute, url}, _opts -> url
-        {"link", _raw, _attribute, url}, _opts -> url
-      end
-    )
-    |> List.flatten()
-    |> Enum.reject(&is_nil/1)
   end
 end

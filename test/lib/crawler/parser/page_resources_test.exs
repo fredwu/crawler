@@ -1,10 +1,10 @@
 defmodule Crawler.Parser.PageResourcesTest do
   use ExUnit.Case, async: true
 
-  alias Crawler.Parser
-  alias Crawler.StandaloneRewriteHelpers
+  import Crawler.PageLinkHelpers
 
-  @page "http://example.com/dir/page"
+  alias Crawler.Parser
+
   @start "http://example.com/start"
   @blog "http://example.com/blog/"
 
@@ -113,18 +113,6 @@ defmodule Crawler.Parser.PageResourcesTest do
     assert quiet =~ ~s|background="nope.png"|
   end
 
-  defp found(source, assets) when is_list(assets), do: found(source, %{assets: assets})
-
-  defp found(source, opts) do
-    source
-    |> Parser.parse_links(page_opts(opts), fn
-      {_, raw, _, url}, link_opts -> link_tuple(raw, url, link_opts)
-      {_, url}, link_opts -> link_tuple(url, url, link_opts)
-    end)
-    |> List.flatten()
-    |> Enum.reject(&is_nil/1)
-  end
-
   defp credentials(source, opts) do
     source
     |> Parser.parse_links(page_opts(opts), fn
@@ -139,24 +127,5 @@ defmodule Crawler.Parser.PageResourcesTest do
     {raw, Map.get(opts, :credentials, :include), opts.page_open}
   end
 
-  defp link_tuple(raw, url, opts) do
-    {raw, url, opts.html_tag, opts[:javascript_goal], opts.reference_tag}
-  end
-
-  defp page_opts(opts) do
-    Map.merge(%{url: @page, content_type: "text/html", html_tag: "a"}, opts)
-  end
-
-  defp rewrite(source, assets) when is_list(assets), do: rewrite(source, %{assets: assets})
-
-  defp rewrite(source, opts) do
-    opts = page_opts(opts)
-    opts = Map.put_new(opts, :referrer_url, opts.url)
-
-    assert {:ok, body} = StandaloneRewriteHelpers.replace_links(source, opts)
-    body
-  end
-
-  defp asset(name), do: "http://example.com/dir/" <> name
   defp blog(name), do: @blog <> name
 end

@@ -1,8 +1,6 @@
 defmodule Crawler.Snapper.BaseContextTest do
   use Crawler.OfflineLinkCase, async: true
 
-  alias Crawler.Parser
-
   for container <- ["svg", "math", "template"] do
     test "a base inside #{container} neither sets the live base nor loses its source" do
       container = unquote(container)
@@ -53,26 +51,5 @@ defmodule Crawler.Snapper.BaseContextTest do
     target = "http://example.com/blog/next"
     assert discovered(source) == [target]
     assert rewrite(source, @page) == inactive <> ~s|<a href="#{target}">go</a>|
-  end
-
-  defp discovered(source) do
-    source
-    |> Parser.parse_links(
-      %{
-        url: @page,
-        referrer_url: @page,
-        content_type: "text/html",
-        html_tag: "a",
-        assets: [],
-        depth: 1,
-        max_depths: 3
-      },
-      fn
-        {_attribute, url}, _opts -> url
-        {"link", _raw, _attribute, url}, _opts -> url
-      end
-    )
-    |> List.flatten()
-    |> Enum.reject(&is_nil/1)
   end
 end
