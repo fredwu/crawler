@@ -92,7 +92,8 @@ defmodule Crawler.HTTP.Pools do
       {:noreply, release(state, monitor)}
     else
       state = forget(state, monitor)
-      pools = Map.reject(state.pools, fn {_key, entry} -> entry.pid == pid end)
+      {ended, pools} = Map.split_with(state.pools, fn {_key, entry} -> entry.pid == pid end)
+      Enum.each(ended, fn {_key, entry} -> cancel_timer(entry.idle) end)
       {:noreply, serve(%{state | pools: pools, closing: MapSet.delete(state.closing, pid)})}
     end
   end
@@ -171,6 +172,10 @@ defmodule Crawler.HTTP.Pools do
   end
 
   defp forget(state, monitor) do
+    for {_key, _new, requests} <- state.waiting,
+        %{monitor: ^monitor} = request <- requests,
+        do: cancel_timer(request)
+
     waiting =
       for {key, new, requests} <- state.waiting,
           left = Enum.reject(requests, &(&1.monitor == monitor)),
