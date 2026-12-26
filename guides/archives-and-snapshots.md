@@ -116,6 +116,7 @@ You can call it again after a refusal or after a recovery that was cut off.
 - `:unsupported_record`: Crawler 1.6.0 made the claim.
 - `:incomplete_record`, `:invalid_record` or `:invalid_journal`: the claim is damaged.
 - `:ownership_changed`: a file or directory was replaced, or the volume has another device number since a restart or a new mount.
+- `:promotion_uncertain`: the VM stopped while it published, and the published archive or file is not in its place now.
 
 Then stop all crawls and snapshots that use the parent directory, and delete the claim yourself:
 
@@ -123,7 +124,7 @@ Then stop all crawls and snapshots that use the parent directory, and delete the
 - For a snapshot, delete its directory in `.crawler-fs-claims/resources/.crawler-fs-shared/`. A `\` in that name stands for each `/` of the file path. For a claim of Crawler 1.6.0, delete `.crawler-fs-claims/resources`.
 - Crawler 1.6.0 kept unpublished files in `.crawler-fs-*` directories beside the archive. Delete them too, but keep `.crawler-fs-claims`.
 
-A VM that stops at the start or the end of a save can also leave a directory `.crawler-fs-claims/.crawler-fs-*` (not the file `.crawler-fs-owner`). It holds no path. You can delete it when no crawl or snapshot runs there.
+A VM that stops at the start or the end of a save can also leave a directory with a name `.crawler-fs-*` in `.crawler-fs-claims` or beside it. It holds no path. You can delete it when no crawl or snapshot runs there. Keep the file `.crawler-fs-owner`.
 
 ## URL resolution and analysis pipeline
 
