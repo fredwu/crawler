@@ -56,9 +56,14 @@ defmodule Crawler.Store.Returns do
     end
   end
 
+  @doc """
+  Accepts a return. The caller already has a notice in its mailbox for each reference in
+  the reply, because its producer ended first.
+  """
   def accept(state, token, caller) do
     case state.execution_returns[token] do
       %{caller: ^caller} = record ->
+        noticed = Enum.filter(record.refs, &abandoned?(state, &1, caller))
         state = Enum.reduce(record.refs, state, &adopt_return(&2, &1, caller))
 
         state = %{
@@ -68,10 +73,17 @@ defmodule Crawler.Store.Returns do
             return_producers: index_delete(state.return_producers, record.producer, token)
         }
 
-        {:ok, state}
+        {{:ok, noticed}, state}
 
       _ ->
         {{:error, :stale_return}, state}
+    end
+  end
+
+  defp abandoned?(state, ref, caller) do
+    case Resources.receipt(state.resources, ref) do
+      %{holders: %{^caller => %{status: :abandoned}}} -> true
+      _ -> false
     end
   end
 

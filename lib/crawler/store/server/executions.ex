@@ -80,13 +80,13 @@ defmodule Crawler.Store.Server.Executions do
 
   def handle({:accept_execution_return, token, completion}, {caller, _} = from, state, lease) do
     case handle({:accept_execution_return, token}, from, state, lease) do
-      {:reply, :ok, state} ->
+      {:reply, {:ok, _noticed} = reply, state} ->
         {claim, outcome, origin} = completion
 
         {_completed, state} =
           Completion.complete_worker_claim(state, claim, outcome, origin, caller)
 
-        {:reply, :ok, state}
+        {:reply, reply, state}
 
       reply ->
         reply

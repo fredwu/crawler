@@ -156,6 +156,13 @@ defmodule Crawler.PreparationFailureTest do
     end
   end
 
+  test "a crawl that cannot start leaves no message with its caller" do
+    for url <- ["http://127.0.0.1/", "not a url"] do
+      assert {:error, _reason} = Crawler.crawl(url, allow_private_hosts: false)
+      assert {:messages, []} = Process.info(self(), :messages)
+    end
+  end
+
   test "unsupported preparation payload funding returns a fixed limit and stops an owned queue" do
     for entry <- [:direct, :async] do
       scope = make_ref()

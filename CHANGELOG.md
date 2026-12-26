@@ -67,6 +67,7 @@
 - Keep cookies that have an empty `Domain`, a `Domain` that is the IP address or the public suffix of the host itself, or a name such as `cart[0]`.
 - Do not send a cookie whose value has bytes outside ASCII, such as `city=Zürich`. The HTTP/1 client refuses such a header, so every later request to the site failed.
 - `Crawler.running?/1` stays `true` until the run has settled. It could answer `false` a moment before `Crawler.run_status/1` was terminal.
+- A `Crawler.crawl/2` call that fails at once no longer leaves an internal message in the mailbox of its caller.
 - Correct the documentation against the code: what `Crawler.crawl/2` returns, the fields of `Crawler.run_status/1`, how blocked addresses are reported, which failures are retried, and what a custom `:store` module gets. The archive and storage examples wait for their result, and tests run them as written.
 - The Google Search example uses only documented modules.
 

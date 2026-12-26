@@ -736,13 +736,16 @@ defmodule Crawler.Store.Protocol do
   def end_preparation(server, lease), do: GenServer.call(server, {:end_preparation, lease})
 
   def accept_execution_return(server, token),
-    do: GenServer.call(server, {:accept_execution_return, token})
+    do: accept_return(server, {:accept_execution_return, token})
 
   def accept_execution_return(server, token, {claim, outcome, origin}) do
-    GenServer.call(
-      server,
-      {:accept_execution_return, token, {claim, Outcome.bounded(outcome), origin}}
-    )
+    completion = {claim, Outcome.bounded(outcome), origin}
+    accept_return(server, {:accept_execution_return, token, completion})
+  end
+
+  defp accept_return(server, request) do
+    with {:ok, noticed} <- GenServer.call(server, request),
+         do: flush_return_notifications(noticed)
   end
 
   def discard_execution_return(server, executor) do
