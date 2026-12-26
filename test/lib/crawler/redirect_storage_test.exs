@@ -284,15 +284,16 @@ defmodule Crawler.RedirectStorageTest do
 
     await_idle(opts)
 
+    # The landing page links to itself one step deeper, which is no other job.
     frozen =
-      for _ <- 1..3 do
+      for _ <- 1..2 do
         assert_receive {:frozen_request, target, initial_url, representation}
         {target, initial_url, representation}
       end
 
-    assert length(Enum.uniq_by(frozen, &elem(&1, 0))) == 3
+    assert length(Enum.uniq_by(frozen, &elem(&1, 0))) == 2
 
-    assert Enum.sort(Enum.uniq(Enum.map(frozen, &elem(&1, 1)))) ==
+    assert Enum.sort(Enum.map(frozen, &elem(&1, 1))) ==
              Enum.sort([context.requested, context.landing])
 
     assert length(Enum.uniq_by(frozen, &elem(&1, 2))) == 2

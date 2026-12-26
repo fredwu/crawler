@@ -251,14 +251,13 @@ defmodule Crawler.Frontier.ChargeTest do
     held = three.runs[key].contexts
     assert map_size(held) == 2
 
-    {_key, _representation, {_url, shared, _depth, _own}, _kind} =
+    {_key, _representation, {_url, shared, _own}, _kind} =
       three.jobs[second.id].identity_key
 
     assert :erts_debug.same(shared, elem(held[context], 0))
   end
 
   @own [
-    :depth,
     :style_group,
     :css_revision,
     :document_url,
@@ -291,7 +290,23 @@ defmodule Crawler.Frontier.ChargeTest do
       end
 
     # An option that is not there is not one that is nil.
-    assert {:accepted, _job, _state} = admit.(state, Map.put(context, :depth, nil))
+    assert {:accepted, _job, _state} = admit.(state, Map.put(context, :referrer_url, nil))
+  end
+
+  test "a page that is visited at a smaller depth each time is charged for each visit", c do
+    context = Map.new(1..60, &{&1, "value #{&1}"})
+    representation = make_ref()
+    admit = &admit_to(&1, c, "https://charge.test/one", representation, &2)
+    {:accepted, _job, first} = admit.(Frontier.new(), Map.put(context, :depth, 100))
+    kept = &(8 * :erts_debug.size_shared(&1))
+
+    last =
+      Enum.reduce(99..1//-1, first, fn depth, state ->
+        {:accepted, _job, state} = admit.(state, Map.put(context, :depth, depth))
+        state
+      end)
+
+    assert bytes_of(last) - bytes_of(first) >= kept.(last) - kept.(first)
   end
 
   test "a job is charged for the options of its own", c do

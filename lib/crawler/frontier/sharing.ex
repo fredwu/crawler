@@ -9,8 +9,8 @@ defmodule Crawler.Frontier.Sharing do
   # A job's place in the representation that it shares.
   @sharer_bytes 16
 
-  # The options of an interpretation that differ between the jobs of a run, beside its
-  # depth, which each job has. The others are one context, which the run's jobs share.
+  # The options of an interpretation that differ between the jobs of a run. The others
+  # are one context, which the run's jobs share.
   @own_context [
     :style_group,
     :css_revision,
@@ -23,8 +23,8 @@ defmodule Crawler.Frontier.Sharing do
 
   # The records and index entries that the frontier and the scheduler keep for a
   # job, beside the terms that name it and its payload.
-  @record_bytes 1_792
-  @interpretation_bytes 40
+  @record_bytes 1_832
+  @interpretation_bytes 32
   # The map of a job's own context, beside its entries.
   @own_bytes 40
   # The structs that hold a job's own request and redirect rule.
@@ -33,10 +33,11 @@ defmodule Crawler.Frontier.Sharing do
 
   def sharer_bytes, do: @sharer_bytes
 
+  # The depth of a page is not part of what its job is, so it leaves the interpretation.
   def split_context(%Identity{interpretation: {logical, %{} = context}} = identity) do
+    {depth, context} = Map.pop(context, :depth, :none)
     {own, common} = Map.split(context, @own_context)
-    {depth, common} = Map.pop(common, :depth, :none)
-    %{identity | interpretation: {logical, common, depth, own}}
+    %{identity | interpretation: {logical, common, own}, depth: depth}
   end
 
   def split_context(identity), do: identity
@@ -96,11 +97,10 @@ defmodule Crawler.Frontier.Sharing do
     {run, context + request, copied}
   end
 
-  defp share_interpretation({logical, context, depth, own}, seen) do
+  defp share_interpretation({logical, context, own}, seen) do
     {logical, bytes, seen} = Copies.keep(logical, seen)
     {own, own_bytes, seen} = share_own(own, seen)
-    bytes = @interpretation_bytes + bytes + Copies.bytes(depth) + own_bytes
-    {{logical, context, depth, own}, bytes, seen}
+    {{logical, context, own}, @interpretation_bytes + bytes + own_bytes, seen}
   end
 
   defp share_interpretation(interpretation, seen),
@@ -183,10 +183,10 @@ defmodule Crawler.Frontier.Sharing do
 
   # The jobs of a run that interpret their pages alike hold one context, which
   # the run pays. `contexts` has it, its bytes, and how many active jobs use it.
-  defp share_context(run, %Identity{interpretation: {logical, context, depth, own}} = identity) do
+  defp share_context(run, %Identity{interpretation: {logical, context, own}} = identity) do
     case run.contexts do
       %{^context => {held, _bytes, _jobs}} ->
-        %{identity | interpretation: {logical, held, depth, own}}
+        %{identity | interpretation: {logical, held, own}}
 
       _ ->
         identity
@@ -205,7 +205,7 @@ defmodule Crawler.Frontier.Sharing do
   end
 
   # What a job adds to what the run keeps, and to what its active jobs use.
-  defp context_growth(state, run, %Identity{interpretation: {_logical, context, _depth, _own}}) do
+  defp context_growth(state, run, %Identity{interpretation: {_logical, context, _own}}) do
     case run.contexts do
       %{^context => {_held, bytes, 0}} ->
         {0, bytes}
@@ -223,7 +223,7 @@ defmodule Crawler.Frontier.Sharing do
 
   defp hold_context(
          contexts,
-         %Identity{interpretation: {_logical, context, _depth, _own}},
+         %Identity{interpretation: {_logical, context, _own}},
          bytes
        ),
        do: Map.update(contexts, context, {context, bytes, 1}, &put_elem(&1, 2, elem(&1, 2) + 1))
@@ -231,7 +231,7 @@ defmodule Crawler.Frontier.Sharing do
   defp hold_context(contexts, _identity, _bytes), do: contexts
 
   # Returns the bytes of the context if no other active job uses it.
-  defp leave_context(contexts, %{identity_key: {_run, _rep, {_, context, _, _}, _kind}}) do
+  defp leave_context(contexts, %{identity_key: {_run, _rep, {_, context, _}, _kind}}) do
     {held, bytes, jobs} = Map.fetch!(contexts, context)
     contexts = Map.put(contexts, context, {held, bytes, jobs - 1})
     {contexts, if(jobs == 1, do: bytes, else: 0)}

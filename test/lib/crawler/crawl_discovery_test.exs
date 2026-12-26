@@ -86,9 +86,9 @@ defmodule Crawler.CrawlDiscoveryTest do
 
     assert Enum.frequencies_by(resources, & &1["url"]) == %{
              "#{url}/behavior/dir/page" => 2,
-             "#{url}/behavior/app.js" => 2,
-             "#{url}/behavior/mod.js" => 2,
-             "#{url}/behavior/lib.js" => 2,
+             "#{url}/behavior/app.js" => 1,
+             "#{url}/behavior/mod.js" => 1,
+             "#{url}/behavior/lib.js" => 1,
              "#{url}/behavior/other/next" => 1,
              "#{url}/behavior/search?q=1" => 1
            }
@@ -96,27 +96,17 @@ defmodule Crawler.CrawlDiscoveryTest do
     landing = reference_target(export, page, "#{url}/behavior/dir/page")
     refute landing["id"] == page["id"]
 
+    # The landing page links to the scripts one step deeper than the root page does, and a
+    # deeper visit is no other job. So both pages open the same copy.
     for script <- ["app.js", "mod.js", "lib.js"] do
       script_url = "#{url}/behavior/#{script}"
 
-      variants =
-        for document_resource <- [page, landing] do
-          target = reference_target(export, document_resource, script_url)
-          assert target["content_type"] == "text/html"
-          assert read_resource(export, target) == "/behavior/#{script}"
-          assert_link_opens(export, document_resource, target)
-          target["id"]
-        end
-
-      assert length(Enum.uniq(variants)) == 2
-
-      artifact_ids =
-        resources
-        |> Enum.filter(&(&1["url"] == script_url))
-        |> Enum.map(& &1["id"])
-        |> Enum.sort()
-
-      assert Enum.sort(variants) == artifact_ids
+      for document_resource <- [page, landing] do
+        target = reference_target(export, document_resource, script_url)
+        assert target["content_type"] == "text/html"
+        assert read_resource(export, target) == "/behavior/#{script}"
+        assert_link_opens(export, document_resource, target)
+      end
     end
 
     assert Store.ops_count("links") == 6

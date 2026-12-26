@@ -18,19 +18,20 @@ defmodule Crawler.Frontier.Admission do
     key = Core.run_key(job)
     run = Map.get(state.runs, key, Core.new_run())
     identity = Sharing.split_context(identity)
-    existing = state.identities[Core.identity_key(key, identity, job)]
+    holder = state.identities[Core.identity_key(key, identity, job)]
 
     cond do
       run.retired? ->
         {:error, :stale, state}
 
-      reusable?(state.jobs[existing]) ->
-        {:existing, state.jobs[existing].job.id, state}
+      answers?(state, holder, identity.depth) ->
+        {:existing, holder, state}
 
       Map.has_key?(state.jobs, job.id) ->
         {:error, :job_id_reused, state}
 
       true ->
+        job = %{job | first_visit: first_visit(state, holder, identity.depth)}
         admit_shared(state, Sharing.share(state, run, job, identity, payload), metadata)
     end
   end
@@ -39,7 +40,22 @@ defmodule Crawler.Frontier.Admission do
 
   def identified(state, key, %Identity{} = identity, kind) do
     identity = Sharing.split_context(identity)
-    state.identities[{key, identity.representation, identity.interpretation, kind}]
+    holder = state.identities[{key, identity.representation, identity.interpretation, kind}]
+    if answers?(state, holder, identity.depth), do: holder
+  end
+
+  # What a page links to is one step deeper than the page. So a job answers for a later
+  # visit of its page only when that visit is not at a smaller depth.
+  defp answers?(_state, nil, _depth), do: false
+  defp answers?(state, holder, depth), do: state.jobs[holder].depth <= depth
+
+  defp first_visit(_state, nil, _depth), do: nil
+
+  defp first_visit(state, holder, depth) do
+    case state.jobs[holder].job.first_visit do
+      nil -> {holder, depth}
+      {first, _depth} -> {first, depth}
+    end
   end
 
   def hold(state, key, bytes) do
@@ -132,6 +148,7 @@ defmodule Crawler.Frontier.Admission do
       charge: charge,
       outcome: nil,
       identity_key: identity_key,
+      depth: identity.depth,
       representation_key: representation_key,
       representation_class: identity.representation_class,
       request: shared.request,
@@ -278,7 +295,11 @@ defmodule Crawler.Frontier.Admission do
         do: Map.delete(state.identities, record.identity_key),
         else: state.identities
 
-    identities = Map.put_new(identities, identity_key, id)
+    identities =
+      if answers?(state, identities[identity_key], identity.depth),
+        do: identities,
+        else: Map.put(identities, identity_key, id)
+
     rep_delta = plan.growth - plan.released
 
     run = %{
@@ -293,6 +314,7 @@ defmodule Crawler.Frontier.Admission do
       record
       | job: job,
         identity_key: identity_key,
+        depth: identity.depth,
         representation_key: representation_key,
         representation_class: identity.representation_class,
         request: shared.request,
@@ -382,10 +404,4 @@ defmodule Crawler.Frontier.Admission do
         nil
     end
   end
-
-  defp reusable?(%{status: status}) when status in [:pending, :settled], do: true
-  defp reusable?(%{status: {:running, _claim}}), do: true
-  defp reusable?(%{status: {:waiting, _dependency}}), do: true
-  defp reusable?(%{outcome: %Outcome{}}), do: true
-  defp reusable?(_record), do: false
 end

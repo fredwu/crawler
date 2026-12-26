@@ -31,6 +31,8 @@ defmodule Crawler.Job do
     :representation_id,
     :interpretation_id,
     :source_revision,
+    # The first job of the same identity, and the smaller depth of this one.
+    :first_visit,
     :prepared_request,
     :deadline,
     opts: %{},
@@ -89,7 +91,7 @@ defmodule Crawler.Job do
     @moduledoc false
     @enforce_keys [:representation, :interpretation]
     @derive {Inspect, only: []}
-    defstruct [:representation, :interpretation, representation_class: :prepared]
+    defstruct [:representation, :interpretation, depth: :none, representation_class: :prepared]
   end
 
   defmodule Outcome do

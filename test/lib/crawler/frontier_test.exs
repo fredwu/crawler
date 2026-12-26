@@ -1019,6 +1019,93 @@ defmodule Crawler.FrontierTest do
     assert Map.values(state.representation_counts) == [1]
   end
 
+  describe "the visits of a page at more than one depth" do
+    for state <- [:waiting, :running, :succeeded, :rejected] do
+      test "a deeper visit is a duplicate, and a shallower one is a job of its own, when the job is #{state}",
+           context do
+        {deep, state} = visit(Frontier.new(), context, 3)
+        state = visited(state, deep, unquote(state))
+
+        for depth <- [3, 4, :none] do
+          assert {:existing, id, ^state} = visit(state, context, depth)
+          assert id == deep.id
+        end
+
+        {shallow, state} = visit(state, context, 1)
+        assert shallow.id != deep.id
+        assert shallow.representation_id == deep.representation_id
+        assert {:existing, id, ^state} = visit(state, context, 1)
+        assert id == shallow.id
+        assert {:existing, ^id, ^state} = visit(state, context, 2)
+      end
+    end
+
+    test "each shallower visit counts as an interpretation", context do
+      {_deep, state} = visit(Frontier.new(max_interpretations: 2), context, 3)
+      {_shallow, state} = visit(state, context, 2)
+      assert {:limited, :max_interpretations, _} = visit(state, context, 1)
+      assert {:existing, _, _} = visit(state, context, 3)
+    end
+
+    test "all of them share one page slot", context do
+      {deep, state} = visit(Frontier.new(), context, 3, max_pages: 1)
+      key = Frontier.run_key(deep)
+      {:ok, claim, ^deep, state} = Frontier.claim_target(state, deep.id)
+      {shallow, state} = visit(state, context, 2, max_pages: 1)
+      {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
+      {:ok, state} = Frontier.release(state, claim)
+      assert {:ok, claim, ^shallow, state} = Frontier.claim_target(state, shallow.id)
+      {:ok, state} = Frontier.complete(state, claim, Outcome.new(:succeeded))
+      {:ok, state} = Frontier.release(state, claim)
+      assert %{completed: 1, reserved: 0} = frontier_counts(state, key)
+    end
+
+    test "each one names the first", context do
+      {first, state} = visit(Frontier.new(), context, :none)
+      {second, state} = visit(state, context, 5)
+      {third, _state} = visit(state, context, 2)
+
+      assert [first.first_visit, second.first_visit, third.first_visit] ==
+               [nil, {first.id, 5}, {first.id, 2}]
+    end
+
+    test "a job that is rebound leaves its new identity to a shallower job", context do
+      {shallow, state} = visit(Frontier.new(), context, 1)
+
+      for {depth, holder} <- [{0, :rebound}, {2, :shallow}] do
+        {rebound, state} = admit(state, context, :same, :other, :module)
+        {:ok, state} = Frontier.wait(state, rebound.id, :private)
+        identity = visit_identity(depth)
+        {:ok, _job, state} = Frontier.rebind(state, rebound.id, identity, rebound.opts)
+        held = Frontier.identified(state, Frontier.run_key(rebound), identity, :fetch)
+        assert held == if(holder == :rebound, do: rebound.id, else: shallow.id)
+      end
+    end
+  end
+
+  defp visit(state, context, depth, extra \\ []) do
+    job = job(context, :same, :anonymous, extra)
+
+    with {:accepted, job, state} <- Frontier.admit(state, job, visit_identity(depth), charge()),
+         do: {job, state}
+  end
+
+  defp visit_identity(depth), do: %{identity(:same, :anonymous, :module) | depth: depth}
+
+  defp visited(state, _job, :waiting), do: state
+
+  defp visited(state, job, status) do
+    {:ok, claim, ^job, state} = Frontier.claim_target(state, job.id)
+
+    if status == :running do
+      state
+    else
+      {:ok, state} = Frontier.complete(state, claim, Outcome.new(status))
+      {:ok, state} = Frontier.release(state, claim)
+      state
+    end
+  end
+
   defp queue_fanout(count, context) do
     queues = test_queues(count)
 
