@@ -74,7 +74,7 @@ defmodule Crawler.Store.Authority do
 
   defp work_open?(scope, nil, queue) when is_pid(queue) do
     case :ets.lookup(@table, scope) do
-      [{^scope, _generation, queues}] -> queue in queues and Process.alive?(queue)
+      [{^scope, _generation, queues, _no_jar}] -> queue in queues and Process.alive?(queue)
       _ -> false
     end
   rescue
@@ -89,7 +89,8 @@ defmodule Crawler.Store.Authority do
       {:ok, %{outcome: :open} = run} ->
         generation = State.generation(state, scope)
         remove_superseded_writer(scope, generation)
-        :ets.insert(@table, {scope, generation, Map.keys(run.work)})
+        no_jar = if not is_map_key(state.cookies, scope), do: run.cookie_revision
+        :ets.insert(@table, {scope, generation, Map.keys(run.work), no_jar})
 
       _ ->
         delete(scope)
@@ -109,6 +110,16 @@ defmodule Crawler.Store.Authority do
   defp delete(scope) do
     :ets.delete(@export_writers, scope)
     :ets.delete(@table, scope)
+  end
+
+  @doc "The cookie revision of a run that has no cookie jar, or `nil`."
+  def no_jar(scope, generation) do
+    case :ets.lookup(@table, scope) do
+      [{^scope, ^generation, _queues, revision}] -> revision
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
   end
 
   def put_export_writer(scope, generation, epoch, status) when status in [:open, :closed],
@@ -207,7 +218,7 @@ defmodule Crawler.Store.Authority do
 
   defp lookup(table, scope, generation, queue) do
     case :ets.lookup(table, scope) do
-      [{^scope, ^generation, queues}] ->
+      [{^scope, ^generation, queues, _no_jar}] ->
         is_nil(queue) or (is_pid(queue) and queue in queues and Process.alive?(queue))
 
       _ ->

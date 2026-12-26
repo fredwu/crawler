@@ -141,7 +141,8 @@ defmodule Crawler.Store.State do
     if MapSet.size(scopes) == 0, do: Map.delete(index, queue), else: Map.put(index, queue, scopes)
   end
 
-  defp mark(state, scope),
+  @doc "Has the authority mirror of the scope written before the turn ends."
+  def mark(state, scope),
     do: %{state | authority_dirty: MapSet.put(state.authority_dirty, scope)}
 
   def register_queue(state, scope, queue), do: update_work(state, scope, queue, & &1)

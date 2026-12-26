@@ -441,15 +441,19 @@ defmodule Crawler.Store.Server.Cookies do
 
     state =
       if funded == :ok do
-        %{
-          state
-          | scopes: candidate.scopes,
-            queue_scopes: candidate.queue_scopes,
-            authority_dirty: candidate.authority_dirty,
-            cookies: candidate.cookies,
-            cookie_outcomes: candidate.cookie_outcomes,
-            cookie_bytes: candidate.cookie_bytes
-        }
+        # The mirror tells whether the run has a jar.
+        State.mark(
+          %{
+            state
+            | scopes: candidate.scopes,
+              queue_scopes: candidate.queue_scopes,
+              authority_dirty: candidate.authority_dirty,
+              cookies: candidate.cookies,
+              cookie_outcomes: candidate.cookie_outcomes,
+              cookie_bytes: candidate.cookie_bytes
+          },
+          scope
+        )
       else
         state
       end

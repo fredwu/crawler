@@ -7,6 +7,7 @@ defmodule Crawler.Fetcher.HTTPPort do
 
   alias Crawler.Store
   alias Crawler.Store.Authority
+  alias Crawler.Store.CookieProof
   alias Crawler.Store.CookieProof.Observation
 
   @impl true
@@ -15,8 +16,22 @@ defmodule Crawler.Fetcher.HTTPPort do
       (not is_reference(lease) or Authority.execution_current?(lease, self()))
   end
 
+  # A page can prepare a request for each of its links, and most runs have no jar to
+  # read. So the mirror answers for those.
   @impl true
-  def cookie_snapshot(scope, url, generation, context, expected) do
+  def cookie_snapshot(scope, url, generation, context, :unbound = expected) do
+    lease = Process.get(:crawler_execution_lease)
+    revision = Authority.no_jar(scope, generation)
+
+    if revision && Authority.work_current?(scope, generation, nil, lease),
+      do: {:ok, nil, observation(CookieProof.no_jar(generation, revision))},
+      else: stored_cookies(scope, url, generation, context, expected)
+  end
+
+  def cookie_snapshot(scope, url, generation, context, expected),
+    do: stored_cookies(scope, url, generation, context, expected)
+
+  defp stored_cookies(scope, url, generation, context, expected) do
     with {:ok, jar, observation} <-
            Store.cookie_snapshot(scope, url, generation, context, expected),
          do: {:ok, jar, observation(observation)}

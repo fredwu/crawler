@@ -54,6 +54,12 @@ defmodule Crawler.Store.CookieProof do
     end
   end
 
+  @doc "What `snapshot/6` observes, without an expected proof, in a run that has no jar."
+  def no_jar(generation, revision) do
+    proof = %__MODULE__{generation: generation, cookie_revision: revision}
+    %Observation{proof: proof, verdict: :unproven, effect: :unchanged}
+  end
+
   def save(state, scope, url, headers, generation, context, expected) do
     case bound(state, scope, generation) do
       {:ok, run} when is_nil(scope) ->
