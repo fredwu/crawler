@@ -196,7 +196,7 @@ defmodule Crawler.HTTP.FinchAdapter do
 
   # An address that does not answer leaves time for the next one.
   defp share(left, []), do: left
-  defp share(:infinity, _rest), do: :infinity
+  defp share(left, _rest) when left in [0, :infinity], do: left
   defp share(left, _rest), do: max(div(left, 2), 1)
 
   defp spend(:infinity, _spent), do: :infinity
