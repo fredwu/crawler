@@ -145,10 +145,7 @@ defmodule Crawler.Sitemap.Document.State do
     count = state.entry_count + 1
     bound!(count, state.limits.max_control_entries, :max_control_entries)
     check_periodic_deadline!(state.deadline, count)
-    state = %{state | entry_count: count}
-
-    bound!(byte_size(raw), state.limits.max_control_token_bytes, :max_control_token_bytes)
-    bound!(byte_size(base), state.limits.max_control_token_bytes, :max_control_token_bytes)
+    state = %{state | entry_count: count} |> scalar(byte_size(raw)) |> scalar(byte_size(base))
 
     case resolve_url(raw, base, state) do
       {:ok, url, state, charge} -> state |> put_entry(role, url) |> refund(charge)
@@ -177,6 +174,7 @@ defmodule Crawler.Sitemap.Document.State do
     %{state | tokens: state.tokens + 1, max_token_bytes: max(state.max_token_bytes, bytes)}
   end
 
+  @doc "Checks a text or an address, which a document with a smaller limit cannot have."
   def scalar(state, bytes) do
     bound!(bytes, state.limits.max_control_token_bytes, :max_control_token_bytes)
     %{state | max_token_bytes: max(state.max_token_bytes, bytes)}
@@ -250,8 +248,7 @@ defmodule Crawler.Sitemap.Document.State do
 
   defp new_base_frame(local, value, inherited, state) do
     max_token = state.limits.max_control_token_bytes
-    bound!(byte_size(value), max_token, :max_control_token_bytes)
-    bound!(byte_size(inherited), max_token, :max_control_token_bytes)
+    state = state |> scalar(byte_size(value)) |> scalar(byte_size(inherited))
 
     # The resolved base must fit before it exists.
     state = reserve(state, max_token)
@@ -259,8 +256,7 @@ defmodule Crawler.Sitemap.Document.State do
     {base, state, charge} =
       case resolve_url(value, inherited, state) do
         {:ok, base, state, charge} ->
-          bound!(byte_size(base), max_token, :max_control_token_bytes)
-          {:binary.copy(base), state, charge}
+          {:binary.copy(base), scalar(state, byte_size(base)), charge}
 
         {:skip, state} ->
           {inherited, state, 0}
@@ -271,7 +267,7 @@ defmodule Crawler.Sitemap.Document.State do
 
   defp put_entry(state, role, url) do
     size = byte_size(url)
-    bound!(size, state.limits.max_control_token_bytes, :max_control_token_bytes)
+    state = scalar(state, size)
     budget = budget!(Budget.charge(state.budget, @entry_growth * (@entry_header + size)))
     entries = <<state.entries::binary, code(role), size::32, url::binary>>
     %{state | budget: budget, entries: entries}

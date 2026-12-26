@@ -90,6 +90,27 @@ defmodule Crawler.Sitemap.DocumentTest do
              parse(body, %{max_control_token_bytes: 96})
   end
 
+  test "the largest token of a document includes each base and each resolved address" do
+    for body <- [
+          ~s(<urlset><url><loc>/a</loc></url></urlset>),
+          ~s(<urlset xml:base="/a/longer/base/than/the/address/"></urlset>)
+        ] do
+      assert {:ok, %{stats: %{max_token_bytes: size}}} = parse(body)
+      assert {:ok, _document} = parse(body, %{max_control_token_bytes: size})
+
+      assert {:error, {:limit, :max_control_token_bytes}} =
+               parse(body, %{max_control_token_bytes: size - 1})
+    end
+  end
+
+  test "a root with a longer name than that of a feed is no feed" do
+    for root <- ["feedé", "éfeed", "feed-x", "rssé"] do
+      assert Document.kind("<#{root}><feed/></#{root}>") == :xml
+    end
+
+    assert Document.kind("<feed/>") == :atom
+  end
+
   test "the body, its tokens, and each token and text have exact limits" do
     assert {:error, {:limit, :max_body}} = parse("12345", %{max_body: 4})
 

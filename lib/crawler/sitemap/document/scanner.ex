@@ -8,7 +8,8 @@ defmodule Crawler.Sitemap.Document.Scanner do
 
   @doc """
   The name of the first element, or `nil`. `scan/2` finds the same one first, but has
-  limits, which do not apply before the kind of the document is known.
+  limits, which do not apply before the kind of the document is known. A name with other
+  characters than ASCII is no name of a sitemap or a feed, and is `""`.
   """
   def root(body),
     do: root(body, %{limits: %{max_control_token_bytes: byte_size(body)}})
@@ -33,6 +34,9 @@ defmodule Crawler.Sitemap.Document.Scanner do
       <<"</", _::binary>> ->
         body |> skip(Tokens.tag_size(body, state)) |> root(state)
 
+      <<"<", char, _::binary>> when char >= 128 ->
+        ""
+
       <<"<", rest::binary>> ->
         if Tokens.name_start?(rest), do: name(rest), else: root(rest, state)
 
@@ -45,8 +49,10 @@ defmodule Crawler.Sitemap.Document.Scanner do
   defp skip(body, size), do: Tokens.drop(body, size)
 
   defp name(rest) do
-    {name, _tail} = Tokens.take_name(rest)
-    name
+    case Tokens.take_name(rest) do
+      {_start, <<char, _::binary>>} when char >= 128 -> ""
+      {name, _tail} -> name
+    end
   end
 
   def scan(body, state), do: walk(body, 0, state)
