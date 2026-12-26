@@ -89,6 +89,9 @@ defmodule Crawler.MediaType do
   def xml?(nil), do: false
   def xml?(type), do: normalize(type) in ["application/xml", "text/xml"]
 
+  @doc "A type that a sitemap or a feed can have."
+  def control?(type), do: feed?(type) or xml?(type)
+
   def document_mode(nil), do: nil
 
   def document_mode(type) do

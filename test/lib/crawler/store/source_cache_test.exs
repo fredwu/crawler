@@ -472,7 +472,7 @@ defmodule Crawler.Store.SourceCacheTest do
     assert map_size(entry.analysis.limits) == 11
     {:ok, copy} = Retained.copy_bytes(entry, 8_000_000)
     {:ok, current} = Budget.charge(entry.analysis.allocation.seed, copy)
-    TraceHelpers.count_calls({Crawler.Analysis.Lexical, :run, 4})
+    TraceHelpers.count_calls({Crawler.Analysis.Lexical, :run, 5})
 
     try do
       assert {:ok, rebound} = Analysis.cached_result(entry.analysis, opts, current)
@@ -483,9 +483,9 @@ defmodule Crawler.Store.SourceCacheTest do
                  Analysis.cached_result(entry.analysis, Map.put(opts, name, value - 1), current)
       end
 
-      assert TraceHelpers.counted_calls({Crawler.Analysis.Lexical, :run, 4}) == 0
+      assert TraceHelpers.counted_calls({Crawler.Analysis.Lexical, :run, 5}) == 0
     after
-      TraceHelpers.stop_counting({Crawler.Analysis.Lexical, :run, 4})
+      TraceHelpers.stop_counting({Crawler.Analysis.Lexical, :run, 5})
     end
   end
 

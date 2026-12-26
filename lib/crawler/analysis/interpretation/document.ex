@@ -264,7 +264,7 @@ defmodule Crawler.Analysis.Interpretation.Document do
   end
 
   defp base_href(tag) do
-    not tag.closing? and tag.namespace == :html and
+    tag.namespace == :html and
       not tag.in_template? and not tag.in_shadow_root? and
       List.keyfind(HTMLSpans.policy_attributes(tag), "href", 0)
   end

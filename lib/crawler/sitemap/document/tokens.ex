@@ -1,21 +1,12 @@
 defmodule Crawler.Sitemap.Document.Tokens do
   @moduledoc false
 
-  alias Crawler.Sitemap.Document.Entities
+  alias Crawler.SearchPattern
   alias Crawler.Sitemap.Document.State
 
   @deadline_chunk_bytes 64
-
-  def window(body, state),
-    do: binary_part(body, 0, min(byte_size(body), state.limits.max_control_token_bytes + 2))
-
-  def ensure_window!(body, win, tail, state) do
-    consumed = byte_size(win) - byte_size(tail)
-    State.bound!(consumed, state.limits.max_control_token_bytes, :max_control_token_bytes)
-
-    if tail == "" and byte_size(body) > byte_size(win),
-      do: throw({:document_error, {:limit, :max_control_token_bytes}})
-  end
+  @declaration_marks [">", "[", "]", "\"", "'"]
+  @tag_marks [">", "\"", "'"]
 
   def marker_size(body, marker, state) do
     max_token = state.limits.max_control_token_bytes
@@ -37,21 +28,30 @@ defmodule Crawler.Sitemap.Document.Tokens do
     scan_declaration(body, 0, limit, 0, max_token)
   end
 
-  def tag(body, offset, state) do
-    size = tag_size(body, state.limits.max_control_token_bytes)
-    {state, workspace} = State.reserve_workspace(state, size)
-    candidate = binary_part(body, 0, size)
-    inner = strip_tag_open(candidate)
-    {name, name_rest} = take_name(inner)
-    {attrs, self_closing?} = parse_tag_tail(candidate, name_rest, size, offset, state)
-    {size, name, attrs, self_closing?, state, workspace}
+  @doc """
+  Reads the tag at the start of `body`. Each attribute has its name and its raw value
+  as in the source, and the places of both. The place of a value without quotes is `nil`.
+  """
+  def tag(body, offset, state),
+    do: body |> binary_part(0, tag_size(body, state)) |> read_tag(offset, state)
+
+  @doc "Reads a tag in a workspace that the caller releases."
+  def read_tag(source, offset, state) do
+    size = byte_size(source)
+    state = State.reserve_workspace(state, size)
+    {name, rest} = source |> strip_tag_open() |> take_name()
+    attributes = attributes(rest, offset + size - byte_size(rest), state)
+
+    {%{
+       name: name,
+       attributes: attributes,
+       self_closing?: self_closing_tag?(source),
+       span: {offset, size}
+     }, state}
   end
 
-  def count_tag_attributes(tag_bin, state) do
-    inner = strip_tag_open(tag_bin)
-    {_name, name_rest} = take_name(inner)
-    count_attributes_tail(name_rest, 0, state.limits.max_xml_attributes)
-  end
+  @doc "The attributes at the start of `body`, up to a `>` or `/` in the place of a name."
+  def attributes(body, offset, state), do: read_attributes(body, offset, offset, [], 0, state)
 
   def plain_length(body, max) do
     limit = min(byte_size(body), max + 1)
@@ -120,7 +120,7 @@ defmodule Crawler.Sitemap.Document.Tokens do
   end
 
   defp scan_declaration(body, pos, limit, brackets, max_token) do
-    case :binary.match(body, [">", "[", "]", "\"", "'"], scope: {pos, limit - pos}) do
+    case :binary.match(body, SearchPattern.get(@declaration_marks), scope: {pos, limit - pos}) do
       {at, 1} ->
         handle_declaration_byte(body, at, limit, brackets, max_token)
 
@@ -171,15 +171,6 @@ defmodule Crawler.Sitemap.Document.Tokens do
   defp strip_tag_open(<<"</", rest::binary>>), do: skip_space(rest)
   defp strip_tag_open(<<"<", rest::binary>>), do: skip_space(rest)
 
-  defp parse_tag_tail(_candidate, ">", _size, _offset, _state), do: {[], false}
-  defp parse_tag_tail(_candidate, "/>", _size, _offset, _state), do: {[], true}
-
-  defp parse_tag_tail(candidate, name_rest, size, offset, state) do
-    start = size - byte_size(name_rest)
-    attrs = read_attributes(name_rest, offset + start, [], 0, state)
-    {attrs, self_closing_tag?(candidate)}
-  end
-
   defp self_closing_tag?(candidate) do
     idx = trim_trailing_space_index(candidate, byte_size(candidate) - 1)
     idx >= 1 and :binary.at(candidate, idx) == ?> and :binary.at(candidate, idx - 1) == ?/
@@ -193,7 +184,8 @@ defmodule Crawler.Sitemap.Document.Tokens do
       else: idx
   end
 
-  defp tag_size(body, max_token) do
+  def tag_size(body, state) do
+    max_token = state.limits.max_control_token_bytes
     limit = min(byte_size(body), max_token + 1)
     scan_tag_end(body, 0, limit, max_token)
   end
@@ -204,7 +196,7 @@ defmodule Crawler.Sitemap.Document.Tokens do
   end
 
   defp scan_tag_end(body, pos, limit, max_token) do
-    case :binary.match(body, [">", "\"", "'"], scope: {pos, limit - pos}) do
+    case :binary.match(body, SearchPattern.get(@tag_marks), scope: {pos, limit - pos}) do
       {at, 1} ->
         handle_tag_end_byte(body, at, limit, max_token)
 
@@ -242,7 +234,8 @@ defmodule Crawler.Sitemap.Document.Tokens do
     end
   end
 
-  defp read_attributes(body, offset, acc, count, state) do
+  # `from` is the end of the attribute before, so that an edit can remove the space too.
+  defp read_attributes(body, offset, from, acc, count, state) do
     rest = skip_space(body)
     offset = offset + byte_size(body) - byte_size(rest)
 
@@ -254,80 +247,28 @@ defmodule Crawler.Sitemap.Document.Tokens do
         Enum.reverse(acc)
 
       _ ->
-        read_named_attribute(rest, offset, acc, count, state)
+        case take_name(rest) do
+          {"", _tail} ->
+            read_attributes(drop(rest, 1), offset + 1, from, acc, count, state)
+
+          {name, tail} ->
+            State.bound!(count + 1, state.limits.max_xml_attributes, :max_xml_attributes)
+            {raw, at, next} = value(skip_space(tail), offset + byte_size(rest))
+            finish = offset + byte_size(rest) - byte_size(next)
+            attribute = %{name: name, raw: raw, at: at, span: {from, finish - from}}
+            read_attributes(next, finish, finish, [attribute | acc], count + 1, state)
+        end
     end
   end
 
-  defp read_named_attribute(rest, offset, acc, count, state) do
-    {name, tail} = take_name(rest)
-
-    if name == "" do
-      read_attributes(drop(rest, 1), offset + 1, acc, count, state)
-    else
-      State.bound!(count + 1, state.limits.max_xml_attributes, :max_xml_attributes)
-      after_name = skip_space(tail)
-      read_attribute_value(after_name, name, rest, offset, acc, count, state)
-    end
+  # `stop` is the offset of the end of the tag.
+  defp value(<<"=", rest::binary>>, stop) do
+    body = skip_space(rest)
+    {raw, next, quoted?} = attribute_value(body)
+    {raw, if(quoted?, do: stop - byte_size(body) + 1), next}
   end
 
-  defp read_attribute_value(<<"=", remaining::binary>>, name, rest, offset, acc, count, state) do
-    value_body = skip_space(remaining)
-    at = offset + byte_size(rest) - byte_size(value_body)
-    {raw, next, quoted?} = attribute_value(value_body)
-    span = {at + if(quoted?, do: 1, else: 0), byte_size(raw)}
-    value = Entities.decode(raw)
-    next_at = offset + byte_size(rest) - byte_size(next)
-
-    read_attributes(
-      next,
-      next_at,
-      [{State.downcase_ascii(name), value, span} | acc],
-      count + 1,
-      state
-    )
-  end
-
-  defp read_attribute_value(after_name, name, rest, offset, acc, count, state) do
-    next_at = offset + byte_size(rest) - byte_size(after_name)
-
-    read_attributes(
-      after_name,
-      next_at,
-      [{State.downcase_ascii(name), "", nil} | acc],
-      count + 1,
-      state
-    )
-  end
-
-  defp count_attributes_tail(">", count, _max_attrs), do: count
-  defp count_attributes_tail("/>", count, _max_attrs), do: count
-
-  defp count_attributes_tail(body, count, max_attrs) do
-    case skip_space(body) do
-      <<>> -> count
-      <<byte, _::binary>> when byte in [?>, ?/] -> count
-      rest -> count_named_attribute(rest, count, max_attrs)
-    end
-  end
-
-  defp count_named_attribute(rest, count, max_attrs) do
-    {name, tail} = take_name(rest)
-
-    if name == "" do
-      count_attributes_tail(drop(rest, 1), count, max_attrs)
-    else
-      State.bound!(count + 1, max_attrs, :max_xml_attributes)
-      next = skip_attribute_value(skip_space(tail))
-      count_attributes_tail(next, count + 1, max_attrs)
-    end
-  end
-
-  defp skip_attribute_value(<<"=", remaining::binary>>) do
-    {_raw, next, _quoted?} = attribute_value(skip_space(remaining))
-    next
-  end
-
-  defp skip_attribute_value(after_name), do: after_name
+  defp value(rest, _stop), do: {"", nil, rest}
 
   defp attribute_value(<<quote, rest::binary>>) when quote in [?", ?'] do
     case :binary.match(rest, <<quote>>) do

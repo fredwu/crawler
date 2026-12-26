@@ -16,7 +16,7 @@ defmodule Crawler.Charset.XMLDocumentTest do
       encoded = prefix <> :unicode.characters_to_binary(source, :utf8, {:utf16, endian})
       body = Charset.decode(encoded, %{content_type: "image/svg+xml"})
       assert body == expected
-      assert {:ok, %{tags: [_svg, image, _close]}} = xml_analyze(body)
+      assert {:ok, %{tags: [image]}} = xml_analyze(body)
       assert image.namespace == :svg
       assert hd(image.attributes).decoded == "café.png"
     end

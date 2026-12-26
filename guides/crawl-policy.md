@@ -60,6 +60,9 @@ With `respect_robots: true` (the default):
 - The size of a `robots.txt` file is limited by `:max_analysis_bytes`, of which each byte of the file uses 32. The default accepts 1.2 MiB, with any number and length of lines. A larger file ends the page with `{:error, {:limit, :max_analysis_bytes}}`.
 - Redirects to disallowed URLs are refused.
 - Crawler discovers and crawls sitemaps listed in the seed site's `robots.txt` (sitemap indexes, text lists, and RSS/Atom feeds). Sitemap files do not consume `:max_pages` slots.
+- Crawler also reads a sitemap or a feed that a page links to, when its media type is XML, RSS, Atom, or RDF.
+- A document is a sitemap or a feed when its first element is `urlset`, `sitemapindex`, `rss`, `feed`, or `RDF`. It does not have to be well-formed XML: a raw `&`, a missing end tag, or an unquoted attribute does not hide its addresses. An archive keeps the text of the author.
+- Other XML must be well-formed, and gives no sitemap addresses.
 - Page-level `nofollow`, meta robots directives, and `X-Robots-Tag` headers are honoured.
 
 Set `respect_robots: false` to skip robots checks and avoid fetching `robots.txt`.

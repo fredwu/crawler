@@ -2,23 +2,31 @@ defmodule Crawler.Sitemap.Document.Entities do
   @moduledoc false
 
   def decode(text) when is_binary(text) do
-    case :binary.match(text, "&") do
-      :nomatch -> text
-      {pos, 1} -> text |> decode_from(pos, []) |> IO.iodata_to_binary()
+    if :binary.match(text, "&") == :nomatch,
+      do: text,
+      else: text |> pieces() |> Enum.map_join(&elem(&1, 0))
+  end
+
+  @doc "The decoded pieces of `text`, each with its place and its size in `text`."
+  def pieces(text), do: pieces(text, 0, [])
+
+  defp pieces(text, from, acc) do
+    case :binary.match(text, "&", scope: {from, byte_size(text) - from}) do
+      :nomatch ->
+        text |> literal(from, byte_size(text), acc) |> Enum.reverse()
+
+      {at, 1} ->
+        rest = drop(text, at + 1)
+        {replacement, tail} = decode_entity(rest)
+        size = 1 + byte_size(rest) - byte_size(tail)
+        pieces(text, at + size, [{replacement, at, size} | literal(text, from, at, acc)])
     end
   end
 
-  defp decode_from(text, pos, acc) do
-    acc = if pos > 0, do: [binary_part(text, 0, pos) | acc], else: acc
-    rest = drop(text, pos + 1)
-    {replacement, tail} = decode_entity(rest)
-    acc = [replacement | acc]
+  defp literal(_text, at, at, acc), do: acc
 
-    case :binary.match(tail, "&") do
-      :nomatch -> Enum.reverse([tail | acc])
-      {next_pos, 1} -> decode_from(tail, next_pos, acc)
-    end
-  end
+  defp literal(text, from, to, acc),
+    do: [{binary_part(text, from, to - from), from, to - from} | acc]
 
   defp decode_entity(<<"amp;", tail::binary>>), do: {"&", tail}
   defp decode_entity(<<"lt;", tail::binary>>), do: {"<", tail}

@@ -165,9 +165,6 @@ defmodule Crawler.Analysis.Regions do
 
     tags
     |> Enum.reduce_while({acc, children}, fn
-      %{closing?: true}, state ->
-        {:cont, state}
-
       %{in_template?: true}, state ->
         {:cont, state}
 
@@ -209,9 +206,6 @@ defmodule Crawler.Analysis.Regions do
 
     tags
     |> Enum.reduce_while({acc, children}, fn
-      %{closing?: true}, state ->
-        {:cont, state}
-
       %{in_template?: true}, state ->
         {:cont, state}
 

@@ -185,7 +185,6 @@ defmodule Crawler.Analysis.Render.Structural do
   defp region_base_edits(region, documents, base_cache, xhtml?) do
     if Map.get(documents, region.id, false) do
       for tag <- cached_base_tags(region, base_cache),
-          not tag.closing?,
           not tag.in_template?,
           attr <- tag.attributes,
           neutralized_base?(region, tag, attr, xhtml?),
@@ -359,7 +358,7 @@ defmodule Crawler.Analysis.Render.Structural do
   end
 
   defp active_html_base_attribute(tag, kind) do
-    if tag.name == "base" and not tag.closing? and not tag.in_template?,
+    if tag.name == "base" and not tag.in_template?,
       do: Enum.find(tag.attributes, &html_base_attribute?(tag, &1, kind))
   end
 
@@ -375,7 +374,7 @@ defmodule Crawler.Analysis.Render.Structural do
 
   defp document_base?(region, base_cache, xhtml?) do
     Enum.any?(cached_base_tags(region, base_cache), fn tag ->
-      not tag.closing? and not tag.in_template? and
+      not tag.in_template? and
         Enum.any?(tag.attributes, &neutralized_base?(region, tag, &1, xhtml?))
     end)
   end

@@ -105,7 +105,7 @@ defmodule Crawler.Analysis.FoundationTest do
     assert output ==
              ~s|<script xmlns="http://www.w3.org/1999/xhtml" type="module">import "./local.js?a=1&amp;b=2<![CDATA[]]>";</script>|
 
-    assert {:ok, %{tags: [tag, _close]}} = xml_analyze(output)
+    assert {:ok, %{tags: [tag]}} = xml_analyze(output)
     assert tag.content == ~s|import "./local.js?a=1&b=2";|
   end
 
@@ -116,7 +116,7 @@ defmodule Crawler.Analysis.FoundationTest do
     opts = Map.put(@opts, :content_type, "application/xhtml+xml")
     {analysis, refs} = analyze(source, opts)
     assert {:ok, output} = local(analysis, refs, fn _ -> "/saved/a]]>b.js" end)
-    assert {:ok, %{tags: [tag, _close]}} = xml_analyze(output)
+    assert {:ok, %{tags: [tag]}} = xml_analyze(output)
     assert tag.content =~ ~S|/saved/a]]>b.js|
     assert output =~ "]]]]><![CDATA[>"
   end

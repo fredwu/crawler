@@ -414,7 +414,7 @@ defmodule Crawler.Fetcher.Pipeline do
                                                                           restore ->
       with {:ok, receipt, seed, pipeline} <- reserve_analysis(opts, budget, pipeline, attempt) do
         body
-        |> Analysis.analyze(opts, seed)
+        |> Analysis.analyze_page(opts, seed)
         |> candidate(opts, receipt, seed, pipeline, restore)
       end
     end)

@@ -1,433 +1,296 @@
 defmodule Crawler.Sitemap.Document.Prose do
   @moduledoc false
 
+  # The content of an element that has a text, not other elements. `nested` has the
+  # open elements in it with their depth, and starts with the element itself:
+  # `{name, depth, scope, charge}`.
+
+  alias Crawler.SearchPattern
   alias Crawler.Sitemap.Document.Entities
+  alias Crawler.Sitemap.Document.References
   alias Crawler.Sitemap.Document.State
   alias Crawler.Sitemap.Document.Tokens
 
-  @initial_flags %{no_cdata_close?: false, no_comment_close?: false, no_pi_close?: false}
+  @instruction_marks ["?>", "</", "\"", "'"]
+  @tag_marks [">", "<", "\"", "'"]
+  @unclosed %{"]]>" => false, "-->" => false, "?>" => false}
 
-  def read_text(<<"</", _::binary>> = rest, state, _depth), do: {"", rest, state}
-  def read_text(<<>>, state, _depth), do: {"", "", state}
+  @doc """
+  Reads the text up to the next end tag. `state.window_end` is the end of `body` in the
+  document. The caller releases what the text reserved.
+  """
+  def read(body, %{depth: depth}, scope, state),
+    do: read_text(body, state, [{nil, depth, scope, 0}], [], false)
 
-  def read_text(body, state, depth) do
-    case body do
-      <<"<", _::binary>> ->
-        read_text_loop(body, state, depth, [], [], false)
-
-      _ ->
-        n = Tokens.scan_plain_length(body, state.deadline)
-        rest = Tokens.drop(body, n)
-        chunk = binary_part(body, 0, n)
-        state = State.token(state, n)
-        finish_or_continue_text(rest, chunk, state, depth)
-    end
+  @doc "Skips the content and the end tag, which are read for their limits and references."
+  def skip(body, %{local: local, depth: depth}, scope, state) do
+    field = %{local: local, open: 1, unclosed: @unclosed}
+    {rest, state} = skip_field(body, field, [{nil, depth, scope, 0}], state)
+    {"", rest, state}
   end
 
-  def skip_prose(body, local, state, base_depth) do
-    skip_prose_loop(body, local, 1, state, base_depth, [], @initial_flags)
-  end
-
-  defp finish_or_continue_text(<<"</", _::binary>> = rest, chunk, state, _depth) do
-    value = chunk |> Entities.decode() |> String.trim()
-    {value, rest, state}
-  end
-
-  defp finish_or_continue_text(<<>>, chunk, state, _depth) do
-    value = chunk |> Entities.decode() |> String.trim()
-    {value, "", state}
-  end
-
-  defp finish_or_continue_text(rest, chunk, state, depth) do
-    read_text_loop(rest, state, depth, [], [{:text, chunk}], false)
-  end
-
-  defp read_text_loop(<<"</", _::binary>> = rest, state, _depth, _stack, parts, _no_pi?),
+  # `no_pi?` tells that no instruction ends after this place.
+  defp read_text(<<"</", _::binary>> = rest, state, _nested, parts, _no_pi?),
     do: {join_text(parts), rest, state}
 
-  defp read_text_loop(<<>>, state, _depth, _stack, parts, _no_pi?),
-    do: {join_text(parts), "", state}
+  defp read_text(<<>>, state, _nested, parts, _no_pi?), do: {join_text(parts), "", state}
 
-  defp read_text_loop(<<"<?", rest::binary>>, state, depth, stack, parts, true) do
-    State.check_periodic_deadline!(state.deadline, state.tokens)
-    state = State.token(state, 2)
-    read_text_loop(rest, state, depth, stack, [{:text, "<?"} | parts], true)
-  end
-
-  defp read_text_loop(<<"<?", rest::binary>>, state, depth, stack, parts, false) do
-    State.check_periodic_deadline!(state.deadline, state.tokens)
-
-    case :binary.match(rest, "?>") do
-      {at, 2} ->
-        size = 2 + at + 2
-        state = State.token(state, size)
-        read_text_loop(Tokens.drop(rest, at + 2), state, depth, stack, parts, false)
-
-      :nomatch ->
-        state = State.token(state, 2)
-        read_text_loop(rest, state, depth, stack, [{:text, "<?"} | parts], true)
-    end
-  end
-
-  defp read_text_loop(
-         <<"<![CDATA[", rest::binary>> = body,
-         state,
-         depth,
-         stack,
-         parts,
-         no_pi?
-       ) do
-    State.check_periodic_deadline!(state.deadline, state.tokens)
-
-    case :binary.match(rest, "]]>") do
-      {at, 3} ->
-        inner = binary_part(rest, 0, at)
-        size = 9 + at + 3
-        state = State.token(state, size)
-        tail = Tokens.drop(rest, at + 3)
-        read_text_loop(tail, state, depth, stack, [{:raw, inner} | parts], no_pi?)
-
-      :nomatch ->
-        state = account_unclosed_tail(Tokens.drop(body, 2), State.token(state, 2), depth, stack)
-        {join_text([{:raw, rest} | parts]), "", state}
-    end
-  end
-
-  defp read_text_loop(<<"<!--", rest::binary>> = body, state, depth, stack, parts, no_pi?) do
-    State.check_periodic_deadline!(state.deadline, state.tokens)
-
-    case :binary.match(rest, "-->") do
-      {at, 3} ->
-        size = 4 + at + 3
-        state = State.token(state, size)
-        read_text_loop(Tokens.drop(rest, at + 3), state, depth, stack, parts, no_pi?)
-
-      :nomatch ->
-        state = account_unclosed_tail(Tokens.drop(body, 2), State.token(state, 2), depth, stack)
-        {join_text(parts), "", state}
-    end
-  end
-
-  defp read_text_loop(<<"<", rest::binary>> = body, state, depth, stack, parts, no_pi?) do
-    State.check_periodic_deadline!(state.deadline, state.tokens)
-    read_text_tag(body, rest, state, depth, stack, parts, no_pi?)
-  end
-
-  defp read_text_loop(body, state, depth, stack, parts, no_pi?) do
-    State.check_periodic_deadline!(state.deadline, state.tokens)
-    n = Tokens.scan_plain_length(body, state.deadline)
-    chunk = binary_part(body, 0, n)
-    state = State.token(state, n)
-    read_text_loop(Tokens.drop(body, n), state, depth, stack, [{:text, chunk} | parts], no_pi?)
-  end
-
-  defp read_text_tag(body, rest, state, depth, stack, parts, no_pi?) do
-    case tag_boundary(rest, "") do
-      {:tag, name, tail, self_closing?} ->
-        size = byte_size(body) - byte_size(tail)
-        tag_bin = binary_part(body, 0, size)
-
-        if :binary.match(tag_bin, "</") == :nomatch do
-          {state, stack} = account_nested_tag(tag_bin, name, self_closing?, state, depth, stack)
-          read_text_loop(tail, state, depth, stack, [{:text, tag_bin} | parts], no_pi?)
-        else
-          state = State.token(state, 1)
-          read_text_loop(rest, state, depth, stack, [{:text, "<"} | parts], no_pi?)
-        end
-
-      :text ->
-        state = State.token(state, 1)
-        read_text_loop(rest, state, depth, stack, [{:text, "<"} | parts], no_pi?)
-    end
-  end
-
-  defp account_unclosed_tail(<<>>, state, _depth, _stack), do: state
-
-  defp account_unclosed_tail(body, state, depth, stack) do
+  defp read_text(body, state, nested, parts, no_pi?) do
     State.check_periodic_deadline!(state.deadline, state.tokens)
 
     case body do
-      <<"<!--", _::binary>> ->
-        account_unclosed_marker(body, "-->", state, depth, stack)
+      <<"<?", rest::binary>> ->
+        read_instruction(rest, state, nested, parts, no_pi?)
 
-      <<"<![CDATA[", _::binary>> ->
-        account_unclosed_marker(body, "]]>", state, depth, stack)
+      <<"<![CDATA[", rest::binary>> ->
+        case :binary.match(rest, "]]>") do
+          {at, 3} ->
+            parts = [{:raw, binary_part(rest, 0, at)} | parts]
+            read_text(Tokens.drop(rest, at + 3), take(state, at + 12), nested, parts, no_pi?)
 
-      <<"<?", _::binary>> ->
-        account_unclosed_marker(body, "?>", state, depth, stack)
+          :nomatch ->
+            state = State.reserve_text(state, byte_size(rest))
+            {join_text([{:raw, rest} | parts]), "", skip_unclosed(body, state, nested)}
+        end
 
-      <<"</", rest::binary>> ->
-        account_unclosed_close(body, rest, state, depth, stack)
+      <<"<!--", rest::binary>> ->
+        case :binary.match(rest, "-->") do
+          {at, 3} ->
+            read_text(
+              Tokens.drop(rest, at + 3),
+              State.token(state, at + 7),
+              nested,
+              parts,
+              no_pi?
+            )
+
+          :nomatch ->
+            {join_text(parts), "", skip_unclosed(body, state, nested)}
+        end
 
       <<"<", rest::binary>> ->
-        account_unclosed_open(body, rest, state, depth, stack)
+        read_text_tag(body, rest, state, nested, parts, no_pi?)
 
       _ ->
-        size = Tokens.plain_length(body, state.limits.max_control_token_bytes)
-        account_unclosed_tail(Tokens.drop(body, size), State.token(state, size), depth, stack)
+        size = Tokens.scan_plain_length(body, state.deadline)
+        parts = [{:text, binary_part(body, 0, size)} | parts]
+        read_text(Tokens.drop(body, size), take(state, size), nested, parts, no_pi?)
     end
   end
 
-  defp account_unclosed_marker(body, marker, state, depth, stack) do
-    case :binary.match(body, marker) do
-      {at, n} ->
-        size = at + n
-        account_unclosed_tail(Tokens.drop(body, size), State.token(state, size), depth, stack)
+  defp read_instruction(rest, state, nested, parts, no_pi?) do
+    case if(no_pi?, do: :nomatch, else: :binary.match(rest, "?>")) do
+      {at, 2} ->
+        read_text(Tokens.drop(rest, at + 2), State.token(state, at + 4), nested, parts, false)
 
       :nomatch ->
-        account_unclosed_tail(Tokens.drop(body, 2), State.token(state, 2), depth, stack)
+        read_text(rest, take(state, 2), nested, [{:text, "<?"} | parts], true)
     end
   end
 
-  defp account_unclosed_close(body, rest, state, depth, stack) do
+  defp read_text_tag(body, rest, state, nested, parts, no_pi?) do
+    with {:tag, _name, tail, self_closing?} <- tag_boundary(rest, ""),
+         source = binary_part(body, 0, byte_size(body) - byte_size(tail)),
+         :nomatch <- :binary.match(source, "</") do
+      {state, nested} = open_nested(body, source, self_closing?, state, nested)
+      state = State.reserve_text(state, byte_size(source))
+      read_text(tail, state, nested, [{:text, source} | parts], no_pi?)
+    else
+      _text -> read_text(rest, take(state, 1), nested, [{:text, "<"} | parts], no_pi?)
+    end
+  end
+
+  # The text and its parts stay until the element ends.
+  defp take(state, size), do: state |> State.token(size) |> State.reserve_text(size)
+
+  # What follows an open comment or CDATA mark has no references, but has limits.
+  defp skip_unclosed(<<_mark::binary-size(2), rest::binary>>, state, nested) do
+    nested = Enum.map(nested, fn {name, depth, _scope, charge} -> {name, depth, nil, charge} end)
+    account_unclosed(rest, State.token(state, 2), nested)
+  end
+
+  defp account_unclosed(<<>>, state, _nested), do: state
+
+  defp account_unclosed(body, state, nested) do
+    State.check_periodic_deadline!(state.deadline, state.tokens)
+
+    case body do
+      <<"<!--", _::binary>> -> account_marker(body, "-->", state, nested)
+      <<"<![CDATA[", _::binary>> -> account_marker(body, "]]>", state, nested)
+      <<"<?", _::binary>> -> account_marker(body, "?>", state, nested)
+      <<"</", rest::binary>> -> account_close(body, rest, state, nested)
+      <<"<", rest::binary>> -> account_open(body, rest, state, nested)
+      _ -> account(body, Tokens.plain_length(body, token_bytes(state)), state, nested)
+    end
+  end
+
+  defp account(body, size, state, nested),
+    do: account_unclosed(Tokens.drop(body, size), State.token(state, size), nested)
+
+  defp account_marker(body, marker, state, nested) do
+    case :binary.match(body, marker) do
+      {at, size} -> account(body, at + size, state, nested)
+      :nomatch -> account(body, 2, state, nested)
+    end
+  end
+
+  defp account_close(body, rest, state, nested) do
     {name, _} = Tokens.take_name(rest)
 
     case :binary.match(rest, [">", "<"]) do
-      {n, 1} ->
-        closing? = :binary.at(rest, n) == ?>
-        size = n + 2 + if(closing?, do: 1, else: 0)
-        stack = pop_nested_stack(stack, name)
-        account_unclosed_tail(Tokens.drop(body, size), State.token(state, size), depth, stack)
+      {at, 1} ->
+        size = at + 2 + if(:binary.at(rest, at) == ?>, do: 1, else: 0)
+        {state, nested} = close_nested(state, nested, name)
+        account(body, size, state, nested)
 
       :nomatch ->
         State.token(state, byte_size(body))
     end
   end
 
-  defp account_unclosed_open(body, rest, state, depth, stack) do
+  defp account_open(body, rest, state, nested) do
     case tag_boundary(rest, "") do
-      {:tag, name, tail, self_closing?} ->
-        size = byte_size(body) - byte_size(tail)
-        tag_bin = binary_part(body, 0, size)
-        {state, stack} = account_nested_tag(tag_bin, name, self_closing?, state, depth, stack)
-        account_unclosed_tail(tail, state, depth, stack)
+      {:tag, _name, tail, self_closing?} ->
+        source = binary_part(body, 0, byte_size(body) - byte_size(tail))
+        {state, nested} = open_nested(body, source, self_closing?, state, nested)
+        account_unclosed(tail, state, nested)
 
       :text ->
-        account_unclosed_tail(rest, State.token(state, 1), depth, stack)
+        account(body, 1, state, nested)
     end
   end
 
-  defp skip_prose_loop(rest, _local, 0, state, _base_depth, _stack, _flags), do: {rest, state}
+  defp token_bytes(state), do: state.limits.max_control_token_bytes
 
-  defp skip_prose_loop(<<>>, _local, _prose_depth, state, _base_depth, _stack, _flags),
-    do: {<<>>, state}
+  # `field.open` counts the elements with the name of the field that are open.
+  defp skip_field(rest, %{open: 0}, _nested, state), do: {rest, state}
+  defp skip_field(<<>>, _field, _nested, state), do: {<<>>, state}
 
-  defp skip_prose_loop(body, local, prose_depth, state, base_depth, stack, flags) do
+  defp skip_field(body, field, nested, state) do
     State.check_periodic_deadline!(state.deadline, state.tokens)
 
     case body do
-      <<"<![CDATA[", rest::binary>> ->
-        skip_prose_marked(
-          rest,
-          9,
-          "]]>",
-          :no_cdata_close?,
-          local,
-          prose_depth,
-          state,
-          base_depth,
-          stack,
-          flags
-        )
-
-      <<"<!--", rest::binary>> ->
-        skip_prose_marked(
-          rest,
-          4,
-          "-->",
-          :no_comment_close?,
-          local,
-          prose_depth,
-          state,
-          base_depth,
-          stack,
-          flags
-        )
-
-      <<"<?", rest::binary>> ->
-        skip_prose_pi(body, rest, local, prose_depth, state, base_depth, stack, flags)
-
-      <<"</", rest::binary>> ->
-        skip_prose_close(body, rest, local, prose_depth, state, base_depth, stack, flags)
-
-      <<"<", rest::binary>> ->
-        skip_prose_open(body, rest, local, prose_depth, state, base_depth, stack, flags)
-
-      _ ->
-        n = Tokens.scan_plain_length(body, state.deadline)
-        state = State.token(state, n)
-        skip_prose_loop(Tokens.drop(body, n), local, prose_depth, state, base_depth, stack, flags)
+      <<"<![CDATA[", _::binary>> -> skip_marked(body, 9, "]]>", field, nested, state)
+      <<"<!--", _::binary>> -> skip_marked(body, 4, "-->", field, nested, state)
+      <<"<?", rest::binary>> -> skip_instruction(body, rest, field, nested, state)
+      <<"</", rest::binary>> -> skip_close(body, rest, field, nested, state)
+      <<"<", rest::binary>> -> skip_open(body, rest, field, nested, state)
+      _ -> skip_text(body, Tokens.scan_plain_length(body, state.deadline), field, nested, state)
     end
   end
 
-  defp skip_prose_marked(
-         rest,
-         open_size,
-         marker,
-         flag_key,
-         local,
-         prose_depth,
-         state,
-         base_depth,
-         stack,
-         flags
-       ) do
-    if Map.fetch!(flags, flag_key) do
-      state = State.token(state, open_size)
-      skip_prose_loop(rest, local, prose_depth, state, base_depth, stack, flags)
-    else
-      match_prose_marker(
-        rest,
-        open_size,
-        marker,
-        flag_key,
-        local,
-        prose_depth,
-        state,
-        base_depth,
-        stack,
-        flags
-      )
-    end
+  defp skip_token(body, size, field, nested, state),
+    do: skip_field(Tokens.drop(body, size), field, nested, State.token(state, size))
+
+  defp skip_text(body, size, field, nested, state) do
+    state = keep_text(body, {0, size}, :xml_text, nested, state)
+    skip_token(body, size, field, nested, state)
   end
 
-  defp match_prose_marker(
-         rest,
-         open_size,
-         marker,
-         flag_key,
-         local,
-         prose_depth,
-         state,
-         base_depth,
-         stack,
-         flags
-       ) do
-    case :binary.match(rest, marker) do
-      {at, marker_size} ->
-        size = open_size + at + marker_size
-        tail = Tokens.drop(rest, at + marker_size)
-        state = State.token(state, size)
-        skip_prose_loop(tail, local, prose_depth, state, base_depth, stack, flags)
+  defp keep_text(body, {from, size}, kind, [{_name, _depth, scope, _charge} | _], state) do
+    at = place(state, body) + from
+    References.text(state, scope, binary_part(body, from, size), at, kind)
+  end
+
+  # A mark that does not end before the window ends is a text.
+  defp skip_marked(body, open_size, marker, field, nested, state) do
+    found =
+      if field.unclosed[marker],
+        do: :nomatch,
+        else: :binary.match(body, marker, scope: {open_size, byte_size(body) - open_size})
+
+    case found do
+      {at, size} when marker == "]]>" ->
+        state = keep_text(body, {open_size, at - open_size}, :xml_cdata, nested, state)
+        skip_token(body, at + size, field, nested, state)
+
+      {at, size} ->
+        skip_token(body, at + size, field, nested, state)
 
       :nomatch ->
-        state = State.token(state, open_size)
-        flags = Map.put(flags, flag_key, true)
-        skip_prose_loop(rest, local, prose_depth, state, base_depth, stack, flags)
+        skip_token(body, open_size, unclosed(field, marker), nested, state)
     end
   end
 
-  defp skip_prose_pi(body, rest, local, prose_depth, state, base_depth, stack, flags) do
-    if flags.no_pi_close? do
-      state = State.token(state, 2)
-      skip_prose_loop(rest, local, prose_depth, state, base_depth, stack, flags)
-    else
-      scan_prose_pi(body, rest, local, prose_depth, state, base_depth, stack, flags)
+  defp unclosed(field, marker), do: put_in(field.unclosed[marker], true)
+
+  defp skip_instruction(body, rest, field, nested, state) do
+    cond do
+      field.unclosed["?>"] ->
+        skip_token(body, 2, field, nested, state)
+
+      :binary.match(rest, "?>") == :nomatch ->
+        skip_token(body, 2, unclosed(field, "?>"), nested, state)
+
+      true ->
+        case take_instruction(rest, field.local) do
+          {:closed, tail} ->
+            skip_token(body, byte_size(body) - byte_size(tail), field, nested, state)
+
+          :open ->
+            skip_token(body, 2, field, nested, state)
+        end
     end
   end
 
-  defp scan_prose_pi(body, rest, local, prose_depth, state, base_depth, stack, flags) do
-    case :binary.match(rest, "?>") do
-      :nomatch ->
-        state = State.token(state, 2)
-        flags = %{flags | no_pi_close?: true}
-        skip_prose_loop(rest, local, prose_depth, state, base_depth, stack, flags)
-
-      {_at, 2} ->
-        resolve_prose_pi(body, rest, local, prose_depth, state, base_depth, stack, flags)
-    end
-  end
-
-  defp resolve_prose_pi(body, rest, local, prose_depth, state, base_depth, stack, flags) do
-    case take_instruction(rest, local) do
-      {:closed, tail} ->
-        size = byte_size(body) - byte_size(tail)
-        state = State.token(state, size)
-        skip_prose_loop(tail, local, prose_depth, state, base_depth, stack, flags)
-
-      :open ->
-        state = State.token(state, 2)
-        skip_prose_loop(rest, local, prose_depth, state, base_depth, stack, flags)
-    end
-  end
-
-  defp skip_prose_close(body, rest, local, prose_depth, state, base_depth, stack, flags) do
+  defp skip_close(body, rest, %{local: local} = field, nested, state) do
     case tag_boundary(rest, local) do
       {:tag, name, tail, _self_closing?} ->
-        size = byte_size(body) - byte_size(tail)
-        state = State.token(state, size)
-        stack = pop_nested_stack(stack, name)
-        prose_depth = if State.local_name(name) == local, do: prose_depth - 1, else: prose_depth
-        skip_prose_loop(tail, local, prose_depth, state, base_depth, stack, flags)
+        {state, nested} = close_nested(state, nested, name)
+        field = if State.local_name(name) == local, do: close_field(field), else: field
+        skip_token(body, byte_size(body) - byte_size(tail), field, nested, state)
 
       :text ->
-        state = State.token(state, 2)
-        close_open_field(rest, local, prose_depth, state, base_depth, stack, flags)
+        field = if field_end?(rest, local), do: close_field(field), else: field
+        skip_token(body, 2, field, nested, state)
     end
   end
 
-  defp close_open_field(rest, local, prose_depth, state, base_depth, stack, flags) do
-    if field_end?(rest, local) do
-      release_field(rest, local, prose_depth, state, base_depth, stack, flags)
-    else
-      skip_prose_loop(rest, local, prose_depth, state, base_depth, stack, flags)
-    end
-  end
+  defp close_field(field), do: %{field | open: field.open - 1}
 
-  defp release_field(rest, _local, 1, state, _base_depth, _stack, _flags), do: {rest, state}
-
-  defp release_field(rest, local, prose_depth, state, base_depth, stack, flags),
-    do: skip_prose_loop(rest, local, prose_depth - 1, state, base_depth, stack, flags)
-
-  defp skip_prose_open(body, rest, local, prose_depth, state, base_depth, stack, flags) do
+  defp skip_open(body, rest, %{local: local} = field, nested, state) do
     case tag_boundary(rest, local) do
       {:tag, name, tail, self_closing?} ->
-        size = byte_size(body) - byte_size(tail)
-        tag_bin = binary_part(body, 0, size)
+        source = binary_part(body, 0, byte_size(body) - byte_size(tail))
+        {state, nested} = open_nested(body, source, self_closing?, state, nested)
+        again? = State.local_name(name) == local and not self_closing?
 
-        {state, stack} =
-          account_nested_tag(tag_bin, name, self_closing?, state, base_depth, stack)
-
-        prose_depth =
-          if State.local_name(name) == local and not self_closing?,
-            do: prose_depth + 1,
-            else: prose_depth
-
-        skip_prose_loop(tail, local, prose_depth, state, base_depth, stack, flags)
+        skip_field(
+          tail,
+          if(again?, do: %{field | open: field.open + 1}, else: field),
+          nested,
+          state
+        )
 
       :text ->
-        state = State.token(state, 1)
-        skip_prose_loop(rest, local, prose_depth, state, base_depth, stack, flags)
+        skip_text(body, 1, field, nested, state)
     end
   end
 
-  defp account_nested_tag(tag_bin, name, self_closing?, state, base_depth, stack) do
-    size = byte_size(tag_bin)
-    {state, workspace} = State.reserve_workspace(state, size)
-    attr_count = Tokens.count_tag_attributes(tag_bin, state)
+  defp open_nested(body, source, self_closing?, state, [{_name, depth, scope, _} | _] = nested) do
+    held = state.budget.scratch
+    {tag, state} = Tokens.read_tag(source, place(state, body), state)
+    tag = %{tag | self_closing?: self_closing?}
+    {scope, charge, state} = References.open(state, scope, tag)
+    State.check_depth!(state, depth + 1)
+    state = State.token(state, byte_size(source))
 
-    nested_depth =
-      case stack do
-        [{_name, n} | _] -> n
-        [] -> 0
-      end
-
-    state =
-      state
-      |> State.token(size)
-      |> State.attributes(attr_count)
-      |> State.record_depth(base_depth + nested_depth + 1)
-      |> State.release_working(workspace)
-
-    stack = if self_closing?, do: stack, else: [{name, nested_depth + 1} | stack]
-    {state, stack}
+    if self_closing?,
+      do: {State.release_to(state, held), nested},
+      else:
+        {State.release_to(state, held + charge), [{tag.name, depth + 1, scope, charge} | nested]}
   end
 
-  defp pop_nested_stack([{name, _} | tail], name), do: tail
-  defp pop_nested_stack(stack, _name), do: stack
+  defp close_nested(state, [{name, _depth, _scope, charge} | nested], name),
+    do: {State.release(state, charge), nested}
+
+  defp close_nested(state, nested, _name), do: {state, nested}
+
+  # The place of `body`, which goes to the end of the window, in the document.
+  defp place(state, body), do: state.window_end - byte_size(body)
 
   defp take_instruction(rest, local) do
-    case :binary.match(rest, ["?>", "</", "\"", "'"]) do
+    case :binary.match(rest, SearchPattern.get(@instruction_marks)) do
       :nomatch -> :open
       {at, 2} -> handle_instruction_pair(rest, at, local)
       {at, 1} -> handle_instruction_quote(rest, at, local)
@@ -472,7 +335,7 @@ defmodule Crawler.Sitemap.Document.Prose do
   end
 
   defp scan_tag(rest, local) do
-    case :binary.match(rest, [">", "<", "\"", "'"]) do
+    case :binary.match(rest, SearchPattern.get(@tag_marks)) do
       :nomatch -> :text
       {at, 1} -> handle_scan_tag_byte(rest, at, local)
     end

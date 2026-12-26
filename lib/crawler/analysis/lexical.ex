@@ -18,6 +18,7 @@ defmodule Crawler.Analysis.Lexical do
   alias Crawler.Parser.SourceMap
   alias Crawler.Parser.SpeculationRules
   alias Crawler.Parser.Srcset
+  alias Crawler.Sitemap.Document
   alias Crawler.XMLSpans
 
   # A region with its metadata, its spans, its place in the map of the regions, and
@@ -28,7 +29,9 @@ defmodule Crawler.Analysis.Lexical do
   # The decoded URL of a fact, its span, and its cell.
   @fact_words 12
 
-  def run(source, opts, limits, budget) do
+  # `page?` tells that the source is a page of a crawl. Only such a source can be a
+  # sitemap or a feed, which need not be well formed.
+  def run(source, opts, limits, budget, page?) do
     state = %{
       regions: %{},
       places: <<>>,
@@ -38,6 +41,7 @@ defmodule Crawler.Analysis.Lexical do
       scans: %{},
       limits: limits,
       opts: opts,
+      page?: page?,
       budget: budget
     }
 
@@ -263,28 +267,13 @@ defmodule Crawler.Analysis.Lexical do
   end
 
   defp scan(source, :xml, metadata, state) do
-    type = state.opts[:content_type]
-    control? = MediaType.xml?(type) or MediaType.feed?(type)
+    case document_kind(source, metadata, state) do
+      :xml ->
+        scan_xml(source, metadata, state)
 
-    with {:ok, facts, budget} <-
-           XMLSpans.analyze_result(
-             source,
-             [
-               content_type: type,
-               keep: if(control?, do: :control, else: :references),
-               document_text: control?,
-               max_bytes: state.limits.max_bytes,
-               max_depth: state.limits.max_xml_depth,
-               max_attributes: state.limits.max_xml_attributes,
-               max_tokens: state.limits.max_xml_tokens
-             ],
-             state.budget
-           ) do
-      if MediaType.xhtml?(state.opts[:content_type]) do
-        prepend_xhtml_headers(facts, metadata, %{state | budget: budget})
-      else
-        {:ok, facts, budget}
-      end
+      kind ->
+        url = state.opts[:referrer_url] || state.opts[:url] || ""
+        Document.read(source, kind, url, state.opts, state.budget)
     end
   end
 
@@ -343,6 +332,34 @@ defmodule Crawler.Analysis.Lexical do
 
       _name ->
         with {:ok, budget} <- Budget.count(state.budget, :facts), do: {:ok, :value, budget}
+    end
+  end
+
+  defp document_kind(source, %{root?: true}, %{page?: true} = state) do
+    kind = if MediaType.control?(state.opts[:content_type]), do: Document.kind(source)
+    if kind in [nil, :text], do: :xml, else: kind
+  end
+
+  defp document_kind(_source, _metadata, _state), do: :xml
+
+  defp scan_xml(source, metadata, state) do
+    with {:ok, facts, budget} <-
+           XMLSpans.analyze_result(
+             source,
+             [
+               content_type: state.opts[:content_type],
+               max_bytes: state.limits.max_bytes,
+               max_depth: state.limits.max_xml_depth,
+               max_attributes: state.limits.max_xml_attributes,
+               max_tokens: state.limits.max_xml_tokens
+             ],
+             state.budget
+           ) do
+      if MediaType.xhtml?(state.opts[:content_type]) do
+        prepend_xhtml_headers(facts, metadata, %{state | budget: budget})
+      else
+        {:ok, facts, budget}
+      end
     end
   end
 
@@ -451,9 +468,6 @@ defmodule Crawler.Analysis.Lexical do
   defp children(%{kind: :xml} = item, depth, state) do
     result =
       Enum.reduce_while(item.facts.tags, {:ok, [], state}, fn
-        %{closing?: true}, result ->
-          {:cont, result}
-
         %{in_template?: true}, result ->
           {:cont, result}
 

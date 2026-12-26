@@ -136,7 +136,7 @@ defmodule Crawler.Parser.Prepared do
   defp retain_css_revision(collection, _context), do: {:ok, collection}
 
   defp retain_control_result(collection, %{mode: :xml}, opts) do
-    if MediaType.feed?(opts[:content_type]) or MediaType.xml?(opts[:content_type]) do
+    if MediaType.control?(opts[:content_type]) do
       with {:ok, budget} <- Budget.charge(collection.budget, 256),
            do: {:ok, Map.merge(collection, %{budget: budget, control_document: :pending})}
     else

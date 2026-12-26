@@ -31,6 +31,7 @@
 - Hash a staged source once each time an archive reads it, and not again in memory. An archive of 40 pages with 3 stylesheets hashes a third less.
 - Read a page with many inline scripts in linear time. The analysis of 4,000 scripts takes about 0.2 seconds, not 1.6.
 - Read an HTML page once when it declares UTF-8 with another spelling, such as `UTF-8`, `utf8`, or `text/html; charset=utf-8`.
+- Read a sitemap or a feed once, and keep only its addresses. A sitemap with 50,000 addresses takes about 9 MB beside its text.
 
 ### Changed
 
@@ -46,9 +47,12 @@
 - `:max_control_documents` counts only sitemaps. A page with assets on more than 127 origins reached it with their `robots.txt` files. `:max_control_bytes` still includes `robots.txt`.
 - `:max_control_entries` and `:max_control_token_bytes` apply only to sitemaps. The size of `robots.txt` is limited by `:max_analysis_bytes`, and the default accepts any file up to 1.2 MiB.
 - A `robots.txt` or sitemap transfer that fails is charged to `:max_control_bytes` with the bytes that arrived, not with `:max_body`. An adapter that does not stream is still charged `:max_body`.
+- Sitemaps and feeds have their own token limit, `:max_control_tokens` (2,000,000), so 50,000 entries fit the default limits. `:max_xml_tokens` applies to other XML only.
+- A document that `robots.txt` names is a sitemap only when its first element is `urlset`, `sitemapindex`, `rss`, `feed`, or `RDF`, or when it is a list of addresses. Addresses in other XML are ignored.
 
 ### Fixed
 
+- Read a sitemap or a feed that a page links to with the same rules as one that `robots.txt` names. A raw `&`, a missing end tag, or a few thousand entries failed the page.
 - Do not analyze a document again with more memory when it exceeds a limit that memory does not change.
 - Recognize the known pages of a crawl that has a custom `:url_filter`, or a Req step or adapter of the caller. Each link to such a page fetched, parsed and scraped it again.
 - Try the next address of a host when one does not accept a connection.

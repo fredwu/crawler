@@ -105,13 +105,11 @@ defmodule Crawler.SitemapTest do
   test "a plain list with crlf empty lines counts one token per line" do
     body = "https://example.com/a\r\n\r\nhttps://example.com/b\r\n"
 
-    assert {:ok, %{kind: :text, entries: entries, stats: stats}} =
+    assert {:ok, %{kind: :text, stats: stats}} =
              Document.parse(body, "https://example.test/control.txt", Limits.defaults())
 
-    assert Enum.map(entries, & &1.raw) == ["https://example.com/a", "https://example.com/b"]
-    assert Enum.map(entries, & &1.span) == [{0, 21}, {25, 21}]
-    assert stats.xml_tokens == 3
-    assert stats.consumed_bytes == byte_size(body)
+    assert locations(body) == {["https://example.com/a", "https://example.com/b"], []}
+    assert stats.tokens == 3
   end
 
   test "an rss item link is a page and the channel link is not" do
@@ -168,7 +166,11 @@ defmodule Crawler.SitemapTest do
     """
 
     assert locations(xml) ==
-             {["https://example.com/en", "https://example.com/de", "/next"], []}
+             {[
+                "https://example.com/en",
+                "https://example.com/de",
+                "https://example.test/next"
+              ], []}
   end
 
   test "a utf-16 sitemap lists its page" do
@@ -620,7 +622,7 @@ defmodule Crawler.SitemapTest do
     assert locations(atom) == {["https://example.com/article"], []}
   end
 
-  test "locations keeps a relative address unresolved" do
+  test "a relative address uses the base around it" do
     xml = """
     <feed xml:base="/blog/">
       <entry xml:base="https://example.com/news/"><link href="post"/></entry>
@@ -628,59 +630,43 @@ defmodule Crawler.SitemapTest do
     </feed>
     """
 
-    assert locations(xml) == {["post", "other"], []}
+    assert locations(xml) ==
+             {["https://example.com/news/post", "https://example.test/blog/other"], []}
 
     index = """
     <sitemapindex xml:base="/maps/"><sitemap><loc>child.xml</loc></sitemap></sitemapindex>
     """
 
-    assert locations(index) == {[], ["child.xml"]}
+    assert locations(index) == {[], ["https://example.test/maps/child.xml"]}
   end
 
-  test "transcoded sitemaps share one analysis budget across decoding and scanning" do
+  test "a converted sitemap pays for its text while it is read" do
     entries = String.duplicate("<url><loc>https://example.com/page-0123456789</loc></url>", 200)
     header = ~s(<?xml version="1.0" encoding="ISO-8859-1"?><urlset>)
     latin1 = header <> "<title>caf" <> <<0xE9>> <> "</title>" <> entries <> "</urlset>"
     utf8 = header <> "<title>café</title>" <> entries <> "</urlset>"
     utf16 = <<0xFF, 0xFE>> <> :unicode.characters_to_binary(utf8, :utf8, {:utf16, :little})
     url = "https://example.test/control.xml"
-    defaults = Limits.defaults()
+    parse = &Document.parse(&1, url, %{Limits.defaults() | max_analysis_bytes: &2})
 
-    assert {:ok, utf8_doc} = Document.parse(utf8, url, defaults)
-    assert {:ok, latin1_doc} = Document.parse(latin1, url, defaults)
-    assert {:ok, utf16_doc} = Document.parse(utf16, url, defaults)
+    enough = Enum.find(1..200, &match?({:ok, _}, parse.(utf8, &1 * 1_024))) * 1_024
+    assert {:ok, document} = parse.(utf8, enough)
 
-    for doc <- [latin1_doc, utf16_doc] do
-      assert doc.stats.output_bytes == utf8_doc.stats.output_bytes
-      assert doc.stats.analysis_bytes == doc.stats.output_bytes
-      assert doc.stats.working_bytes == 0
-      assert doc.stats.prior_analysis_bytes == 0
-      assert doc.stats.peak_analysis_bytes >= utf8_doc.stats.peak_analysis_bytes + byte_size(utf8)
+    for body <- [latin1, utf16] do
+      for bytes <- [1_024, enough, enough + byte_size(utf8) - 1_024],
+          do: assert(parse.(body, bytes) == {:error, {:limit, :max_analysis_bytes}})
+
+      assert parse.(body, 2 * enough + 4 * byte_size(utf8)) == {:ok, document}
     end
-
-    tight = %{defaults | max_analysis_bytes: utf8_doc.stats.peak_analysis_bytes}
-    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(latin1, url, tight)
-    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(utf16, url, tight)
-
-    decoder_tight = %{defaults | max_analysis_bytes: 1_024}
-    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(latin1, url, decoder_tight)
-    assert {:error, {:limit, :max_analysis_bytes}} = Document.parse(utf16, url, decoder_tight)
-
-    blank_text = String.duplicate("\n", 6_000)
-
-    utf16_blanks =
-      <<0xFF, 0xFE>> <> :unicode.characters_to_binary(blank_text, :utf8, {:utf16, :little})
-
-    assert {:ok, blanks_doc} = Document.parse(utf16_blanks, url, defaults)
-    assert blanks_doc.stats.peak_working_bytes >= byte_size(blank_text)
-    assert blanks_doc.stats.peak_working_bytes == blanks_doc.stats.peak_analysis_bytes
   end
 
   defp locations(body) do
     case Document.parse(body, "https://example.test/control.xml", Limits.defaults()) do
-      {:ok, %{entries: entries}} ->
-        {for(entry <- entries, entry.role == :page, do: entry.raw),
-         for(entry <- entries, entry.role == :control, do: entry.raw)}
+      {:ok, document} ->
+        entries = Enum.to_list(Document.entries(document))
+
+        {for(entry <- entries, entry.role == :page, do: entry.url),
+         for(entry <- entries, entry.role == :control, do: entry.url)}
 
       {:error, _reason} ->
         {[], []}

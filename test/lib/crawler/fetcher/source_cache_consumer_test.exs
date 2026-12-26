@@ -13,7 +13,7 @@ defmodule Crawler.Fetcher.SourceCacheConsumerTest do
   alias Crawler.TraceHelpers
 
   @decode {Crawler.Charset, :decode_owned_result, 3}
-  @lexical {Crawler.Analysis.Lexical, :run, 4}
+  @lexical {Crawler.Analysis.Lexical, :run, 5}
 
   setup do
     scope = make_ref()

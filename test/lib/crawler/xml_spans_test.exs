@@ -28,10 +28,8 @@ defmodule Crawler.XMLSpansTest do
   test "self-closing script and style elements do not consume later XML" do
     source = ~s|<html xmlns="#{@html}"><script src="a.js"/><style/><a href="next"/></html>|
     assert {:ok, %{tags: tags}} = xml_analyze(source)
-    assert [html, script, style, anchor, %{closing?: true}] = tags
-    opening = [html, script, style, anchor]
-    assert Enum.map(opening, & &1.name) == ["html", "script", "style", "a"]
-    assert Enum.all?(opening, &is_nil(&1.content_span))
+    assert Enum.map(tags, & &1.name) == ["script", "style", "a"]
+    assert Enum.all?(tags, &is_nil(&1.content_span))
   end
 
   test "namespaces use declared URIs and preserve XML case" do
@@ -40,14 +38,14 @@ defmodule Crawler.XMLSpansTest do
         ~s|<s:feImage q:href="paint.png" xlink:href="other.png" href="plain.png"/>| <>
         ~s|<image/><s:Image/></s:svg>|
 
-    assert {:ok, %{tags: [_root, image, unqualified, capitalized, _close]}} =
+    assert {:ok, %{tags: [image, unqualified, capitalized]}} =
              xml_analyze(source, content_type: "image/svg+xml")
 
     assert image.name == "feImage"
     assert image.namespace_uri == @svg
 
-    assert Enum.map(image.attributes, &{&1.qualified_name, &1.namespace_uri}) ==
-             [{"q:href", @xlink}, {"xlink:href", "urn:other"}, {"href", nil}]
+    assert Enum.map(image.attributes, &{&1.decoded, &1.namespace_uri}) ==
+             [{"paint.png", @xlink}, {"other.png", "urn:other"}, {"plain.png", nil}]
 
     assert unqualified.namespace_uri == nil
     assert capitalized.name == "Image"
@@ -66,8 +64,8 @@ defmodule Crawler.XMLSpansTest do
   end
 
   test "namespace-less SVG documents retain their established vocabulary" do
-    assert {:ok, %{tags: [svg, image, _close]}} =
-             xml_analyze(~s|<svg><image href="icon.png"/></svg>|,
+    assert {:ok, %{tags: [svg, image]}} =
+             xml_analyze(~s|<svg style=""><image href="icon.png"/></svg>|,
                content_type: "image/svg+xml"
              )
 
@@ -87,9 +85,9 @@ defmodule Crawler.XMLSpansTest do
           "\u{1F600}"
         ] do
       source =
-        "<#{name} xmlns:#{name}=\"#{@svg}\"><#{name}:image href=\"icon.png\"/></#{name}>"
+        "<#{name} xmlns:#{name}=\"#{@svg}\" style=\"\"><#{name}:image href=\"icon.png\"/></#{name}>"
 
-      assert {:ok, %{tags: [wrapper, image, _close]}} = xml_analyze(source)
+      assert {:ok, %{tags: [wrapper, image]}} = xml_analyze(source)
       assert wrapper.name == name
       assert image.name == "image"
       assert image.namespace == :svg
@@ -115,7 +113,7 @@ defmodule Crawler.XMLSpansTest do
 
     for {first, last} <- ranges, point <- [first, last] do
       name = <<point::utf8>> <> "wrapper"
-      assert {:ok, %{tags: [%{name: ^name}]}} = xml_analyze("<#{name}/>")
+      assert {:ok, %{tags: [%{name: ^name}]}} = xml_analyze(~s|<#{name} style=""/>|)
     end
   end
 
@@ -125,12 +123,12 @@ defmodule Crawler.XMLSpansTest do
     end
 
     assert xml_analyze("<?a:b data?><svg/>") == {:error, :invalid_xml}
-    assert {:ok, %{tags: [%{name: "svg"}]}} = xml_analyze("<?a\u0301 data?><svg/>")
+    assert {:ok, %{tags: [%{name: "svg"}]}} = xml_analyze(~s|<?a\u0301 data?><svg style=""/>|)
   end
 
   test "XML text and CDATA keep decoded content and absolute source segments" do
     source = ~s|<script xmlns="#{@html}">const a="a&amp;b";<![CDATA[import("./b.js");]]></script>|
-    assert {:ok, %{tags: [script, _close]}} = xml_analyze(source)
+    assert {:ok, %{tags: [script]}} = xml_analyze(source)
     assert script.content == ~s|const a="a&b";import("./b.js");|
     assert HTMLSpans.slice(source, script.content_span) =~ "<![CDATA["
 
@@ -181,7 +179,7 @@ defmodule Crawler.XMLSpansTest do
     declaration =
       ~s|<!DOCTYPE svg SYSTEM "https://external.test/document.dtd" [<!ENTITY image SYSTEM "file:///secret">]>|
 
-    assert {:ok, %{tags: [svg]}} = xml_analyze(declaration <> "<svg/>")
+    assert {:ok, %{tags: [svg]}} = xml_analyze(declaration <> ~s|<svg style=""/>|)
     assert svg.name == "svg"
     assert {:error, :invalid_xml} = xml_analyze(declaration <> "<svg>&image;</svg>")
     assert {:error, :invalid_xml} = xml_analyze(~s|<svg href="&unknown;"/>|)

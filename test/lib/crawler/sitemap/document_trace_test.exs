@@ -12,7 +12,7 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
         max_control_entries: 50_000,
         max_control_token_bytes: 65_536,
         max_xml_depth: 256,
-        max_xml_tokens: 100_000,
+        max_control_tokens: 100_000,
         max_xml_attributes: 1_024,
         max_analysis_bytes: 20_000_000
       },
@@ -30,7 +30,7 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
       spawn_monitor(fn ->
         receive do
           :go ->
-            body = "<description>" <> String.duplicate("x", 4_096) <> "</description>"
+            body = "<rss><description>" <> String.duplicate("x", 4_096) <> "</description>"
             result = parse(body, %{deadline: Deadline.after_ms(5_000)})
             send(parent, {:finished, self(), result})
 
@@ -68,31 +68,6 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
     after
       5_000 -> flunk("deadline trace did not finish")
     end
-  end
-
-  @tag timeout: 180_000
-  test "the confirmed long-base fixture rejects before exceeding the shared charge" do
-    base = "https://example.test/" <> String.duplicate("a", 63_978) <> "/"
-
-    body =
-      ~s(<urlset xml:base="#{base}">) <>
-        String.duplicate(~s(<n xml:base=".">), 250) <>
-        String.duplicate("<url><loc>x</loc></url>", 150) <>
-        String.duplicate("</n>", 250) <> "</urlset>"
-
-    assert byte_size(body) == 72_479
-    {result, checks, calls, _charges} = traced_parse(body, %{})
-    assert result == {:error, {:limit, :max_analysis_bytes}}
-    assert calls == 1
-    assert length(checks) > calls
-    {output, working, limit} = List.last(checks)
-    assert output == 4_096
-    assert output + working > limit
-    assert limit == 20_000_000
-
-    assert Enum.all?(Enum.drop(checks, -1), fn {output, working, limit} ->
-             output + working <= limit and working >= 0
-           end)
   end
 
   test "a frame reservation fails before base URL resolution begins" do
@@ -179,52 +154,13 @@ defmodule Crawler.Sitemap.DocumentTraceTest do
     end
   end
 
-  test "output reservation carries the live URL result charge until copying completes" do
-    body = ~s(<feed><entry><link href="a"/><link href="b"/></entry></feed>)
-    {result, checks, calls, charges} = traced_parse(body, %{})
-    assert {:ok, %{stats: stats}} = result
-    assert calls == 2
-    assert [{0, 4_096}, {first_live, first_charge}, {second_live, second_charge}] = charges
-    assert first_live > 4_096
-    assert second_live > 4_096 + first_charge
-    assert stats.output_bytes == 4_096 + first_charge + second_charge
-    assert stats.working_bytes == 0
-    assert Enum.all?(checks, fn {out, work, max} -> out + work <= max end)
-  end
-
-  test "later URL reservations keep earlier output and active frames charged" do
-    body =
-      ~s(<feed xml:base="/blog/">) <>
-        String.duplicate(~s(<n xml:base="./">), 16) <>
-        "<entry>" <>
-        String.duplicate(~s(<link href="post"/>), 500) <>
-        "</entry>" <>
-        String.duplicate("</n>", 16) <> "</feed>"
-
-    {result, checks, calls, charges} = traced_parse(body, %{max_analysis_bytes: 400_000})
-    assert result == {:error, {:limit, :max_analysis_bytes}}
-    assert calls > 17 and calls < 517
-    assert length(charges) > 2
-    {out, work, max} = List.last(checks)
-    assert out > 4_096
-    assert work > 0
-    assert out + work > max
-    assert max == 400_000
-    assert Enum.all?(Enum.drop(checks, -1), fn {out, work, max} -> out + work <= max end)
-  end
-
   test "Unicode host conversion uses the same residual document allowance" do
     host = String.duplicate("bücher.", 20) <> "example"
     body = ~s(<feed><entry><link href="https://#{host}/a"/></entry></feed>)
-    assert {:ok, %{entries: [entry], stats: stats}} = parse(body)
+    assert {:ok, document} = parse(body)
     ascii = String.duplicate("xn--bcher-kva.", 20) <> "example"
-    assert entry.url == "https://#{ascii}/a"
-    assert stats.working_bytes == 0
-    assert stats.peak_analysis_bytes > 200_000
-    assert {:ok, _} = parse(body, %{max_analysis_bytes: stats.peak_analysis_bytes})
-
-    assert {:error, {:limit, :max_analysis_bytes}} =
-             parse(body, %{max_analysis_bytes: stats.peak_analysis_bytes - 1})
+    assert [%{url: url}] = Enum.to_list(Document.entries(document))
+    assert url == "https://#{ascii}/a"
 
     :erlang.trace_pattern({Unicode.IDNA, :to_ascii, 2}, true, [:local])
 

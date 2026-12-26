@@ -72,8 +72,9 @@ Every crawl is bounded by resource, work, and time limits. All values below can 
 | `:max_control_documents` | `128` | Sitemap documents. `robots.txt` files do not count. |
 | `:max_control_bytes` | `33_554_432` | Total decoded bytes of all `robots.txt` and sitemap responses, with their redirects and retries. |
 | `:max_control_depth` | `16` | Nested sitemap index depth. |
-| `:max_control_entries` | `50_000` | Entries in one sitemap document. |
-| `:max_control_token_bytes` | `65_536` | Bytes in one token or address inside a sitemap document. |
+| `:max_control_entries` | `50_000` | Addresses in one sitemap or feed, also of other sites. The pages and images that Crawler takes from them wait as jobs, so `:max_pending` and `:max_interpretations` also limit them. |
+| `:max_control_tokens` | `2_000_000` | XML tokens (such as tags and texts) or lines in one sitemap or feed: 40 for each of 50,000 entries. |
+| `:max_control_token_bytes` | `65_536` | Bytes in one token or address inside a sitemap or feed. |
 | `:max_analysis_bytes` | `41_943_040` | Memory budget to analyze one document and maximum size of its rewritten output. |
 | `:max_analysis_regions` | `100_000` | Source regions in one document. |
 | `:max_analysis_depth` | `16` | Nesting depth of source regions. |
@@ -81,7 +82,7 @@ Every crawl is bounded by resource, work, and time limits. All values below can 
 | `:max_analysis_occurrences` | `100_000` | Reference occurrences in one document. |
 | `:max_analysis_edits` | `100_000` | Reference rewrites in one document. |
 | `:max_xml_depth` | `256` | XML element depth. |
-| `:max_xml_tokens` | `100_000` | XML tokens per document. |
+| `:max_xml_tokens` | `100_000` | XML tokens in one document that is not a sitemap or feed. |
 | `:max_xml_attributes` | `1_024` | Attributes on one XML element. |
 | `:max_css_work` | `100_000` | CSS graph work for one stylesheet group. |
 | `:max_css_pictures` | `10_000` | Resolved CSS images in one stylesheet group. |

@@ -87,7 +87,7 @@ defmodule Crawler.Analysis do
     opts = Map.new(opts)
 
     with {:ok, limits} <- Limits.new(opts),
-         do: analyze_source(source, opts, limits, Budget.new(limits))
+         do: analyze_source(source, opts, limits, Budget.new(limits), false)
   end
 
   def analyze(_source, _opts), do: {:error, :invalid_source}
@@ -103,18 +103,36 @@ defmodule Crawler.Analysis do
 
     with {:ok, limits} <- Limits.new(opts),
          {:ok, budget} <- Core.validate_budget(Budget.new(limits), seed),
-         do: analyze_source(source, opts, limits, budget)
+         do: analyze_source(source, opts, limits, budget, false)
   end
 
   def analyze(_source, _opts, _seed), do: {:error, :invalid_source}
 
-  defp analyze_source(source, opts, limits, seed),
-    do: Budget.sweeping(fn -> analyze_reserved(source, opts, limits, seed) end)
+  @doc false
+  # Analyzes a page of a crawl, whose options are complete. A sitemap or a feed is read
+  # with its own rules and limits, and its facts have the entries in `:document`.
+  def analyze_page(source, opts, seed) do
+    with {:ok, limits} <- Limits.new(opts),
+         {:ok, budget} <- Core.validate_budget(Budget.new(limits), seed),
+         do: analyze_source(source, opts, limits, budget, true)
+  end
 
-  defp analyze_reserved(source, opts, limits, seed) do
+  @doc false
+  # The entries of a sitemap or a feed that `analyze_page/3` read, or `nil`.
+  def sitemap_document(%__MODULE__{} = analysis) do
+    with %{document: document} <- analysis.regions[analysis.root].facts,
+         do: document,
+         else: (_facts -> nil)
+  end
+
+  defp analyze_source(source, opts, limits, seed, page?),
+    do: Budget.sweeping(fn -> analyze_reserved(source, opts, limits, seed, page?) end)
+
+  defp analyze_reserved(source, opts, limits, seed, page?) do
     with :ok <- Limits.check(byte_size(source), limits.max_bytes, :source_bytes),
          :ok <- valid_source(source, opts),
-         {:ok, root, regions, places, stats, budget} <- Lexical.run(source, opts, limits, seed),
+         {:ok, root, regions, places, stats, budget} <-
+           Lexical.run(source, opts, limits, seed, page?),
          {:ok, revision, budget} <-
            revision(source, lexical_options(regions[root].kind, opts), budget),
          {:ok, key, budget} <- lexical_key_result(opts, budget),

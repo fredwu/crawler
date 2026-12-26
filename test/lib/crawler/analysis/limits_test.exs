@@ -96,15 +96,6 @@ defmodule Crawler.Analysis.LimitsTest do
       assert {:ok, analysis} = Analysis.analyze(source, opts)
       assert analysis.stats.regions == 1
       assert analysis.limits.max_depth == 16
-      assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
-
-      assert {:ok, document, continued} =
-               Crawler.Sitemap.Document.from_analysis(analysis, collection, opts)
-
-      assert {:ok, native} = Crawler.Sitemap.Document.parse(source, "", opts)
-      assert document.stats.max_depth == native.stats.max_depth
-      assert document.stats.max_attributes == native.stats.max_attributes
-      assert continued.budget.retained >= collection.budget.retained
       assert {:error, {:limit, ^reason}} = Analysis.analyze(source, Map.put(opts, key, lower))
     end
 
@@ -113,7 +104,7 @@ defmodule Crawler.Analysis.LimitsTest do
     end
   end
 
-  test "XML tokens and allocation facts enforce independent counters before document projection" do
+  test "XML tokens and allocation facts enforce independent counters" do
     source = "<urlset><url><loc>https://example.test/page</loc></url></urlset>"
 
     normalized = Crawler.Limits.validate!(%{})
@@ -129,20 +120,7 @@ defmodule Crawler.Analysis.LimitsTest do
     assert {:error, {:limit, :lexical_facts}} =
              Analysis.analyze(source, Map.put(opts, :max_facts, 2))
 
-    assert {:ok, analysis} = Analysis.analyze(source, opts)
-    assert {:ok, collection} = Analysis.occurrences_result(analysis, opts)
-
-    assert {:error, {:limit, :max_xml_tokens}} =
-             Crawler.Sitemap.Document.from_analysis(
-               analysis,
-               collection,
-               Map.put(opts, :max_xml_tokens, 2)
-             )
-
-    assert {:ok, document, _collection} =
-             Crawler.Sitemap.Document.from_analysis(analysis, collection, opts)
-
-    assert length(document.entries) == 1
+    assert {:ok, _analysis} = Analysis.analyze(source, opts)
   end
 
   test "identical source locations under different resolution bases have distinct occurrence identities" do
@@ -410,10 +388,10 @@ defmodule Crawler.Analysis.SharedBudgetTest do
       ~s|<script type="importmap">["\\n| <> String.duplicate("x", 100_000) <> ~s|",]</script>|
 
     assert {:ok, _root, small_regions, _places, _stats, small_budget} =
-             Crawler.Analysis.Lexical.run(small, opts, limits, seed)
+             Crawler.Analysis.Lexical.run(small, opts, limits, seed, false)
 
     assert {:ok, _root, large_regions, _places, _stats, large_budget} =
-             Crawler.Analysis.Lexical.run(large, opts, limits, seed)
+             Crawler.Analysis.Lexical.run(large, opts, limits, seed, false)
 
     assert map_size(small_regions) == 1
     assert map_size(large_regions) == 1

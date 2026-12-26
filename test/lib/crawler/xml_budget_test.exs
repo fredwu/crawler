@@ -34,32 +34,28 @@ defmodule Crawler.XMLBudgetTest do
     one = fn i -> ~s|<a xmlns:p="#{i}#{uri}&amp;"><p:a href="x"/></a>| end
     source = "<svg>" <> Enum.map_join(1..8, one) <> "</svg>"
 
-    for keep <- [:references, :control] do
-      opts = [keep: keep]
+    assert {:ok, %{tags: tags}, ledger} =
+             XMLSpans.analyze_result(source, [], budget(4_000_000))
 
-      assert {:ok, %{tags: tags}, ledger} =
-               XMLSpans.analyze_result(source, opts, budget(4_000_000))
+    held =
+      tags
+      |> Enum.map(& &1[:namespace_uri])
+      |> Enum.filter(&(is_binary(&1) and byte_size(&1) > 1_000))
+      |> Enum.uniq()
+      |> Enum.map(&byte_size/1)
+      |> Enum.sum()
 
-      held =
-        tags
-        |> Enum.map(& &1[:namespace_uri])
-        |> Enum.filter(&(is_binary(&1) and byte_size(&1) > 1_000))
-        |> Enum.uniq()
-        |> Enum.map(&byte_size/1)
-        |> Enum.sum()
+    assert held > 400_000
+    assert ledger.retained > 400_000
 
-      assert held > 400_000
-      assert ledger.retained > 400_000
-
-      assert XMLSpans.analyze_result(source, opts, budget(400_000)) ==
-               {:error, {:limit, :analysis_bytes}}
-    end
+    assert XMLSpans.analyze_result(source, [], budget(400_000)) ==
+             {:error, {:limit, :analysis_bytes}}
   end
 
   test "the decoded value of a name space is charged in a template, and until nothing has it" do
     uri = String.duplicate("n", 60_000)
     declaration = &~s(xmlns:p="#{&1}#{uri}&amp;")
-    opts = [keep: :references, content_type: "application/xhtml+xml"]
+    opts = [content_type: "application/xhtml+xml"]
     nested = fn i, inner -> "<b #{declaration.(i)}>#{inner}</b>" end
 
     template =
@@ -142,7 +138,7 @@ defmodule Crawler.XMLBudgetTest do
   test "normalization segments and CDATA share the same aggregate quota" do
     source = "<script xmlns=\"#{@html}\">a\r\nb<![CDATA[c\rd]]></script>"
 
-    assert {:ok, %{tags: [script, _close]}, ledger} =
+    assert {:ok, %{tags: [script]}, ledger} =
              XMLSpans.analyze_result(source, [], budget())
 
     assert script.content == "a\nbc\nd"
@@ -313,7 +309,7 @@ defmodule Crawler.XMLBudgetTest do
     declaration =
       ~s|<!DOCTYPE svg SYSTEM "https://external.test/x" [<!ENTITY x SYSTEM "file:///secret">]>|
 
-    assert {:ok, %{tags: [_svg]}, _ledger} =
+    assert {:ok, %{tags: []}, _ledger} =
              XMLSpans.analyze_result(declaration <> "<svg/>", [], budget())
 
     assert XMLSpans.analyze_result(declaration <> "<svg>&x;</svg>", [], budget()) ==
@@ -332,7 +328,7 @@ defmodule Crawler.XMLBudgetTest do
       utf16 = :unicode.characters_to_binary(original, :utf8, {:utf16, endian})
       decoded = :unicode.characters_to_binary(utf16, {:utf16, endian}, :utf8)
 
-      assert {:ok, %{tags: [_svg, image, _close]}, ledger} =
+      assert {:ok, %{tags: [image]}, ledger} =
                XMLSpans.analyze_result(decoded, [], budget())
 
       attr = hd(image.attributes)
@@ -398,7 +394,7 @@ defmodule Crawler.XMLBudgetTest do
 
   test "generic processing instructions end at the first literal delimiter inside quotes" do
     for quote <- ["\"", "'"] do
-      source = "<?probe " <> quote <> "?><svg/>"
+      source = "<?probe " <> quote <> ~s|?><svg style=""/>|
 
       assert {:ok, %{tags: [%{name: "svg"}], instructions: []}, ledger} =
                XMLSpans.analyze_result(source, [], budget())
@@ -421,157 +417,6 @@ defmodule Crawler.XMLBudgetTest do
 
     assert href.decoded == "theme.css"
     assert ledger.scratch == 0
-  end
-
-  test "document text capture folds local names and preserves their case" do
-    source =
-      ~s|<r xmlns:p="urn:feed"><p:LoC>a</p:LoC><LiNk>b</LiNk><GUID>c</GUID><THUMBNAIL_LOC>d</THUMBNAIL_LOC><CONTENT_LOC/></r>|
-
-    assert {:ok, native} = xml_analyze(source)
-    refute Map.has_key?(native, :document_summary)
-    refute Enum.any?(native.tags, &Map.has_key?(&1, :content_scalar?))
-
-    assert {:ok, analysis, ledger} =
-             XMLSpans.analyze_result(source, [document_text: true], budget())
-
-    captured = Enum.filter(analysis.tags, &Map.has_key?(&1, :content_scalar?))
-
-    assert Enum.map(captured, & &1.name) == [
-             "LoC",
-             "LiNk",
-             "GUID",
-             "THUMBNAIL_LOC",
-             "CONTENT_LOC"
-           ]
-
-    assert Enum.map(captured, & &1.content) == ["a", "b", "c", "d", ""]
-    assert Enum.all?(captured, & &1.content_scalar?)
-    assert List.last(captured).content_span == nil
-    assert ledger.scratch == 0
-  end
-
-  test "document scalars join canonical text and literal CDATA without their segments" do
-    inner = " café&amp;<![CDATA[&amp;\r\nx]]><!--excluded--><?probe ignored?>&#33; "
-    source = "<loc>" <> inner <> "</loc>"
-
-    assert {:ok, %{tags: [tag, close]}, ledger} =
-             XMLSpans.analyze_result(source, [document_text: true], budget())
-
-    assert tag.content == " café&&amp;\nx! "
-    assert tag.content_scalar?
-    assert tag.content_span == {5, byte_size(inner)}
-    refute Map.has_key?(close, :content_scalar?)
-    assert tag.content_segments == []
-    assert ledger.scratch == 0
-  end
-
-  test "nested scalar markup is explicit and attribute discoveries remain available" do
-    source = ~s|<link HREF="attr.xml">before<b/><loc>nested</loc>after</link>|
-
-    assert {:ok, %{tags: [link, _, loc | _]}, ledger} =
-             XMLSpans.analyze_result(source, [document_text: true], budget())
-
-    refute link.content_scalar?
-    assert link.content == "beforeafter"
-    assert hd(link.attributes).decoded == "attr.xml"
-    assert loc.content_scalar?
-    assert loc.content == "nested"
-    assert ledger.scratch == 0
-
-    assert XMLSpans.analyze_result("<loc><b></loc>", [document_text: true], budget()) ==
-             {:error, :invalid_xml}
-  end
-
-  test "the summary counts every canonical token and attributes without retaining prose" do
-    pi = ~s|<?xml-stylesheet href="x" type="text/css"?>|
-    dtd = "<!DOCTYPE r [<!ENTITY ignored 'opaque'>]>"
-    prose = "a<!--hidden--><![CDATA[b]]><b q='z'/>c"
-    source = pi <> dtd <> "<r a='v'><TITLE>" <> prose <> "</TITLE><?probe x?></r>"
-
-    assert {:ok, %{tags: tags, document_summary: summary}, ledger} =
-             XMLSpans.analyze_result(source, [document_text: true], budget())
-
-    assert summary == %{
-             tokens: 12,
-             max_token_bytes: max(byte_size(pi), byte_size(dtd)),
-             max_scalar_bytes: byte_size(prose),
-             max_depth: 3,
-             max_attributes: 2,
-             attributes: 4
-           }
-
-    title = Enum.find(tags, &(&1.name == "TITLE" and not &1.closing?))
-    assert title.content == ""
-    assert title.content_span == nil
-    refute Map.has_key?(title, :content_scalar?)
-    assert ledger.scratch == 0
-  end
-
-  test "content prose summary uses the first folded unprefixed URL attribute" do
-    inner = "a<!--padding--><b/>c"
-
-    for {attrs, prose?} <- [
-          {"", true},
-          {~s| URL="  "|, true},
-          {~s| url="asset"|, false},
-          {~s| x:url="asset"|, true},
-          {~s| URL="asset" url=""|, false},
-          {~s| URL="" url="asset"|, true}
-        ] do
-      source = ~s|<content xmlns:x="u"#{attrs}>#{inner}</content>|
-
-      assert {:ok, %{document_summary: summary}, _} =
-               XMLSpans.analyze_result(source, [document_text: true], budget())
-
-      assert summary.max_scalar_bytes ==
-               if(prose?,
-                 do: byte_size(inner),
-                 else: max(1, if(String.contains?(attrs, "asset"), do: 5, else: 0))
-               )
-    end
-  end
-
-  test "document summary is prepaid even for an empty root and native zero byte behavior stays" do
-    assert {:ok, %{document_summary: summary}, ledger} =
-             XMLSpans.analyze_result("", [document_text: true, max_bytes: 0], budget())
-
-    assert summary == %{
-             tokens: 0,
-             max_token_bytes: 0,
-             max_scalar_bytes: 0,
-             max_depth: 0,
-             max_attributes: 0,
-             attributes: 0
-           }
-
-    assert ledger.retained == Budget.cost(:frame)
-    assert ledger.scratch == 0
-
-    assert XMLSpans.analyze_result("", [document_text: true], budget(0)) ==
-             {:error, {:limit, :analysis_bytes}}
-  end
-
-  test "captured text continues the caller ledger and reserves the observed overlap before copying" do
-    assert {:ok, initial} = Budget.charge(budget(), 123, facts: 7)
-    assert {:ok, initial} = Budget.reserve(initial, 81)
-    source = "<loc>" <> String.duplicate("x&amp;", 40) <> "</loc>"
-    assert {:ok, _, ledger} = XMLSpans.analyze_result(source, [document_text: true], initial)
-    assert ledger.scratch == 81
-    assert ledger.retained > 123
-    assert ledger.counts.facts > 7
-    capped = %{initial | limit: ledger.peak - 1}
-
-    assert XMLSpans.analyze_result(source, [document_text: true], capped) ==
-             {:error, {:limit, :analysis_bytes}}
-
-    assert {:ok, _, exact} =
-             XMLSpans.analyze_result(source, [document_text: true], %{capped | limit: ledger.peak})
-
-    assert exact.retained == ledger.retained
-    assert exact.counts == ledger.counts
-
-    assert XMLSpans.analyze_result(source, [document_text: true], budget(1_000_000, 2)) ==
-             {:error, {:limit, :lexical_facts}}
   end
 
   defp traced(mfa, fun) do

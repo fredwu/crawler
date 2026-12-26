@@ -14,6 +14,7 @@ defmodule Crawler.Limits do
     max_control_bytes: 33_554_432,
     max_control_depth: 16,
     max_control_entries: 50_000,
+    max_control_tokens: 2_000_000,
     max_control_token_bytes: 65_536,
     max_analysis_bytes: 41_943_040,
     max_analysis_regions: 100_000,

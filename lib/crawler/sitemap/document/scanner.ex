@@ -2,208 +2,162 @@ defmodule Crawler.Sitemap.Document.Scanner do
   @moduledoc false
 
   alias Crawler.Sitemap.Document.Prose
+  alias Crawler.Sitemap.Document.References
   alias Crawler.Sitemap.Document.State
   alias Crawler.Sitemap.Document.Tokens
 
-  def scan(body, state) do
-    walk(body, 0, state)
+  @doc """
+  The name of the first element, or `nil`. `scan/2` finds the same one first, but has
+  limits, which do not apply before the kind of the document is known.
+  """
+  def root(body),
+    do: root(body, %{limits: %{max_control_token_bytes: byte_size(body)}})
+
+  defp root(body, state) do
+    case body do
+      <<>> ->
+        nil
+
+      <<"<!--", _::binary>> ->
+        body |> skip_mark("-->", state) |> root(state)
+
+      <<"<![CDATA[", _::binary>> ->
+        body |> skip_mark("]]>", state) |> root(state)
+
+      <<"<?", _::binary>> ->
+        body |> skip_mark("?>", state) |> root(state)
+
+      <<"<!", _::binary>> ->
+        body |> skip(Tokens.declaration_size(body, state)) |> root(state)
+
+      <<"</", _::binary>> ->
+        body |> skip(Tokens.tag_size(body, state)) |> root(state)
+
+      <<"<", rest::binary>> ->
+        if Tokens.name_start?(rest), do: name(rest), else: root(rest, state)
+
+      _ ->
+        body |> skip(Tokens.plain_length(body, byte_size(body))) |> root(state)
+    end
   end
 
-  defp walk(<<>>, offset, state), do: State.finish(state, offset)
+  defp skip_mark(body, marker, state), do: skip(body, Tokens.marker_size(body, marker, state))
+  defp skip(body, size), do: Tokens.drop(body, size)
+
+  defp name(rest) do
+    {name, _tail} = Tokens.take_name(rest)
+    name
+  end
+
+  def scan(body, state), do: walk(body, 0, state)
+
+  defp walk(<<>>, _offset, state), do: State.finish(state)
 
   defp walk(body, offset, state) do
     State.check_periodic_deadline!(state.deadline, state.tokens)
 
     case body do
       <<"<!--", _::binary>> ->
-        marked(body, offset, state, "-->")
+        token(body, Tokens.marker_size(body, "-->", state), offset, state)
 
       <<"<![CDATA[", _::binary>> ->
-        marked(body, offset, state, "]]>")
+        size = Tokens.marker_size(body, "]]>", state)
+        state = text(body, 9, size - 12, :xml_cdata, offset, state)
+        token(body, size, offset, state)
 
       <<"<?", _::binary>> ->
-        marked(body, offset, state, "?>")
+        size = Tokens.marker_size(body, "?>", state)
+        state = References.instruction(state, binary_part(body, 0, size), offset, scope(state))
+        token(body, size, offset, state)
 
       <<"<!", _::binary>> ->
-        size = Tokens.declaration_size(body, state)
-        walk(Tokens.drop(body, size), offset + size, State.token(state, size))
+        token(body, Tokens.declaration_size(body, state), offset, state)
 
       <<"</", _::binary>> ->
-        {size, _name, _attrs, _self_closing, state, workspace} = Tokens.tag(body, offset, state)
-
-        state =
-          state
-          |> State.token(size)
-          |> State.release_working(workspace)
-          |> State.pop_frame()
-
-        walk(Tokens.drop(body, size), offset + size, state)
+        held = state.budget.scratch
+        {%{span: {_offset, size}}, state} = Tokens.tag(body, offset, state)
+        token(body, size, offset, state |> State.release_to(held) |> State.pop_frame())
 
       <<"<", rest::binary>> ->
-        if Tokens.name_start?(rest) do
-          element(body, offset, state)
-        else
-          walk(rest, offset + 1, State.token(state, 1))
-        end
+        if Tokens.name_start?(rest),
+          do: element(body, offset, state),
+          else: token(body, 1, offset, text(body, 0, 1, :xml_text, offset, state))
 
       _ ->
         size = Tokens.plain_length(body, state.limits.max_control_token_bytes)
-        state = state |> State.token(size) |> State.scalar(size)
-        walk(Tokens.drop(body, size), offset + size, state)
+        token(body, size, offset, text(body, 0, size, :xml_text, offset, state))
     end
   end
+
+  defp token(body, size, offset, state),
+    do: walk(Tokens.drop(body, size), offset + size, State.token(state, size))
+
+  defp text(_body, _from, size, _kind, _offset, state) when size <= 0, do: state
+
+  defp text(body, from, size, kind, offset, state) do
+    References.text(state, scope(state), binary_part(body, from, size), offset + from, kind)
+  end
+
+  defp scope(%{stack: [frame | _]}), do: frame.scope
+  defp scope(%{references: nil}), do: nil
+  defp scope(_state), do: References.root()
 
   defp element(body, offset, state) do
-    {size, name, located_attrs, self_closing?, state, tag_workspace} =
-      Tokens.tag(body, offset, state)
+    held = state.budget.scratch
+    outer = scope(state)
+    {%{span: {_offset, size}} = tag, state} = Tokens.tag(body, offset, state)
+    local = State.local_name(tag.name)
+    attrs = State.element_attributes(tag.attributes)
+    {frame, parent, depth, state} = State.begin_element(local, attrs, State.token(state, size))
+    {scope, charge, state} = References.open(state, outer, tag)
 
-    local = State.local_name(name)
-    attrs = State.element_attributes(located_attrs)
-
-    {frame, parent, depth, state} =
-      State.begin_element(local, attrs, length(located_attrs), State.token(state, size))
-
+    element = %{local: local, parent: parent, attrs: attrs, depth: depth}
+    frame = %{frame | scope: scope, charge: frame.charge + charge}
     rest = Tokens.drop(body, size)
+    offset = offset + size
 
     cond do
-      State.prose?(local, attrs) and not self_closing? ->
-        prose_element(
-          rest,
-          offset + size,
-          local,
-          parent,
-          attrs,
-          located_attrs,
-          frame,
-          depth,
-          tag_workspace,
-          state
-        )
+      tag.self_closing? ->
+        state = State.add_entry(state, element, frame, "")
+        walk(rest, offset, State.release_to(state, held))
 
-      State.text_element?(local) and not self_closing? ->
-        text_element(
-          rest,
-          offset + size,
-          local,
-          parent,
-          attrs,
-          located_attrs,
-          frame,
-          depth,
-          tag_workspace,
-          state
-        )
+      State.prose?(local, attrs) ->
+        state = State.add_entry(state, element, frame, "")
+        {_text, size, state} = content(rest, offset, state, &Prose.skip(&1, element, scope, &2))
+        walk(Tokens.drop(rest, size), offset + size, State.release_to(state, held))
+
+      State.text_element?(local) ->
+        {text, size, state} = content(rest, offset, state, &Prose.read(&1, element, scope, &2))
+        state = State.add_entry(state, element, frame, text)
+        {end_size, state} = close(Tokens.drop(rest, size), offset + size, state)
+        size = size + end_size
+        walk(Tokens.drop(rest, size), offset + size, State.release_to(state, held))
 
       true ->
-        container_element(
-          rest,
-          offset + size,
-          local,
-          parent,
-          attrs,
-          located_attrs,
-          frame,
-          depth,
-          self_closing?,
-          tag_workspace,
-          state
-        )
+        state = State.add_entry(state, element, frame, "")
+        state = State.release_to(state, held + frame.charge)
+        walk(rest, offset, %{state | stack: [frame | state.stack], depth: depth})
     end
   end
 
-  defp prose_element(
-         rest,
-         offset,
-         local,
-         parent,
-         attrs,
-         located_attrs,
-         frame,
-         depth,
-         tag_workspace,
-         state
-       ) do
-    state = State.add_entry(state, local, parent, attrs, "", frame.base, located_attrs, nil)
-    win = Tokens.window(rest, state)
-    {state, scalar_workspace} = State.reserve_workspace(state, byte_size(win))
-    {tail, state} = Prose.skip_prose(win, local, state, depth)
-    consumed = byte_size(win) - byte_size(tail)
-    Tokens.ensure_window!(rest, win, tail, state)
+  # The content of a text or prose element has the size limit of one token.
+  defp content(body, offset, state, read) do
+    limit = state.limits.max_control_token_bytes
+    window = binary_part(body, 0, min(byte_size(body), limit + 2))
+    state = State.reserve_workspace(%{state | window_end: offset + byte_size(window)}, 0)
+    {text, left, state} = read.(window, state)
 
-    state =
-      state
-      |> State.scalar(consumed)
-      |> State.release_working(scalar_workspace + tag_workspace)
-      |> State.release_frame(frame)
+    if left == "" and byte_size(body) > byte_size(window),
+      do: State.document_error({:limit, :max_control_token_bytes})
 
-    walk(Tokens.drop(rest, consumed), offset + consumed, state)
+    size = byte_size(window) - byte_size(left)
+    {text, size, State.scalar(state, size)}
   end
 
-  defp text_element(
-         rest,
-         offset,
-         local,
-         parent,
-         attrs,
-         located_attrs,
-         frame,
-         depth,
-         tag_workspace,
-         state
-       ) do
-    win = Tokens.window(rest, state)
-    {state, scalar_workspace} = State.reserve_workspace(state, byte_size(win))
-    {value, tail, state} = Prose.read_text(win, state, depth)
-    consumed = byte_size(win) - byte_size(tail)
-    Tokens.ensure_window!(rest, win, tail, state)
-    state = State.scalar(state, consumed)
-    span = {offset, consumed}
-    state = State.add_entry(state, local, parent, attrs, value, frame.base, located_attrs, span)
-    remaining = Tokens.drop(rest, consumed)
-    {closing_size, state} = consume_closing_tag(remaining, offset + consumed, state)
-
-    state =
-      state
-      |> State.release_working(scalar_workspace + tag_workspace)
-      |> State.release_frame(frame)
-
-    walk(Tokens.drop(remaining, closing_size), offset + consumed + closing_size, state)
+  defp close(<<"</", _::binary>> = body, offset, state) do
+    {%{span: {_offset, size}}, state} = Tokens.tag(body, offset, state)
+    {size, State.token(state, size)}
   end
 
-  defp container_element(
-         rest,
-         offset,
-         local,
-         parent,
-         attrs,
-         located_attrs,
-         frame,
-         depth,
-         self_closing?,
-         tag_workspace,
-         state
-       ) do
-    state = State.add_entry(state, local, parent, attrs, "", frame.base, located_attrs, nil)
-
-    state =
-      if self_closing?,
-        do: State.release_frame(state, frame),
-        else: %{state | stack: [frame | state.stack], depth: depth}
-
-    walk(rest, offset, State.release_working(state, tag_workspace))
-  end
-
-  defp consume_closing_tag(<<"</", _::binary>> = remaining, offset, state) do
-    {n, _name, _attrs, _self_closing, state, closing_workspace} =
-      Tokens.tag(remaining, offset, state)
-
-    {n, state |> State.token(n) |> State.release_working(closing_workspace)}
-  end
-
-  defp consume_closing_tag(_remaining, _offset, state), do: {0, state}
-
-  defp marked(body, offset, state, marker) do
-    size = Tokens.marker_size(body, marker, state)
-    walk(Tokens.drop(body, size), offset + size, State.token(state, size))
-  end
+  defp close(_body, _offset, state), do: {0, state}
 end

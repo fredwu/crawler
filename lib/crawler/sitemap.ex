@@ -21,7 +21,6 @@ defmodule Crawler.Sitemap do
 
   # The body's structure beside its bytes.
   @source_overhead 16_384
-  @catalogs [:urlset, :sitemapindex, :rss, :atom, :rdf]
 
   def follow(opts, origin, rules) when is_map(rules) do
     opts = document_opts(opts)
@@ -57,7 +56,7 @@ defmodule Crawler.Sitemap do
              {:ok, document, analysis_receipt} <-
                parse(body, final_url(response, opts.url), opts) do
           try do
-            admit_entries(opts, document.entries)
+            admit_entries(opts, document)
           after
             Store.release_resource(analysis_receipt)
           end
@@ -90,7 +89,7 @@ defmodule Crawler.Sitemap do
     with {:ok, receipt, paid} <- Store.reserve_resource_up_to(opts, :analysis, share) do
       case Document.parse(body, url, %{opts | max_analysis_bytes: paid}) do
         {:ok, document} ->
-          case Store.commit_resource(receipt, document.stats.analysis_bytes) do
+          case Store.commit_resource(receipt, document.analysis_bytes) do
             :ok ->
               {:ok, document, receipt}
 
@@ -122,71 +121,28 @@ defmodule Crawler.Sitemap do
   def ingest(_opts, _body), do: false
 
   def ingest_prepared(%Prepared{} = prepared, credit) do
-    if control_type?(prepared.opts) and match?(%Analysis{mode: :xml}, prepared.analysis) do
-      ingest_collection(prepared, credit)
-    else
-      {:ok, prepared, credit, false}
-    end
+    if match?(%Analysis{mode: :xml}, prepared.analysis) and control_type?(prepared.opts),
+      do: ingest_collection(prepared, credit),
+      else: {:ok, prepared, credit, false}
   end
 
   defp ingest_collection(%{collection: %{control_document: result}} = prepared, credit)
        when is_boolean(result),
        do: {:ok, prepared, credit, result}
 
-  defp ingest_collection(
-         %{collection: %{budget: budget, control_document: :pending}} = prepared,
-         %{} = credit
-       ) do
-    opts = document_opts(prepared.opts)
+  # The analysis of the page read the entries, and pays for them.
+  defp ingest_collection(%{collection: %{control_document: :pending}} = prepared, credit) do
+    document = Analysis.sitemap_document(prepared.analysis)
+    result = document != nil
+    bytes = prepared.opts[:source_entity_bytes] || byte_size(prepared.source)
 
-    with :ok <- check_deadline(opts),
-         {:ok, document, continued, shortfall, receipt} <- read_document(prepared, opts, budget) do
-      try do
-        result = document.kind in @catalogs
-
-        with :ok <- ingest_entries(opts, document, result),
-             {:ok, updated} <-
-               Budget.refund(continued, continued.retained - budget.retained - shortfall) do
-          collection =
-            Map.merge(prepared.collection, %{budget: updated, control_document: result})
-
-          credit = %{credit | unavailable: credit.unavailable + shortfall}
-          {:ok, %{prepared | collection: collection}, credit, result}
-        end
-      after
-        Store.release_resource(receipt)
-      end
+    with :ok <- ingest_document(document_opts(prepared.opts), document, bytes) do
+      collection = Map.put(prepared.collection, :control_document, result)
+      {:ok, %{prepared | collection: collection}, credit, result}
     end
   end
 
   defp ingest_collection(_prepared, _credit), do: {:error, :unfunded_control_document}
-
-  # Reads the prepared analysis as a control document, in a share of the budget
-  # that usually suffices. The receipt holds what the document takes.
-  defp read_document(prepared, opts, budget) do
-    bytes = byte_size(prepared.source)
-
-    Budget.with_estimate(budget, bytes, fn budget, _attempt, restore ->
-      available = Budget.available(budget)
-
-      with {:ok, receipt, capacity} <- Store.reserve_resource_up_to(opts, :analysis, available) do
-        with {:ok, seed} <- Budget.charge(budget, available - capacity),
-             {:ok, document, collection} <-
-               Document.from_analysis(
-                 prepared.analysis,
-                 %{prepared.collection | budget: seed},
-                 opts
-               ),
-             :ok <- Store.commit_resource(receipt, collection.budget.retained - seed.retained) do
-          {:ok, document, restore.(collection.budget), available - capacity, receipt}
-        else
-          error ->
-            Store.release_resource(receipt)
-            error
-        end
-      end
-    end)
-  end
 
   defp ingest_binary(opts, input) do
     with :ok <- check_deadline(opts),
@@ -194,16 +150,7 @@ defmodule Crawler.Sitemap do
       try do
         with {:ok, document, analysis_receipt} <- analyze_binary(opts, body) do
           try do
-            result = document.kind in @catalogs
-
-            with :ok <-
-                   ingest_entries(
-                     Map.put(opts, :source_entity_bytes, byte_size(body)),
-                     document,
-                     result
-                   ) do
-              result
-            end
+            with :ok <- ingest_document(opts, document, byte_size(body)), do: document != nil
           after
             Store.release_resource(analysis_receipt)
           end
@@ -223,15 +170,9 @@ defmodule Crawler.Sitemap do
       with {:ok, receipt, capacity} <- Store.reserve_resource_up_to(opts, :analysis, available) do
         with {:ok, seed} <- Budget.charge(budget, available - capacity),
              {:ok, decoded, budget} <- Charset.decode_result(body, opts, seed),
-             {:ok, analysis} <- Analysis.analyze(decoded, Map.merge(opts, limits), budget),
-             {:ok, document, collection} <-
-               Document.from_analysis(
-                 analysis,
-                 %{source_revision: analysis.revision, budget: analysis.budget},
-                 opts
-               ),
-             :ok <- Store.commit_resource(receipt, collection.budget.retained - seed.retained) do
-          {:ok, document, receipt}
+             {:ok, analysis} <- Analysis.analyze_page(decoded, Map.merge(opts, limits), budget),
+             :ok <- Store.commit_resource(receipt, analysis.budget.retained - seed.retained) do
+          {:ok, Analysis.sitemap_document(analysis), receipt}
         else
           error ->
             Store.release_resource(receipt)
@@ -241,20 +182,31 @@ defmodule Crawler.Sitemap do
     end)
   end
 
-  defp ingest_entries(opts, document, true) do
-    with :ok <- Store.account_control_document(opts),
-         :ok <-
-           Store.account_control_bytes(
-             opts,
-             opts[:source_entity_bytes] || document.stats.decoded_bytes
-           ),
-         do: admit_entries(opts, document.entries)
+  defp ingest_document(_opts, nil, _bytes), do: :ok
+
+  defp ingest_document(opts, document, bytes) do
+    with :ok <- check_deadline(opts),
+         :ok <- document_limits(opts, document.stats),
+         :ok <- Store.account_control_document(opts),
+         :ok <- Store.account_control_bytes(opts, bytes),
+         do: admit_entries(opts, document)
   end
 
-  defp ingest_entries(_opts, _document, false), do: :ok
+  # A cached analysis can come from a job with larger limits.
+  defp document_limits(opts, stats) do
+    Enum.find_value(
+      [
+        max_control_entries: stats.entries,
+        max_control_tokens: stats.tokens,
+        max_control_token_bytes: stats.max_token_bytes
+      ],
+      :ok,
+      fn {key, value} -> if value > Map.fetch!(opts, key), do: {:error, {:limit, key}} end
+    )
+  end
 
   defp control_type?(opts),
-    do: MediaType.feed?(opts[:content_type]) or MediaType.xml?(opts[:content_type])
+    do: MediaType.control?(opts[:content_type])
 
   defp request(opts) do
     with :ok <- check_deadline(opts) do
@@ -285,10 +237,13 @@ defmodule Crawler.Sitemap do
     end
   end
 
-  defp admit_entries(opts, entries) do
-    {references, controls} = Enum.split_with(entries, &(&1.role != :control))
+  # The sitemaps that an index names wait for its pages.
+  defp admit_entries(opts, document) do
+    control? = &(&1.role == :control)
+    entries = Document.entries(document)
 
-    with :ok <- admit_all(references, opts), do: admit_all(controls, opts)
+    with :ok <- entries |> Stream.reject(control?) |> admit_all(opts),
+         do: entries |> Stream.filter(control?) |> admit_all(opts)
   end
 
   defp admit_all(entries, opts) do
