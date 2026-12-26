@@ -7,6 +7,9 @@ defmodule Crawler.HTTP.StreamHeadersTest do
   alias Crawler.HTTP.Body
   alias Crawler.StoreCookieHelpers
 
+  # One gives the output, and one finds the end of each member.
+  @gzip_streams 2
+
   # Plug keeps repeated headers. These requests stream through Finch, which is
   # the path that used to keep only the last Set-Cookie and Link field.
   test "a streamed response keeps every set-cookie and link field" do
@@ -136,15 +139,15 @@ defmodule Crawler.HTTP.StreamHeadersTest do
 
     assert closes(:redirect, fn ->
              get("http://127.0.0.1:#{redirect}/start", unique("gzip-redirect"))
-           end) == 1
+           end) == @gzip_streams
 
     assert closes(:error, fn ->
              get("http://127.0.0.1:#{broken}/short", unique("gzip-broken"))
-           end) == 1
+           end) == @gzip_streams
 
     assert closes(:exhausted, fn ->
              get("http://127.0.0.1:#{exhausted}/stop", unique("gzip-exhausted"), max_redirects: 0)
-           end) == 1
+           end) == @gzip_streams
   end
 
   test "a redirect that is not followed still decodes its body" do
@@ -253,7 +256,7 @@ defmodule Crawler.HTTP.StreamHeadersTest do
 
     assert closes(:trailer_limit, fn ->
              get("http://127.0.0.1:#{bad_port}/trailer-flood", unique("trailers-over"))
-           end) == 1
+           end) == @gzip_streams
   end
 
   defp get(url, scope, opts \\ []) do

@@ -6,13 +6,16 @@ defmodule Crawler.HTTP.BodyEncodingLimitsTest do
   alias Crawler.HTTP.BodyTooLarge
   alias Crawler.HTTP.UnsupportedEncoding
 
-  test "eight listed encoding layers decode and release all eight resources" do
+  # One gives the output, and one finds the end of each member.
+  @gzip_streams 2
+
+  test "eight listed encoding layers decode and release all their streams" do
     body = "a complete page"
     gzip = Enum.reduce(1..8, body, fn _index, bytes -> :zlib.gzip(bytes) end)
     coding = Enum.join(List.duplicate("gzip", 8), ", ")
 
     {{_request, %{body: ^body}}, calls} = trace_resources(fn -> finish(gzip, [coding]) end)
-    assert calls == %{open: 8, close: 8}
+    assert calls == %{open: 8 * @gzip_streams, close: 8 * @gzip_streams}
   end
 
   test "a ninth coding in one or repeated fields is rejected before decoder allocation" do
@@ -87,7 +90,7 @@ defmodule Crawler.HTTP.BodyEncodingLimitsTest do
     {{_request, %UnsupportedEncoding{encoding: "gzip"}}, calls} =
       trace_resources(fn -> finish("invalid gzip", List.duplicate("gzip", 8)) end)
 
-    assert calls == %{open: 8, close: 8}
+    assert calls == %{open: 8 * @gzip_streams, close: 8 * @gzip_streams}
   end
 
   test "zero-output gzip flood aborts across streamed chunks and closes its decoder" do
@@ -117,7 +120,7 @@ defmodule Crawler.HTTP.BodyEncodingLimitsTest do
     assert halted_state.closed?
     assert halted_state.size == 0
     assert {_request, %BodyTooLarge{max_body: 1000}} = result
-    assert calls == %{open: 1, close: 1}
+    assert calls == %{open: @gzip_streams, close: @gzip_streams}
   end
 
   test "zero-output deflate flood aborts cleanly and closes its decoder" do

@@ -8,6 +8,9 @@ defmodule Crawler.HTTP.BodyTest do
   alias Crawler.HTTP.Exchange
   alias Crawler.HTTP.UnsupportedEncoding
 
+  # One gives the output, and one finds the end of each member.
+  @gzip_streams 2
+
   test "gzip, deflate, and identity bodies decode to the original bytes" do
     html = "<a href=\"/next\">Next</a>"
 
@@ -76,6 +79,21 @@ defmodule Crawler.HTTP.BodyTest do
     <<head::binary-size(500), byte, tail::binary>> = second
     data = first <> head <> <<Bitwise.bxor(byte, 1)>> <> tail
     assert {_request, %UnsupportedEncoding{encoding: "gzip"}} = finish(data, "gzip", 5_000)
+  end
+
+  test "a body that is not gzip is rejected, even with the trailer of an empty member in it" do
+    zeros = <<0::64>>
+
+    for data <- [
+          zeros,
+          "NOT GZIP" <> zeros <> "trailing",
+          "GARBAGE" <> zeros <> :zlib.gzip("injected")
+        ] do
+      assert {_request, %UnsupportedEncoding{encoding: "gzip"}} = finish(data, "gzip", 1_000)
+
+      credit = %{input: byte_size(data), funded: 0, fund: fn _capacity -> :ok end}
+      assert Body.gunzip(data, 1_000, nil, credit) == {:error, :invalid_gzip}
+    end
   end
 
   test "the members of a gzip body share the cap" do
@@ -152,7 +170,7 @@ defmodule Crawler.HTTP.BodyTest do
   test "layered overflow closes every inflate stream" do
     gzip = :zlib.gzip(:zlib.gzip(:binary.copy(<<0>>, 200_000)))
 
-    assert trace_overflow(gzip) == 2
+    assert trace_overflow(gzip) == 2 * @gzip_streams
   end
 
   test "a body with no bytes is empty in any encoding" do
@@ -174,10 +192,11 @@ defmodule Crawler.HTTP.BodyTest do
     assert {:cont, {request, response}} = Body.stream({:data, chunk}, {request, response})
     state = Req.Response.get_private(response, :crawler_body)
     refute state.closed?
-    [%{z: zlib}] = state.layers
+    [%{z: zlib, follower: follower}] = state.layers
 
     assert Body.release({request, response}) == :ok
     assert catch_error(:zlib.safeInflate(zlib, <<>>)) == :not_initialized
+    assert catch_error(:zlib.safeInflate(follower, <<>>)) == :not_initialized
     assert Body.release({request, response}) == :ok
   end
 
@@ -226,10 +245,10 @@ defmodule Crawler.HTTP.BodyTest do
     gzip = :zlib.gzip(:zlib.gzip(:binary.copy(<<0>>, 200_000)))
 
     for max <- [1000, 300_000] do
-      assert trace_closes(fn -> preset(gzip, "gzip, gzip", max) end) == 2
+      assert trace_closes(fn -> preset(gzip, "gzip, gzip", max) end) == 2 * @gzip_streams
     end
 
-    assert trace_closes(fn -> preset("invalid gzip", "gzip", 1000) end) == 1
+    assert trace_closes(fn -> preset("invalid gzip", "gzip", 1000) end) == @gzip_streams
   end
 
   test "streamed iodata obeys the identity and decoded cap" do
