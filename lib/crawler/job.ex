@@ -60,20 +60,20 @@ defmodule Crawler.Job do
     do: raise(ArgumentError, "invalid job kind or run authority")
 
   @doc "All options of a job."
-  def options(%{opts: opts, depth: :none}), do: Options.all(opts)
-  def options(%{opts: opts, depth: depth}), do: opts |> Options.all() |> Map.put(:depth, depth)
+  def options(%{opts: opts} = job), do: all(job, opts)
+
+  defp all(%{depth: :none}, opts), do: Options.all(opts)
+  defp all(%{depth: depth}, opts), do: opts |> Options.all() |> Map.put(:depth, depth)
 
   @doc "The prepared request of a job, with all options of its redirect rule."
   def prepared_request(
-        %{prepared_request: %{context: %{allow_redirect: {module, %Options{} = opts}}}} = job
+        %{prepared_request: %{context: %{allow_redirect: {module, %{} = opts}}}} = job
       ),
       do:
-        put_in(job.prepared_request.context.allow_redirect, {module, Options.all(opts)}).prepared_request
+        put_in(job.prepared_request.context.allow_redirect, {module, all(job, opts)}).prepared_request
 
-  def prepared_request(
-        %{prepared_request: %{context: %{allow_redirect: %Options{} = opts}}} = job
-      ),
-      do: put_in(job.prepared_request.context.allow_redirect, Options.all(opts)).prepared_request
+  def prepared_request(%{prepared_request: %{context: %{allow_redirect: %{} = opts}}} = job),
+    do: put_in(job.prepared_request.context.allow_redirect, all(job, opts)).prepared_request
 
   def prepared_request(%{prepared_request: prepared}), do: prepared
 

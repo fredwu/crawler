@@ -3,6 +3,7 @@ defmodule Crawler.Store.SchedulerTest do
 
   import Crawler.FrontierHelpers
 
+  alias Crawler.Fetcher.Requester
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
   alias Crawler.HTTP.PreparedRequest
@@ -82,7 +83,13 @@ defmodule Crawler.Store.SchedulerTest do
   describe "a shallower visit of a page" do
     test "takes a job that is still to run to its depth" do
       {opts, prepared} = request()
-      visit = &Scheduler.admit(&1, Map.put(opts, :depth, &2), prepared, :fetch)
+
+      visit = fn state, depth ->
+        opts = Map.put(opts, :depth, depth)
+        prepared = put_in(prepared.context.allow_redirect, {Requester, opts})
+        Scheduler.admit(state, opts, prepared, :fetch)
+      end
+
       {:accepted, target, state} = visit.(Scheduler.new(), 3)
       bytes = Frontier.bytes(state.frontier)
 
@@ -92,6 +99,7 @@ defmodule Crawler.Store.SchedulerTest do
       assert Frontier.bytes(state.frontier) == bytes
       assert {:ok, _claim, :fetch, %{id: ^target} = job, _state} = checkout(state, opts.queue)
       assert Job.options(job) == Map.put(opts, :depth, 1)
+      assert {Requester, %{depth: 1}} = Job.prepared_request(job).context.allow_redirect
     end
 
     test "takes a job that waits for the response of another job to its depth" do
