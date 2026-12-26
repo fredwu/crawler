@@ -32,7 +32,7 @@ When both `:allow_private_hosts` and `:allow_unpinned_transport` are `false`, Cr
 
 Requests for the same host share one lookup, and its validated addresses are kept for 30 seconds, for at most 1,024 hosts. Failures and rejected answers are not kept. Set `config :crawler, dns_cache_ttl: 0` to keep no answers.
 
-A `:dns_resolver` option replaces the system resolver for that crawl. It is a function that gets the host name and returns a list of `:inet` address tuples, `{:ok, addresses}`, `{:error, :nxdomain}`, or `{:error, reason}`. It runs in the process of each request, its answers must pass the same checks, and they are neither kept nor shared with other crawls.
+A `:dns_resolver` option replaces the system resolver for that crawl. It is a function that gets the host name and returns a list of `:inet` address tuples, `{:ok, addresses}`, `{:error, :nxdomain}`, or `{:error, reason}`. It runs in the process of each request, its answers must pass the same checks, and they are neither kept nor shared with other crawls. `:timeout` does not stop it, so it must limit its own time. Only the [deadline of the attempt](options-and-limits.md#limits-and-deadlines) ends a resolver that does not return.
 
 ### Unpinned transports (`:allow_unpinned_transport`)
 
