@@ -25,8 +25,14 @@ Set `allow_private_hosts: true` only when intentionally crawling local or privat
 
 When both `:allow_private_hosts` and `:allow_unpinned_transport` are `false`, Crawler resolves DNS at the Finch transport boundary before opening a socket:
 
-- If DNS returns no addresses or if **any** returned address is non-global, the request is rejected with `{:error, {:ssrf_blocked, host}}`.
-- Otherwise, Crawler pins the socket connection directly to the validated IP address while preserving the original `Host` header and TLS SNI `hostname`. This prevents DNS rebinding between validation and connection.
+- If **any** returned address is non-global, the request is rejected with `{:error, {:ssrf_blocked, host}}`.
+- Otherwise, Crawler pins the socket connection directly to a validated IP address while preserving the original `Host` header and TLS SNI `hostname`. This prevents DNS rebinding between validation and connection.
+- If an address does not accept a connection, Crawler tries the next one (at most eight) within the same connect limit. After a connection was made, a failure never moves the request to another address.
+- A name that does not exist fails with the transport reason `:nxdomain`, which is final. An empty answer or a resolver failure (`:dns_failure`) and a lookup that takes too long (`:dns_timeout`) are transient, so the default retrier tries them again.
+
+Requests for the same host share one lookup, and its validated addresses are kept for 30 seconds, for at most 1,024 hosts. Failures and rejected answers are not kept. Set `config :crawler, dns_cache_ttl: 0` to keep no answers.
+
+A `:dns_resolver` option replaces the system resolver for that crawl. It is a function that gets the host name and returns a list of `:inet` address tuples, `{:ok, addresses}`, `{:error, :nxdomain}`, or `{:error, reason}`. It runs in the process of each request, its answers must pass the same checks, and they are neither kept nor shared with other crawls.
 
 ### Unpinned transports (`:allow_unpinned_transport`)
 

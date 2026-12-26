@@ -40,7 +40,7 @@ end
 
 One retry policy covers both pages and sitemaps:
 
-- `fetch_url.()` returns `{:error, %Crawler.Fetcher.Retryable{}}` for transient failures (transport errors or `408`, `429`, and `5xx` responses). Every other result is final.
+- `fetch_url.()` returns `{:error, %Crawler.Fetcher.Retryable{}}` for transient failures (transport errors such as a timeout, a refused connection, or a DNS failure, or `408`, `429`, and `5xx` responses). Every other result is final.
 - `%Crawler.Fetcher.Retryable{}` includes `:status` and `:retry_after` (parsed `Retry-After` delay in milliseconds, when present).
 - The default retrier performs up to `:retries` extra attempts. It waits for `:retry_after` if provided; otherwise it backs off by `:retry_base_delay * 2^n` milliseconds (capped at 30 seconds) with jitter over the upper half.
 - If the required wait cannot complete before the attempt or run deadline, the fetch fails immediately.
@@ -69,7 +69,7 @@ end
 Settings merge in this order (later values override earlier ones, and header names merge case-insensitively):
 
 1. Req application defaults
-2. Crawler fetch settings (`:timeout` receive timeout and `:user_agent`)
+2. Crawler fetch settings (`:timeout` as receive timeout and connect limit, and `:user_agent`)
 3. Modifier `headers/1`
 4. Modifier `opts/1`
 5. Per-crawl `:req_options`

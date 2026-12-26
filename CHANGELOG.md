@@ -9,6 +9,10 @@
 - Remove unused `Crawler.Parser.HtmlParser`, `Crawler.HTMLSpans.parser_source/1`, `Crawler.URL.Host.fold/1`, `Crawler.URL.Host.domain/1`, and `Crawler.Robots.Rules.product_token/1`.
 - Move `:floki` out of production runtime dependencies (`only: [:dev, :test]`).
 
+### Added
+
+- Add the `:max_pools` and `:dns_cache_ttl` application settings, and document `:dns_resolver`.
+
 ### Security
 
 - Keep caller data on the seed origin. Requests to other origins, such as third-party assets, no longer get `:params`, `:path_params`, `:form`, `:form_multipart`, `:json`, `:body`, `:auth`, `:aws_sigv4`, or a client certificate from `:req_options` or a modifier. A cross-origin redirect that would send a caller body again, and a request step that moves caller data to another origin, are refused.
@@ -18,12 +22,16 @@
 
 ### Performance
 
+- Requests for one host share a DNS lookup, and its validated addresses are kept for 30 seconds.
 - Replace Store/Queue contention points with an ETS-backed queue roster and a decoupled Store architecture.
 - Optimize HTML, CSS, JavaScript, sitemap, cookie jar, analysis, and fetcher hot paths.
 - Optimize the managed export pipeline, raw filesystem I/O, and `Crawler.Snapper` budget sharing.
 
 ### Changed
 
+- Crawler owns its connection pools, under a supervisor apart from the crawl state. A pool closes after 60 seconds without a request, and a pool in use never closes to make place for another one.
+- `:timeout` also limits the time to resolve a host and connect, for each request by itself. Before, a connection had 5 seconds whatever `:timeout` was. A `connect_options: [timeout: ms]` of the caller still comes first.
+- Declare Finch (`>= 0.22.0 and < 0.26.0`) as a dependency. Before, it came only through Req.
 - Break all module dependency cycles and eliminate `compile-connected` dependency edges.
 - Restructure `README.md` into a concise landing page and split detailed reference and policy documentation into six guides under `guides/`.
 - Make Dialyzer and `--warnings-as-errors` for tests part of the required CI gate, and make every test file pass alone.
@@ -32,6 +40,9 @@
 
 ### Fixed
 
+- Try the next address of a host when one does not accept a connection.
+- Report a DNS failure as a transport error (`:dns_failure` or `:dns_timeout`) that is retried, and a missing name as `:nxdomain`. Both were reported as `:ssrf_blocked`.
+- A request that waits too long for a connection of a busy pool fails with the transient transport error `:pool_timeout` instead of a `RuntimeError`.
 - Align managed archive publication documentation with runtime behaviour (`:attempt` deadlines and oversized non-document assets do not block publishing an archive with at least one page).
 
 ## v1.6.0 [2026-12-01]

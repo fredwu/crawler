@@ -13,7 +13,7 @@ Pass options directly to `Crawler.crawl/2`, or configure application defaults un
 | `:interval` | `0` | Milliseconds between dispatches; `0` disables rate limiting. |
 | `:max_depths` | `3` | Maximum link depth to crawl. |
 | `:max_pages` | `:infinity` | Maximum number of pages in the scope. |
-| `:timeout` | `5_000` | HTTP receive timeout in milliseconds, or `:infinity`. Not a full-fetch deadline; see `:attempt_timeout`. |
+| `:timeout` | `5_000` | HTTP receive timeout in milliseconds, or `:infinity`. It is also the limit to resolve the host and connect, unless `:req_options` or a modifier sets `connect_options: [timeout: ms]`. Not a full-fetch deadline; see `:attempt_timeout`. |
 | `:retries` | `2` | Extra attempts after a transient failure. See [Custom Modules](custom-modules.md#retrier). |
 | `:retry_base_delay` | `1_000` | Base backoff in milliseconds for the default retrier. |
 | `:store` | `nil` | `Crawler.Store` to retain page bodies, or a custom module implementing `add_page_data/3`. |
@@ -23,6 +23,7 @@ Pass options directly to `Crawler.crawl/2`, or configure application defaults un
 | `:respect_robots` | `true` | Honour `robots.txt`, `nofollow`, meta robots, and `X-Robots-Tag`. See [Crawl Policy](crawl-policy.md#robots). |
 | `:allow_private_hosts` | `false` | Permit requests to loopback, private, link-local, metadata, and other non-global hosts. See [Crawl Policy](crawl-policy.md#ssrf-and-network-safety). |
 | `:allow_unpinned_transport` | `false` | Permit caller-owned transports (`:finch`, `:finch_request`, proxies, custom `:adapter`, `:unix_socket`) that bypass DNS IP pinning. See [Crawl Policy](crawl-policy.md#ssrf-and-network-safety). |
+| `:dns_resolver` | `nil` | Function that resolves a host name in place of the system resolver. See [Crawl Policy](crawl-policy.md#dns-ip-pinning). |
 | `:max_body` | `10_485_760` | Maximum decoded response size in bytes. Larger responses are discarded without retry. |
 | `:url_filter` | `Crawler.Fetcher.UrlFilter` | URL filter module. See [Custom Modules](custom-modules.md#url-filter). |
 | `:retrier` | `Crawler.Fetcher.Retrier` | Retry policy module. See [Custom Modules](custom-modules.md#retrier). |
@@ -32,6 +33,15 @@ Pass options directly to `Crawler.crawl/2`, or configure application defaults un
 | `:parser` | `Crawler.Parser` | Parser module. |
 | `:encode_uri` | `false` | Apply `URI.encode/1` to the URL before crawling. |
 | `:queue` | `nil` | An `OPQ` pid or registered name to share a queue. See [Running Crawls](running-crawls.md#multiple-crawls-and-shared-queues). |
+
+### Application settings
+
+Crawler reads these settings from `config :crawler` when the application starts. They apply to all crawls:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `:max_pools` | `512` | Maximum number of open connection pools. There is one for each origin, or one for each of its addresses in use, and set of connection options. A pool closes after 60 seconds without a request, or earlier when a new pool needs its place. When all of them are in use, a request to another origin fails with the transient transport reason `:pool_exhausted`. |
+| `:dns_cache_ttl` | `30_000` | Milliseconds that resolved addresses are kept, or `0`. See [Crawl Policy](crawl-policy.md#dns-ip-pinning). |
 
 ### Option validation
 
