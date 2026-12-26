@@ -85,7 +85,12 @@ defmodule Crawler.Fetcher.AnalysisShareTest do
   end
 
   # No number of bytes lifts these, and a first attempt already waited for its credit.
-  for reason <- [:invalid, {:limit, :lexical_facts}, {:limit, :max_retained_bytes}] do
+  for reason <- [
+        :invalid,
+        {:limit, :lexical_facts},
+        {:limit, :max_control_entries},
+        {:limit, :max_retained_bytes}
+      ] do
     @tag reason: reason
     test "work that fails with #{inspect(reason)} is not repeated", %{reason: reason} do
       assert {attempts, {:error, ^reason}} = attempts(fn _ -> {:error, reason} end)

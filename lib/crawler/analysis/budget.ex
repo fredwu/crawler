@@ -457,22 +457,27 @@ defmodule Crawler.Analysis.Budget do
     attempt(budget, work, 1, estimate(available, bytes, kind), available)
   end
 
-  @counters Map.values(@errors)
+  # The limits that a larger share can change. A document that exceeds another one, such
+  # as a count, does so in any share, and is not read again.
+  @shared_limits [
+    :analysis_bytes,
+    :arena_capacity,
+    :backing_capacity,
+    :receipt_capacity,
+    :retained_capacity
+  ]
 
   defp attempt(budget, work, attempt, share, available) do
     held = available - share
 
     case work.(hold(budget, held), attempt, &unhold(&1, budget, held)) do
-      {:error, {:limit, key}} = error when key in @counters ->
-        error
-
       {:error, {:limit, :max_retained_bytes}} = error when attempt == 1 ->
         error
 
       {:error, {:limit, :max_retained_bytes}} ->
         work.(budget, :last, & &1)
 
-      {:error, {:limit, _key}} when held > 0 ->
+      {:error, {:limit, key}} when key in @shared_limits and held > 0 ->
         attempt(budget, work, attempt + 1, min(available, 4 * share), available)
 
       result ->
