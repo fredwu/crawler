@@ -25,6 +25,21 @@ defmodule Crawler.HTTP.Cleanup do
     if cleanup = Req.Request.get_private(request, :crawler_cleanup), do: Process.delete(cleanup)
   end
 
+  @doc """
+  The bytes of the body that the last hop delivered before its transport failed. An
+  adapter that does not stream can have read more than it tells.
+  """
+  def received(request) do
+    if Transport.streams?(request) do
+      case Process.get(Req.Request.get_private(request, :crawler_cleanup)) do
+        {_request, response} -> Body.received(response)
+        nil -> 0
+      end
+    else
+      :unknown_failure
+    end
+  end
+
   def release(cleanup) do
     case Process.delete(cleanup) do
       nil -> :ok

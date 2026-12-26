@@ -18,7 +18,7 @@ defmodule Crawler.HTTP.Exchange do
   @execution_private [:crawler_execution_context, :crawler_cleanup, :crawler_cookie_limits]
 
   def stream(event, {request, _response} = acc) do
-    case Body.stream(event, acc) do
+    case Body.stream(event, acc, &read?/2) do
       {:cont, {_request, %Req.Response{}} = next} ->
         Cleanup.track(request, next)
         continue(request, event, next)
@@ -42,9 +42,18 @@ defmodule Crawler.HTTP.Exchange do
   # The adapter's part of the hop ends with its response: a failure from here on
   # comes from a step.
   def finish_body({request, response}) do
-    result = Body.finish({Transport.mark(request, nil), response})
+    result = Body.finish({Transport.mark(request, nil), response}, &read?/2)
     Cleanup.forget(request)
     result |> Body.narrow() |> Control.account()
+  end
+
+  # Nothing reads the body of a followed redirect, or of a status that the caller of
+  # the send did not name.
+  defp read?(request, response) do
+    statuses = Execution.context(request)[:body_statuses]
+
+    not Redirect.next_hop?(request, response) and
+      (is_nil(statuses) or response.status in statuses)
   end
 
   def run(request) do
@@ -56,6 +65,7 @@ defmodule Crawler.HTTP.Exchange do
          :ok <- Control.start(request) do
       request = Execution.sent(request)
       {returned, response} = transport(request)
+      received = Cleanup.received(request)
 
       returned =
         Enum.reduce(
@@ -70,12 +80,12 @@ defmodule Crawler.HTTP.Exchange do
         :ok ->
           if match?(%Req.Response{}, response),
             do: {returned, response},
-            else: {returned, response} |> Body.narrow() |> Control.account()
+            else: {returned, response} |> Body.narrow() |> Control.account(received)
 
         {:error, reason} ->
           Body.release({returned, response})
           Cleanup.forget(returned)
-          {returned, Failure.new(reason)} |> Body.narrow() |> Control.account()
+          {returned, Failure.new(reason)} |> Body.narrow() |> Control.account(received)
       end
     else
       {:refused, reason} -> Req.Request.halt(request, Failure.new(reason))

@@ -24,6 +24,70 @@ defmodule Crawler.HTTP.BodyTest do
     assert decode_chunks([head, tail], "gzip", 1000) == "abcdefghij"
   end
 
+  test "every member of a gzip body is decoded, wherever its chunks end" do
+    for {parts, padding} <- [
+          {["first", "second"], ""},
+          {["", "first", "", "second", ""], ""},
+          {["first", "second"], <<0::4000>>},
+          # zlib gives 16 KB at a time, and these members end at such an output.
+          {[random(16_384), random(32_768), "last"], ""}
+        ] do
+      body = IO.iodata_to_binary(parts)
+      gzip = Enum.map_join(parts, &(:zlib.gzip(&1) <> padding))
+
+      assert decode(gzip, "gzip", byte_size(body)) == body
+      assert decode(deflate(gzip), "gzip, deflate", 100_000) == body
+      assert {_request, %{body: ^body}} = preset(gzip, "gzip", byte_size(body))
+      first = byte_size(:zlib.gzip(hd(parts)) <> padding)
+
+      for at <- (first - 10)..(first + 10) do
+        <<head::binary-size(at), tail::binary>> = gzip
+        assert decode_chunks([head, tail], "gzip", byte_size(body)) == body
+      end
+    end
+
+    gzip = :zlib.gzip("one") <> :zlib.gzip("two")
+    bytes = for <<byte <- gzip>>, do: <<byte>>
+    assert decode_chunks(bytes, "gzip", 1000) == "onetwo"
+
+    credit = %{input: byte_size(gzip), funded: 0, fund: fn _capacity -> :ok end}
+    assert Body.gunzip(gzip, 1000, nil, credit) == {:ok, "onetwo"}
+  end
+
+  test "bytes after a gzip body that are no member are ignored" do
+    member = :zlib.gzip("page")
+
+    for rest <- ["garbage", <<31>>, <<0, 0, 31>>, <<31, 8>>, <<0>> <> "garbage" <> member] do
+      assert decode(member <> rest, "gzip", 1000) == "page"
+      assert decode_chunks([member, rest], "gzip", 1000) == "page"
+      assert decode_chunks([member | for(<<byte <- rest>>, do: <<byte>>)], "gzip", 1000) == "page"
+    end
+  end
+
+  test "a later member that is corrupt or incomplete is rejected" do
+    first = :zlib.gzip("first")
+    second = :zlib.gzip(random(1_000))
+
+    for size <- [2, 10, 500, byte_size(second) - 1] do
+      data = first <> binary_part(second, 0, size)
+      assert {_request, %UnsupportedEncoding{encoding: "gzip"}} = finish(data, "gzip", 5_000)
+    end
+
+    <<head::binary-size(500), byte, tail::binary>> = second
+    data = first <> head <> <<Bitwise.bxor(byte, 1)>> <> tail
+    assert {_request, %UnsupportedEncoding{encoding: "gzip"}} = finish(data, "gzip", 5_000)
+  end
+
+  test "the members of a gzip body share the cap" do
+    data = :zlib.gzip("12345") <> :zlib.gzip("67890")
+
+    assert decode(data, "gzip", 10) == "1234567890"
+    assert {_request, %BodyTooLarge{max_body: 9}} = finish(data, "gzip", 9)
+
+    empty = String.duplicate(:zlib.gzip(""), 4_000)
+    assert {_request, %BodyTooLarge{max_body: 9}} = finish(empty, "gzip", 9)
+  end
+
   test "a truncated gzip body is rejected instead of returned" do
     gzip = :zlib.gzip("partial-page-body")
     chopped = binary_part(gzip, 0, byte_size(gzip) - 5)
@@ -91,17 +155,14 @@ defmodule Crawler.HTTP.BodyTest do
     assert trace_overflow(gzip) == 2
   end
 
-  test "an encoded body with no bytes is rejected" do
-    request = request(1_000)
+  test "a body with no bytes is empty in any encoding" do
+    for encoding <- ["gzip", "deflate", "br", "gzip, deflate", "br, gzip"] do
+      request = request(1_000)
 
-    assert {_request, %UnsupportedEncoding{encoding: "br"}} =
-             Body.finish({request, response("br")})
-
-    assert {_request, %UnsupportedEncoding{encoding: "gzip"}} =
-             Body.finish({request, response("gzip")})
-
-    assert {_request, %{body: "ok"}} =
-             Body.finish({request, identity_response()})
+      assert {_request, %{body: "", status: 200}} = Body.finish({request, response(encoding)})
+      assert {_request, %{body: ""}} = finish("", encoding, 1_000)
+      assert {_request, %{body: ""}} = finish("", encoding, 0)
+    end
   end
 
   test "release closes an open inflate stream and can run again" do
@@ -494,10 +555,6 @@ defmodule Crawler.HTTP.BodyTest do
 
     assert_receive :done
     close_count(pid)
-  end
-
-  defp identity_response do
-    Req.Response.new(status: 200, body: "ok", headers: [{"content-encoding", "identity"}])
   end
 
   defp decode(data, encoding, max) do

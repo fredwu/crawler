@@ -8,7 +8,8 @@ defmodule Crawler.LoopbackServer do
 
   @doc """
   Starts a server and returns its port. `respond` gets the path of each request, and
-  returns the body, `:close` to end the connection, or `:hold` to never answer.
+  returns the body, `{:raw, bytes}` to send those and end the connection, `:close` to end
+  it, or `:hold` to never answer.
   """
   def start(respond) when is_function(respond, 1) do
     {:ok, listener} = listen()
@@ -60,8 +61,15 @@ defmodule Crawler.LoopbackServer do
              :ok <- :gen_tcp.send(socket, response(body)) do
           serve(socket, respond, rest)
         else
-          :hold -> :gen_tcp.recv(socket, 0)
-          _closed -> :gen_tcp.close(socket)
+          :hold ->
+            :gen_tcp.recv(socket, 0)
+
+          {:raw, bytes} ->
+            :gen_tcp.send(socket, bytes)
+            :gen_tcp.close(socket)
+
+          _closed ->
+            :gen_tcp.close(socket)
         end
 
       [_part] ->

@@ -359,6 +359,25 @@ defmodule Crawler.CrawlHTTPTest do
     assert hop(hits, "example.com", "/after").cookie == %{}
   end
 
+  test "the links of every member of a gzip page are crawled", context do
+    members = [~s|<a href="/first">1</a>|, ~s|<a href="/second">2</a>|]
+
+    ReqTestSite.expect_once(context.site, "GET", "/members", fn conn ->
+      conn
+      |> put_resp_header("content-type", "text/html")
+      |> put_resp_header("content-encoding", "gzip")
+      |> resp(200, Enum.map(members, &:zlib.gzip/1))
+    end)
+
+    for path <- ["/first", "/second"],
+        do: ReqTestSite.expect_once(context.site, "GET", path, &html(&1, "next"))
+
+    opts = crawl("#{context.url}/members", context)
+    assert Store.find_processed({"#{context.url}/members", opts.scope}).body == Enum.join(members)
+    assert Store.find_processed({"#{context.url}/first", opts.scope})
+    assert Store.find_processed({"#{context.url}/second", opts.scope})
+  end
+
   test "a gzip page is stored and followed as html", context do
     body = ~s|<a href="/gzip-next">Next</a>|
 

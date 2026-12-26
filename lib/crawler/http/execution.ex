@@ -43,6 +43,7 @@ defmodule Crawler.HTTP.Execution do
           :control_accounting,
           :credit_restart,
           :max_body,
+          :body_statuses,
           :body_receipt,
           :body_funded
         ])

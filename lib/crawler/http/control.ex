@@ -3,6 +3,7 @@ defmodule Crawler.HTTP.Control do
 
   # Charges robots.txt and sitemap entities to the control budget, once per hop.
 
+  alias Crawler.HTTP.Body
   alias Crawler.HTTP.Execution
   alias Crawler.HTTP.Failure
 
@@ -21,9 +22,10 @@ defmodule Crawler.HTTP.Control do
     end
   end
 
-  def account({request, _outcome} = result) do
+  @doc "`received` is what a hop without a response is charged."
+  def account({request, _outcome} = result, received \\ :unknown_failure) do
     try do
-      finish(request, charge(result))
+      finish(request, charge(result, received))
     after
       finish(request, result)
     end
@@ -43,9 +45,9 @@ defmodule Crawler.HTTP.Control do
   def error({:deadline, _kind} = reason), do: Failure.new(reason)
   def error(reason), do: Failure.new(reason, :control)
 
-  defp charge({_request, %Failure{origin: :control}} = result), do: result
+  defp charge({_request, %Failure{origin: :control}} = result, _received), do: result
 
-  defp charge({request, outcome} = result) do
+  defp charge({request, outcome} = result, received) do
     context = Execution.context(request)
 
     if context[:control_accounting] == true do
@@ -53,8 +55,7 @@ defmodule Crawler.HTTP.Control do
       # same lease without a per-process counter.
       sequence = System.unique_integer([:positive, :monotonic])
 
-      bytes =
-        if match?(%Req.Response{}, outcome), do: byte_size(outcome.body), else: :unknown_failure
+      bytes = if match?(%Req.Response{}, outcome), do: Body.size(outcome), else: received
 
       case context.port.account_control(context, sequence, bytes) do
         :ok ->

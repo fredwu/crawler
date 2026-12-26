@@ -32,12 +32,16 @@ defmodule Crawler.HTTP.Body do
   #
   # Once the chunk state is dropped, `narrow/1` returns the credit that the
   # finished body does not need.
+  #
+  # A body with no bytes is empty in any encoding. One that nothing reads, and that
+  # cannot be decoded, is dropped: only its encoded bytes count, up to `max_body`.
 
   alias Crawler.Deadline
   alias Crawler.HTTP.BodyLimitExceeded
   alias Crawler.HTTP.Context
   alias Crawler.HTTP.DeadlineExceeded
   alias Crawler.HTTP.Failure
+  alias Crawler.HTTP.Inflater
 
   @default_max 10_485_760
   # The response structure beyond its body bytes, as the fetch layer reserves it.
@@ -85,17 +89,20 @@ defmodule Crawler.HTTP.Body do
     end
   end
 
-  def stream({:data, data}, {request, response}) do
+  @doc "`read?` tells from the request and the response whether anything reads the body."
+  def stream({:data, data}, {request, response}, read? \\ &read?/2) do
     case check_deadline(request, response) do
-      :ok -> stream_data(data, request, response)
+      :ok -> stream_data(data, request, response, read?)
       {:error, error} -> {:halt, Req.Request.halt(request, error)}
     end
   end
 
-  defp stream_data(data, request, response) do
+  defp read?(_request, _response), do: true
+
+  defp stream_data(data, request, response, read?) do
     data = iodata(data)
 
-    with {:ok, state} <- stream_state(request, response, data),
+    with {:ok, state} <- stream_state(request, response, data, read?),
          {:ok, state} <- consume(state, data) do
       {:cont, {request, put(response, state)}}
     else
@@ -103,9 +110,9 @@ defmodule Crawler.HTTP.Body do
     end
   end
 
-  defp stream_state(request, response, data) do
+  defp stream_state(request, response, data, read?) do
     case state(response) do
-      nil -> request |> open_body(response) |> fund_with(request) |> fund_length(response, data)
+      nil -> request |> open_body(response, read?) |> fund_length(response, data)
       state -> {:ok, state}
     end
   end
@@ -113,7 +120,7 @@ defmodule Crawler.HTTP.Body do
   # A body that names its length is funded, with the copy that flattens it, before
   # the rest arrives. It then waits for credit while it holds almost none. One
   # that arrives whole, in a binary of its own, needs no copy.
-  defp fund_length(%{layers: [], fund: fund, max: max} = state, response, data)
+  defp fund_length(%{encoding: :identity, fund: fund, max: max} = state, response, data)
        when is_function(fund, 1) do
     with [value] <- Req.Response.get_header(response, "content-length"),
          {length, ""} when length >= 0 and length <= max <- Integer.parse(value),
@@ -128,7 +135,9 @@ defmodule Crawler.HTTP.Body do
 
   defp fund_length(state, _response, _data), do: {:ok, state}
 
-  def finish({request, %Req.Response{} = response}) do
+  def finish(result, read? \\ &read?/2)
+
+  def finish({request, %Req.Response{} = response}, read?) do
     case state(response) do
       %{overflow: true} = state ->
         close(state)
@@ -139,11 +148,27 @@ defmodule Crawler.HTTP.Body do
         halt_stream(request, state)
 
       state ->
-        finish_response(request, response, state)
+        finish_response(request, response, state, read?)
     end
   end
 
-  def finish(result), do: result
+  def finish(result, _read?), do: result
+
+  @doc "The size of a finished body: decoded, or as it came if it was dropped."
+  def size(%Req.Response{body: body} = response) do
+    case state(response) do
+      %{dropped?: true, input_total: bytes} -> bytes
+      _ -> byte_size(body)
+    end
+  end
+
+  @doc "What has arrived of a body that is not finished: its encoded or decoded size."
+  def received(response) do
+    case state(response) do
+      nil -> 0
+      state -> max(state.size, state.input_total)
+    end
+  end
 
   @doc """
   Inflates one gzip payload that arrived without `Content-Encoding`.
@@ -160,7 +185,7 @@ defmodule Crawler.HTTP.Body do
     else
       state = %{
         blank(max, deadline)
-        | layers: [init_layer(:gzip, deadline)],
+        | layers: [layer(:gzip, deadline)],
           encoding: :gzip,
           whole?: true,
           input: input,
@@ -208,9 +233,9 @@ defmodule Crawler.HTTP.Body do
     end
   end
 
-  defp finish_response(request, response, state) do
+  defp finish_response(request, response, state, read?) do
     case check_deadline(request, response) do
-      :ok when is_nil(state) -> finish_unstreamed(request, response)
+      :ok when is_nil(state) -> finish_unstreamed(request, response, read?)
       # An adapter can also return the encoded body that it streamed.
       :ok -> finish_stream(request, %{response | body: ""}, state)
       {:error, error} -> Req.Request.halt(request, error)
@@ -226,8 +251,8 @@ defmodule Crawler.HTTP.Body do
 
   def release(_other), do: :ok
 
-  defp finish_unstreamed(request, response) do
-    state = request |> open_body(response) |> fund_with(request)
+  defp finish_unstreamed(request, response, read?) do
+    state = open_body(request, response, read?)
     data = body_data(response.body)
 
     case consume(state, data) do
@@ -252,7 +277,7 @@ defmodule Crawler.HTTP.Body do
 
   # The transport has returned, so the encoded input is no longer live.
   defp finish_stream(request, response, state) do
-    case flush(%{state | input: 0}) do
+    case %{state | input: 0} |> flush() |> drop_unread() do
       {:ok, state} ->
         state = close(state)
 
@@ -345,8 +370,7 @@ defmodule Crawler.HTTP.Body do
   # The finished response no longer references the chunks.
   defp finished(response, body, state) do
     response = %{response | body: body}
-    response = if state(response), do: put(response, %{state | chunks: []}), else: response
-    put_funded(response, state.funded)
+    response |> put(%{state | chunks: []}) |> put_funded(state.funded)
   end
 
   defp put_funded(%Req.Response{} = response, funded) when is_integer(funded),
@@ -360,7 +384,12 @@ defmodule Crawler.HTTP.Body do
   defp kept_bytes(%Req.Response{body: body}) when is_binary(body), do: byte_size(body)
   defp kept_bytes(_outcome), do: 0
 
-  defp open_body(request, response), do: open(response, max_body(request), deadline(request))
+  defp open_body(request, response, read?) do
+    response
+    |> open(max_body(request), deadline(request))
+    |> Map.put(:read?, read?.(request, response))
+    |> fund_with(request)
+  end
 
   # A response with a receipt holds credit for `body_funded` bytes, or for the
   # body bound once `reserve/1` raised it.
@@ -391,23 +420,29 @@ defmodule Crawler.HTTP.Body do
 
   defp open(response, max, deadline) do
     case codings(response) do
+      {:error, {:limit, _key} = reason} ->
+        %{blank(max, deadline) | error: reason}
+
       {:error, name} ->
-        %{blank(max, deadline) | error: name}
+        %{blank(max, deadline) | encoding: name}
 
       [] ->
         blank(max, deadline)
 
       codings ->
-        layers = Enum.map(codings, &init_layer(&1, deadline))
+        layers = Enum.map(codings, &layer(&1, deadline))
         %{blank(max, deadline) | layers: layers, encoding: hd(layers).encoding}
     end
   end
 
+  # A name instead of an atom in `:encoding` is one that no decoder supports.
   defp blank(max, deadline) do
     %{
       layers: [],
       deadline: deadline,
       encoding: :identity,
+      read?: true,
+      dropped?: false,
       chunks: [],
       size: 0,
       max: max,
@@ -426,18 +461,8 @@ defmodule Crawler.HTTP.Body do
     }
   end
 
-  defp init_layer(:gzip, deadline), do: layer(:gzip, 16 + 15, deadline)
-  defp init_layer(:deflate, deadline), do: layer(:deflate, 15, deadline)
-
-  defp layer(encoding, window, deadline) do
-    %{
-      z: inflate_init(window),
-      encoding: encoding,
-      deadline: deadline,
-      finished?: false,
-      produced: 0
-    }
-  end
+  defp layer(encoding, deadline),
+    do: Map.merge(Inflater.open(encoding, deadline), %{finished?: false, produced: 0})
 
   # RFC 9110 applies content-codings in listed order, so the last one is outermost.
   defp codings(response) do
@@ -501,16 +526,10 @@ defmodule Crawler.HTTP.Body do
 
   defp all_finished?(layers), do: Enum.all?(layers, & &1.finished?)
 
-  defp inflate_init(window) do
-    zlib = :zlib.open()
-    :zlib.inflateInit(zlib, window)
-    zlib
-  end
-
   defp consume(%{overflow: true} = state, _data), do: {:stop, state}
   defp consume(%{error: error} = state, _data) when not is_nil(error), do: {:stop, state}
 
-  defp consume(%{layers: []} = state, data) do
+  defp consume(%{encoding: :identity} = state, data) do
     with {:ok, data, state} <- own(state, data), do: take(state, data)
   end
 
@@ -524,9 +543,31 @@ defmodule Crawler.HTTP.Body do
       state
       |> with_input(bytes)
       |> Map.put(:input_total, input_total)
-      |> pull(data)
+      |> decode(data)
+      |> drop_unread()
     end
   end
+
+  defp decode(%{dropped?: true} = state, _data), do: drop(state)
+
+  defp decode(%{encoding: name, input_total: 0} = state, _data) when is_binary(name),
+    do: {:ok, state}
+
+  defp decode(%{encoding: name} = state, _data) when is_binary(name),
+    do: {:stop, %{state | error: name}}
+
+  defp decode(state, data), do: pull(state, data)
+
+  # An encoding error of a body that nothing reads.
+  defp drop_unread({:stop, %{read?: false, error: name} = state}) when is_binary(name),
+    do: drop(%{close(state) | error: nil, dropped?: true, chunks: [], size: 0})
+
+  defp drop_unread(result), do: result
+
+  defp drop(%{input_total: bytes, max: max} = state) when bytes > max,
+    do: {:stop, %{state | overflow: true}}
+
+  defp drop(state), do: {:ok, state}
 
   defp max_encoded_input(max), do: max(max * 2, @min_encoded_input)
 
@@ -556,7 +597,7 @@ defmodule Crawler.HTTP.Body do
   # A later chunk still belongs to the same decoder.
   defp step([layer | rest], data, state, outer?) do
     with {:ok, state} <- ensure(state, state.input + state.size + workspace(state)),
-         {status, output} when status != :error <- next_output(layer, data) do
+         {status, output, layer} <- Inflater.next(layer, data) do
       bytes = IO.iodata_length(output)
       finished? = status == :finished or (not outer? and layer.finished?)
       layer = %{layer | produced: layer.produced + bytes, finished?: finished?}
@@ -565,39 +606,20 @@ defmodule Crawler.HTTP.Body do
         size = max(state.size, layer.produced)
         {:stop, %{state | overflow: true, chunks: [], size: size}}
       else
-        more? = status == :continue and (bytes > 0 or data not in [<<>>, []])
-
         case step(rest, output, state, false) do
-          {:ok, rest, state} when more? -> step([layer | rest], [], state, outer?)
+          {:ok, rest, state} when status == :continue -> step([layer | rest], [], state, outer?)
           {:ok, rest, state} -> {:ok, [layer | rest], state}
           stop -> stop
         end
       end
     else
+      :error -> {:stop, %{state | error: Atom.to_string(layer.encoding), chunks: []}}
       {:error, reason} -> {:stop, %{state | error: reason, chunks: []}}
       {:stop, state} -> {:stop, state}
     end
   end
 
   defp workspace(state), do: @inflate_output * length(state.layers)
-
-  defp next_output(layer, data) do
-    case check(layer.deadline) do
-      :ok -> inflate(layer.z, data, layer.encoding)
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp inflate(zlib, data, encoding) do
-    try do
-      case :zlib.safeInflate(zlib, data) do
-        {status, output} when status in [:finished, :continue] -> {status, output}
-        {:need_dictionary, _dictionary, _output} -> {:error, Atom.to_string(encoding)}
-      end
-    catch
-      _, _ -> {:error, Atom.to_string(encoding)}
-    end
-  end
 
   defp take(state, output), do: deadline_stop(state) || take_output(state, output)
 
@@ -646,46 +668,19 @@ defmodule Crawler.HTTP.Body do
     end
   end
 
-  # `:zlib.safeInflate/2` returns `:finished` when the input is consumed. The gzip or zlib trailer is checked by `inflateEnd/1`.
   defp commit(state) do
-    if Enum.all?(state.layers, &trailer_ok?/1) do
+    if Enum.all?(state.layers, &Inflater.complete?/1) do
       {:ok, state}
     else
       {:stop, %{state | error: layer_name(state), chunks: []}}
     end
   end
 
-  defp trailer_ok?(%{z: zlib}) do
-    try do
-      :zlib.inflateEnd(zlib)
-      true
-    catch
-      _, _ -> false
-    end
-  end
-
   defp close(%{closed?: true} = state), do: state
 
   defp close(%{layers: layers} = state) do
-    Enum.each(layers, &close_layer/1)
+    Enum.each(layers, &Inflater.close/1)
     %{state | layers: [], closed?: true}
-  end
-
-  defp close_layer(%{z: nil}), do: :ok
-
-  defp close_layer(%{z: zlib}) do
-    try do
-      :zlib.inflateEnd(zlib)
-    catch
-      _, _ -> :ok
-    end
-
-    # :zlib.close/1 raises when this stream was already closed.
-    try do
-      :zlib.close(zlib)
-    catch
-      _, _ -> :ok
-    end
   end
 
   defp layer_name(%{layers: [%{encoding: encoding} | _]}), do: Atom.to_string(encoding)

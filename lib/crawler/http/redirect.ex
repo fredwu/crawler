@@ -18,9 +18,8 @@ defmodule Crawler.HTTP.Redirect do
   @statuses [301, 302, 303, 307, 308]
 
   @doc "Response step before Req's redirect step: reviews the next hop."
-  def guard({request, %Req.Response{status: status} = response} = result)
-      when status in @statuses do
-    if request.options[:redirect] != false and hops_remaining?(request) do
+  def guard({request, %Req.Response{} = response} = result) do
+    if redirects?(request, response) do
       case first_location(response) do
         nil -> {request, Req.Response.delete_header(response, "location")}
         location -> review(request, response, location)
@@ -31,6 +30,15 @@ defmodule Crawler.HTTP.Redirect do
   end
 
   def guard(result), do: result
+
+  @doc "Whether `response` names a next hop, so nothing reads its body."
+  def next_hop?(request, response),
+    do: redirects?(request, response) and first_location(response) != nil
+
+  defp redirects?(request, response) do
+    response.status in @statuses and request.options[:redirect] != false and
+      hops_remaining?(request)
+  end
 
   @doc """
   Replaces Req's redirect step. It follows the location that `guard/1` approved, also
