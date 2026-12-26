@@ -2,6 +2,7 @@ defmodule Crawler.HTTPTransportTest do
   use ExUnit.Case, async: true
 
   alias Crawler.DirectRequest
+  alias Crawler.HTTP.Pools
 
   # Upper bounds for real loopback IO; they only bound a failing run, and a
   # loaded machine can take seconds to schedule the socket peers.
@@ -35,7 +36,7 @@ defmodule Crawler.HTTPTransportTest do
       assert {:ok, response} =
                DirectRequest.get(uri, [], adapter: adapter, finch_request: callback, retry: false)
 
-      assert_received {:target, ^uri, ^target, Req.Finch, options}
+      assert_received {:target, ^uri, ^target, Crawler.HTTP.Finch, options}
       assert is_list(options)
       assert_received {:bytes, bytes}
       assert String.starts_with?(bytes, "GET #{target} HTTP/1.1\r\n")
@@ -150,11 +151,16 @@ defmodule Crawler.HTTPTransportTest do
   test "each hop chooses a Finch pool for its own target" do
     owner = self()
 
-    callback = fn request, finch, name, _options ->
-      send(
-        owner,
-        {:pool, request.url.host, request.url.path, name, finch.pool_tag, request.options}
-      )
+    callback = fn request, finch, Crawler.HTTP.Finch, _options ->
+      assert request.options[:connect_options] == [timeout: 1_000]
+      refute Map.has_key?(request.options, :finch)
+
+      options =
+        Enum.find_value(:sys.get_state(Pools).pools, fn {{_pool, options}, %{pool: pool}} ->
+          if pool.tag == finch.pool_tag, do: options
+        end)
+
+      send(owner, {:pool, request.url.host, request.url.path, finch.pool_tag, options})
 
       response =
         case request.url.path do
@@ -174,23 +180,17 @@ defmodule Crawler.HTTPTransportTest do
                redirect_log_level: false
              )
 
-    assert_received {:pool, "example.com", "/a|b", first, first_tag, first_options}
-    assert first != Req.Finch
-    refute Map.has_key?(first_options, :connect_options)
-    refute Map.has_key?(first_options, :inet6)
-
-    assert_received {:pool, "::1", "/plain", second, second_tag, second_options}
-    assert {second, second_tag} != {first, first_tag}
-    assert second != Req.Finch
-    assert second_options[:connect_options] == [timeout: 1_000]
-    assert second_options[:inet6]
-
-    assert_received {:pool, "example.com", "/b|c", third, third_tag, third_options}
-    assert {third, third_tag} != {second, second_tag}
-    refute Map.has_key?(third_options, :connect_options)
-    refute Map.has_key?(third_options, :inet6)
+    assert_received {:pool, "example.com", "/a|b", first_tag, options}
+    assert options[:conn_opts][:skip_target_validation]
+    refute options[:conn_opts][:transport_opts][:inet6]
+    assert_received {:pool, "::1", "/plain", second_tag, options}
+    refute options[:conn_opts][:skip_target_validation]
+    assert options[:conn_opts][:transport_opts] == [timeout: 1_000, inet6: true, inet4: false]
+    assert_received {:pool, "example.com", "/b|c", third_tag, _options}
+    assert third_tag == first_tag
+    assert second_tag != first_tag
     assert Req.Response.get_private(response, :crawler_url) == "http://example.com/b|c"
-    refute_received {:pool, _, _, _, _, _}
+    refute_received {:pool, _, _, _, _}
   end
 
   test "a caller-supplied Finch pool stays on every hop" do
@@ -238,28 +238,29 @@ defmodule Crawler.HTTPTransportTest do
                  finch_request: callback
                )
 
-      assert_received {:call, ^path, pool_tag, name, options}
-
-      if path == "/plain" do
-        assert name == Req.Finch
-        assert pool_tag == :bulk
-      else
-        assert name == Crawler.HTTP.Finch.Relaxed
-        assert pool_tag == :bulk
-      end
-
+      assert_received {:call, ^path, pool_tag, Crawler.HTTP.Finch, options}
+      assert is_reference(pool_tag)
       assert Enum.sort(options) == [pool_timeout: 7, receive_timeout: 9]
     end
 
-    assert {:ok, _response} =
-             DirectRequest.get("http://example.com/plain", [],
-               finch: [conn_max_idle_time: 10_000],
-               finch_request: callback
-             )
+    pool_tags =
+      for options <- [
+            [conn_max_idle_time: 10_000],
+            [pool_tag: :bulk],
+            [conn_max_idle_time: 10_000]
+          ] do
+        assert {:ok, _response} =
+                 DirectRequest.get("http://example.com/plain", [],
+                   finch: options,
+                   finch_request: callback
+                 )
 
-    assert_received {:call, "/plain", pool_tag, name, []}
-    assert name != Req.Finch
-    assert is_binary(pool_tag) and byte_size(pool_tag) == 32
+        assert_received {:call, "/plain", pool_tag, Crawler.HTTP.Finch, []}
+        pool_tag
+      end
+
+    assert [pool_tag, bulk_tag, pool_tag] = pool_tags
+    assert bulk_tag != pool_tag
   end
 
   test "Finch pool options beside a pool name or connect options are refused" do

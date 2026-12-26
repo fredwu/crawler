@@ -66,56 +66,15 @@ defmodule Crawler.HTTP.Transport do
 
   defp finch(request, logical_uri) do
     uri = request.url
-    transport_uri = finch_uri(uri)
-    outgoing = browser_pool(%{request | url: transport_uri})
-    transported = wrap_callbacks(outgoing, logical_uri)
-    {returned, response} = FinchAdapter.run(transported)
-
-    returned =
-      returned
-      |> Map.put(:url, uri)
-      |> Map.put(:headers, request.headers)
-      |> restore_callbacks(request)
-      |> restore_pool_options(request)
-
-    {returned, response}
+    outgoing = wrap_callbacks(%{request | url: finch_uri(uri)}, logical_uri)
+    {returned, response} = FinchAdapter.run(outgoing, relaxed_target?(uri))
+    {restore_callbacks(%{returned | url: uri}, request), response}
   end
 
   # Mint rejects a request target that is not RFC 3986, including a literal
-  # `|` or a bare `%`. A browser still sends those bytes. Skip that check
-  # only for those targets, and only when the caller did not choose a Finch pool.
-  defp browser_pool(request) do
-    cond do
-      not relaxed_target?(request.url) ->
-        request
-
-      chosen_pool?(request.options) ->
-        request
-
-      true ->
-        request |> Req.Request.put_option(:finch, relaxed_pool(request)) |> drop_pool_options()
-    end
-  end
-
-  # A `:finch` list without a name holds options, and names no pool.
-  defp chosen_pool?(%{finch: finch} = options) when is_list(finch),
-    do: Keyword.has_key?(finch, :name) or Map.has_key?(options, :connect_options)
-
-  defp chosen_pool?(options), do: Map.has_key?(options, :finch)
-
-  defp drop_pool_options(request) do
-    Req.Request.drop_options(request, [:connect_options, :pool_max_idle_time])
-  end
-
-  # A missing path is nil on the URI and `/` on the request line.
-  defp relaxed_target?(%URI{} = uri) do
-    uri = %{uri | path: uri.path || "/"}
-
-    case Finch.Request.request_path(uri) do
-      "" -> false
-      target -> not mint_target?(target)
-    end
-  end
+  # `|` or a bare `%`. A browser still sends those bytes.
+  defp relaxed_target?(uri),
+    do: not (mint_target?(uri.path || "") and mint_target?(uri.query || ""))
 
   defp mint_target?(<<>>), do: true
 
@@ -129,22 +88,6 @@ defmodule Crawler.HTTP.Transport do
 
   defp hex?(byte) when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F, do: true
   defp hex?(_byte), do: false
-
-  defp relaxed_pool(request) do
-    options =
-      if FinchAdapter.ipv6?(request),
-        do: Map.put(request.options, :inet6, true),
-        else: request.options
-
-    options
-    |> Req.Finch.pool_options()
-    |> FinchAdapter.merge_pool_options(Map.get(options, :finch, []))
-    |> Keyword.update(
-      :conn_opts,
-      [skip_target_validation: true],
-      &Keyword.put(&1, :skip_target_validation, true)
-    )
-  end
 
   defp finch_uri(%URI{query: ""} = uri) do
     # Finch drops a bare query marker. Put it in the transport path while
@@ -192,18 +135,6 @@ defmodule Crawler.HTTP.Transport do
       nil -> Req.Request.delete_option(returned, :finch_request)
       callback -> Req.Request.put_option(returned, :finch_request, callback)
     end
-  end
-
-  # Req follows a redirect with the request this hop returns. A pool chosen
-  # for this target must not stay there, or the next host keeps it.
-  defp restore_pool_options(returned, original) do
-    Enum.reduce([:finch, :connect_options, :pool_max_idle_time, :inet6], returned, fn key,
-                                                                                      request ->
-      case Map.fetch(original.options, key) do
-        {:ok, value} -> Req.Request.put_option(request, key, value)
-        :error -> Req.Request.delete_option(request, key)
-      end
-    end)
   end
 
   defp encode(nil, _context), do: nil

@@ -7,19 +7,23 @@ defmodule Crawler.HTTP.Stream do
   @max_header_count 1_024
   @max_header_bytes 262_144
 
-  def stream(req, finch_request, finch_name, finch_options) do
+  @doc """
+  Builds the response of `req` from the events of `stream_while`, which gets the
+  accumulator and the function of `Finch.stream_while/5` and returns the same results.
+  """
+  def stream(req, stream_while) do
     response = Req.Response.new()
 
     case Body.check_deadline(req, response) do
-      :ok -> run(req, response, finch_request, finch_name, finch_options)
+      :ok -> run(req, response, stream_while)
       {:error, error} -> Req.Request.halt(req, error)
     end
   end
 
-  defp run(req, response, finch_request, finch_name, finch_options) do
+  defp run(req, response, stream_while) do
     meta = %{count: 0, bytes: 0, headers_reversed?: false, trailers_reversed?: false}
 
-    case stream_while(finch_request, finch_name, {req, response, meta}, req.into, finch_options) do
+    case stream_while.({req, response, meta}, &collect(&1, &2, req.into)) do
       {:ok, {req, response, meta}} ->
         {req, finalize_response(response, meta)}
 
@@ -34,61 +38,6 @@ defmodule Crawler.HTTP.Stream do
         Body.release(acc)
         {req, normalize_error(exception)}
     end
-  end
-
-  defp stream_while(finch_request, Crawler.HTTP.Finch.Dynamic = finch_name, acc, into, options) do
-    Finch.stream_while(
-      finch_request,
-      finch_name,
-      acc,
-      &collect(&1, &2, into),
-      Keyword.put(options, :start_pool?, false)
-    )
-  rescue
-    exception in ArgumentError ->
-      if missing_dynamic_registry?(exception, __STACKTRACE__) do
-        {:error, Finch.Error.exception(:pool_not_available), acc}
-      else
-        reraise exception, __STACKTRACE__
-      end
-  end
-
-  defp stream_while(finch_request, finch_name, acc, into, options) do
-    Finch.stream_while(finch_request, finch_name, acc, &collect(&1, &2, into), options)
-  end
-
-  defp missing_dynamic_registry?(%ArgumentError{message: message}, stacktrace) do
-    dynamic_registry_frame?(stacktrace) and
-      (unknown_dynamic_registry_message?(message) or ets_lookup_frame?(stacktrace))
-  end
-
-  defp unknown_dynamic_registry_message?(message) do
-    sup_registry = Finch.Pool.Manager.supervisor_registry_name(Crawler.HTTP.Finch.Dynamic)
-
-    message in [
-      "unknown registry: #{inspect(Crawler.HTTP.Finch.Dynamic)}",
-      "unknown registry: #{inspect(sup_registry)}"
-    ]
-  end
-
-  defp ets_lookup_frame?([{:ets, :lookup, _args, _meta} | _rest]), do: true
-  defp ets_lookup_frame?(_stacktrace), do: false
-
-  defp dynamic_registry_frame?(stacktrace) do
-    registry_call? =
-      Enum.any?(Enum.take(stacktrace, 4), fn
-        {Registry, :lookup, 2, _} -> true
-        {Registry, :meta, 2, _} -> true
-        _frame -> false
-      end)
-
-    manager_call? =
-      Enum.any?(Enum.take(stacktrace, 8), fn
-        {Finch.Pool.Manager, _fun, _arity, _} -> true
-        _frame -> false
-      end)
-
-    registry_call? and manager_call?
   end
 
   defp collect(event, {req, response, _meta} = acc, into) do

@@ -9,12 +9,18 @@ defmodule Crawler.HTTP.NetworkPolicy do
   # - Rejects caller-owned transports that bypass Crawler's socket connect
   #   control (`:finch` named pool, `:finch_request`, `connect_options: [proxy: ...]`,
   #   custom `:adapter`, `:unix_socket`) unless `allow_unpinned_transport: true`.
-  # - Resolves DNS at the Finch transport boundary, rejects if any resolved
-  #   address is non-global, and pins the connection to the validated IP with
-  #   original `Host` and TLS SNI `hostname` preserved.
+  # - `Crawler.HTTP.Addresses` resolves each host, and rejects an answer with a
+  #   non-global address. `Crawler.HTTP.FinchAdapter` connects only to the
+  #   validated addresses, with the original `Host` and TLS SNI `hostname`.
 
   @finch_adapters [Req.Finch, &Req.Finch.run/1, {Req.Finch, :run, []}]
   @plug_adapters [Req.Plug, &Req.Plug.run/1, {Req.Plug, :run, []}]
+
+  @doc "Whether the prepared request may go to a private host."
+  def allow_private?(request), do: request.options[:crawler_allow_private_hosts] == true
+
+  @doc "Whether the prepared request may use a transport that Crawler does not pin."
+  def allow_unpinned?(request), do: request.options[:crawler_allow_unpinned_transport] == true
 
   @doc "Checks whether `url` is permitted under the private-host policy."
   def check_url(_url, true), do: :ok
@@ -37,7 +43,7 @@ defmodule Crawler.HTTP.NetworkPolicy do
 
   @doc "Checks whether the host string is allowed, rejecting localhost and non-global IPs."
   def check_host(host) when is_binary(host) do
-    cleaned = host |> trim_brackets() |> String.trim_trailing(".") |> String.downcase()
+    cleaned = host |> hostname() |> String.downcase()
 
     cond do
       cleaned == "" ->
@@ -101,21 +107,6 @@ defmodule Crawler.HTTP.NetworkPolicy do
 
       true ->
         :ok
-    end
-  end
-
-  @doc """
-  Resolves `request.url.host` via DNS, rejects if empty or if any returned IP is
-  non-global, and returns `{:ok, pinned_request}` with the socket host pinned to
-  the validated IP while preserving the original `Host` header and TLS SNI hostname.
-  """
-  def resolve_and_pin(request) do
-    host = request.url.host || ""
-    cleaned = host |> trim_brackets() |> String.trim_trailing(".")
-
-    with :ok <- check_host(host),
-         {:ok, ip} <- resolve_public_ip(cleaned, request.options[:crawler_dns_resolver]) do
-      {:ok, pin_request(request, host, ip)}
     end
   end
 
@@ -195,93 +186,6 @@ defmodule Crawler.HTTP.NetworkPolicy do
 
   def public_ip?(_other), do: false
 
-  defp resolve_public_ip(host, resolver) do
-    case parse_ip(host) do
-      {:ok, ip} ->
-        if public_ip?(ip), do: {:ok, ip}, else: {:error, {:ssrf_blocked, host}}
-
-      :error ->
-        addrs = lookup_addrs(host, resolver)
-
-        cond do
-          addrs == [] ->
-            {:error, {:ssrf_blocked, host}}
-
-          Enum.all?(addrs, &public_ip?/1) ->
-            {:ok, hd(addrs)}
-
-          true ->
-            {:error, {:ssrf_blocked, host}}
-        end
-    end
-  end
-
-  defp lookup_addrs(host, resolver) when is_function(resolver, 1) do
-    case resolver.(host) do
-      {:ok, ips} when is_list(ips) -> ips
-      ips when is_list(ips) -> ips
-      _ -> []
-    end
-  end
-
-  defp lookup_addrs(host, _resolver) do
-    charlist = String.to_charlist(host)
-
-    v4 =
-      case :inet.getaddrs(charlist, :inet) do
-        {:ok, list} -> list
-        _ -> []
-      end
-
-    v6 =
-      case :inet.getaddrs(charlist, :inet6) do
-        {:ok, list} -> list
-        _ -> []
-      end
-
-    v4 ++ v6
-  end
-
-  defp pin_request(request, original_host, ip) do
-    ip_str = ip |> :inet.ntoa() |> List.to_string()
-    host_header = format_host_header(original_host, request.url.scheme, request.url.port)
-
-    request =
-      request
-      |> Map.update!(:url, &%{&1 | host: ip_str})
-      |> Req.Request.put_new_header("host", host_header)
-
-    request =
-      if tuple_size(ip) == 8,
-        do: Req.Request.put_option(request, :inet6, true),
-        else: request
-
-    if request.url.scheme == "https" do
-      put_tls_hostname(request, trim_brackets(original_host))
-    else
-      request
-    end
-  end
-
-  defp put_tls_hostname(request, hostname) do
-    case request.options[:finch] do
-      finch when is_list(finch) ->
-        updated =
-          Keyword.update(
-            finch,
-            :conn_opts,
-            [hostname: hostname],
-            &Keyword.put(&1, :hostname, hostname)
-          )
-
-        Req.Request.put_option(request, :finch, updated)
-
-      _ ->
-        connect_opts = Keyword.put(request.options[:connect_options] || [], :hostname, hostname)
-        Req.Request.put_option(request, :connect_options, connect_opts)
-    end
-  end
-
   def format_host_header(host, scheme, port) do
     formatted_host =
       if String.contains?(host, ":") and not String.starts_with?(host, "["),
@@ -357,6 +261,9 @@ defmodule Crawler.HTTP.NetworkPolicy do
     String.ends_with?(host, ".localhost") or String.ends_with?(host, ".local")
   end
 
+  @doc "The host without the brackets of an IPv6 address and without a final dot."
+  def hostname(host), do: host |> trim_brackets() |> String.trim_trailing(".")
+
   defp trim_brackets(<<"[", rest::binary>>) do
     if String.ends_with?(rest, "]"),
       do: binary_part(rest, 0, byte_size(rest) - 1),
@@ -365,7 +272,8 @@ defmodule Crawler.HTTP.NetworkPolicy do
 
   defp trim_brackets(host), do: host
 
-  defp parse_ip(host) do
+  @doc "The address that a host name spells, also in the short and octal forms."
+  def parse_ip(host) do
     charlist = String.to_charlist(host)
 
     case :inet.parse_strict_address(charlist) do

@@ -14,7 +14,9 @@ defmodule Crawler do
   use Application
 
   @doc """
-  Starts the Crawler application supervision tree (`:rest_for_one`):
+  Starts the Crawler application supervision tree. It has two parts that restart
+  apart from each other (`:one_for_one`). One owns the connection pools and the address
+  lookups. The other owns the crawl state (`:rest_for_one`):
 
   - Crawler.QueueTickets: queue ticket broker and worker roster
   - Crawler.CssRunners: task supervisor for CSS settlement runners
@@ -61,7 +63,16 @@ defmodule Crawler do
       CssSheets
     ]
 
-    case Supervisor.start_link(children, strategy: :rest_for_one, name: Crawler) do
+    crawl = %{
+      id: Crawler,
+      start: {Supervisor, :start_link, [children, [strategy: :rest_for_one, name: Crawler]]},
+      type: :supervisor
+    }
+
+    case Supervisor.start_link([Crawler.HTTP.Supervisor, crawl],
+           strategy: :one_for_one,
+           name: Crawler.Supervisor
+         ) do
       {:ok, pid} ->
         Crawler.QueueTickets.clear_handoff()
         {:ok, pid, {:crawler_app_state, roster_table}}

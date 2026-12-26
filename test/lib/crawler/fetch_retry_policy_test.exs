@@ -125,6 +125,28 @@ defmodule Crawler.FetchRetryPolicyTest do
     end
   end
 
+  describe "name resolution" do
+    test "a failure is retried, and is not a blocked address" do
+      for failure <- [{:error, :servfail}, {:error, :timeout}, {:ok, []}, []] do
+        hits = hits()
+        assert {:error, message} = resolve(hits, failure)
+        assert message == "Failed to fetch #{@site}/page, reason: :dns_failure"
+        assert length(times(hits, "retry-policy.test")) == 3
+      end
+    end
+
+    test "a missing name and a blocked address are final" do
+      for {answer, reason} <- [
+            {{:error, :nxdomain}, "Failed to fetch #{@site}/page, reason: :nxdomain"},
+            {[{10, 0, 0, 1}], {:ssrf_blocked, "retry-policy.test"}}
+          ] do
+        hits = hits()
+        assert resolve(hits, answer) == {:error, reason}
+        assert length(times(hits, "retry-policy.test")) == 1
+      end
+    end
+  end
+
   describe "sitemap fetches" do
     test "a 503 sitemap is retried no sooner than its Retry-After allows" do
       hits = hits()
@@ -222,6 +244,21 @@ defmodule Crawler.FetchRetryPolicyTest do
       Map.new(extra)
     )
     |> Fetcher.fetch()
+  end
+
+  defp resolve(hits, answer) do
+    resolver = fn name ->
+      record(hits, name)
+      answer
+    end
+
+    fetch("/page", Req.Finch,
+      retries: 2,
+      retry_base_delay: 0,
+      allow_private_hosts: false,
+      allow_unpinned_transport: false,
+      dns_resolver: resolver
+    )
   end
 
   defp crawl(adapter, extra) do

@@ -86,20 +86,10 @@ defmodule Crawler.Fetcher.Requester do
           crawler_cookie_navigation: Cookies.request_navigation?(opts),
           crawler_cookie_credentials: Cookies.credential_mode(opts),
           crawler_deadline: opts[:deadline] || opts[:crawler_deadline],
-          crawler_allow_private_hosts:
-            Map.get(
-              opts,
-              :allow_private_hosts,
-              Application.get_env(:crawler, :allow_private_hosts, false)
-            ),
-          crawler_allow_unpinned_transport:
-            Map.get(
-              opts,
-              :allow_unpinned_transport,
-              Application.get_env(:crawler, :allow_unpinned_transport, false)
-            ),
-          crawler_dns_resolver: opts[:dns_resolver]
+          crawler_dns_resolver: opts[:dns_resolver],
+          crawler_connect_timeout: opts[:timeout]
         )
+        |> Req.Request.merge_options(network_policy(opts))
 
       HTTP.prepare(request, opts[:site] || opts[:url], context(opts, cookie_limits))
     end
@@ -174,18 +164,17 @@ defmodule Crawler.Fetcher.Requester do
       opts[:robots_fetch] == true,
       opts[:sitemap_fetch] == true,
       opts[:user_agent],
-      Map.get(
-        opts,
-        :allow_private_hosts,
-        Application.get_env(:crawler, :allow_private_hosts, false)
-      ),
-      Map.get(
-        opts,
-        :allow_unpinned_transport,
-        Application.get_env(:crawler, :allow_unpinned_transport, false)
-      ),
       if(filter != UrlFilter, do: make_ref())
     }
+  end
+
+  defp network_policy(opts) do
+    for {key, option} <- [
+          allow_private_hosts: :crawler_allow_private_hosts,
+          allow_unpinned_transport: :crawler_allow_unpinned_transport
+        ],
+        {:ok, allowed?} <- [Map.fetch(opts, key)],
+        do: {option, allowed?}
   end
 
   defp cookie_limits(opts) do

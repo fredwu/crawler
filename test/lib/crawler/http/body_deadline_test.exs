@@ -100,10 +100,9 @@ defmodule Crawler.HTTP.BodyDeadlineTest do
 
   test "the stream refuses expired work before opening a connection" do
     request = request(expired(:run))
-    finch_request = Finch.build(:get, "http://127.0.0.1:1/expired")
 
     assert {halted, %DeadlineExceeded{kind: :run, reason: {:deadline, :run}}} =
-             Stream.stream(request, finch_request, :unused_finch, [])
+             Stream.stream(request, fn _acc, _fun -> flunk("a connection was opened") end)
 
     assert halted.halted
   end
@@ -157,7 +156,10 @@ defmodule Crawler.HTTP.BodyDeadlineTest do
     finch_request = Finch.build(:get, "http://127.0.0.1:#{port}/held")
 
     assert {_request, %DeadlineExceeded{reason: {:deadline, :run}}} =
-             Stream.stream(request, finch_request, __MODULE__.Finch, receive_timeout: 5000)
+             Stream.stream(
+               request,
+               &Finch.stream_while(finch_request, __MODULE__.Finch, &1, &2, receive_timeout: 5000)
+             )
 
     assert_receive {:held_decoder, zlib}
     refute_receive {:held_decoder, _other}

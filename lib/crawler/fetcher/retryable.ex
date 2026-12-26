@@ -21,7 +21,18 @@ defmodule Crawler.Fetcher.Retryable do
           retry_after: non_neg_integer | nil
         }
 
-  @transport_reasons [:timeout, :econnrefused, :econnreset, :closed]
+  # `:nxdomain` is not here: the name does not exist.
+  @transport_reasons [
+    :timeout,
+    :econnrefused,
+    :econnreset,
+    :closed,
+    :dns_failure,
+    :dns_timeout,
+    :pool_exhausted,
+    :pool_timeout,
+    :pool_not_available
+  ]
   @max_header_bytes 64
 
   @doc false

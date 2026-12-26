@@ -116,16 +116,9 @@ defmodule Crawler.HTTP.Redirect do
     allow = Req.Request.get_private(request, :crawler_allow_redirect)
     context = Execution.context(request)
 
-    allow_private? =
-      Map.get(
-        request.options,
-        :crawler_allow_private_hosts,
-        Application.get_env(:crawler, :allow_private_hosts, false)
-      )
-
     with :ok <- Execution.check(request),
          {:ok, next} <- URL.resolve(location, URI.to_string(request.url)),
-         :ok <- NetworkPolicy.check_url(next, allow_private?),
+         :ok <- NetworkPolicy.check_url(next, NetworkPolicy.allow_private?(request)),
          true <- redirect_allowed?(allow, next, context),
          :ok <- Execution.check(request) do
       request =

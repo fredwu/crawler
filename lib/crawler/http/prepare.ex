@@ -19,13 +19,17 @@ defmodule Crawler.HTTP.Prepare do
   @request_steps ~w(put_user_agent compressed encode_body put_base_url auth put_params put_path_params put_range cache compress_body checksum put_aws_sigv4)a
   @response_steps ~w(handle_http_errors redirect http_digest decompress_body verify_checksum decode_body)a
   @off_origin {:request_preparation, :caller_data_off_origin}
+  @network_policy [
+    crawler_allow_private_hosts: :allow_private_hosts,
+    crawler_allow_unpinned_transport: :allow_unpinned_transport
+  ]
   @req_retry_options [:retry, :retry_delay, :retry_log_level, :max_retries]
 
   def run(request, credential_site, context) do
     if Map.has_key?(request.options, :follow_redirects) do
       {:error, {:request_preparation, :unsupported_follow_redirects}}
     else
-      request = without_req_retry(request)
+      request = request |> without_req_retry() |> put_network_policy()
       opaque? = opaque?(request)
 
       request =
@@ -46,8 +50,8 @@ defmodule Crawler.HTTP.Prepare do
       with {:ok, request} <- prepare_steps(request),
            request = request |> without_req_retry() |> put_plug(),
            {:ok, url} <- resolve_url(URI.to_string(request.url)),
-           :ok <- NetworkPolicy.check_transport(request, allow_unpinned_transport?(request)),
-           :ok <- NetworkPolicy.check_url(url, allow_private_hosts?(request)),
+           :ok <- NetworkPolicy.check_transport(request, NetworkPolicy.allow_unpinned?(request)),
+           :ok <- NetworkPolicy.check_url(url, NetworkPolicy.allow_private?(request)),
            {:ok, request} <- confine(request, credential_site, url, payload?) do
         opaque? = opaque? or opaque?(request)
 
@@ -255,20 +259,15 @@ defmodule Crawler.HTTP.Prepare do
     end
   end
 
-  defp allow_private_hosts?(request) do
-    Map.get(
-      request.options,
-      :crawler_allow_private_hosts,
-      Application.get_env(:crawler, :allow_private_hosts, false)
-    )
-  end
+  # The only place that reads the application environment for them. Each hop uses the
+  # options of the request.
+  defp put_network_policy(request) do
+    defaults =
+      Map.new(@network_policy, fn {option, setting} ->
+        {option, Application.get_env(:crawler, setting, false)}
+      end)
 
-  defp allow_unpinned_transport?(request) do
-    Map.get(
-      request.options,
-      :crawler_allow_unpinned_transport,
-      Application.get_env(:crawler, :allow_unpinned_transport, false)
-    )
+    %{request | options: Map.merge(defaults, request.options)}
   end
 
   # Retry options from any source (Req defaults, a modifier, or `:req_options`)

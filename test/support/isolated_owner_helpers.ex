@@ -109,6 +109,7 @@ defmodule Crawler.IsolatedOwnerHelpers do
     Application.put_env(:crawler, :allow_private_hosts, true)
     Application.put_env(:crawler, :allow_unpinned_transport, true)
     for app <- [:req, :opq, :plug], do: {:ok, _} = Application.ensure_all_started(app)
+    {:ok, transport} = Crawler.HTTP.Supervisor.start_link([])
     {:ok, tickets} = Crawler.QueueTickets.start_link(Keyword.put(Crawler.QueueTickets.application_options(), :credit_target, Crawler.Store))
     {:ok, store} = Crawler.Store.start_link(Crawler.store_options())
     true = Process.unlink(store)
@@ -122,7 +123,7 @@ defmodule Crawler.IsolatedOwnerHelpers do
     module = String.to_existing_atom(config.module)
     function = String.to_existing_atom(config.function)
     :ok = apply(module, function, [fixture])
-    for pid <- [css, queues, tickets], do: :ok = GenServer.stop(pid)
+    for pid <- [css, queues, tickets, transport], do: :ok = GenServer.stop(pid)
     true = hash.(source) == config.source_hash
     for {_name, path, expected} <- config.modules, do: true = hash.(path) == expected
     IO.puts("CRAWLER_ISOLATED_OWNER:" <> nonce <> ":ok")

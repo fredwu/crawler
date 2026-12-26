@@ -16,6 +16,8 @@ defmodule Crawler.Options do
     private network addresses (disabled by default for SSRF protection)
   - `:allow_unpinned_transport` (`false`) — allow custom Req adapters or
     options that bypass Crawler's DNS-pinned transport
+  - `:dns_resolver` (`nil`) — function that resolves a host name in place of the
+    system resolver
   - `:store` (`nil`), `:save_to` (`nil`), `:scope` (`nil`), `:force` (`false`)
     — storage, archiving, and run isolation
   - `:url_filter`, `:retrier`, `:modifier`, `:parser`, `:scraper` —

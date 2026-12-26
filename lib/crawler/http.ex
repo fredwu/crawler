@@ -24,7 +24,10 @@ defmodule Crawler.HTTP do
     * `{:redirect_rejected, url}` - a redirect target was refused
     * `{:ssrf_blocked, target}` - a host or resolved address was blocked by the network policy
     * `{:unpinned_transport, kind}` - an unpinned transport option was rejected
-    * `{:transport, exception}` - the adapter or a request step failed
+    * `{:transport, exception}` - the adapter or a request step failed. A
+      `Req.TransportError` has the reason `:nxdomain` for a name that does not exist,
+      `:dns_failure` or `:dns_timeout` for a failed lookup, and `:pool_exhausted`,
+      `:pool_timeout`, or `:pool_not_available` when there is no connection to use
     * `{:rejected, reason}` - crawl state refused the response
   """
 
@@ -54,7 +57,8 @@ defmodule Crawler.HTTP do
     :crawler_deadline,
     :crawler_allow_private_hosts,
     :crawler_allow_unpinned_transport,
-    :crawler_dns_resolver
+    :crawler_dns_resolver,
+    :crawler_connect_timeout
   ]
 
   @doc false
