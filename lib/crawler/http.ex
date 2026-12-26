@@ -22,6 +22,7 @@ defmodule Crawler.HTTP do
     * `{:limit, key}` - a body, decoding, or accounting limit was reached
     * `{:encoding, name}` - the content-coding is not supported or is corrupt
     * `{:redirect_rejected, url}` - a redirect target was refused
+    * `{:request_preparation, reason}` - an option or a step made a request that is not sent
     * `{:ssrf_blocked, target}` - a host or resolved address was blocked by the network policy
     * `{:unpinned_transport, kind}` - an unpinned transport option was rejected
     * `{:transport, exception}` - the adapter or a request step failed. A

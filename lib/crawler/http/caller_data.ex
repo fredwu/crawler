@@ -11,6 +11,9 @@ defmodule Crawler.HTTP.CallerData do
   @credential_options [:auth, :aws_sigv4]
   @identity_options [:cert, :certfile, :certs_keys, :key, :keyfile, :password]
 
+  @doc "Why a step cannot take a request with a payload to another origin."
+  def off_origin, do: {:request_preparation, :caller_data_off_origin}
+
   @doc "Removes all of it from a request whose steps did not run yet."
   def drop(request) do
     request
@@ -33,8 +36,8 @@ defmodule Crawler.HTTP.CallerData do
       Enum.any?(@payload_options, &(request.options[&1] not in [nil, false, [], %{}]))
   end
 
-  def body?(%{body: body}) when is_binary(body) or is_list(body), do: IO.iodata_length(body) > 0
-  def body?(%{body: body}), do: not is_nil(body)
+  defp body?(%{body: body}) when is_binary(body) or is_list(body), do: IO.iodata_length(body) > 0
+  defp body?(%{body: body}), do: not is_nil(body)
 
   # Req takes the options of a pool in `:connect_options`, or nested in `:finch`.
   defp drop_identity(request) do

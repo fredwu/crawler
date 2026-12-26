@@ -18,7 +18,6 @@ defmodule Crawler.HTTP.Prepare do
 
   @request_steps ~w(put_user_agent compressed encode_body put_base_url auth put_params put_path_params put_range cache compress_body checksum put_aws_sigv4)a
   @response_steps ~w(handle_http_errors redirect http_digest decompress_body verify_checksum decode_body)a
-  @off_origin {:request_preparation, :caller_data_off_origin}
   @network_policy [
     crawler_allow_private_hosts: :allow_private_hosts,
     crawler_allow_unpinned_transport: :allow_unpinned_transport
@@ -71,9 +70,16 @@ defmodule Crawler.HTTP.Prepare do
           )
 
         with {:ok, request, observation} <- CookieTrace.put(request, url, :unbound, context.port) do
+          hops = pipeline(request)
+
+          hops =
+            if Site.same_origin?(credential_site, url),
+              do: hops,
+              else: Redirect.leave_origin(hops)
+
           {:ok,
            %PreparedRequest{
-             request: pipeline(request),
+             request: hops,
              equivalence: equivalence(request, context, opaque?),
              context: %{
                context
@@ -90,7 +96,7 @@ defmodule Crawler.HTTP.Prepare do
   defp confine(request, credential_site, url, payload?) do
     cond do
       Site.same_origin?(credential_site, url) -> {:ok, request}
-      payload? or CallerData.payload?(request) -> {:error, @off_origin}
+      payload? or CallerData.payload?(request) -> {:error, CallerData.off_origin()}
       true -> {:ok, CallerData.drop_credentials(request)}
     end
   end

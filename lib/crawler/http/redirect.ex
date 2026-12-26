@@ -1,7 +1,7 @@
 defmodule Crawler.HTTP.Redirect do
   @moduledoc false
 
-  # Redirect review and the caller-credential policy for each hop.
+  # Redirect review, and the rule for caller data in each hop after the first.
 
   alias Crawler.Diagnostics
   alias Crawler.HTTP.CallerData
@@ -48,6 +48,7 @@ defmodule Crawler.HTTP.Redirect do
     exhausted? = not hops_remaining?(request)
     {location, private} = Map.pop(request.private, :crawler_approved_location)
     request = %{request | private: private}
+    request = if location, do: approve(request, location), else: request
 
     if location || exhausted?,
       do: follow(request, response, location, exhausted?),
@@ -129,19 +130,13 @@ defmodule Crawler.HTTP.Redirect do
          :ok <- NetworkPolicy.check_url(next, NetworkPolicy.allow_private?(request)),
          true <- redirect_allowed?(allow, next, context),
          :ok <- Execution.check(request) do
-      request =
-        if Site.same_origin?(request.url, next) do
-          request
-        else
-          request
-          |> CallerData.drop_credentials()
-          |> Req.Request.merge_options(crawler_user_cookie: nil)
-          |> Req.Request.put_private(:crawler_left_origin, true)
-        end
+      request = if Site.same_origin?(request.url, next), do: request, else: leave_origin(request)
 
-      case CookieTrace.put(request, next, CookieTrace.proof(request), context.port) do
-        {:ok, request, observation} ->
-          request = request |> CookieTrace.mark_dependency() |> CookieTrace.observe(observation)
+      # `confine/1` gives a request that left the origin its cookies.
+      cookies = if left_origin?(request), do: {:ok, request}, else: put_cookies(request, next)
+
+      case cookies do
+        {:ok, request} ->
           request = Req.Request.put_private(request, :crawler_approved_location, next)
           {request, Req.Response.put_header(response, "location", next)}
 
@@ -174,14 +169,57 @@ defmodule Crawler.HTTP.Redirect do
 
   defp redirect_allowed?(_allow, _next, _context), do: false
 
-  @doc """
-  Refuses a redirected request that would take a caller's body to another origin. Req
-  has decided by now what the next hop keeps of the last one.
-  """
-  def check_body(request) do
-    if Req.Request.get_private(request, :crawler_left_origin, false) and
-         CallerData.body?(request),
-       do: {:error, {:redirect_rejected, URI.to_string(request.url)}},
-       else: :ok
+  @doc "Notes that caller data must stay out of the rest of the chain."
+  def leave_origin(request), do: Req.Request.put_private(request, :crawler_left_origin, true)
+
+  defp left_origin?(request), do: Req.Request.get_private(request, :crawler_left_origin, false)
+
+  defp put_cookies(request, url) do
+    port = Execution.context(request).port
+
+    with {:ok, request, observation} <-
+           CookieTrace.put(request, url, CookieTrace.proof(request), port),
+         do: {:ok, request |> CookieTrace.mark_dependency() |> CookieTrace.observe(observation)}
   end
+
+  @doc """
+  The last check of a request before the transport. Req and the steps of the caller have
+  decided by now what a later hop sends, and to where. Off the seed origin, it sends no
+  caller data: credentials go, and parameters or a body end the request.
+  """
+  def confine(request) do
+    url = URI.to_string(request.url)
+
+    case Req.Request.get_private(request, :crawler_approved_url) do
+      # `Crawler.HTTP.Prepare` did it for the first hop, which has no steps after that.
+      nil -> {:ok, approve(request, url)}
+      approved -> confine(request, url, not Site.same_origin?(approved, url))
+    end
+  end
+
+  defp confine(request, url, true) do
+    if CallerData.payload?(request) do
+      {:error, CallerData.off_origin()}
+    else
+      with :ok <- NetworkPolicy.check_url(url, NetworkPolicy.allow_private?(request)),
+           do: request |> leave_origin() |> approve(url) |> strip(url)
+    end
+  end
+
+  defp confine(request, url, false) do
+    cond do
+      not left_origin?(request) -> {:ok, request}
+      CallerData.payload?(request) -> {:error, {:redirect_rejected, url}}
+      true -> strip(request, url)
+    end
+  end
+
+  defp strip(request, url) do
+    request
+    |> CallerData.drop_credentials()
+    |> Req.Request.merge_options(crawler_user_cookie: nil)
+    |> put_cookies(url)
+  end
+
+  defp approve(request, url), do: Req.Request.put_private(request, :crawler_approved_url, url)
 end

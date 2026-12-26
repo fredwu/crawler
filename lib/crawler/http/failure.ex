@@ -18,6 +18,7 @@ defmodule Crawler.HTTP.Failure do
   def message(%{reason: {:redirect_rejected, url}}),
     do: "redirect rejected: #{Crawler.Diagnostics.url(url)}"
 
+  def message(%{reason: {:request_preparation, _reason}}), do: "request preparation failed"
   def message(%{reason: {:deadline, kind}}), do: "#{kind} deadline exceeded"
   def message(%{reason: {:limit, key}}), do: "#{key} limit exceeded"
   def message(%{reason: {:ssrf_blocked, _host}}), do: "request blocked by network policy"
@@ -29,7 +30,14 @@ defmodule Crawler.HTTP.Failure do
   defp tag(reason) when reason in [:stale, :representation_deferred], do: reason
 
   defp tag({kind, _detail} = reason)
-       when kind in [:limit, :deadline, :redirect_rejected, :ssrf_blocked, :unpinned_transport],
+       when kind in [
+              :limit,
+              :deadline,
+              :redirect_rejected,
+              :request_preparation,
+              :ssrf_blocked,
+              :unpinned_transport
+            ],
        do: reason
 
   defp tag({:rejected, _reason} = reason), do: reason

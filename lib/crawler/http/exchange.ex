@@ -15,7 +15,13 @@ defmodule Crawler.HTTP.Exchange do
   alias Crawler.HTTP.Redirect
   alias Crawler.HTTP.Transport
 
-  @execution_private [:crawler_execution_context, :crawler_cleanup, :crawler_cookie_limits]
+  @execution_private [
+    :crawler_execution_context,
+    :crawler_cleanup,
+    :crawler_cookie_limits,
+    :crawler_approved_url,
+    :crawler_left_origin
+  ]
 
   def stream(event, {request, _response} = acc) do
     case Body.stream(event, acc, &read?/2) do
@@ -60,19 +66,15 @@ defmodule Crawler.HTTP.Exchange do
     request = request |> Redirect.restore_logging() |> Redirect.restore_userinfo()
 
     with :ok <- Execution.check(request),
-         :ok <- Redirect.check_body(request) |> granted(),
+         {:ok, request} <- Redirect.confine(request) |> granted(),
          :ok <- Body.reserve(request) |> granted(),
          :ok <- Control.start(request) do
       request = Execution.sent(request)
       {returned, response} = transport(request)
       received = Cleanup.received(request)
 
-      returned =
-        Enum.reduce(
-          @execution_private,
-          %{returned | adapter: __MODULE__},
-          &Req.Request.put_private(&2, &1, Req.Request.get_private(request, &1))
-        )
+      kept = Map.take(request.private, @execution_private)
+      returned = %{returned | adapter: __MODULE__, private: Map.merge(returned.private, kept)}
 
       Cleanup.failed_transport(request, returned, response)
 
@@ -93,8 +95,8 @@ defmodule Crawler.HTTP.Exchange do
     end
   end
 
-  defp granted(:ok), do: :ok
   defp granted({:error, reason}), do: {:refused, reason}
+  defp granted(granted), do: granted
 
   defp transport(request) do
     Transport.run(%{request | adapter: Transport})

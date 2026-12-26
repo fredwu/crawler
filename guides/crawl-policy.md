@@ -97,7 +97,12 @@ A request to another origin, such as a third party's image, is made without them
 
 A redirect that leaves the seed origin, which includes an HTTPS-to-HTTP downgrade or a port change, drops the credentials for the rest of the chain. If the next request would still have a caller body, as after a `307` or `308`, the redirect is refused with `{:error, {:redirect_rejected, url}}`. Crawler follows the location that it checked, also if a response step changes it. It does not enable Req's `:redirect_trusted`, and setting it does not widen this policy.
 
-A request step that moves a request with caller parameters or a caller body to another origin, or that adds a body to a request of another origin, ends the request with `{:error, {:request_preparation, :caller_data_off_origin}}`.
+The rule also applies after your request and response steps, to the first request and to each redirect hop:
+
+- A step that moves a request with caller parameters or a caller body to another origin ends it with `{:error, {:request_preparation, :caller_data_off_origin}}`. A body that a step adds to the first request of another origin does the same, and one that it adds to a later hop is refused like a redirect.
+- A step that moves a request without them drops the credentials, for the rest of the chain. The new address must pass the network safety checks.
+- Credentials that a step adds to a request of another origin are removed. Only the cookies of the crawl's own jar are sent.
+- A step that writes data directly into a URL is your own responsibility, because Crawler cannot tell that data from the address of the page.
 
 The rule covers the request that Crawler gives to the transport. What a transport of your own adds to it, after you opt in with `:allow_unpinned_transport`, is up to you.
 
