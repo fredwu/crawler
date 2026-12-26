@@ -34,6 +34,7 @@ defmodule Crawler.Store.Server.Jobs do
       do: {:reply, {:error, :invalid_size}, state}
 
   def handle({:admit_job, opts, prepared, kind, ingress, logical}, _from, state, lease) do
+    prepared = Job.unpack_rule(prepared, opts)
     opts = Map.delete(opts, :crawler_ingress)
     scope = opts[:scope]
 

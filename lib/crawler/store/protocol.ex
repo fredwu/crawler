@@ -2,6 +2,7 @@ defmodule Crawler.Store.Protocol do
   @moduledoc false
 
   alias Crawler.Deadline
+  alias Crawler.Job
   alias Crawler.Job.Outcome
   alias Crawler.Limits
   alias Crawler.Options
@@ -235,7 +236,7 @@ defmodule Crawler.Store.Protocol do
 
   # The Store answers with what it adds to the options, which can be large.
   def admit_job(server, opts, prepared, kind, ingress) do
-    request = {:admit_job, opts, prepared, kind, ingress, logical(opts)}
+    request = {:admit_job, opts, Job.pack_rule(prepared, opts), kind, ingress, logical(opts)}
 
     with {:ok, admitted} <- call(server, request),
          do: {:ok, opts |> Map.delete(:crawler_ingress) |> Map.merge(admitted)}
@@ -248,6 +249,7 @@ defmodule Crawler.Store.Protocol do
   # A direct admission that current credit cannot pay waits, within its
   # deadline, while other executions hold credit that they will release.
   def admit_direct(server, opts, prepared, deadline, kind, caller) do
+    prepared = Job.pack_rule(prepared, opts)
     request = {:admit_direct, opts, prepared, deadline, kind, caller, logical(opts)}
 
     with_credit(server, %{crawler_deadline: deadline}, fn _retry? ->

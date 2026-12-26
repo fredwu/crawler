@@ -77,6 +77,21 @@ defmodule Crawler.Job do
 
   def prepared_request(%{prepared_request: prepared}), do: prepared
 
+  @doc """
+  The prepared request for a message that also has `opts`. A redirect rule with the same
+  options names those, because a message copies a term each time that it has it.
+  `unpack_rule/2` gives the whole request again.
+  """
+  def pack_rule(%{context: %{allow_redirect: {module, opts}}} = prepared, opts),
+    do: put_in(prepared.context.allow_redirect, {module, :message_options})
+
+  def pack_rule(prepared, _opts), do: prepared
+
+  def unpack_rule(%{context: %{allow_redirect: {module, :message_options}}} = prepared, opts),
+    do: put_in(prepared.context.allow_redirect, {module, opts})
+
+  def unpack_rule(prepared, _opts), do: prepared
+
   @doc "One option of a job."
   def option(job, key, default \\ nil)
 

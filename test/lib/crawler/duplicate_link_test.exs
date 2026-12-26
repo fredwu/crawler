@@ -4,9 +4,11 @@ defmodule Crawler.DuplicateLinkTest do
 
   import Crawler.TraceHelpers
 
+  alias Crawler.Deadline
   alias Crawler.Dispatcher
   alias Crawler.Fetcher.Requester
   alias Crawler.Frontier
+  alias Crawler.Job
   alias Crawler.Options
   alias Crawler.Parser
   alias Crawler.Store
@@ -113,6 +115,90 @@ defmodule Crawler.DuplicateLinkTest do
       assert target == c.target
       assert opts.scope in StoreInspection.queue_scopes(queue)
     end
+  end
+
+  describe "an admission message" do
+    setup do
+      opts =
+        Options.assign_defaults(%{url: "https://message.test/", scope: make_ref(), depth: 0})
+
+      opts = Map.merge(opts, %{queue: hold_queue(), shared: Enum.to_list(1..1_000)})
+      {:ok, prepared} = Requester.prepare(opts)
+      %{opts: opts, prepared: prepared}
+    end
+
+    for call <- [:admit_job, :admit_direct] do
+      test "has the options that the redirect rule repeats once in #{call}", c do
+        message = message(unquote(call), c.opts, c.prepared)
+        copies = div(:erts_debug.flat_size(message), :erts_debug.flat_size(c.opts.shared))
+        assert elem(message, 0) == unquote(call)
+        assert copies == 1
+      end
+    end
+
+    test "gives the job that the whole request gives", c do
+      other = %{c.opts | max_depths: 9}
+      {:ok, other_rule} = Requester.prepare(other)
+      reset = Map.put(c.opts, :force, true)
+      {:ok, reset_rule} = Requester.prepare(%{reset | scope: nil})
+      root = Map.put(c.opts, :crawler_ingress, :root)
+      {:ok, root_rule} = Requester.prepare(root)
+
+      for {opts, prepared} <- [
+            {c.opts, c.prepared},
+            {c.opts, other_rule},
+            {reset, reset_rule},
+            {root, root_rule}
+          ] do
+        whole = {:admit_job, opts, prepared, :fetch, :reference, URL.canonical(opts.url)}
+        {job, charge} = admitted(message(:admit_job, opts, prepared))
+        {expected, expected_charge} = admitted(whole)
+
+        assert Job.prepared_request(job).context.allow_redirect ==
+                 prepared.context.allow_redirect
+
+        assert unbound(job) == unbound(expected)
+        assert charge == expected_charge
+      end
+    end
+  end
+
+  # What `Protocol` sends to a Store.
+  defp message(call, opts, prepared) do
+    store =
+      spawn_link(fn ->
+        receive do
+          {:"$gen_call", from, request} -> GenServer.reply(from, {:error, request})
+        end
+      end)
+
+    {:error, message} =
+      case call do
+        :admit_job ->
+          Protocol.admit_job(store, opts, prepared, :fetch, :reference)
+
+        :admit_direct ->
+          deadline = Deadline.after_ms(60_000)
+          Protocol.admit_direct(store, opts, prepared, deadline, :fetch, self())
+      end
+
+    message
+  end
+
+  # The job of the message, and its charge, in a run of its own.
+  defp admitted({:admit_job, %{scope: scope}, _, _, _, _} = message) do
+    {:ok, admitted} = GenServer.call(Store, message)
+    record = :sys.get_state(Store).scheduler.frontier.jobs[admitted.target_handle]
+    :ok = Store.dispose_scope(scope)
+    {record.job, record.charge}
+  end
+
+  # The options and the request of a job, without what each run makes anew.
+  defp unbound(job) do
+    prepared = Job.prepared_request(job)
+
+    {Map.drop(Job.options(job), [:generation, :run_deadline, :cookie_proof]),
+     put_in(prepared.context.cookie_proof, nil)}
   end
 
   defp admit(c, opts) do
