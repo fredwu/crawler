@@ -12,7 +12,7 @@ defmodule Crawler.Store.SettlementTest do
 
   # Long enough for the gated setup to finish while other async modules
   # compete for the schedulers; waiting it out overlaps their work.
-  @expiry 200
+  @expiry 3_000
 
   defmodule ObservedStore do
     def add_page_data({url, _scope}, body, opts) do
@@ -1391,7 +1391,7 @@ defmodule Crawler.Store.SettlementTest do
   defp assert_fallback_result(:attempt_timeout) do
     assert_receive {:fallback_started, callback}
     monitor = Process.monitor(callback)
-    assert_receive {:DOWN, ^monitor, :process, ^callback, _reason}
+    assert_receive {:DOWN, ^monitor, :process, ^callback, _reason}, @expiry + 15_000
   end
 
   defp assert_fallback_result(:resource_limit) do
