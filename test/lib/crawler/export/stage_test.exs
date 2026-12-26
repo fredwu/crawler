@@ -1800,7 +1800,8 @@ defmodule Crawler.Export.StageTest do
       max_body: 1_000_000,
       max_analysis_bytes: 16_000_000,
       max_manifest_bytes: 262_144,
-      attempt_timeout: 10_000,
+      # No test here is about this deadline.
+      attempt_timeout: 60_000,
       retries: 0,
       interval: 0,
       req_options: [plug: {Req.Test, __MODULE__}, retry: false]

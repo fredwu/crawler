@@ -75,8 +75,10 @@ defmodule Crawler.HTTP.LifetimeTest do
         workers: 1,
         interval: 0,
         max_depths: 2,
-        retries: 5,
-        retry_base_delay: 10
+        retry_sleep: fn _delay ->
+          send(test, {:retrying, self()})
+          receive do: (:retry -> :ok)
+        end
       )
 
     assert_receive {:held, server}
@@ -84,6 +86,8 @@ defmodule Crawler.HTTP.LifetimeTest do
 
     for name <- [Pools.supervisor(), Pools, Crawler.HTTP.Supervisor], do: kill(name)
 
+    # It answers once all of its children run, and a retry before that can fail again.
+    Supervisor.which_children(Crawler.HTTP.Supervisor)
     send(server, :answer)
     answer_all(url, opts.scope)
     assert Store.find_processed({url <> "/hub", opts.scope})
@@ -163,6 +167,7 @@ defmodule Crawler.HTTP.LifetimeTest do
     wait(fn ->
       receive do
         {:held, server} -> send(server, :answer)
+        {:retrying, worker} -> send(worker, :retry)
       after
         0 -> :ok
       end

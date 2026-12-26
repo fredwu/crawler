@@ -183,15 +183,21 @@ defmodule Crawler.Store.CreditRestartTest do
       for pid <- [inner, outer], do: stop(pid)
     end
 
-    # The attempt would end before the worker could begin.
+    # The attempt would end before the worker could begin. This run ends so early that more
+    # than half of each attempt is gone at once, but late enough for a slow machine.
     test "a job that waits to begin goes back to its queue" do
       filler = start_job(:filler, 1_000_000)
       put_turn(%{arena: make_ref(), window: 1, full: 4, moved: now() + 60_000})
       :persistent_term.put(__MODULE__, &image(&1, 1_000))
-      opts = [attempt_timeout: 300, retries: 0, workers: 1] ++ crawl_options()
+      ends = [attempt_timeout: 600_000, run_deadline: Crawler.Deadline.after_ms(60_000)]
+      opts = ends ++ [retries: 0, workers: 1] ++ crawl_options()
       {:ok, crawl} = start_crawl("http://localhost/a.png", opts)
-      wait(fn -> assert [_] = claims(crawl) end)
-      [first] = claims(crawl)
+
+      first =
+        wait(fn ->
+          assert [claim] = claims(crawl)
+          claim
+        end)
 
       wait(fn ->
         assert [claim] = claims(crawl)

@@ -7,8 +7,9 @@ defmodule Crawler.StubNetwork do
 
   @doc """
   Req options that connect through `connect`. It gets the address and the time that is
-  left, and returns `{:ok, port}` for that port on loopback, `{:error, reason}`, or
-  `:silent` for an address that never answers.
+  left, and returns `{:ok, port}` for that port on loopback, `{:error, reason}`,
+  `:silent` for an address that never answers, or `{:silent, ms}` for one whose limit
+  ends after that time.
   """
   def req_options(connect, connect_options \\ []) when is_function(connect, 2) do
     transport = [tcp_module: __MODULE__, stub_network: connect]
@@ -33,10 +34,17 @@ defmodule Crawler.StubNetwork do
         error
 
       :silent ->
-        receive do
-        after
-          timeout -> {:error, :timeout}
-        end
+        silence(timeout)
+
+      {:silent, limit} ->
+        silence(limit)
+    end
+  end
+
+  defp silence(limit) do
+    receive do
+    after
+      limit -> {:error, :timeout}
     end
   end
 end

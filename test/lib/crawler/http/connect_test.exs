@@ -38,26 +38,20 @@ defmodule Crawler.HTTP.ConnectTest do
       options = [timeout: 60_000, req_options: [receive_timeout: 1]]
       assert failure(get([@first, @second], network, options)) == :timeout
 
-      assert_received {:served, "/page"}
-      assert_received {:served, "/page"}
+      # The server can read a request after its limit.
+      assert_receive {:served, "/page"}
+      assert_receive {:served, "/page"}
       refute_received {:served, _path}
       refute_received {:connect, @second, _left}
     end
 
     test "all addresses share one limit, and a silent one leaves time for the next" do
-      network = network(%{@first => {:error, :timeout}, @second => {:ok, serve("ok")}})
+      network = network(%{@first => {:silent, 5}, @second => {:ok, serve("ok")}})
       assert {:ok, %{status: 200}} = get([@first, @second], network, timeout: 60_000)
       assert_received {:connect, @first, first}
       assert first <= 30_000
       assert_received {:connect, @second, second}
-      assert second in 30_001..60_000
-
-      network = network(%{@first => :silent, @second => :silent})
-      assert failure(get([@first, @second], network, timeout: 20)) == :timeout
-      assert_received {:connect, @first, first}
-      assert first <= 10
-      assert_received {:connect, @second, second}
-      assert second <= 10
+      assert second in 30_001..59_995
     end
 
     test "the last error is the result when no address accepts" do

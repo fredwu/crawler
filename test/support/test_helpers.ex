@@ -86,8 +86,9 @@ defmodule Crawler.TestHelpers do
     :ok
   end
 
+  @doc "Waits until the crawl ends. How long that takes depends on its work and the machine."
   def await_idle(opts) do
-    wait(fn -> refute Crawler.running?(opts) end)
+    wait(60_000, fn -> refute Crawler.running?(opts) end)
   end
 
   @doc "Waits until the crawl's job `target` ends and returns its outcome."

@@ -5,6 +5,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
 
   import Crawler.FilesystemHelpers
   import Crawler.ManifestHelpers
+  import Crawler.TestHelpers, only: [empty_store: 0]
 
   alias Crawler.Analysis
   alias Crawler.Execution
@@ -21,6 +22,9 @@ defmodule Crawler.Export.StagedFinalizerTest do
   alias Crawler.Store.Funding
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
+
+  # No test here is about a deadline.
+  @long 60_000
 
   @analysis_limits %{
     max_bytes: 1_000_000,
@@ -43,6 +47,11 @@ defmodule Crawler.Export.StagedFinalizerTest do
     max_file_bytes: 16_000_000,
     max_files: 100
   }
+
+  setup do
+    empty_store()
+    :ok
+  end
 
   test "role credits stay disjoint and every imported grant is fenced" do
     with_context(fn c ->
@@ -429,9 +438,10 @@ defmodule Crawler.Export.StagedFinalizerTest do
           send(parent, {marker, :execution_result, result})
         end)
 
-      assert_receive {^marker, plan, counts, peak, historical}, 10_000
-      assert_receive {^marker, :execution_result, :ok}, 10_000
-      assert_receive {:DOWN, ^monitor, :process, ^producer, :normal}, 10_000
+      assert_receive {:DOWN, ^monitor, :process, ^producer, reason}, @long
+      assert reason == :normal
+      assert_received {^marker, :execution_result, :ok}
+      assert_received {^marker, plan, counts, peak, historical}
       ledger = :sys.get_state(Store).resources
       for ref <- historical, do: assert(Resources.receipt(ledger, ref) == nil)
 
@@ -1113,7 +1123,7 @@ defmodule Crawler.Export.StagedFinalizerTest do
     caller = self()
     completed = make_ref()
     scope = make_ref()
-    opts = Store.bind_run(%{scope: scope, respect_robots: false})
+    opts = Store.bind_run(%{scope: scope, respect_robots: false, attempt_timeout: @long})
 
     try do
       assert :ok =
