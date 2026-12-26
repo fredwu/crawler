@@ -29,6 +29,7 @@
 - Optimize HTML, CSS, JavaScript, sitemap, cookie jar, analysis, and fetcher hot paths.
 - Optimize the managed export pipeline, raw filesystem I/O, and `Crawler.Snapper` budget sharing.
 - Hash a staged source once each time an archive reads it, and not again in memory. An archive of 40 pages with 3 stylesheets hashes a third less.
+- Read an HTML page once when it declares UTF-8 with another spelling, such as `UTF-8`, `utf8`, or `text/html; charset=utf-8`.
 
 ### Changed
 
@@ -59,6 +60,7 @@
 - Accept `robots.txt` files with very many or very long lines, and charge their memory by measured use.
 - Read all members of a `gzip` body. Only the first member was read.
 - Accept an empty body with any `Content-Encoding`, and follow a redirect whose body has an unknown or corrupt encoding.
+- Recognize all labels of UTF-8, and keep the spelling of the author in a saved file.
 - Keep cookies that have an empty `Domain`, a `Domain` that is the IP address or the public suffix of the host itself, or a name such as `cart[0]`.
 
 ## v1.6.0 [2026-12-01]

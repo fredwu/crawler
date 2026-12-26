@@ -20,10 +20,7 @@ defmodule Crawler.Charset.CSS do
     scratch = 512 + min(byte_size(body), @prescan_bytes) * 32
 
     with {:ok, budget} <- Budget.reserve(budget, scratch) do
-      case declaration(body) do
-        {"utf-8", _rest} ->
-          with {:ok, budget} <- Budget.release(budget, scratch), do: {:ok, body, budget, owned}
-
+      case foreign_declaration(body) do
         {_label, rest} ->
           size = byte_size(~s(@charset "utf-8";)) + byte_size(rest)
 
@@ -45,6 +42,11 @@ defmodule Crawler.Charset.CSS do
           with {:ok, budget} <- Budget.release(budget, scratch), do: {:ok, body, budget, owned}
       end
     end
+  end
+
+  defp foreign_declaration(body) do
+    with {label, _rest} = declaration <- declaration(body),
+         do: if(Encoding.encoding(Labels.normalize(label)) != :utf8, do: declaration)
   end
 
   defp declared_label(value) do

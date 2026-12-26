@@ -10,7 +10,18 @@ defmodule Crawler.Charset.HTML do
 
   @prescan_bytes 1024
   @meta_tag_regex ~r/<meta(?:[\t\n\f\r \/>]|$)/i
-  @non_utf8_charset_regex ~r/charset\s*=\s*(?!(?-i:"utf-8"|'utf-8'|utf-8(?:[\t\n\f\r >;]|$)))/i
+
+  # A charset that can name another encoding. The last form is a parameter at the
+  # end of a quoted `content`; elsewhere, that quote is a part of the label.
+  @utf8_label "utf-?8|unicode-1-1-utf-8|unicode11utf8|(?:x-)?unicode20utf8"
+  @non_utf8_charset_regex ~r/
+    charset\s*=\s*+
+    (?!
+      "\s*(?:#{@utf8_label})\s*" | '\s*(?:#{@utf8_label})\s*' |
+      (?:#{@utf8_label})(?:[\t\n\f\r\ >;]|$) |
+      (?<=;charset=|;\ charset=)(?:#{@utf8_label})["']
+    )
+  /ix
 
   def charset(body) do
     chunk =
@@ -275,7 +286,13 @@ defmodule Crawler.Charset.HTML do
     end
   end
 
-  defp replace_label(binary, start, finish), do: splice(binary, start, finish, "utf-8")
+  defp replace_label(binary, start, finish) do
+    label = binary |> binary_part(start, finish - start) |> Labels.normalize()
+
+    if Encoding.encoding(label) == :utf8,
+      do: binary,
+      else: splice(binary, start, finish, "utf-8")
+  end
 
   defp splice(binary, start, finish, replacement) do
     head = binary_part(binary, 0, start)

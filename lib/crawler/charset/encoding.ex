@@ -11,6 +11,9 @@ defmodule Crawler.Charset.Encoding do
   @utf16le_bom <<0xFF, 0xFE>>
   @replacement <<0xEF, 0xBF, 0xBD>>
 
+  # The labels of UTF-8 in the WHATWG Encoding Standard.
+  @utf8_labels ~w(utf-8 utf8 unicode-1-1-utf-8 unicode11utf8 unicode20utf8 x-unicode20utf8)
+
   @windows_1252 %{
     0x80 => 0x20AC,
     0x82 => 0x201A,
@@ -57,8 +60,7 @@ defmodule Crawler.Charset.Encoding do
 
   defp unchanged(body, budget), do: {:ok, body, budget, 0}
 
-  def encoding("utf-8"), do: :utf8
-  def encoding("utf8"), do: :utf8
+  def encoding(label) when label in @utf8_labels, do: :utf8
   def encoding("windows-1252"), do: :windows_1252
   def encoding("iso-8859-1"), do: :windows_1252
   def encoding("latin1"), do: :windows_1252
