@@ -316,11 +316,15 @@ defmodule Crawler.Export.RecoveryTest do
     test "an entry without an identity stays when a directory above it is another one", %{
       root: root
     } do
-      for {area, directory} <- [{:archive, "resources"}, {:source, ""}] do
+      for {area, directory, spelling} <- [
+            {:archive, "resources", "resources"},
+            {:archive, "resources", "Resources"},
+            {:source, "", ""}
+          ] do
         receipt = dead_claim(root, :archive)
-        append(receipt, {:path, area, Path.join(directory, "unknown")})
+        append(receipt, {:path, area, Path.join(spelling, "unknown")})
         replaced = Path.join([receipt.stage, Atom.to_string(area), directory])
-        File.rename!(replaced, Path.join(root, "moved-#{area}"))
+        File.rename!(replaced, Path.join(root, "moved-#{System.unique_integer([:positive])}"))
         File.mkdir!(replaced)
         File.write!(Path.join(replaced, "unknown"), "keep")
 
