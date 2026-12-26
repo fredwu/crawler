@@ -65,7 +65,7 @@ Every crawl is bounded by resource, work, and time limits. All values below can 
 | `:max_pending` | `5_000` | Admitted jobs waiting to run. |
 | `:max_frontier_bytes` | `16_777_216` | Bytes kept by waiting jobs in the frontier. |
 | `:max_representations` | `10_000` | Distinct effective requests (URL plus credentials and headers). |
-| `:max_interpretations` | `20_000` | Jobs retained by the run, one per URL and interpretation context (script goal or stylesheet context). |
+| `:max_interpretations` | `20_000` | Jobs retained by the run, one per URL and interpretation context (script goal or stylesheet context), and one more for each later visit at a smaller depth if the earlier job has started. |
 | `:max_retained_bytes` | `67_108_864` | Retained memory for responses, analysis, and archive bookkeeping. Also triggered when one page analysis exceeds 2,000,000 terms. |
 | `:max_queue_tickets` | `32` | Outstanding Crawler notifications on one queue. |
 | `:max_tracked_queues` | `1_024` | Queues tracked by Crawler at once. |

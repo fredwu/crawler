@@ -23,6 +23,7 @@
 ### Performance
 
 - Requests for one host share a DNS lookup, and its validated addresses are kept for 30 seconds.
+- Find the job of a known link before measuring or copying it. A page with many links to known pages takes about 87% less Store work, and 93% less at `max_depths: 3`.
 - Replace Store/Queue contention points with an ETS-backed queue roster and a decoupled Store architecture.
 - Optimize HTML, CSS, JavaScript, sitemap, cookie jar, analysis, and fetcher hot paths.
 - Optimize the managed export pipeline, raw filesystem I/O, and `Crawler.Snapper` budget sharing.
@@ -31,6 +32,7 @@
 
 - Crawler owns its connection pools, under a supervisor apart from the crawl state. A pool closes after 60 seconds without a request, and a pool in use never closes to make place for another one.
 - `:timeout` also limits the time to resolve a host and connect, for each request by itself. Before, a connection had 5 seconds whatever `:timeout` was. A `connect_options: [timeout: ms]` of the caller still comes first.
+- Parse and scrape a page once for all depths at which links reach it. It is processed again only when a shorter path arrives after its job started. An archive has fewer duplicate files, and links open the copy that the shortest path reached.
 - Declare Finch (`>= 0.22.0 and < 0.26.0`) as a dependency. Before, it came only through Req.
 - Break all module dependency cycles and eliminate `compile-connected` dependency edges.
 - Restructure `README.md` into a concise landing page and split detailed reference and policy documentation into six guides under `guides/`.
