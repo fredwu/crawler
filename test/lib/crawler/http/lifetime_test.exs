@@ -5,6 +5,7 @@ defmodule Crawler.HTTP.LifetimeTest do
 
   import Crawler.TestHelpers
 
+  alias Crawler.Deadline
   alias Crawler.DirectRequest
   alias Crawler.HTTP.Addresses
   alias Crawler.HTTP.Pools
@@ -163,6 +164,52 @@ defmodule Crawler.HTTP.LifetimeTest do
     end)
   end
 
+  test "a wait for the place of a pool that closes is a part of the time to connect" do
+    Application.put_env(:crawler, :max_pools, 1)
+    restart_transport()
+
+    on_exit(fn ->
+      Application.delete_env(:crawler, :max_pools)
+      restart_transport()
+    end)
+
+    [first, second] = for _ <- 1..2, do: LoopbackServer.start(fn _path -> "ok" end)
+
+    get = fn port, options ->
+      DirectRequest.make([url: "http://127.0.0.1:#{port}/"] ++ options)
+    end
+
+    assert {:ok, %{body: "ok"}} = get.(first, [])
+    [%{pid: closing}] = Map.values(:sys.get_state(Pools).pools)
+    :ok = :sys.suspend(closing)
+
+    for options <- [[], [req_options: [finch: [protocols: [:http2]]]]] do
+      assert {:error, {:transport, %{reason: :pool_exhausted}}} =
+               get.(second, [timeout: 20] ++ options)
+    end
+
+    assert get.(second, timeout: :infinity, deadline: Deadline.after_ms(20)) ==
+             {:error, {:deadline, :attempt}}
+
+    waiting = Task.async(fn -> get.(second, timeout: :infinity) end)
+    wait(fn -> assert [_waiting] = :sys.get_state(Pools).waiting end)
+    :sys.resume(closing)
+    assert {:ok, %{body: "ok"}} = Task.await(waiting, :infinity)
+  end
+
+  test "an invalid idle time fails its request alone" do
+    pools = Process.whereis(Pools)
+    port = LoopbackServer.start(fn _path -> "ok" end)
+    url = "http://127.0.0.1:#{port}/"
+
+    assert_raise ArgumentError, ~r/:pool_max_idle_time/, fn ->
+      DirectRequest.make(url: url, req_options: [finch: [pool_max_idle_time: -1]])
+    end
+
+    assert {:ok, %{body: "ok"}} = DirectRequest.make(url: url)
+    assert Process.whereis(Pools) == pools
+  end
+
   defp answer_all(url, scope) do
     wait(fn ->
       receive do
@@ -178,6 +225,12 @@ defmodule Crawler.HTTP.LifetimeTest do
   end
 
   defp count, do: {map_size(:sys.get_state(Pools).pools), length(Process.list())}
+
+  # The settings of the transport are read when it starts.
+  defp restart_transport do
+    :ok = Supervisor.terminate_child(Crawler.Supervisor, Crawler.HTTP.Supervisor)
+    {:ok, _pid} = Supervisor.restart_child(Crawler.Supervisor, Crawler.HTTP.Supervisor)
+  end
 
   # Waits for the next process, so that a later kill cannot use up the restarts at once.
   defp kill(name) do

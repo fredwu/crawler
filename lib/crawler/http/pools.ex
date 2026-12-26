@@ -4,12 +4,20 @@ defmodule Crawler.HTTP.Pools do
   # Owns the connection pools of `Crawler.HTTP`, one for each origin and set of pool
   # options. A request leases its pool. A pool without a lease stops after its idle time,
   # or when a new pool needs its place. A pool in use never stops for either reason.
+  #
+  # A pool that stops keeps its place until its supervisor is down, which Finch makes
+  # certain: each worker of the pool gets 5 seconds to close its connections. A lease that
+  # needs the place waits for it, up to a limit of its own. Open pools and pools that wait
+  # to start never exceed `:max` together, so there is a place to come for each of them.
 
   use GenServer
 
   @finch Crawler.HTTP.Finch
   @supervisor Crawler.HTTP.PoolSupervisor
   @idle_time 60_000
+
+  # A longer delay can be more than a BEAM timer accepts.
+  @max_delay 4_294_967_295
 
   def finch, do: @finch
   def supervisor, do: @supervisor
@@ -22,10 +30,13 @@ defmodule Crawler.HTTP.Pools do
 
   @doc """
   Calls `fun` with the leased pool for `pool` and `options`. The tag of the leased pool is
-  its own. It is `{:error, reason}` when there is no pool.
+  its own. It is `{:error, reason}` when there is no pool, also when a new one does not
+  get a place within `limit` milliseconds.
   """
-  def lease(pool, options, fun, server \\ __MODULE__) do
-    case call(server, {:lease, pool, options}) do
+  def lease(pool, options, limit, fun, server \\ __MODULE__) do
+    limit = if is_integer(limit), do: limit |> max(0) |> min(@max_delay), else: :infinity
+
+    case call(server, {:lease, pool, options, limit}) do
       {:ok, lease, pool} ->
         try do
           fun.(pool)
@@ -41,6 +52,8 @@ defmodule Crawler.HTTP.Pools do
     end
   end
 
+  # The server ends each wait. If the caller did, it could get a lease that it never gives
+  # back.
   defp call(server, message) do
     GenServer.call(server, message, :infinity)
   catch
@@ -49,16 +62,21 @@ defmodule Crawler.HTTP.Pools do
 
   @impl true
   def init(options) do
-    {:ok, %{max: Keyword.fetch!(options, :max), pools: %{}, leases: %{}}}
+    max = Keyword.fetch!(options, :max)
+    {:ok, %{max: max, pools: %{}, closing: MapSet.new(), waiting: [], leases: %{}}}
   end
 
   @impl true
-  def handle_call({:lease, pool, options}, {caller, _tag}, state) do
+  def handle_call({:lease, pool, options, limit}, from, state) do
     key = {pool, options}
 
-    case state.pools do
-      %{^key => entry} -> grant(state, key, entry, caller)
-      _none -> state |> make_place() |> start(key, caller)
+    if is_map_key(state.pools, key) do
+      {:noreply, grant(request(from), state, key)}
+    else
+      case admit(state, key) do
+        {:ok, state} -> {:noreply, state |> wait(key, request(from), limit) |> serve()}
+        refusal -> {:reply, refusal, state}
+      end
     end
   end
 
@@ -73,8 +91,9 @@ defmodule Crawler.HTTP.Pools do
     if is_map_key(state.leases, monitor) do
       {:noreply, release(state, monitor)}
     else
+      state = forget(state, monitor)
       pools = Map.reject(state.pools, fn {_key, entry} -> entry.pid == pid end)
-      {:noreply, %{state | pools: pools}}
+      {:noreply, serve(%{state | pools: pools, closing: MapSet.delete(state.closing, pid)})}
     end
   end
 
@@ -85,43 +104,127 @@ defmodule Crawler.HTTP.Pools do
     end
   end
 
+  def handle_info({:give_up, monitor}, state) do
+    for {_key, _new, requests} <- state.waiting,
+        %{monitor: ^monitor} = request <- requests,
+        do: refuse(request, :pool_exhausted)
+
+    {:noreply, forget(state, monitor)}
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp start(%{pools: pools, max: max} = state, _key, _caller) when map_size(pools) >= max,
-    do: {:reply, {:error, :pool_exhausted}, state}
+  # Its monitor is the lease that the request gets.
+  defp request({caller, _tag} = from),
+    do: %{from: from, monitor: Process.monitor(caller), timer: nil}
+
+  # Puts a pool that is to start in the queue, once for all requests that need it.
+  defp admit(state, key) do
+    if List.keymember?(state.waiting, key, 0) do
+      {:ok, state}
+    else
+      with {:ok, new} <- new_pool(key),
+           {:ok, state} <- make_place(state),
+           do: {:ok, %{state | waiting: state.waiting ++ [{key, new, []}]}}
+    end
+  end
 
   # A tag of its own keeps a new pool apart from the registration of a stopped one.
-  defp start(state, {pool, options} = key, caller) do
+  defp new_pool({pool, options}) do
     {idle_time, options} = Keyword.pop(options, :pool_max_idle_time, @idle_time)
+    idle_time = check_idle_time(idle_time)
     pool = %{pool | tag: make_ref()}
     child = Finch.Pool.child_spec([finch: @finch, pool: pool] ++ options)
+    {:ok, %{pool: pool, idle_time: idle_time, child: %{child | restart: :temporary}}}
+  rescue
+    exception -> {:raise, exception}
+  end
 
-    case DynamicSupervisor.start_child(@supervisor, %{child | restart: :temporary}) do
+  defp check_idle_time(:infinity), do: :infinity
+  defp check_idle_time(time) when is_integer(time) and time >= 0, do: min(time, @max_delay)
+
+  defp check_idle_time(other) do
+    raise ArgumentError,
+          "invalid value for :pool_max_idle_time option: " <>
+            "expected non-negative integer or :infinity, got: #{inspect(other)}"
+  end
+
+  defp make_place(%{pools: pools, waiting: waiting, max: max} = state)
+       when map_size(pools) + length(waiting) < max,
+       do: {:ok, state}
+
+  defp make_place(state) do
+    case for {key, %{idle: %{since: since}}} <- state.pools, do: {since, key} do
+      [] -> {:error, :pool_exhausted}
+      idle -> {:ok, stop(state, idle |> Enum.min_by(&elem(&1, 0)) |> elem(1))}
+    end
+  end
+
+  defp wait(state, key, request, limit) do
+    timer =
+      if limit != :infinity,
+        do: Process.send_after(self(), {:give_up, request.monitor}, limit)
+
+    {key, new, requests} = List.keyfind!(state.waiting, key, 0)
+    waiting = {key, new, [%{request | timer: timer} | requests]}
+    %{state | waiting: List.keyreplace(state.waiting, key, 0, waiting)}
+  end
+
+  defp forget(state, monitor) do
+    waiting =
+      for {key, new, requests} <- state.waiting,
+          left = Enum.reject(requests, &(&1.monitor == monitor)),
+          left != [],
+          do: {key, new, left}
+
+    %{state | waiting: waiting}
+  end
+
+  defp serve(%{waiting: [{key, new, requests} | waiting]} = state) do
+    if map_size(state.pools) + MapSet.size(state.closing) < state.max,
+      do: %{state | waiting: waiting} |> start(key, new, Enum.reverse(requests)) |> serve(),
+      else: state
+  end
+
+  defp serve(state), do: state
+
+  defp start(state, key, new, requests) do
+    case start_child(new.child) do
       {:ok, pid} ->
         Process.monitor(pid)
-        grant(state, key, %{pool: pool, pid: pid, leases: 0, idle_time: idle_time}, caller)
+        entry = %{pool: new.pool, pid: pid, leases: 0, idle_time: new.idle_time, idle: nil}
+        Enum.reduce(requests, put_in(state.pools[key], entry), &grant(&1, &2, key))
 
       _error ->
-        {:reply, {:error, :pool_not_available}, state}
+        Enum.each(requests, &refuse(&1, :pool_not_available))
+        state
     end
-  rescue
-    exception -> {:reply, {:raise, exception}, state}
+  end
+
+  defp start_child(child) do
+    DynamicSupervisor.start_child(@supervisor, child)
   catch
-    :exit, _reason -> {:reply, {:error, :pool_not_available}, state}
+    :exit, reason -> {:error, reason}
   end
 
-  defp grant(state, key, entry, caller) do
-    lease = Process.monitor(caller)
-    entry = entry |> wake() |> Map.update!(:leases, &(&1 + 1))
-    leases = Map.put(state.leases, lease, {key, entry.pool})
-    pools = Map.put(state.pools, key, entry)
-    {:reply, {:ok, lease, entry.pool}, %{state | leases: leases, pools: pools}}
+  defp grant(request, state, key) do
+    entry = state.pools[key]
+    cancel_timer(request)
+    cancel_timer(entry.idle)
+    GenServer.reply(request.from, {:ok, request.monitor, entry.pool})
+    leases = Map.put(state.leases, request.monitor, {key, entry.pool})
+    pools = Map.put(state.pools, key, %{entry | idle: nil, leases: entry.leases + 1})
+    %{state | leases: leases, pools: pools}
   end
 
-  defp wake(entry) do
-    if timer = entry[:idle][:timer], do: Process.cancel_timer(timer)
-    Map.put(entry, :idle, nil)
+  defp refuse(request, reason) do
+    cancel_timer(request)
+    Process.demonitor(request.monitor, [:flush])
+    GenServer.reply(request.from, {:error, reason})
   end
+
+  defp cancel_timer(%{timer: timer}) when is_reference(timer), do: Process.cancel_timer(timer)
+  defp cancel_timer(_none), do: false
 
   defp release(state, lease) do
     {released, leases} = Map.pop(state.leases, lease)
@@ -147,21 +250,12 @@ defmodule Crawler.HTTP.Pools do
 
   defp rest(entry, _key), do: entry
 
-  defp make_place(%{pools: pools, max: max} = state) when map_size(pools) < max, do: state
-
-  defp make_place(state) do
-    case for {key, %{idle: %{since: since}}} <- state.pools, do: {since, key} do
-      [] -> state
-      idle -> stop(state, idle |> Enum.min_by(&elem(&1, 0)) |> elem(1))
-    end
-  end
-
   # The end of a TLS connection can wait for its peer, and the other requests must not.
   defp stop(state, key) do
     {entry, pools} = Map.pop!(state.pools, key)
-    wake(entry)
+    cancel_timer(entry.idle)
     spawn(fn -> stop_pool(entry.pool) end)
-    %{state | pools: pools}
+    %{state | pools: pools, closing: MapSet.put(state.closing, entry.pid)}
   end
 
   defp stop_pool(pool) do

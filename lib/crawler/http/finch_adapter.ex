@@ -131,7 +131,8 @@ defmodule Crawler.HTTP.FinchAdapter do
           send = {finch_request, shared_options, send_options}
           Stream.stream(request, &send_first(addresses, send, left, &1, &2))
         else
-          run_by_pool(request, finch_request, hd(addresses), pool_options, send_options, callback)
+          target = {finch_request, hd(addresses), pool_options, left}
+          run_by_pool(request, target, send_options, callback)
         end
 
       {:error, {:ssrf_blocked, _host} = reason} ->
@@ -142,19 +143,19 @@ defmodule Crawler.HTTP.FinchAdapter do
     end
   end
 
-  defp run_by_pool(request, finch_request, address, pool_options, send_options, nil) do
+  defp run_by_pool(request, target, send_options, nil) do
     Stream.stream(request, fn acc, fun ->
       with {:error, reason} <-
-             lease(finch_request, address, pool_options, fn finch_request, _pool ->
+             lease(target, fn finch_request, _pool, _left ->
                Finch.stream_while(finch_request, Pools.finch(), acc, fun, send_options)
              end),
            do: {:error, %Req.TransportError{reason: reason}, acc}
     end)
   end
 
-  defp run_by_pool(request, finch_request, address, pool_options, send_options, callback) do
+  defp run_by_pool(request, target, send_options, callback) do
     with {:error, reason} <-
-           lease(finch_request, address, pool_options, fn finch_request, _pool ->
+           lease(target, fn finch_request, _pool, _left ->
              callback.(request, finch_request, Pools.finch(), send_options)
            end),
          do: {request, %Req.TransportError{reason: reason}}
@@ -163,25 +164,28 @@ defmodule Crawler.HTTP.FinchAdapter do
   # The next address gets the request only when nothing was sent to this one.
   defp send_first([address | rest], send, left, acc, fun) do
     {finch_request, pool_options, send_options} = send
-    limit = share(left, rest)
+    target = {finch_request, address, pool_options, left}
 
     sent =
-      lease(finch_request, address, pool_options, fn finch_request, pool ->
-        PooledRequest.stream_while(
-          finch_request,
-          pool,
-          Pools.finch(),
-          acc,
-          fun,
-          send_options,
-          limit
-        )
+      lease(target, fn finch_request, pool, left ->
+        name = Pools.finch()
+        limit = share(left, rest)
+
+        with {:unreachable, error, spent} <-
+               PooledRequest.stream_while(
+                 finch_request,
+                 pool,
+                 name,
+                 acc,
+                 fun,
+                 send_options,
+                 limit
+               ),
+             do: {:unreachable, error, spend(left, spent)}
       end)
 
     case sent do
-      {:unreachable, error, spent} ->
-        left = spend(left, spent)
-
+      {:unreachable, error, left} ->
         if rest == [] or left == 0,
           do: {:error, error, acc},
           else: send_first(rest, send, left, acc, fun)
@@ -222,7 +226,8 @@ defmodule Crawler.HTTP.FinchAdapter do
     end
   end
 
-  defp lease(finch_request, address, options, fun) do
+  # A wait for the pool is a part of the time to connect.
+  defp lease({finch_request, address, options, left}, fun) do
     %{scheme: scheme, unix_socket: socket, port: port} = finch_request
     name = finch_request.host
     host = if address, do: address |> :inet.ntoa() |> List.to_string(), else: name
@@ -239,8 +244,11 @@ defmodule Crawler.HTTP.FinchAdapter do
       tag: finch_request.pool_tag
     }
 
-    Pools.lease(pool, options, fn pool ->
-      fun.(%{finch_request | host: host, pool_tag: pool.tag}, pool)
+    start = Deadline.now()
+
+    Pools.lease(pool, options, left, fn pool ->
+      left = spend(left, Deadline.now() - start)
+      fun.(%{finch_request | host: host, pool_tag: pool.tag}, pool, left)
     end)
   end
 

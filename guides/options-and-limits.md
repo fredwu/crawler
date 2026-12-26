@@ -40,7 +40,7 @@ Crawler reads these settings from `config :crawler` when the application starts.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `:max_pools` | `512` | Maximum number of open connection pools. There is one for each origin, or one for each of its addresses in use, and set of connection options. A pool closes after 60 seconds without a request, or earlier when a new pool needs its place. When all of them are in use, a request to another origin fails with the transient transport reason `:pool_exhausted`. |
+| `:max_pools` | `512` | Maximum number of open connection pools. There is one for each origin, or one for each of its addresses in use, and set of connection options. A pool closes after 60 seconds without a request, or earlier when a new pool needs its place. A pool counts until its connections are closed, and a request that needs its place waits for that as a part of its time to connect. When all pools are in use, or the wait takes too long, a request to another origin fails with the transient transport reason `:pool_exhausted`. |
 | `:dns_cache_ttl` | `30_000` | Milliseconds that resolved addresses are kept, or `0`. See [Crawl Policy](crawl-policy.md#dns-ip-pinning). |
 
 ### Option validation
