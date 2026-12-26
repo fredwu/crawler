@@ -106,7 +106,7 @@ defmodule Crawler.Cookies do
 
         matched =
           candidates
-          |> Enum.filter(&cookie_matches?(&1, req))
+          |> Enum.filter(&(cookie_matches?(&1, req) and sendable?(&1.value)))
           |> Enum.sort_by(&{-cookie_path_length(&1), &1.seq})
 
         {join_pairs(matched), jar, %{expired: expired, examined: length(candidates)}}
@@ -122,6 +122,11 @@ defmodule Crawler.Cookies do
       first.value | Enum.map(rest, &["; ", &1.name, ?=, &1.value])
     ])
   end
+
+  # Mint refuses an HTTP/1 request with other bytes in a header, which a browser sends.
+  # Such a cookie stays in the jar, because it can replace or delete another one.
+  defp sendable?(<<byte, rest::binary>>) when byte < 0x80, do: sendable?(rest)
+  defp sendable?(rest), do: rest == ""
 
   defp cookie_path_length(%{path_length: length}) when is_integer(length), do: length
   defp cookie_path_length(%{path: path}), do: String.length(path)

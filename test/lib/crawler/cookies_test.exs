@@ -728,6 +728,20 @@ defmodule Crawler.CookiesTest do
     end
   end
 
+  test "a cookie with bytes that HTTP/1 cannot carry replaces others but is not sent" do
+    url = "https://example.com/"
+
+    for value <- ["Zürich", <<0x80>>, <<"a", 0xFF, "b">>] do
+      jar = store_cookies([], url, ["city=Rome", "id=1", "city=#{value}"])
+      assert cookie_header(jar, url) == "id=1"
+      jar = store_cookies(jar, url, ["city=Bern"])
+      assert cookie_header(jar, url) == "city=Bern; id=1"
+      jar = store_cookies(jar, url, ["city=#{value}; Max-Age=0"])
+      assert cookie_header(jar, url) == "id=1"
+      assert cookie_header(store_cookies([], url, ["city=#{value}"]), url) == nil
+    end
+  end
+
   test "set-cookie rejects control bytes and a name that a request cannot carry" do
     url = "https://example.com/"
 

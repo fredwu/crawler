@@ -7,11 +7,14 @@ defmodule Crawler.LoopbackServer do
   """
 
   @doc """
-  Starts a server and returns its port. `respond` gets the path of each request, and
-  returns the body, `{:raw, bytes}` to send those and end the connection, `:close` to end
-  it, or `:hold` to never answer.
+  Starts a server and returns its port. `respond` gets the path of each request, and with
+  two arguments also its head. It returns the body, `{:raw, bytes}` to send those and end
+  the connection, `:close` to end it, or `:hold` to never answer.
   """
-  def start(respond) when is_function(respond, 1) do
+  def start(respond) when is_function(respond, 1),
+    do: start(fn path, _head -> respond.(path) end)
+
+  def start(respond) when is_function(respond, 2) do
     {:ok, listener} = listen()
 
     accept = fn -> accept(listener, respond) end
@@ -57,7 +60,7 @@ defmodule Crawler.LoopbackServer do
       [head, rest] ->
         [_method, path | _] = String.split(head, " ")
 
-        with body when is_binary(body) <- respond.(path),
+        with body when is_binary(body) <- respond.(path, head),
              :ok <- :gen_tcp.send(socket, response(body)) do
           serve(socket, respond, rest)
         else
