@@ -182,7 +182,7 @@ defmodule Crawler.Export.Filesystem.Recovery do
     moved? = receipt.mode == :managed and outcome != :aborted
     areas = for area <- Policy.areas(), do: {area, "", receipt.area_ids[area]}
     entries = steps.entries ++ areas
-    known = MapSet.new(entries, fn {_area, _path, id} -> id end)
+    known = Map.new(entries, fn {_area, _path, id} -> {id, true} end)
 
     entries
     |> Enum.reject(fn {area, _path, _id} -> moved? and area == :archive end)
@@ -218,7 +218,8 @@ defmodule Crawler.Export.Filesystem.Recovery do
       full = receipt |> Policy.area_path(area) |> Path.join(parent)
 
       case Policy.raw_identity(full) do
-        {:ok, id} -> if id in known, do: {:cont, :ok}, else: {:halt, {:error, :ownership_changed}}
+        {:ok, id} when is_map_key(known, id) -> {:cont, :ok}
+        {:ok, _other} -> {:halt, {:error, :ownership_changed}}
         {:error, :enoent} -> {:halt, :ok}
         error -> {:halt, error}
       end
