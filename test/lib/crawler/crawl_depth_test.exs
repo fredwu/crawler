@@ -1,5 +1,7 @@
 defmodule Crawler.CrawlDepthTest do
-  use Crawler.TestCase, async: true
+  # A response that no job uses gives way when another crawl needs its room, and is then
+  # requested again. So no other crawl runs beside these.
+  use Crawler.TestCase, async: false
 
   alias Crawler.Store
 
