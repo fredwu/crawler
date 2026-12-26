@@ -59,6 +59,7 @@ defmodule Crawler.Export.RunnerTest do
     assert File.read!(Path.join([c.root, "archive", artifact["path"]])) == body
     assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
     assert Enum.sort(File.ls!(c.root)) == [".crawler-fs-claims", "archive"]
+    assert Crawler.FilesystemHelpers.staging(c.root) == []
     assert_no_run_grants(opts)
   end
 

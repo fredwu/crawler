@@ -16,7 +16,7 @@ defmodule Crawler.FilesystemHelpers do
           Process.demonitor(monitor, [:flush])
           {:ok, filesystem, receipt}
 
-        {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, _ownership, reason}} ->
+        {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, reason}} ->
           Process.demonitor(monitor, [:flush])
           {:error, reason}
       after
@@ -42,6 +42,25 @@ defmodule Crawler.FilesystemHelpers do
         {:error, reason} -> {:error, {:cleanup, reason, receipt}}
       end
     end
+  end
+
+  @doc "Recovers the claim of a receipt from what is on disk, as an operator does."
+  def recover(%{root: root, file_path: nil, destination: name}),
+    do: FS.recover(Path.join(root, name), nil)
+
+  def recover(%{root: root, file_path: path}), do: FS.recover(root, path)
+
+  @doc """
+  The private entries that saves below `root` have at this time: staging areas, claims
+  that are in the making or have ended, and what snapshots share.
+  """
+  def staging(root) do
+    claims = Path.join(root, ".crawler-fs-claims")
+
+    for pattern <- [Path.join(root, ".crawler-fs-*"), Path.join(claims, "**/.crawler-fs-*")],
+        path <- Path.wildcard(pattern, match_dot: true),
+        path not in [claims, Path.join(claims, ".crawler-fs-owner")],
+        do: Path.relative_to(path, root)
   end
 
   def finish(filesystem) do

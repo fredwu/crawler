@@ -491,7 +491,7 @@ defmodule Crawler.Linker.SnapshotTest do
 
     on_exit(fn ->
       Crawler.stop(opts)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     for url <- extra_urls, do: assert({:ok, _} = Crawler.crawl(url, opts))

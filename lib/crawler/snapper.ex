@@ -42,13 +42,15 @@ defmodule Crawler.Snapper do
 
   Returns `{:ok, %{public_id: id, path: relative_path}}` after publication and
   cleanup. This is a per-file acknowledgement, not archive readiness. Open the
-  file with `Path.join(save_to, result.path)`. Concurrent writers can receive
-  `:destination_owned`; this function does not retry.
+  file with `Path.join(save_to, result.path)`. Files with different paths can be
+  published at the same time. Another writer of the same file, or an archive that is
+  saved to its top directory, gives `:destination_owned`; this function does not retry.
+  `Crawler.recover_archive/2` frees the path of a file whose VM stopped while it
+  published.
 
-  Filesystem failures return `{:error, {:snapshot, operation, reason}}`. A cleanup
-  failure includes its private recovery receipt. Keep that receipt private and
-  use it only under the filesystem recovery contract. Parse, render, and analysis
-  budget errors pass through unchanged.
+  Filesystem failures return `{:error, {:snapshot, operation, reason}}`. The reason of
+  a cleanup failure is `{reason, receipt}`. The receipt has private paths; do not show
+  it. Parse, render, and analysis budget errors pass through unchanged.
 
   Managed or stale managed calls return
   `{:error, {:snapshot, :managed_export_required}}` before parsing or writing.

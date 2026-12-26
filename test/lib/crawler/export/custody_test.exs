@@ -2,7 +2,8 @@ defmodule Crawler.Export.CustodyTest do
   # Sync: the tests suspend real filesystem actors and read the global Store ledger.
   use ExUnit.Case, async: true
 
-  import Crawler.TestHelpers, only: [wait: 1]
+  import Crawler.FilesystemHelpers, only: [staging: 1]
+  import Crawler.TestHelpers, only: [wait: 1, remove: 1]
 
   alias Crawler.Execution
   alias Crawler.Export.Runtime
@@ -27,7 +28,7 @@ defmodule Crawler.Export.CustodyTest do
 
     on_exit(fn ->
       Store.dispose_scope(scope)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     %{root: root, scope: scope}
@@ -301,6 +302,4 @@ defmodule Crawler.Export.CustodyTest do
       _ -> false
     end)
   end
-
-  defp staging(root), do: File.ls!(root) -- [".crawler-fs-claims"]
 end

@@ -1,6 +1,7 @@
 defmodule Crawler.Snapper.PublicationLifecycleTest do
   use ExUnit.Case, async: true
 
+  import Crawler.FilesystemHelpers, only: [staging: 1]
   import Crawler.TestHelpers, only: [tmp: 1, unique_scope: 1, wait: 1]
   import Crawler.ManagedSnapshotHelpers
 
@@ -231,8 +232,7 @@ defmodule Crawler.Snapper.PublicationLifecycleTest do
   end
 
   defp assert_no_stages(root) do
-    entries = Path.wildcard(Path.join(root, ".crawler-fs-*"), match_dot: true)
-    assert Enum.reject(entries, &(Path.basename(&1) == ".crawler-fs-claims")) == []
+    assert staging(root) == []
   end
 
   defp root do

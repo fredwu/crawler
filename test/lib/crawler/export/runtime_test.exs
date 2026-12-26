@@ -2,7 +2,7 @@ defmodule Crawler.Export.RuntimeTest do
   # Sync because the tests compare the whole Store ledger across one request.
   use ExUnit.Case, async: false
 
-  import Crawler.TestHelpers, only: [wait: 1]
+  import Crawler.TestHelpers, only: [wait: 1, remove: 1]
 
   alias Crawler.Execution
   alias Crawler.Export.Client
@@ -41,7 +41,7 @@ defmodule Crawler.Export.RuntimeTest do
         refute Enum.any?(:sys.get_state(Store).exports, fn {{owner, _}, _} -> owner === scope end)
       end)
 
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     %{root: root, scope: scope}

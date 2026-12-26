@@ -10,7 +10,7 @@ defmodule Crawler.Linker.SnapshotIdentityTest do
         "snapshot-identity-#{System.pid()}-#{System.unique_integer([:positive])}"
       )
 
-    on_exit(fn -> File.rm_rf!(root) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(root) end)
 
     pairs = [
       {0x03AC, 0x1F71, "001f71"},

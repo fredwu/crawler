@@ -4,7 +4,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
   import ExUnit.Assertions
   import ExUnit.Callbacks, only: [on_exit: 1]
   import Crawler.StageHelpers, only: [with_context: 2]
-  import Crawler.TestHelpers, only: [unique_scope: 1, wait: 2]
+  import Crawler.TestHelpers, only: [unique_scope: 1, wait: 2, remove: 1]
 
   alias Crawler.Deadline
   alias Crawler.Execution
@@ -84,7 +84,7 @@ defmodule Crawler.ManagedSnapshotHelpers do
 
     on_exit(fn ->
       Crawler.stop(opts)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     export = ready_export(opts)

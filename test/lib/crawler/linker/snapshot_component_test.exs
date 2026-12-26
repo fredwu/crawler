@@ -256,7 +256,7 @@ defmodule Crawler.Linker.SnapshotComponentTest do
 
     on_exit(fn ->
       Crawler.stop(opts)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     export = Managed.ready_export(opts)

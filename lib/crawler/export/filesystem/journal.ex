@@ -1,24 +1,34 @@
 defmodule Crawler.Export.Filesystem.Journal do
   @moduledoc false
+  # What a claim did in its staging area, one frame for each step:
+  #
+  # - `{:path, area, path}` before the entry is created.
+  # - `{:created, identity}` after it, for the path before this frame.
+  # - `:refused` instead, when the entry was not created.
+  # - `{:promoting, source}` before a rename can publish `source`.
+  # - `{:outcome, outcome}` when the claim ends after that, before the first file
+  #   goes: only then can the staged source be missing for another reason.
+  #
+  # A write that was cut off leaves the start of a frame at the end. The step that
+  # the frame announces did not begin, so the end of a claim uses what is before it.
 
   alias Crawler.Export.Filesystem.Policy
 
-  @areas [:archive, :source, :metadata]
+  @frame_bytes 4_096
 
   @enforce_keys [:path, :id, :fd, :bytes, :count, :max_bytes, :max_entries]
   defstruct @enforce_keys
 
-  def open(receipt) do
-    path = Policy.journal_path(receipt)
-
+  @doc "Opens the journal at `path`, which moves to the claim's own path later."
+  def open(receipt, path) do
     with {:ok, fd} <- :file.open(path, [:append, :binary, :raw]) do
       {:ok,
        %__MODULE__{
-         path: path,
+         path: Policy.journal_path(receipt.claim),
          id: receipt.journal_id,
          fd: fd,
          bytes: 0,
-         count: 0,
+         count: length(Policy.areas()),
          max_bytes: receipt.limits.max_journal_bytes,
          max_entries: receipt.limits.max_entries
        }}
@@ -32,192 +42,139 @@ defmodule Crawler.Export.Filesystem.Journal do
     %{journal | fd: nil}
   end
 
-  def close(nil), do: nil
+  @doc """
+  Announces an entry. `created/2` or `refused/1` must follow, or nothing when its
+  identity is unknown.
+  """
+  def path(journal, area, path), do: entry(journal, {:path, area, path})
 
-  def check_room(%__MODULE__{fd: nil}), do: {:error, :closed}
+  def created(journal, id), do: append(journal, {:created, id})
 
-  def check_room(%__MODULE__{} = journal) do
+  @doc "Notes that the announced entry is not this claim's, because the path has another."
+  def refused(journal) do
+    case append(journal, :refused) do
+      {:ok, journal} -> journal
+      {:error, _reason} -> journal
+    end
+  end
+
+  def promoting(journal, source), do: entry(journal, {:promoting, source})
+
+  # The room that is left after an entry is enough for the frame that ends it.
+  defp entry(%__MODULE__{} = journal, term) do
+    with :ok <- check_room(journal),
+         {:ok, journal} <- append(journal, term),
+         do: {:ok, %{journal | count: journal.count + 1}}
+  end
+
+  defp check_room(%__MODULE__{fd: nil}), do: {:error, :closed}
+
+  defp check_room(%__MODULE__{} = journal) do
     with {:ok, info} <- Policy.raw_info(journal.path),
          true <- Policy.record_identity(info) == journal.id or {:error, :ownership_changed},
          size = max(elem(info, 1), journal.bytes),
-         true <- size + 4096 <= journal.max_bytes or {:error, :journal_limit},
+         true <- size + @frame_bytes <= journal.max_bytes or {:error, :journal_limit},
          true <- journal.count < journal.max_entries or {:error, :entry_limit} do
       :ok
     end
   end
 
-  # Call only after `check_room/1` in the same operation.
-  def append(%__MODULE__{fd: fd} = journal, entry) when not is_nil(fd) do
-    bytes = :erlang.term_to_binary(entry)
-    frame = <<byte_size(bytes)::32, bytes::binary>>
+  defp append(%__MODULE__{fd: fd} = journal, term) do
+    frame = frame(term)
 
-    with :ok <- :file.write(fd, frame) do
-      {:ok, %{journal | bytes: journal.bytes + byte_size(frame), count: journal.count + 1}}
-    end
+    with :ok <- :file.write(fd, frame),
+         do: {:ok, %{journal | bytes: journal.bytes + byte_size(frame)}}
   end
 
+  defp frame(term) do
+    bytes = :erlang.term_to_binary(term)
+    <<byte_size(bytes)::32, bytes::binary>>
+  end
+
+  @doc """
+  Reads a journal as `{:ok, steps}`. The entries are `{area, path, identity}`, the
+  latest first, and `identity` is `nil` for one whose identity was not recorded.
+  """
   def read(receipt) do
-    path = Policy.journal_path(receipt)
+    path = Policy.journal_path(receipt.claim)
+    steps = %{entries: [], pending: nil, promoting: nil, outcome: nil, bytes: 0, torn?: false}
+    count = receipt.limits.max_entries - length(Policy.areas())
 
     with :ok <- Policy.raw_matches(path, receipt.journal_id),
-         {:ok, bytes} <- Policy.bounded_read(path, receipt.limits.max_journal_bytes) do
-      decode(bytes, [], receipt.limits.max_entries)
-    end
+         {:ok, bytes} <- Policy.bounded_read(path, receipt.limits.max_journal_bytes),
+         {:ok, steps} <- decode(bytes, steps, count),
+         do: {:ok, settle_pending(steps)}
   end
 
-  def source_identity(receipt, path, entries) do
-    archive_path = Path.join(Policy.area_path(receipt, :archive), path)
+  @doc "Records how the claim ended, in place of a frame that was cut off."
+  def outcome(receipt, steps, outcome) do
+    path = Policy.journal_path(receipt.claim)
 
-    with {:entry, :archive, ^path, id} <-
-           Enum.find(entries, &match?({:entry, :archive, ^path, _}, &1)),
-         :ok <- Policy.ancestry(Path.dirname(archive_path)) do
-      Policy.raw_matches(archive_path, id)
-    else
-      nil -> {:error, :invalid_journal}
-      error -> error
-    end
-  end
-
-  def cleanup(receipt, entries) do
-    verified = MapSet.new()
-
-    with {:ok, outcome} <- promotion_outcome(receipt, entries),
-         {:ok, verified} <- remove_entries(receipt, entries, outcome, verified),
-         {:ok, verified} <- remove_matching(receipt.stage, receipt.stage_id, verified) do
-      finish_cleanup(receipt, outcome, verified)
-    end
-  end
-
-  def remove_matching(path, id) do
-    with {:ok, _verified} <- remove_matching(path, id, MapSet.new()), do: :ok
-  end
-
-  defp finish_cleanup(%{mode: :managed}, :promoted, _verified), do: {:ok, :promoted}
-
-  defp finish_cleanup(receipt, outcome, verified) do
-    with {:ok, verified} <-
-           remove_matching(Policy.journal_path(receipt), receipt.journal_id, verified),
-         {:ok, verified} <-
-           remove_matching(Path.join(receipt.claim, "owner"), receipt.header_id, verified),
-         {:ok, _verified} <- remove_matching(receipt.claim, receipt.claim_id, verified) do
-      {:ok, outcome}
-    end
-  end
-
-  defp decode(<<>>, entries, _), do: {:ok, Enum.reverse(entries)}
-  defp decode(<<_size::32, 131, 80, _::binary>>, _, _), do: {:error, :invalid_journal}
-
-  defp decode(<<size::32, entry::binary-size(size), tail::binary>>, entries, count)
-       when size <= 4096 and count > 0 do
-    with {:ok, value} <- decode_entry(entry) do
-      decode(tail, [value | entries], count - 1)
-    end
-  end
-
-  defp decode(_, _, _), do: {:error, :invalid_journal}
-
-  defp decode_entry(entry) do
-    case :erlang.binary_to_term(entry, [:safe]) do
-      {:entry, area, path, {type, major, minor, inode}} = value
-      when area in [:stage, :root | @areas] and type in [:regular, :directory] and
-             is_integer(major) and major >= 0 and is_integer(minor) and minor >= 0 and
-             is_integer(inode) and inode > 0 ->
-        if Policy.relative(path) == :ok, do: {:ok, value}, else: {:error, :invalid_journal}
-
-      {:promoting, :archive} = value ->
-        {:ok, value}
-
-      {:promoting, path} = value when is_binary(path) ->
-        if Policy.relative(path) == :ok, do: {:ok, value}, else: {:error, :invalid_journal}
-
-      _ ->
-        {:error, :invalid_journal}
-    end
-  rescue
-    ArgumentError -> {:error, :invalid_journal}
-  end
-
-  defp promotion_outcome(receipt, entries) do
-    case Enum.find(Enum.reverse(entries), &match?({:promoting, _}, &1)) do
-      nil -> {:ok, :aborted}
-      {:promoting, path} -> resolve_promotion(receipt, entries, path)
-    end
-  end
-
-  defp resolve_promotion(receipt, entries, path) do
-    {area, source, target} =
-      if path == :archive,
-        do: {:stage, "archive", Policy.destination(receipt)},
-        else: {:archive, path, Path.join(receipt.root, path)}
-
-    case Enum.find(entries, &match?({:entry, ^area, ^source, _}, &1)) do
-      {:entry, _, _, id} ->
-        classify_promotion(target, Path.join(Policy.area_path(receipt, area), source), id)
-
-      nil ->
-        {:error, :invalid_journal}
-    end
-  end
-
-  defp classify_promotion(target, staged, id) do
-    case {Policy.raw_matches(target, id), Policy.raw_info(staged)} do
-      {:ok, {:error, :enoent}} -> {:ok, :promoted}
-      {_, {:ok, _}} -> {:ok, :aborted}
-      _ -> {:error, :promotion_uncertain}
-    end
-  end
-
-  defp remove_entries(receipt, entries, outcome, verified) do
-    entries
-    |> Enum.reverse()
-    |> Enum.reduce_while({:ok, verified}, fn entry, {:ok, verified} ->
-      remove_entry(receipt, entry, outcome, verified)
-    end)
-  end
-
-  defp remove_entry(receipt, {:entry, area, path, id}, outcome, verified) do
-    skip = outcome == :promoted and (area == :root or promoted_entry?(receipt, area, path))
-
-    if skip do
-      {:cont, {:ok, verified}}
-    else
-      full = Path.join(Policy.area_path(receipt, area), path)
-
-      case remove_matching(full, id, verified) do
-        {:ok, verified} -> {:cont, {:ok, verified}}
-        error -> {:halt, error}
+    with {:ok, fd} <- :file.open(path, [:read, :write, :binary, :raw]) do
+      try do
+        with {:ok, info} <- :file.read_file_info(fd),
+             true <-
+               Policy.record_identity(info) == receipt.journal_id or
+                 {:error, :ownership_changed},
+             {:ok, _position} <- :file.position(fd, steps.bytes),
+             :ok <- :file.truncate(fd),
+             do: :file.write(fd, frame({:outcome, outcome}))
+      after
+        :file.close(fd)
       end
     end
   end
 
-  defp remove_entry(_receipt, _entry, _outcome, verified), do: {:cont, {:ok, verified}}
+  defp decode(<<>>, steps, _count), do: {:ok, steps}
 
-  defp promoted_entry?(%{mode: :managed}, area, path),
-    do: area == :archive or (area == :stage and path == "archive")
+  defp decode(<<size::32, _::binary>>, _steps, _count) when size > @frame_bytes,
+    do: {:error, :invalid_journal}
 
-  defp promoted_entry?(_, _, _), do: false
-
-  defp remove_matching(path, id, verified) do
-    case Policy.raw_info(path) do
-      {:error, :enoent} ->
-        {:ok, verified}
-
-      {:ok, info} ->
-        delete_verified(path, info, id, verified)
-
-      error ->
-        error
-    end
+  defp decode(<<size::32, frame::binary-size(size), rest::binary>>, steps, count) do
+    with {:ok, term} <- decode_frame(frame),
+         {:ok, steps, used} <- step(term, steps),
+         true <- used <= count or {:error, :invalid_journal},
+         do: decode(rest, %{steps | bytes: steps.bytes + 4 + size}, count - used)
   end
 
-  defp delete_verified(path, info, id, verified) do
-    with {:ok, verified} <- Policy.ancestry_cached(Path.dirname(path), verified),
-         true <- Policy.record_identity(info) == id or {:error, :ownership_changed},
-         :ok <- unlink_entry(path, elem(info, 2)) do
-      {:ok, MapSet.delete(verified, path)}
-    end
+  defp decode(_cut_off, steps, _count), do: {:ok, %{steps | torn?: true}}
+
+  defp decode_frame(<<131, 80, _::binary>>), do: {:error, :invalid_journal}
+
+  defp decode_frame(frame) do
+    {:ok, :erlang.binary_to_term(frame, [:safe])}
+  rescue
+    ArgumentError -> {:error, :invalid_journal}
   end
 
-  defp unlink_entry(path, :directory), do: Policy.raw_del_dir(path)
-  defp unlink_entry(path, _type), do: Policy.raw_delete(path)
+  defp step({:path, area, path}, steps) do
+    if area in Policy.areas() and Policy.relative(path) == :ok,
+      do: {:ok, %{settle_pending(steps) | pending: {area, path}}, 1},
+      else: {:error, :invalid_journal}
+  end
+
+  defp step({:created, id}, %{pending: {area, path}} = steps) do
+    if Policy.identity?(id, :regular) or Policy.identity?(id, :directory),
+      do: {:ok, %{steps | entries: [{area, path, id} | steps.entries], pending: nil}, 0},
+      else: {:error, :invalid_journal}
+  end
+
+  defp step(:refused, %{pending: {_area, _path}} = steps), do: {:ok, %{steps | pending: nil}, 0}
+
+  defp step({:promoting, source}, %{promoting: nil} = steps) do
+    if source == :archive or Policy.relative(source) == :ok,
+      do: {:ok, %{settle_pending(steps) | promoting: source}, 1},
+      else: {:error, :invalid_journal}
+  end
+
+  defp step({:outcome, outcome}, %{promoting: source, outcome: nil} = steps)
+       when not is_nil(source) and outcome in [:promoted, :aborted],
+       do: {:ok, %{steps | outcome: outcome}, 0}
+
+  defp step(_term, _steps), do: {:error, :invalid_journal}
+
+  defp settle_pending(%{pending: nil} = steps), do: steps
+
+  defp settle_pending(%{pending: {area, path}} = steps),
+    do: %{steps | entries: [{area, path, nil} | steps.entries], pending: nil}
 end

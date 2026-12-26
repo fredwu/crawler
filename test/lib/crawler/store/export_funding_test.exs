@@ -3,7 +3,7 @@ defmodule Crawler.Store.ExportFundingTest do
   use ExUnit.Case, async: false
 
   import Crawler.ParseHelpers, only: [resolve_stylesheet: 2]
-  import Crawler.TestHelpers, only: [wait: 1]
+  import Crawler.TestHelpers, only: [wait: 1, remove: 1]
 
   alias Crawler.Execution
   alias Crawler.Export.Client
@@ -35,7 +35,7 @@ defmodule Crawler.Store.ExportFundingTest do
     on_exit(fn ->
       :sys.replace_state(Store, &put_in(&1.resources.limit, limit))
       dispose(scope)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     opts = %{

@@ -1,6 +1,7 @@
 defmodule Crawler.Snapper.StagingCollisionTest do
   use Crawler.TestCase, async: true
 
+  import Crawler.FilesystemHelpers, only: [staging: 1]
   import Crawler.ManagedSnapshotHelpers
 
   alias Crawler.Store
@@ -83,10 +84,7 @@ defmodule Crawler.Snapper.StagingCollisionTest do
     assert read_resource(first_export, resource_for_url(first_export, first_url)) == "FIRST"
     assert read_resource(export, resource_for_url(export, second_url)) == "SECOND"
 
-    assert Enum.reject(
-             Path.wildcard(Path.join(parent_root, ".crawler-fs-*"), match_dot: true),
-             &(Path.basename(&1) == ".crawler-fs-claims")
-           ) == []
+    assert staging(parent_root) == []
 
     Crawler.stop(first)
     Crawler.stop(second)
@@ -163,10 +161,7 @@ defmodule Crawler.Snapper.StagingCollisionTest do
       assert Enum.all?(String.split(resource["path"], "/"), &(byte_size(&1) <= 255))
     end
 
-    assert Enum.reject(
-             Path.wildcard(Path.join(parent_root, ".crawler-fs-*"), match_dot: true),
-             &(Path.basename(&1) == ".crawler-fs-claims")
-           ) == []
+    assert staging(parent_root) == []
 
     Crawler.stop(opts)
   end
@@ -198,7 +193,7 @@ defmodule Crawler.Snapper.StagingCollisionTest do
 
   defp root do
     path = tmp(unique_scope("staging-collision"))
-    on_exit(fn -> File.rm_rf!(path) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(path) end)
     path
   end
 end

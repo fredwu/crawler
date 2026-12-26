@@ -11,11 +11,13 @@ defmodule Crawler.Export.Filesystem do
   # modification; pathname checks do not provide directory-handle or no-follow
   # guarantees.
   #
-  # `spawn_acquisition/4` claims a fresh managed destination across OS VMs. Keep
-  # the reported receipt privately for `recover/1` after the entire owning VM has
-  # stopped. Recovery is an explicit capability operation, never a PID/age-based
-  # takeover. It only cleans up; it cannot resume writing. Unknown, incomplete, or
-  # changed ownership records fail closed and can require manual inspection.
+  # `spawn_acquisition/4` claims a fresh managed destination across OS VMs. The claim
+  # is a private directory outside the destination. It holds the ownership record
+  # (`Record`), the journal (`Journal`) and the staging area, and it appears under its
+  # name in one step, complete. `recover/2` ends a claim whose entire owning VM has
+  # stopped, from that record. It is an explicit operation, never a PID/age-based
+  # takeover, and it only cleans up; it cannot resume writing. An unknown or changed
+  # record fails closed and can require manual work.
   #
   # `reserve/4` reserves bytes and a file slot before a producer materializes
   # data. `write/3` consumes that reservation exactly once. `stage/6` reserves and
@@ -51,10 +53,8 @@ defmodule Crawler.Export.Filesystem do
   # locally closes a prepared handle without IO; the owner then calls
   # `terminate_owned/3`. No process other than the selected owner can use a
   # prepared handle, including after owner death. An OS rename syscall already
-  # issued cannot be cancelled. Owner death during that syscall leaves bounded
-  # recovery state instead of racing cleanup against the syscall. Recovery after
-  # VM termination resolves placement; a `:promoted` recovery result never
-  # establishes Store readiness.
+  # issued cannot be cancelled. Owner death during that syscall leaves the claim for
+  # recovery instead of racing cleanup against the syscall.
   #
   # Completed managed claims remain outside the archive and prevent both managed
   # overwrite and standalone intrusion, including nested roots. The private claim
@@ -62,25 +62,27 @@ defmodule Crawler.Export.Filesystem do
   # Unicode-normalizing filesystems contend on the same directory entry. The empty
   # registry stays in place to avoid races removing a registry used by another VM.
   #
-  # `acquire_file/3` claims one standalone file, so its receipt can be retained
-  # before publication. It uses the same claim, exclusive staging, budgets, and
-  # cleanup for atomic standalone file replacement, and its promotion is a
-  # per-file result, never archive readiness. Caller-supplied artifact paths must
+  # `acquire_file/3` claims one standalone file by its path. Files with the same first
+  # name share the claim on that name, which an archive must hold alone. The
+  # directories above the file belong to no claim, so an abort leaves them. It uses
+  # the same staging, budgets, and cleanup for atomic standalone file replacement, and
+  # its promotion is a per-file result, never archive readiness. Artifact paths must
   # already exclude credentials; generated staging and recovery IDs are random.
   # This module accepts no URL identity.
   #
   # The guarantees cover process/VM failure, not power-loss durability, so no
   # write is fsynced. Exclusive creates, journaled identities, and generated
   # staging names provide the process/VM-failure atomicity. Cleanup never
-  # recursively scans a root: it reads at most the bounded journal and visits
-  # recorded entries. A crash before an entry is journaled can leave a private
-  # orphan; the claim stays locked rather than deleting an unidentified file.
+  # scans a directory: it reads at most the bounded journal and visits recorded
+  # entries. The journal names each entry before it is created.
 
   use GenServer
 
   alias Crawler.Export.Filesystem.Gate
   alias Crawler.Export.Filesystem.Journal
   alias Crawler.Export.Filesystem.Policy
+  alias Crawler.Export.Filesystem.Record
+  alias Crawler.Export.Filesystem.Recovery
   alias Crawler.Export.Filesystem.Registry
 
   # One bounded read while a staged file is verified or copied.
@@ -101,7 +103,7 @@ defmodule Crawler.Export.Filesystem do
 
   Owner death before activation stops the dormant actor without IO. Owner death
   during setup cannot interrupt an IO operation already issued. On retirement,
-  retain actor custody until verified DOWN; partial unknown claims remain fail closed.
+  retain actor custody until verified DOWN.
   No deadline option is accepted; the owner controls activation and retirement.
   """
   @spec spawn_acquisition(binary(), binary(), reference(), keyword()) ::
@@ -121,7 +123,7 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  @doc "Claims one standalone file before staging, so its recovery receipt can be retained."
+  @doc "Claims one standalone file before staging."
   def acquire_file(root, path, opts \\ []) do
     with :ok <- Policy.relative(path) do
       start_standalone(root, hd(Path.split(path)), path, opts)
@@ -199,41 +201,44 @@ defmodule Crawler.Export.Filesystem do
     :ok
   end
 
-  @doc "Cleans a stopped VM's staging using its exact private recovery receipt."
-  def recover(
-        %{
-          root: _,
-          root_id: _,
-          destination: _,
-          mode: _,
-          id: _,
-          claim: _,
-          claim_id: _,
-          stage: _,
-          stage_id: _,
-          header: _,
-          header_id: _,
-          journal_id: _,
-          limits: %{max_entries: _, max_journal_bytes: _}
-        } = receipt
-      ) do
-    with {:ok, uid} <- current_uid(), do: recover(receipt, uid)
+  @doc """
+  Ends the claim that a stopped VM left on the archive `save_to`, or on the snapshot
+  `file_path` in it. See `Crawler.recover_archive/2`.
+  """
+  def recover(save_to, file_path) do
+    with {:ok, path} <- absolute(save_to),
+         {:ok, root, name} <- claim_names(path, file_path),
+         {:ok, uid} <- current_uid(),
+         {:ok, outcome} <- Recovery.recover(root, name, file_path, uid) do
+      {:ok, if(outcome == :promoted, do: :published, else: :recovered)}
+    else
+      {:error, reason} when reason in [:not_found, :live_owner] -> {:error, reason}
+      {:error, reason} -> {:error, {:refused, reason}}
+    end
   end
 
-  def recover(_), do: {:error, :invalid_receipt}
+  defp absolute(path) when is_binary(path) and path != "" do
+    if String.valid?(path) and not String.contains?(path, <<0>>),
+      do: {:ok, Path.expand(path)},
+      else: {:error, :invalid_path}
+  end
+
+  defp absolute(_path), do: {:error, :invalid_path}
+
+  defp claim_names(path, nil) do
+    name = Path.basename(path)
+    with :ok <- Policy.name(name), do: {:ok, Path.dirname(path), name}
+  end
+
+  defp claim_names(root, file_path) do
+    with :ok <- Policy.relative(file_path), do: {:ok, root, hd(Path.split(file_path))}
+  end
 
   @doc """
   `File.lstat/1` without the file server. Every write checks each ancestor of the
   root, and one process would run those checks for all exports in turn.
   """
   def lstat(path), do: Policy.lstat(path)
-
-  defp recover(receipt, uid) do
-    with :ok <- validate_receipt(receipt, uid),
-         {:ok, entries} <- Journal.read(receipt) do
-      Journal.cleanup(receipt, entries)
-    end
-  end
 
   defp start_standalone(root, destination, file_path, opts) do
     with :ok <- Policy.name(destination),
@@ -309,14 +314,14 @@ defmodule Crawler.Export.Filesystem do
 
   defp activate_owner(owner, monitor, root, destination, nonce, limits) do
     if Process.alive?(owner) do
-      case setup_classified(root, destination, :managed, nil, limits) do
+      case setup(root, destination, :managed, nil, limits) do
         {:ok, receipt, journal} ->
           state = initial_state(owner, monitor, receipt, journal)
           send(owner, {:crawler_filesystem_acquired, nonce, self(), {:ok, receipt}})
           :gen_server.enter_loop(__MODULE__, [], state)
 
-        {:error, ownership, reason} ->
-          send(owner, {:crawler_filesystem_acquired, nonce, self(), {:error, ownership, reason}})
+        {:error, reason} ->
+          send(owner, {:crawler_filesystem_acquired, nonce, self(), {:error, reason}})
       end
     end
   end
@@ -371,7 +376,7 @@ defmodule Crawler.Export.Filesystem do
   def handle_call(:abort, _from, state) do
     with :ok <- Gate.close(state.gate) do
       state = %{state | journal: Journal.close(state.journal)}
-      {:stop, :normal, recover(state.receipt, state.receipt.uid), state}
+      {:stop, :normal, Recovery.settle(state.receipt), state}
     else
       error -> {:reply, error, state}
     end
@@ -399,7 +404,7 @@ defmodule Crawler.Export.Filesystem do
     state = %{state | journal: Journal.close(state.journal)}
 
     case Gate.close(state.gate) do
-      :ok -> recover(state.receipt, state.receipt.uid)
+      :ok -> Recovery.settle(state.receipt)
       {:error, :promotion_in_progress} -> :ok
     end
 
@@ -420,13 +425,14 @@ defmodule Crawler.Export.Filesystem do
   defp prepare_state(state) do
     with :ok <- writable(state),
          true <- map_size(state.tickets) == 0 or {:error, :pending_reservations},
-         :ok <- validate_receipt(state.receipt, state.receipt.uid),
-         {:ok, entries} <- Journal.read(state.receipt),
-         {:ok, paths, journal} <- prepare_destination(state.receipt, state.journal, entries),
+         :ok <- Recovery.validate(state.receipt),
+         {:ok, %{torn?: false} = steps} <- Journal.read(state.receipt),
+         {:ok, paths, journal} <- prepare_destination(state.receipt, state.journal, steps),
          true <- Process.alive?(state.owner) or {:error, :owner_down, journal} do
       Gate.seal(state.gate)
       {:ok, Gate.prepared(state, paths), journal}
     else
+      {:ok, _cut_off} -> {:error, :invalid_journal, state.journal}
       {:error, reason, journal} -> {:error, reason, journal}
       {:error, reason} -> {:error, reason, state.journal}
     end
@@ -443,7 +449,7 @@ defmodule Crawler.Export.Filesystem do
     result =
       with :ok <- allowed,
            {:ok, outcome} when outcome in [:promoted, :aborted] <-
-             recover(state.receipt, state.receipt.uid) do
+             Recovery.settle(state.receipt) do
         {:ok, outcome}
       else
         _ -> {:error, :cleanup_failed}
@@ -454,37 +460,46 @@ defmodule Crawler.Export.Filesystem do
     _, _ -> {{:error, :cleanup_failed}, state}
   end
 
-  defp prepare_destination(%{mode: :managed} = receipt, journal, _entries) do
+  defp prepare_destination(%{mode: :managed} = receipt, journal, _steps) do
     source = Policy.area_path(receipt, :archive)
     target = Policy.destination(receipt)
 
     with :ok <- validate_area(receipt, :archive),
          :ok <- Policy.missing(target),
-         :ok <- Journal.check_room(journal),
-         {:ok, journal} <- Journal.append(journal, {:promoting, :archive}) do
+         {:ok, journal} <- Journal.promoting(journal, :archive) do
       {:ok, {source, receipt.area_ids.archive, target, :missing, []}, journal}
     end
   end
 
-  defp prepare_destination(%{mode: :standalone, file_path: path} = receipt, journal, entries) do
+  defp prepare_destination(%{mode: :standalone, file_path: path} = receipt, journal, steps) do
     archive = Policy.area_path(receipt, :archive)
     source = Path.join(archive, path)
     target = Path.join(receipt.root, path)
     dir_parts = Enum.drop(Path.split(path), -1)
 
     with :ok <- validate_area(receipt, :archive),
-         :ok <- Journal.source_identity(receipt, path, entries),
-         {:ok, journal} <- parents(receipt, journal, :root, dir_parts),
-         :ok <- Registry.path_unowned(receipt, :root, target),
+         {:ok, source_id} <- staged_source(source, path, steps),
+         :ok <- shared_parents(receipt, dir_parts),
+         :ok <- Registry.path_unowned(receipt, target),
          :ok <- Policy.regular_or_missing(target),
          {:ok, source_parents} <- Policy.directory_boundaries(archive, dir_parts),
          {:ok, target_parents} <- Policy.directory_boundaries(receipt.root, dir_parts),
-         {:ok, source_id} <- Policy.raw_identity(source),
          {:ok, target_id} <- Policy.expected_target(target),
-         :ok <- Journal.check_room(journal),
-         {:ok, journal} <- Journal.append(journal, {:promoting, path}) do
+         {:ok, journal} <- Journal.promoting(journal, path) do
       extra = [{archive, receipt.area_ids.archive}] ++ source_parents ++ target_parents
       {:ok, {source, source_id, target, target_id, extra}, journal}
+    end
+  end
+
+  defp staged_source(source, path, steps) do
+    with {_area, _path, id} when not is_nil(id) <-
+           Enum.find(steps.entries, &match?({:archive, ^path, _id}, &1)),
+         :ok <- Policy.ancestry(Path.dirname(source)),
+         :ok <- Policy.raw_matches(source, id) do
+      {:ok, id}
+    else
+      {:error, _reason} = error -> error
+      _ -> {:error, :invalid_journal}
     end
   end
 
@@ -628,7 +643,7 @@ defmodule Crawler.Export.Filesystem do
     with :ok <- writable(state),
          {id, size, _digest} <- state.paths[{area, path}],
          :ok <- write_boundaries(state.receipt, area),
-         :ok <- Journal.remove_matching(full, id) do
+         :ok <- Recovery.remove(full, id) do
       %{
         state
         | paths: %{state.paths | {area, path} => :reserved},
@@ -642,13 +657,6 @@ defmodule Crawler.Export.Filesystem do
   end
 
   defp setup(root, name, mode, file_path, limits) do
-    case setup_classified(root, name, mode, file_path, limits) do
-      {:error, _ownership, reason} -> {:error, reason}
-      result -> result
-    end
-  end
-
-  defp setup_classified(root, name, mode, file_path, limits) do
     root = Path.expand(root)
 
     with {:ok, uid} <- current_uid(),
@@ -657,38 +665,11 @@ defmodule Crawler.Export.Filesystem do
          {:ok, root_id} <- Policy.raw_identity(root),
          :ok <- Registry.fresh_destination(root, name, mode),
          :ok <- Registry.ensure(root, uid),
-         {:ok, registry_id} <- Policy.raw_identity(Registry.registry_path(root)),
-         claim = Registry.claim_path(root, name),
-         :ok <- Registry.claim(claim) do
-      finish_setup(root, name, mode, file_path, limits, {uid, root_id, registry_id}, claim)
-    else
-      {:error, {:incomplete_claim, _} = reason} -> {:error, :partial, reason}
-      {:error, reason} -> {:error, :unclaimed, reason}
-    end
-  end
+         {:ok, registry_id} <- Policy.raw_identity(Registry.registry_path(root)) do
+      id = Policy.random()
+      claim = Registry.claim_path(root, name, file_path)
 
-  defp finish_setup(root, name, mode, file_path, limits, ids, claim) do
-    case bootstrap(root, name, mode, file_path, limits, ids, claim) do
-      {:ok, _, _} = result -> result
-      {:error, reason} -> {:error, :partial, reason}
-    end
-  end
-
-  defp bootstrap(root, name, mode, file_path, limits, {uid, root_id, registry_id}, claim) do
-    id = Policy.random()
-    stage = Path.join(root, Policy.prefix() <> id)
-    header = :erlang.term_to_binary({1, id, Policy.random(), mode, name, file_path, limits})
-
-    with :ok <- Policy.server_private(claim, uid),
-         {:ok, claim_id} <- Policy.raw_identity(claim),
-         :ok <- File.mkdir(stage),
-         :ok <- File.chmod(stage, 0o700),
-         {:ok, stage_id} <- Policy.raw_identity(stage),
-         :ok <- File.write(Path.join(claim, "owner"), header, [:exclusive]),
-         {:ok, header_id} <- Policy.raw_identity(Path.join(claim, "owner")),
-         :ok <- File.write(Path.join(claim, "journal"), "", [:exclusive]),
-         {:ok, journal_id} <- Policy.raw_identity(Path.join(claim, "journal")) do
-      receipt = %{
+      claim(%{
         root: root,
         root_id: root_id,
         registry_id: registry_id,
@@ -697,132 +678,204 @@ defmodule Crawler.Export.Filesystem do
         mode: mode,
         file_path: file_path,
         id: id,
+        owner: Recovery.own(id),
         claim: claim,
-        claim_id: claim_id,
-        stage: stage,
-        stage_id: stage_id,
-        header: header,
-        header_id: header_id,
-        journal_id: journal_id,
+        stage: Policy.stage_path(claim, id),
         limits: limits
-      }
-
-      bootstrap_areas(receipt)
-    else
-      {:error, reason} -> {:error, {:incomplete_claim, reason}}
+      })
     end
   end
 
-  defp bootstrap_areas(receipt) do
-    with {:ok, journal} <- Journal.open(receipt) do
-      with {:ok, journal} <- make_areas(receipt, journal),
-           {:ok, area_ids} <- area_identities(receipt) do
-        {:ok, Map.put(receipt, :area_ids, area_ids), journal}
-      else
-        {:error, reason, journal} ->
-          Journal.close(journal)
-          {:error, {:setup, reason, receipt}}
+  # The claim gets its name only when its record and its staging area are complete. An
+  # owner that dies before that leaves a private directory that claims nothing.
+  defp claim(receipt) do
+    draft = Registry.draft_path(receipt.root, receipt.id)
 
-        {:error, reason} ->
-          Journal.close(journal)
-          {:error, {:setup, reason, receipt}}
-      end
-    else
-      {:error, reason} -> {:error, {:setup, reason, receipt}}
-    end
-  end
-
-  defp make_areas(receipt, journal) do
-    Enum.reduce_while(Policy.areas(), {:ok, journal}, fn area, {:ok, journal} ->
-      case make_directory(receipt, journal, :stage, Atom.to_string(area)) do
-        {:ok, journal} -> {:cont, {:ok, journal}}
-        {:error, reason} -> {:halt, {:error, reason, journal}}
-      end
-    end)
-  end
-
-  defp area_identities(receipt) do
-    Enum.reduce_while(Policy.areas(), {:ok, %{}}, fn area, {:ok, ids} ->
-      case Policy.raw_identity(Policy.area_path(receipt, area)) do
-        {:ok, id} -> {:cont, {:ok, Map.put(ids, area, id)}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-  end
-
-  defp parents(receipt, journal, area, parts) do
-    Enum.reduce_while(parts, {"", journal}, fn part, {prefix, journal} ->
-      path = if prefix == "", do: part, else: Path.join(prefix, part)
-      step_parent(receipt, journal, area, path)
-    end)
-    |> case do
-      {:error, reason, journal} -> {:error, reason, journal}
-      {_prefix, journal} -> {:ok, journal}
-    end
-  end
-
-  defp step_parent(receipt, journal, area, path) do
-    full = Path.join(Policy.area_path(receipt, area), path)
-
-    case ensure_parent(receipt, journal, area, path, full) do
-      {:ok, journal} -> {:cont, {path, journal}}
-      {:error, reason} -> {:halt, {:error, reason, journal}}
-    end
-  end
-
-  defp ensure_parent(receipt, journal, area, path, full) do
-    with :ok <- Registry.path_unowned(receipt, area, full) do
-      case Policy.raw_info(full) do
-        {:ok, info} when elem(info, 2) == :directory ->
-          check_existing_parent(info, journal, area, receipt.uid)
-
-        {:error, :enoent} ->
-          make_directory(receipt, journal, area, path)
-
-        {:ok, _} ->
-          {:error, :unsafe_path}
+    with {:ok, receipt, journal} <- draft_claim(receipt, draft) do
+      case Registry.publish(draft, receipt.root, receipt.destination, receipt.file_path) do
+        :ok ->
+          claimed(receipt, journal)
 
         error ->
+          Journal.close(journal)
+          discard_draft(receipt, draft)
           error
+      end
+    else
+      error ->
+        discard_draft(receipt, draft)
+        error
+    end
+  end
+
+  # A snapshot could have made the destination before this claim excluded it.
+  defp claimed(receipt, journal) do
+    case Registry.fresh_destination(receipt.root, receipt.destination, receipt.mode) do
+      :ok ->
+        {:ok, receipt, journal}
+
+      error ->
+        Journal.close(journal)
+        with {:ok, _outcome} <- Recovery.settle(receipt), do: error
+    end
+  end
+
+  defp draft_claim(receipt, draft) do
+    parents = Registry.draft_paths(draft, receipt.file_path)
+    claim = List.last(parents)
+    stage = Policy.stage_path(claim, receipt.id)
+    areas = Map.new(Policy.areas(), &{&1, Path.join(stage, Atom.to_string(&1))})
+
+    with :ok <- make_private(parents ++ [stage | Map.values(areas)]),
+         :ok <- File.write(Policy.journal_path(claim), "", [:exclusive]),
+         {:ok, claim_id} <- Policy.raw_identity(claim),
+         {:ok, stage_id} <- Policy.raw_identity(stage),
+         {:ok, journal_id} <- Policy.raw_identity(Policy.journal_path(claim)),
+         {:ok, area_ids} <- area_identities(areas),
+         ids = %{claim_id: claim_id, stage_id: stage_id, journal_id: journal_id},
+         receipt = receipt |> Map.merge(ids) |> Map.put(:area_ids, area_ids),
+         header = Record.encode(receipt),
+         :ok <- File.write(Policy.header_path(claim), header, [:exclusive]),
+         {:ok, header_id} <- Policy.raw_identity(Policy.header_path(claim)),
+         receipt = Map.merge(receipt, %{header: header, header_id: header_id}),
+         {:ok, journal} <- Journal.open(receipt, Policy.journal_path(claim)),
+         do: {:ok, receipt, journal}
+  end
+
+  defp make_private(paths) do
+    Enum.reduce_while(paths, :ok, fn path, :ok ->
+      with :ok <- File.mkdir(path), :ok <- File.chmod(path, 0o700) do
+        {:cont, :ok}
+      else
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp area_identities(areas) do
+    Enum.reduce_while(areas, {:ok, %{}}, fn {area, path}, {:ok, ids} ->
+      case Policy.raw_identity(path) do
+        {:ok, id} -> {:cont, {:ok, Map.put(ids, area, id)}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp discard_draft(receipt, draft) do
+    parents = Enum.reverse(Registry.draft_paths(draft, receipt.file_path))
+    claim = hd(parents)
+    stage = Policy.stage_path(claim, receipt.id)
+    Enum.each([Policy.header_path(claim), Policy.journal_path(claim)], &Policy.raw_delete/1)
+    Enum.each(Policy.areas(), &Policy.raw_del_dir(Path.join(stage, Atom.to_string(&1))))
+    Enum.each([stage | parents], &Policy.raw_del_dir/1)
+  end
+
+  # Makes the missing directories above a staged file.
+  defp parents(receipt, journal, area, parts) do
+    parts
+    |> Enum.scan(&Path.join(&2, &1))
+    |> Enum.reduce_while({:ok, journal}, fn path, {:ok, journal} ->
+      case ensure_parent(receipt, journal, area, path) do
+        {:ok, journal} -> {:cont, {:ok, journal}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp ensure_parent(receipt, journal, area, path) do
+    full = Path.join(Policy.area_path(receipt, area), path)
+
+    case Policy.raw_info(full) do
+      {:ok, info} when elem(info, 2) == :directory ->
+        with :ok <- Policy.private_info(info, receipt.uid), do: {:ok, journal}
+
+      {:ok, _} ->
+        {:error, :unsafe_path}
+
+      {:error, :enoent} ->
+        with {:ok, journal} <- Journal.path(journal, area, path),
+             do: make_directory(full, journal)
+
+      error ->
+        error
+    end
+  end
+
+  # Callers have already checked every ancestor of `full` in this write's order.
+  defp make_directory(full, journal) do
+    case File.mkdir(full) do
+      :ok ->
+        with :ok <- File.chmod(full, 0o700),
+             {:ok, id} <- Policy.raw_identity(full),
+             {:ok, journal} <- Journal.created(journal, id) do
+          {:ok, journal}
+        else
+          {:error, reason} -> {:error, reason, journal}
+        end
+
+      {:error, reason} ->
+        {:error, reason, Journal.refused(journal)}
+    end
+  end
+
+  # The directories above a snapshot belong to all snapshots in them. No claim
+  # records them, and nothing removes them.
+  defp shared_parents(receipt, parts) do
+    parts
+    |> Enum.scan(receipt.root, &Path.join(&2, &1))
+    |> Enum.reduce_while(:ok, fn path, :ok ->
+      case shared_parent(receipt, path) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp shared_parent(receipt, path) do
+    with :ok <- Registry.path_unowned(receipt, path) do
+      case Policy.raw_info(path) do
+        {:error, :enoent} -> make_shared_parent(path, receipt.uid)
+        {:ok, info} -> shared_parent_info(info, receipt.uid)
+        error -> error
       end
     end
   end
 
-  defp check_existing_parent(info, journal, area, uid) do
-    with :ok <- Policy.parent_policy_info(info, area, uid), do: {:ok, journal}
+  # Another snapshot can use the directory as soon as it exists, and refuses one that
+  # others can write to. `File.mkdir/1` followed by `File.chmod/2` would show it such a
+  # directory for a moment if the umask allows that.
+  defp make_shared_parent(path, uid) do
+    _ = System.cmd("mkdir", ["-m", "700", path], stderr_to_stdout: true)
+    with {:ok, info} <- Policy.raw_info(path), do: shared_parent_info(info, uid)
   end
 
-  # Callers have already checked every ancestor of `path` in this write's order.
-  defp make_directory(receipt, journal, area, path) do
-    full = Path.join(Policy.area_path(receipt, area), path)
+  defp shared_parent_info(info, uid) when elem(info, 2) == :directory,
+    do: Policy.safe_parent_info(info, uid)
 
-    with :ok <- Journal.check_room(journal),
-         :ok <- File.mkdir(full),
-         :ok <- File.chmod(full, 0o700),
-         {:ok, id} <- Policy.raw_identity(full) do
-      Journal.append(journal, {:entry, area, path, id})
-    end
-  end
+  defp shared_parent_info(_info, _uid), do: {:error, :unsafe_path}
 
   defp create_file(receipt, journal, area, path, bytes) do
     full = Path.join(Policy.area_path(receipt, area), path)
 
-    with :ok <- Journal.check_room(journal),
-         {:ok, file} <- :file.open(full, [:write, :binary, :exclusive, :raw]) do
-      try do
-        write_opened_file(file, journal, area, path, bytes)
-      after
-        :file.close(file)
+    with {:ok, journal} <- Journal.path(journal, area, path) do
+      case :file.open(full, [:write, :binary, :exclusive, :raw]) do
+        {:ok, file} ->
+          try do
+            write_opened_file(file, journal, bytes)
+          after
+            :file.close(file)
+          end
+
+        {:error, reason} ->
+          {:error, reason, Journal.refused(journal)}
       end
-    else
-      {:error, reason} -> {:error, reason, journal}
     end
   end
 
-  defp write_opened_file(file, journal, area, path, bytes) do
+  defp write_opened_file(file, journal, bytes) do
     with {:ok, info} <- :file.read_file_info(file),
          id = Policy.record_identity(info),
-         {:ok, journal} <- Journal.append(journal, {:entry, area, path, id}),
+         {:ok, journal} <- Journal.created(journal, id),
          :ok <- :file.write(file, bytes) do
       {:ok, id, journal}
     else
@@ -836,100 +889,85 @@ defmodule Crawler.Export.Filesystem do
   defp link_file(receipt, journal, area, path, {source, id, _digest} = staged, size) do
     full = Path.join(Policy.area_path(receipt, area), path)
 
-    with :ok <- Journal.check_room(journal),
-         :ok <- Policy.raw_matches(source, id) do
-      try_make_link(receipt, journal, area, path, full, staged, size)
-    else
-      {:error, reason} -> {:error, reason, journal}
-    end
+    with :ok <- Policy.raw_matches(source, id),
+         {:ok, journal} <- Journal.path(journal, area, path),
+         do: try_make_link(journal, full, staged, size)
   end
 
-  defp try_make_link(receipt, journal, area, path, full, {source, id, digest} = staged, size) do
+  defp try_make_link(journal, full, {source, id, digest} = staged, size) do
     case :file.make_link(source, full) do
       :ok ->
-        verify_linked(journal, area, path, full, id, digest, size)
+        verify_linked(journal, full, id, digest, size)
 
       {:error, reason} when reason in [:eexist, :enoent] ->
-        {:error, reason, journal}
+        {:error, reason, Journal.refused(journal)}
 
       {:error, _unsupported} ->
-        copy_file(receipt, journal, area, path, full, staged, size)
+        copy_file(journal, full, staged, size)
     end
   end
 
-  defp verify_linked(journal, area, path, full, id, digest, size) do
+  defp verify_linked(journal, full, id, digest, size) do
     with :ok <- Policy.raw_matches(full, id),
-         {:ok, journal} <- Journal.append(journal, {:entry, area, path, id}) do
-      verify_linked_file(journal, full, id, digest, size)
+         {:ok, journal} <- Journal.created(journal, id) do
+      case verify_file(full, id, size, digest) do
+        :ok -> {:ok, id, digest, journal}
+        {:error, reason} -> unlinked(full, reason, journal)
+      end
     else
-      {:error, reason} ->
-        _ = Policy.raw_delete(full)
-        {:error, reason, journal}
+      {:error, reason} -> unlinked(full, reason, journal)
     end
   end
 
-  defp verify_linked_file(journal, full, id, digest, size) do
-    case verify_file(full, id, size, digest) do
-      :ok ->
-        {:ok, id, digest, journal}
-
-      {:error, reason} ->
-        _ = Policy.raw_delete(full)
-        {:error, reason, journal}
-    end
+  defp unlinked(full, reason, journal) do
+    _ = Policy.raw_delete(full)
+    {:error, reason, journal}
   end
 
   # Single-pass streaming fallback: verifies the source identity, size, and
   # digest while writing the copy in bounded chunks.
-  defp copy_file(_receipt, journal, area, path, full, {source, id, digest}, size) do
+  defp copy_file(journal, full, {source, _id, _digest} = staged, size) do
     with {:ok, src} <- :file.open(source, [:read, :binary, :raw]) do
       try do
-        copy_from_source(src, journal, area, path, full, source, id, digest, size)
+        copy_from_source(src, journal, full, staged, size)
       after
         :file.close(src)
       end
     else
-      {:error, reason} -> {:error, reason, journal}
+      {:error, reason} -> {:error, reason, Journal.refused(journal)}
     end
   end
 
-  defp copy_from_source(src, journal, area, path, full, source, id, digest, size) do
+  defp copy_from_source(src, journal, full, {_source, id, _digest} = staged, size) do
     with {:ok, info} <- :file.read_file_info(src),
          true <- Policy.record_identity(info) == id or {:error, :ownership_changed},
          {:ok, dest} <- :file.open(full, [:write, :binary, :exclusive, :raw]) do
-      stream_into_dest(src, dest, journal, area, path, full, source, id, digest, size)
+      stream_into_dest(src, dest, journal, full, staged, size)
     else
-      {:error, reason} -> {:error, reason, journal}
+      {:error, reason} -> {:error, reason, Journal.refused(journal)}
     end
   end
 
-  defp stream_into_dest(src, dest, journal, area, path, full, source, id, digest, size) do
+  defp stream_into_dest(src, dest, journal, full, staged, size) do
     result =
       try do
         with {:ok, info} <- :file.read_file_info(dest),
              copy_id = Policy.record_identity(info),
-             {:ok, journal} <- Journal.append(journal, {:entry, area, path, copy_id}) do
-          finish_stream_copy(src, dest, journal, copy_id, source, id, digest, size)
+             {:ok, journal} <- Journal.created(journal, copy_id) do
+          finish_stream_copy(src, dest, journal, copy_id, staged, size)
         end
       after
         :file.close(dest)
       end
 
     case result do
-      {:ok, _, _, _} = ok ->
-        ok
-
-      {:error, reason, journal} ->
-        _ = Policy.raw_delete(full)
-        {:error, reason, journal}
-
-      {:error, reason} ->
-        _ = Policy.raw_delete(full)
-        {:error, reason, journal}
+      {:ok, _, _, _} = ok -> ok
+      {:error, reason, journal} -> unlinked(full, reason, journal)
+      {:error, reason} -> unlinked(full, reason, journal)
     end
   end
 
-  defp finish_stream_copy(src, dest, journal, copy_id, source, id, digest, size) do
+  defp finish_stream_copy(src, dest, journal, copy_id, {source, id, digest}, size) do
     with :ok <- stream_copy_bytes(src, dest, size, digest, :crypto.hash_init(:sha256)),
          :ok <- Policy.raw_matches(source, id) do
       {:ok, copy_id, digest, journal}
@@ -994,21 +1032,6 @@ defmodule Crawler.Export.Filesystem do
     end
   end
 
-  defp validate_receipt(receipt, uid) do
-    owner = Path.join(receipt.claim, "owner")
-
-    with :ok <- Policy.isolated(receipt.root, uid),
-         :ok <- Policy.server_matches(receipt.root, receipt.root_id),
-         :ok <- Policy.ancestry(receipt.claim),
-         :ok <- Policy.raw_matches(receipt.claim, receipt.claim_id),
-         :ok <- Policy.raw_matches(owner, receipt.header_id),
-         {:ok, header} <- Policy.bounded_read(owner, 4096),
-         true <- header == receipt.header or {:error, :ownership_changed},
-         :ok <- Policy.stage_or_missing(receipt) do
-      :ok
-    end
-  end
-
   # Per-write boundary: one ownership walk of the root's ancestors, then fixed
   # identities below it. Identity matches use raw lstat, so a replaced component
   # or a symlink fails. Preparation and recovery still run the complete check.
@@ -1019,7 +1042,7 @@ defmodule Crawler.Export.Filesystem do
     with :ok <- Policy.isolated(receipt.root, receipt.uid, receipt.root_id),
          :ok <- Policy.directory_matches(registry, receipt.registry_id),
          :ok <- Policy.directory_matches(receipt.claim, receipt.claim_id),
-         :ok <- Policy.raw_matches(Path.join(receipt.claim, "owner"), receipt.header_id),
+         :ok <- Policy.raw_matches(Policy.header_path(receipt.claim), receipt.header_id),
          :ok <- Policy.directory_matches(receipt.stage, receipt.stage_id) do
       Policy.directory_matches(area_dir, Map.fetch!(receipt.area_ids, area))
     end

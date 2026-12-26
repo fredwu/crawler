@@ -7,25 +7,165 @@ defmodule Crawler.Export.Filesystem.Registry do
   @registry_marker ".crawler-fs-owner"
   @registry_header "crawler-filesystem-v1:"
 
+  # The claims of snapshots, in the claim directory of their top name. A managed
+  # claim never has it.
+  @shared ".crawler-fs-shared"
+  # Another claim ended or began between two steps each time one is tried again.
+  @publish_attempts 100
+
   def registry_path(root), do: Path.join(root, @registry)
-  def claim_path(root, name), do: Path.join([root, @registry, name])
+
+  @doc """
+  The directory of a claim. An archive claims its name. A snapshot shares the claim on
+  the first name of its path, and claims the path there. Both are names of one
+  directory entry, so the filesystem decides which spellings are the same.
+  """
+  def claim_path(root, name, nil), do: Path.join([root, @registry, name])
+
+  def claim_path(root, name, file_path),
+    do: root |> claim_path(name, nil) |> shared_path(file_path)
+
+  defp shared_path(top, file_path),
+    do: Path.join([top, @shared, String.replace(file_path, "/", "\\")])
+
+  @doc """
+  The directories to make for a claim under the private name `draft`, in order. The
+  last one is the claim. `publish/4` gives them their names.
+  """
+  def draft_paths(draft, nil), do: [draft]
+
+  def draft_paths(draft, file_path),
+    do: [draft, Path.join(draft, @shared), shared_path(draft, file_path)]
+
+  def draft_path(root, id), do: Path.join(registry_path(root), Policy.prefix() <> id)
 
   def fresh_destination(_, _, :standalone), do: :ok
   def fresh_destination(root, name, :managed), do: Policy.missing(Path.join(root, name))
 
-  def claim(path) do
-    case File.mkdir(path) do
-      :ok ->
-        case File.chmod(path, 0o700) do
-          :ok -> :ok
-          {:error, reason} -> {:error, {:incomplete_claim, reason}}
-        end
+  @doc """
+  Gives a complete draft the name of its claim, or answers that another owner has it.
 
-      {:error, :eexist} ->
+  A rename cannot replace a directory that has entries, and every claim has entries
+  as long as it is held. So a claim is never seen without its record, and one of two
+  that race fails.
+  """
+  def publish(draft, root, name, file_path),
+    do: publish(draft, root, name, file_path, @publish_attempts)
+
+  defp publish(_draft, _root, _name, _file_path, 0), do: {:error, :destination_owned}
+
+  defp publish(draft, root, name, nil, attempts) do
+    top = claim_path(root, name, nil)
+
+    with :occupied <- take_name(draft, top),
+         :ok <- vacate(top),
+         do: publish(draft, root, name, nil, attempts - 1)
+  end
+
+  defp publish(draft, root, name, file_path, attempts) do
+    top = claim_path(root, name, nil)
+
+    case join(draft, top, file_path) do
+      :no_shared_claim ->
+        with :occupied <- take_name(draft, top),
+             :ok <- unmanaged_claim(top),
+             do: publish(draft, root, name, file_path, attempts - 1)
+
+      result ->
+        result
+    end
+  end
+
+  defp join(draft, top, file_path) do
+    case take_name(shared_path(draft, file_path), shared_path(top, file_path)) do
+      :ok ->
+        _ = Policy.raw_del_dir(Path.join(draft, @shared))
+        _ = Policy.raw_del_dir(draft)
+        :ok
+
+      :occupied ->
         {:error, :destination_owned}
+
+      # macOS answers `:einval` while another process removes the directory.
+      {:error, reason} when reason in [:enoent, :einval] ->
+        :no_shared_claim
 
       error ->
         error
+    end
+  end
+
+  defp take_name(from, to) do
+    case Policy.raw_rename(from, to) do
+      {:error, reason} when reason in [:eexist, :enotempty, :enotdir] -> :occupied
+      result -> result
+    end
+  end
+
+  defp unmanaged_claim(top) do
+    case Policy.raw_info(Policy.header_path(top)) do
+      {:error, :enoent} -> :ok
+      {:ok, _info} -> {:error, :destination_owned}
+      error -> error
+    end
+  end
+
+  # Removes a claim directory that nobody holds: one whose last snapshot ended.
+  defp vacate(top) do
+    _ = Policy.raw_del_dir(Path.join(top, @shared))
+    _ = Policy.raw_del_dir(top)
+
+    case Policy.raw_info(top) do
+      {:error, :enoent} -> :ok
+      {:ok, _info} -> {:error, :destination_owned}
+      error -> error
+    end
+  end
+
+  @doc """
+  Takes the name from a claim in one step, so that no part of a claim is ever seen
+  there. Returns the private name that the directory has now.
+  """
+  def release(receipt) do
+    released = Path.join(registry_path(receipt.root), Policy.prefix() <> "ended-" <> receipt.id)
+
+    with :ok <- Policy.raw_matches(receipt.claim, receipt.claim_id),
+         :ok <- Policy.raw_rename(receipt.claim, released) do
+      if receipt.mode == :standalone,
+        do: vacate(claim_path(receipt.root, receipt.destination, nil))
+
+      {:ok, released}
+    end
+  end
+
+  @doc "Finds a claim directory to recover, with its identity."
+  def locate(root, name, file_path, uid) do
+    registry = registry_path(root)
+    claim = claim_path(root, name, file_path)
+
+    with :ok <- Policy.isolated(root, uid),
+         {:ok, _info} <- Policy.raw_info(registry),
+         :ok <- owned(registry, uid),
+         {:ok, info} <- Policy.raw_info(claim),
+         :ok <- Policy.private_info(info, uid),
+         :ok <- if(is_nil(file_path), do: archive_claim(claim), else: :ok) do
+      {:ok, claim, Policy.record_identity(info)}
+    else
+      {:error, reason} when reason in [:enoent, :enotdir] -> {:error, :not_found}
+      error -> error
+    end
+  end
+
+  # What only snapshots hold, or nobody, is not the claim of an archive.
+  defp archive_claim(claim) do
+    with :ok <- unmanaged_claim(claim) do
+      case {vacate(claim), Policy.raw_info(Path.join(claim, @shared))} do
+        {{:error, :destination_owned}, {:error, :enoent}} -> {:error, :incomplete_record}
+        _ -> {:error, :not_found}
+      end
+    else
+      {:error, :destination_owned} -> :ok
+      error -> error
     end
   end
 
@@ -99,9 +239,11 @@ defmodule Crawler.Export.Filesystem.Registry do
 
   defp check_claim_entry(registry, root, name, uid) do
     with :ok <- owned(registry, uid) do
-      case Policy.raw_info(claim_path(root, name)) do
+      claim = claim_path(root, name, nil)
+
+      case Policy.raw_info(claim) do
         {:error, :enoent} -> :ok
-        {:ok, _} -> {:error, :destination_owned}
+        {:ok, _} -> vacate(claim)
         error -> error
       end
     end
@@ -116,15 +258,14 @@ defmodule Crawler.Export.Filesystem.Registry do
     end)
   end
 
-  def path_unowned(receipt, :root, path) do
-    claim = claim_path(Path.dirname(path), Path.basename(path))
-
-    if claim == receipt.claim do
-      :ok
-    else
-      claim_available(Path.dirname(path), Path.basename(path), receipt.uid)
+  @doc """
+  Checks that no other claim covers `path`, which a snapshot creates or replaces. The
+  claim on its first name is shared.
+  """
+  def path_unowned(%{root: root, destination: name} = receipt, path) do
+    case {Path.dirname(path), Path.basename(path)} do
+      {^root, ^name} -> :ok
+      {parent, name} -> claim_available(parent, name, receipt.uid)
     end
   end
-
-  def path_unowned(_, _, _), do: :ok
 end

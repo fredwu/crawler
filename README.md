@@ -144,7 +144,7 @@ Yellow hexagons are replaceable behaviour hooks; dotted lines are optional paths
 | --- | --- |
 | [Running Crawls](guides/running-crawls.md) | Lifecycle, `run_status/1`, page identity, storage, pause/resume/stop, shared queues |
 | [Options and Limits](guides/options-and-limits.md) | Crawl options, validation, resource/time limits, memory budget, adapter funding |
-| [Archives and Snapshots](guides/archives-and-snapshots.md) | Managed archives, path policy, `export_status/1`, `Crawler.Snapper`, `Crawler.Analysis` |
+| [Archives and Snapshots](guides/archives-and-snapshots.md) | Managed archives, path policy, `export_status/1`, recovery after a killed VM, `Crawler.Snapper`, `Crawler.Analysis` |
 | [Crawl Policy](guides/crawl-policy.md) | SSRF and DNS IP pinning, `robots.txt`, response decoding, cookies, credentials, redirects |
 | [Custom Modules](guides/custom-modules.md) | URL filters, retriers, modifiers, scrapers, parsers, custom stores, example app |
 | [Development](guides/development.md) | Toolchain, verification commands, CI workflow, testing conventions |

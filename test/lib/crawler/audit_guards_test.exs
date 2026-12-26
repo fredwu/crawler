@@ -126,7 +126,7 @@ defmodule Crawler.AuditGuardsTraceTest do
 
     File.mkdir!(root)
     File.chmod!(root, 0o700)
-    on_exit(fn -> File.rm_rf!(root) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(root) end)
 
     call = {System, :cmd, 2}
     TraceHelpers.count_calls(call)

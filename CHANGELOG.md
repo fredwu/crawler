@@ -12,6 +12,7 @@
 ### Added
 
 - Add the `:max_pools` and `:dns_cache_ttl` application settings, and document `:dns_resolver`.
+- Add `Crawler.recover_archive/2`. It frees an archive or snapshot path that a killed VM still holds, and the path of a published archive that you deleted.
 
 ### Security
 
@@ -47,6 +48,7 @@
 - Report a DNS failure as a transport error (`:dns_failure` or `:dns_timeout`) that is retried, and a missing name as `:nxdomain`. Both were reported as `:ssrf_blocked`.
 - A request that waits too long for a connection of a busy pool fails with the transient transport error `:pool_timeout` instead of a `RuntimeError`.
 - Align managed archive publication documentation with runtime behaviour (`:attempt` deadlines and oversized non-document assets do not block publishing an archive with at least one page).
+- Save snapshots with different IDs below one root at the same time. Each one claimed the whole `resources` directory, so all but one failed with `:destination_owned`. A snapshot that fails no longer removes that directory.
 
 ## v1.6.0 [2026-12-01]
 

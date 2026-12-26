@@ -185,6 +185,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
     assert StoreInspection.target_outcome(closed.target_handle).status == :succeeded
     assert File.regular?(Path.join([c.root, "archive", "manifest.json"]))
     assert Enum.sort(File.ls!(c.root)) == [".crawler-fs-claims", "archive"]
+    assert Crawler.FilesystemHelpers.staging(c.root) == []
     state = :sys.get_state(Store)
     assert state.exports[{opts.scope, opts.generation}].filesystem == nil
     assert filesystem_actors_for_run(state, {opts.scope, opts.generation}) == %{}
@@ -743,7 +744,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
           Enum.any?(
             messages,
             &match?(
-              {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, :unclaimed, _}},
+              {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, _}},
               &1
             )
           )
@@ -1023,7 +1024,7 @@ defmodule Crawler.Store.ExportLifecycleTest do
   defp apply_queued_unclaimed(owner, filesystem, nonce) do
     :sys.replace_state(owner, fn state ->
       receive do
-        {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, :unclaimed, _} = result} ->
+        {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, _} = result} ->
           ExportRun.acquired(state, nonce, filesystem, result)
       after
         0 -> flunk("the actual unclaimed acquisition result was not queued")

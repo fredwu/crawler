@@ -5,7 +5,7 @@ defmodule Crawler.Snapper.FragmentSafetyTest do
 
   import Crawler.ParseHelpers
 
-  import Crawler.TestHelpers, only: [tmp: 1]
+  import Crawler.TestHelpers, only: [tmp: 1, remove: 1]
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
 
   alias Crawler.ManagedSnapshotHelpers, as: Managed
@@ -202,7 +202,7 @@ defmodule Crawler.Snapper.FragmentSafetyTest do
 
     on_exit(fn ->
       Crawler.stop(opts)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     export = Managed.ready_export(opts)

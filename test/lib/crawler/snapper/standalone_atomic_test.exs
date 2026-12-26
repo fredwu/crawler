@@ -8,6 +8,7 @@ defmodule Crawler.Snapper.StandaloneAtomicTest do
   alias Crawler.Snapper
 
   @id "standalone0000000000000001"
+  @other_id "standalone0000000000000002"
   @bom <<0xEF, 0xBB, 0xBF>>
 
   setup do
@@ -21,7 +22,7 @@ defmodule Crawler.Snapper.StandaloneAtomicTest do
 
     File.mkdir_p!(root)
     File.chmod!(root, 0o700)
-    on_exit(fn -> File.rm_rf!(root) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(root) end)
 
     {:ok,
      root: root,
@@ -115,17 +116,12 @@ defmodule Crawler.Snapper.StandaloneAtomicTest do
     assert_receive {:staged, writer}
     assert File.read!(target) == "OLD"
 
-    [stage] =
-      Enum.reject(
-        Path.wildcard(Path.join(root, ".crawler-fs-*"), match_dot: true),
-        &(Path.basename(&1) == ".crawler-fs-claims")
-      )
+    [_shared, stage] = staging(root)
+    assert File.read!(Path.join([root, stage, "archive", artifact.path])) == body
 
-    assert File.read!(Path.join([stage, "archive", artifact.path])) == body
-
-    assert {:error, {:snapshot, :acquire, :destination_owned}} =
-             Snapper.snap("COMPETING", %{opts | public_id: "standalone0000000000000002"})
-
+    assert {:error, {:snapshot, :acquire, :destination_owned}} = Snapper.snap("COMPETING", opts)
+    assert {:ok, other} = Snapper.snap("OTHER", %{opts | public_id: @other_id})
+    assert File.read!(Path.join(root, other.path)) == "OTHER"
     assert File.read!(target) == "OLD"
     send(writer, :publish)
     assert Task.await(task) == {:ok, artifact}

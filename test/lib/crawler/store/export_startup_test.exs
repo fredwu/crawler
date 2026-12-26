@@ -1,7 +1,7 @@
 defmodule Crawler.Store.ExportStartupTest do
   use ExUnit.Case, async: false
 
-  import Crawler.TestHelpers, only: [wait: 1]
+  import Crawler.TestHelpers, only: [wait: 1, remove: 1]
 
   alias Crawler.ExportLifecycleHelpers
   alias Crawler.Store
@@ -38,7 +38,7 @@ defmodule Crawler.Store.ExportStartupTest do
         )
       end)
 
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     %{root: root, scope: scope}

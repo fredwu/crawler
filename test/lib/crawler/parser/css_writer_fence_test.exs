@@ -3,7 +3,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
 
   import Crawler.ParseHelpers
 
-  import Crawler.TestHelpers, only: [wait: 1]
+  import Crawler.TestHelpers, only: [wait: 1, remove: 1]
 
   alias Crawler.Execution
   alias Crawler.ExportLifecycleHelpers
@@ -46,7 +46,7 @@ defmodule Crawler.Parser.CssWriterFenceTest do
         refute Enum.any?(:sys.get_state(Store).exports, fn {{owner, _}, _} -> owner === scope end)
       end)
 
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     opts = %{

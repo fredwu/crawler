@@ -4,7 +4,7 @@ defmodule Crawler.ExportLifecycleHelpers do
   import ExUnit.Assertions
   import ExUnit.Callbacks, only: [on_exit: 1]
 
-  import Crawler.TestHelpers, only: [wait: 1]
+  import Crawler.TestHelpers, only: [wait: 1, remove: 1]
 
   alias Crawler.Execution
   alias Crawler.Export.Filesystem
@@ -28,7 +28,7 @@ defmodule Crawler.ExportLifecycleHelpers do
       Store.dispose_scope(scope)
 
       wait(fn -> refute exports?(scope) end)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     opts = lifecycle_options(root, scope)

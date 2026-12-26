@@ -776,7 +776,7 @@ defmodule Crawler.Store.ExportRun.Lifecycle do
     end
   end
 
-  defp acquired_result(state, {scope, generation} = key, record, {:error, :unclaimed, reason}) do
+  defp acquired_result(state, {scope, generation} = key, record, {:error, reason}) do
     failure = Shared.failure_reason(reason)
 
     if Crawler.Store.State.current?(state, scope, generation),
@@ -788,22 +788,6 @@ defmodule Crawler.Store.ExportRun.Lifecycle do
     state = Shared.reply_waiters(state, key, {:error, failure})
     Shared.wake_sources(state, key)
   end
-
-  defp acquired_result(state, key, record, {:error, :partial, reason}) do
-    record = partial_receipt(record, reason)
-    Shared.fail(Shared.put(state, key, record), key, reason)
-  end
-
-  defp acquired_result(state, key, _record, {:error, reason}), do: Shared.fail(state, key, reason)
-
-  defp partial_receipt(record, {:setup, _reason, receipt}) do
-    if receipt.root == record.root and receipt.destination == record.destination and
-         receipt.mode == :managed and match?({:ok, _}, Retained.bytes(receipt, @context_bytes)),
-       do: %{record | receipt: receipt},
-       else: record
-  end
-
-  defp partial_receipt(record, _reason), do: record
 
   defp live_run?(state, %{run: {scope, generation}, retired?: retired?}) do
     not retired? and Crawler.Store.State.current?(state, scope, generation) and

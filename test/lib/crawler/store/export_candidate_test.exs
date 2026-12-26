@@ -1,7 +1,7 @@
 defmodule Crawler.Store.ExportCandidateTest do
   use ExUnit.Case, async: false
 
-  import Crawler.TestHelpers, only: [wait: 1]
+  import Crawler.TestHelpers, only: [wait: 1, remove: 1]
 
   import Crawler.ParseHelpers
 
@@ -43,7 +43,7 @@ defmodule Crawler.Store.ExportCandidateTest do
         )
       end)
 
-      File.rm_rf!(root)
+      remove(root)
       Req.Test.set_req_test_to_private()
     end)
 

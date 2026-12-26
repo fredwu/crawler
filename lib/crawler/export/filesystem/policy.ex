@@ -16,13 +16,14 @@ defmodule Crawler.Export.Filesystem.Policy do
 
   def prefix, do: @prefix
   def areas, do: @areas
-  def area_path(receipt, :root), do: receipt.root
-  def area_path(receipt, :stage), do: receipt.stage
   def area_path(receipt, area), do: Path.join(receipt.stage, Atom.to_string(area))
   def destination(receipt), do: Path.join(receipt.root, receipt.destination)
-  def journal_path(receipt), do: Path.join(receipt.claim, "journal")
+  def stage_path(claim, id), do: Path.join(claim, @prefix <> id)
+  def journal_path(claim), do: Path.join(claim, "journal")
+  def header_path(claim), do: Path.join(claim, "owner")
 
   def random, do: Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
+  def random?(id), do: is_binary(id) and Regex.match?(~r/\A[A-Za-z0-9_-]{32}\z/, id)
 
   def lstat(path) do
     with {:ok, info} <- raw_info(path),
@@ -32,6 +33,14 @@ defmodule Crawler.Export.Filesystem.Policy do
   def raw_info(path), do: :file.read_link_info(path, [:raw])
 
   def record_identity(info), do: {elem(info, 2), elem(info, 9), elem(info, 10), elem(info, 11)}
+
+  def identity?({type, major, minor, inode}, type)
+      when is_integer(major) and major >= 0 and is_integer(minor) and minor >= 0 and
+             is_integer(inode) and inode > 0,
+      do: true
+
+  def identity?(_id, _type), do: false
+
   def stat_identity(stat), do: {stat.type, stat.major_device, stat.minor_device, stat.inode}
 
   def raw_identity(path) do
@@ -50,13 +59,6 @@ defmodule Crawler.Export.Filesystem.Policy do
     end
   end
 
-  def server_private(path, uid) do
-    case File.lstat(path) do
-      {:ok, stat} -> private_stat(stat, uid)
-      error -> error
-    end
-  end
-
   def directory_matches(path, id) do
     case raw_info(path) do
       {:ok, info} when elem(info, 2) == :directory ->
@@ -70,6 +72,7 @@ defmodule Crawler.Export.Filesystem.Policy do
     end
   end
 
+  def raw_rename(from, to), do: :prim_file.rename(from, to)
   def raw_delete(path), do: :prim_file.delete(path)
   def raw_del_dir(path), do: :prim_file.del_dir(path)
 
@@ -177,15 +180,6 @@ defmodule Crawler.Export.Filesystem.Policy do
   end
 
   def private_info(_info, _uid), do: {:error, :unsafe_root}
-
-  defp private_stat(%{type: :directory, uid: uid} = stat, uid) do
-    if (stat.mode &&& 0o777) == 0o700, do: :ok, else: {:error, :unsafe_root}
-  end
-
-  defp private_stat(_stat, _uid), do: {:error, :unsafe_root}
-
-  def parent_policy_info(info, :root, uid), do: safe_parent_info(info, uid)
-  def parent_policy_info(info, _area, uid), do: private_info(info, uid)
 
   def ancestry(path) do
     Enum.reduce_while(ancestors(path), :ok, fn part, :ok ->

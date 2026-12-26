@@ -80,6 +80,14 @@ defmodule Crawler.QuietVM do
     end
   end
 
+  @doc "Kills the operating system process of the VM, which then cleans up nothing."
+  def kill(vm) do
+    monitor = Process.monitor(vm)
+    pid = :peer.call(vm, :os, :getpid, [])
+    {_output, 0} = System.cmd("kill", ["-KILL", List.to_string(pid)])
+    receive do: ({:DOWN, ^monitor, :process, ^vm, _reason} -> :ok)
+  end
+
   defp force_stop(vm) do
     :peer.stop(vm)
   catch

@@ -282,6 +282,48 @@ defmodule Crawler do
   """
   def export_status(opts), do: Crawler.Export.Client.status(opts, paused?(Map.new(opts)))
 
+  @doc """
+  Frees an archive or snapshot path that a stopped VM still holds.
+
+  A VM that ends in the middle of a save leaves its claim on the path, and later saves
+  there fail with `:destination_owned`. `save_to` is the `:save_to` of the crawl. For
+  one `Crawler.Snapper.snap/2` file, it is the `:save_to` of the snapshot, and
+  `:snapshot` is the path of the file in it, for example `"resources/<public_id>.html"`.
+
+  Options:
+
+  - `:owners_stopped` - must be `true`. With it you confirm that no other VM, container
+    or host still saves to this path. Crawler can see only an owner in this VM. An owner
+    elsewhere loses its unpublished files.
+  - `:snapshot` - the artifact path of one snapshot.
+
+  Returns:
+
+  - `{:ok, :recovered}` - the path is free, and the unpublished files are gone. A
+    published archive that you deleted is freed in the same way.
+  - `{:ok, :published}` - the save was complete. The archive or file is untouched and
+    only left-over private files are gone. An archive keeps its claim.
+  - `{:error, :not_confirmed}` - `:owners_stopped` is not `true`. Nothing was read.
+  - `{:error, :not_found}` - there is no claim on this path.
+  - `{:error, :live_owner}` - a save or another recovery in this VM works on this path.
+  - `{:error, {:refused, reason}}` - the claim or a file is not as the claim's record
+    says, or a filesystem operation failed. What does not match stays.
+
+  A call that was interrupted or refused can be repeated. See the
+  [archive guide](archives-and-snapshots.html#recovery) for the cases that need manual
+  work.
+  """
+  @spec recover_archive(Path.t(), keyword()) ::
+          {:ok, :recovered | :published}
+          | {:error, :not_confirmed | :not_found | :live_owner | {:refused, atom()}}
+  def recover_archive(save_to, opts \\ []) do
+    opts = Keyword.validate!(opts, [:snapshot, owners_stopped: false])
+
+    if opts[:owners_stopped] == true,
+      do: Crawler.Export.Filesystem.recover(save_to, opts[:snapshot]),
+      else: {:error, :not_confirmed}
+  end
+
   defp owning_queue(%{queue: queue} = opts) when is_pid(queue) do
     scope = opts[:scope]
 

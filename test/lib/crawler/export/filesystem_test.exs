@@ -4,12 +4,13 @@ defmodule Crawler.Export.FilesystemTest do
   import Crawler.FilesystemHelpers
 
   alias Crawler.Export.Filesystem, as: FS
+  alias Crawler.Export.Filesystem.Recovery
 
   setup do
     root = Path.join(Crawler.TestHelpers.physical_tmp(), "crawler-fs-test-" <> random())
     File.mkdir!(root)
     File.chmod!(root, 0o700)
-    on_exit(fn -> File.rm_rf!(root) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(root) end)
     %{root: root}
   end
 
@@ -55,8 +56,7 @@ defmodule Crawler.Export.FilesystemTest do
 
     send(filesystem, {:crawler_filesystem_activate, nonce, self()})
 
-    assert_receive {:crawler_filesystem_acquired, ^nonce, ^filesystem,
-                    {:error, :unclaimed, :enoent}},
+    assert_receive {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, :enoent}},
                    5000
 
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
@@ -98,21 +98,13 @@ defmodule Crawler.Export.FilesystemTest do
     assert root_entries(root) == []
   end
 
-  test "actor death during acquisition preserves an unknown partial claim for manual recovery", %{
-    root: root
-  } do
+  test "an actor that dies during acquisition has claimed nothing", %{root: root} do
     child = child(root, :blocked_acquisition)
-
-    assert {:blocked_acquisition, :killed, {:error, :destination_owned}, false, []} =
-             child_result(child)
-
+    assert {:blocked_acquisition, :killed, :ok, false, 1} = child_result(child)
     kill(child)
-    claim = Path.join([root, ".crawler-fs-claims", "archive"])
-    assert File.dir?(claim)
-    assert File.ls!(claim) == []
-    assert {:error, :destination_owned} = acquire(root, "archive")
-    assert {:error, :invalid_receipt} = FS.recover(%{})
-    assert File.dir?(claim)
+    refute File.exists?(Path.join([root, ".crawler-fs-claims", "archive"]))
+    {:ok, owner, _receipt} = acquire(root, "archive")
+    assert {:ok, :aborted} = FS.abort(owner)
   end
 
   test "registered owner death during setup keeps the original PID and cleans after IO returns",
@@ -272,7 +264,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert {:ok, :promoted} = FS.abort(owner)
     refute File.exists?(receipt.stage)
     assert File.dir?(receipt.claim)
-    assert {:ok, :promoted} = FS.recover(receipt)
+    assert {:ok, :published} = recover(receipt)
     assert File.read!(Path.join(root, "archive/assets/style.css")) == "body {}"
     assert {:error, :destination_exists} = acquire(root, "archive")
     assert {:error, :destination_owned} = publish_file(root, "archive/new.bin", "intrude")
@@ -435,18 +427,25 @@ defmodule Crawler.Export.FilesystemTest do
     refute File.exists?(receipt.stage)
   end
 
-  test "bounded metadata refuses oversize and corrupt recovery journals", %{root: root} do
+  test "preparation and cleanup refuse oversize and corrupt journals", %{root: root} do
     {:ok, owner, receipt} = acquire(root, "archive", max_journal_bytes: 8192)
     journal = Path.join(receipt.claim, "journal")
     original = File.read!(journal)
     File.write!(journal, String.duplicate("x", 8193))
-    assert {:error, :metadata_limit} = FS.recover(receipt)
+    assert {:error, :metadata_limit} = Recovery.settle(receipt)
     assert File.dir?(receipt.stage)
+
+    # A size that no frame has, no term, and a term that is no step.
+    for frame <- [<<4097::32>>, <<1::32, 0>>, <<3::32, 131, 97, 1>>] do
+      File.write!(journal, original <> frame)
+      assert {:error, :invalid_journal} = Recovery.settle(receipt)
+      assert File.dir?(receipt.stage)
+    end
+
     File.write!(journal, original <> <<0, 0, 0, 9, 1>>)
-    assert {:error, :invalid_journal} = FS.recover(receipt)
-    assert File.dir?(receipt.stage)
-    File.write!(journal, original)
+    assert {:error, :invalid_journal} = FS.prepare(owner)
     assert {:ok, :aborted} = FS.abort(owner)
+    refute File.exists?(receipt.claim)
   end
 
   test "invalid path and limit contracts do not claim a destination", %{root: root} do
@@ -608,7 +607,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert :ok = publish_file(root, "archive/entry.bin", "standalone")
   end
 
-  test "two real VMs contend for one destination and only its receipt permits recovery", %{
+  test "two real VMs contend for one destination and its record permits recovery", %{
     root: root
   } do
     first = child(root, :staged)
@@ -620,36 +619,14 @@ defmodule Crawler.Export.FilesystemTest do
     kill(first)
     kill(second)
     assert {:error, :destination_owned} = acquire(root, "archive")
-    assert {:error, :ownership_changed} = FS.recover(%{receipt | header: "different capability"})
-    assert {:ok, :aborted} = FS.recover(receipt)
+
+    assert {:error, :ownership_changed} =
+             Recovery.settle(%{receipt | header: receipt.header <> "x"})
+
+    assert {:ok, :recovered} = recover(receipt)
     assert root_entries(root) == []
     {:ok, owner, _} = acquire(root, "archive")
     assert {:ok, :aborted} = FS.abort(owner)
-  end
-
-  for {window, expected} <- [{:before_rename, :aborted}, {:after_rename, :promoted}] do
-    test "whole-VM kill #{window} recovers the rename intent without deleting unrelated files", %{
-      root: root
-    } do
-      window = unquote(window)
-      child = child(root, window)
-      assert {:ok, receipt} = child_result(child)
-      unrelated = Path.join(root, "unrelated.bin")
-      File.write!(unrelated, "keep")
-      kill(child)
-      outcome = unquote(expected)
-      assert {:ok, ^outcome} = FS.recover(receipt)
-      assert File.read!(unrelated) == "keep"
-      refute File.exists?(receipt.stage)
-
-      if outcome == :promoted do
-        assert File.read!(Path.join(root, "archive/one.bin")) == "one"
-        assert {:error, :destination_owned} = publish_file(root, "archive/next.bin", "intrude")
-        assert {:ok, :promoted} = FS.recover(receipt)
-      else
-        refute File.exists?(Path.join(root, "archive"))
-      end
-    end
   end
 
   test "standalone reservation failure preserves the previous complete file", %{root: root} do
@@ -700,34 +677,16 @@ defmodule Crawler.Export.FilesystemTest do
     assert File.ls!(Path.join(root, "archive")) == []
   end
 
-  test "recovery rejects compressed external terms and malformed receipts", %{root: root} do
+  test "cleanup rejects compressed external terms", %{root: root} do
     {:ok, owner, receipt} = acquire(root, "archive")
-    assert {:error, :invalid_receipt} = FS.recover(%{})
     journal = Path.join(receipt.claim, "journal")
     original = File.read!(journal)
     compressed = :erlang.term_to_binary(String.duplicate("x", 1_000_000), [:compressed])
     assert byte_size(compressed) < 4096
     File.write!(journal, original <> <<byte_size(compressed)::32, compressed::binary>>)
-    assert {:error, :invalid_journal} = FS.recover(receipt)
+    assert {:error, :invalid_journal} = Recovery.settle(receipt)
     File.write!(journal, original)
     assert {:ok, :aborted} = FS.abort(owner)
-  end
-
-  for {window, expected} <- [
-        {:standalone_before_rename, :aborted},
-        {:standalone_after_rename, :promoted}
-      ] do
-    test "whole-VM standalone kill #{window} preserves complete file replacement", %{root: root} do
-      File.write!(Path.join(root, "file.bin"), "previous")
-      child = child(root, unquote(window))
-      assert {:ok, receipt} = child_result(child)
-      kill(child)
-      assert {:ok, unquote(expected)} = FS.recover(receipt)
-      expected_body = unquote(if expected == :promoted, do: "one", else: "previous")
-      assert File.read!(Path.join(root, "file.bin")) == expected_body
-      refute File.exists?(receipt.claim)
-      refute File.exists?(receipt.stage)
-    end
   end
 
   test "prepared association binds each usable handle to its exact receipt and selected owner", %{
@@ -790,7 +749,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert {:ok, :aborted} = finish(second)
     assert File.read!(Path.join(root, "first/one.bin")) == "one"
     refute File.exists?(Path.join(root, "second"))
-    assert {:ok, :promoted} = FS.recover(first_receipt)
+    assert {:ok, :published} = recover(first_receipt)
     refute File.exists?(second_receipt.stage)
   end
 
@@ -1102,7 +1061,7 @@ defmodule Crawler.Export.FilesystemTest do
     assert {:ok, receipt} = child_result(child)
     assert File.read!(Path.join(root, "archive/one.bin")) == "one"
     kill(child)
-    assert {:ok, :promoted} = FS.recover(receipt)
+    assert {:ok, :published} = recover(receipt)
   end
 
   defp await_prepare_request(filesystem, attempts) when attempts > 0 do
@@ -1130,7 +1089,7 @@ defmodule Crawler.Export.FilesystemTest do
           {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:ok, receipt}} ->
             Process.demonitor(monitor, [:flush])
             {:ok, filesystem, receipt}
-          {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, _ownership, reason}} ->
+          {:crawler_filesystem_acquired, ^nonce, ^filesystem, {:error, reason}} ->
             Process.demonitor(monitor, [:flush])
             {:error, reason}
           {:DOWN, ^monitor, :process, ^filesystem, reason} ->
@@ -1161,8 +1120,12 @@ defmodule Crawler.Export.FilesystemTest do
     release_gate = fn -> send(Process.whereis(:file_server_2), :gate_release) end
     if window in ["blocked_acquisition", "owner_down_acquisition"] do
       claim = Path.join([root, ".crawler-fs-claims", "archive"])
-      claim_lstat = fn
-        {:read_link_info, name, _} -> IO.chardata_to_string(name) == claim
+      registry = Path.dirname(claim)
+      drafts = fn ->
+        for entry <- File.ls!(registry), entry != ".crawler-fs-owner", do: Path.join(registry, entry)
+      end
+      draft_mkdir = fn
+        {:make_dir, name} -> String.starts_with?(IO.chardata_to_string(name), registry <> "/.crawler-fs-")
         _ -> false
       end
       {owner, nonce, filesystem, monitor} = if window == "owner_down_acquisition" do
@@ -1184,7 +1147,7 @@ defmodule Crawler.Export.FilesystemTest do
         {:ok, filesystem, monitor} = FS.spawn_acquisition(root, "archive", nonce)
         {self(), nonce, filesystem, monitor}
       end
-      gate.(filesystem, claim_lstat)
+      gate.(filesystem, draft_mkdir)
       send(filesystem, {:crawler_filesystem_activate, nonce, owner})
       :ok = await_gate.(filesystem)
       if window == "owner_down_acquisition" do
@@ -1210,7 +1173,9 @@ defmodule Crawler.Export.FilesystemTest do
       result = if window == "owner_down_acquisition" do
         {:owner_down_acquisition, reason, File.exists?(claim)}
       else
-        {:blocked_acquisition, reason, acquire.(root), acquired, File.ls!(claim)}
+        {:ok, other, _} = acquire.(root)
+        {:ok, :aborted} = FS.abort(other)
+        {:blocked_acquisition, reason, :ok, acquired, length(drafts.())}
       end
       IO.puts("RESULT:" <> Base.encode64(:erlang.term_to_binary(result)))
       receive do :never -> :ok end
@@ -1225,21 +1190,17 @@ defmodule Crawler.Export.FilesystemTest do
     else
       self()
     end
-    acquired = cond do
-      String.starts_with?(window, "standalone_") ->
-        FS.acquire_file(root, "file.bin")
-      selected_owner == self() ->
-        acquire.(root)
-      true ->
-        receive do
-          {:selected_acquisition, ^selected_owner, result} -> result
-          after 5000 -> raise "selected owner did not acquire"
-        end
+    acquired = if selected_owner == self() do
+      acquire.(root)
+    else
+      receive do
+        {:selected_acquisition, ^selected_owner, result} -> result
+        after 5000 -> raise "selected owner did not acquire"
+      end
     end
     result = case acquired do
       {:ok, owner, receipt} ->
-        path = if String.starts_with?(window, "standalone_"), do: "file.bin", else: "one.bin"
-        {:ok, ticket} = FS.reserve(owner, :archive, path, 3)
+        {:ok, ticket} = FS.reserve(owner, :archive, "one.bin", 3)
         :ok = FS.write(owner, ticket, "one")
         if window == "blocked_prepare_io" do
           fs_ref = Process.monitor(owner)
@@ -1256,20 +1217,16 @@ defmodule Crawler.Export.FilesystemTest do
           receive do {:DOWN, ^fs_ref, _, _, :normal} -> :ok after 5000 -> raise "filesystem did not stop" end
           {:blocked_prepare, result, pong, not File.exists?(receipt.stage)}
         else
-          if window != "staged" do
+          if window == "blocked_servers" do
             {:ok, prepared} = FS.prepare(owner)
-            if window == "blocked_servers" do
-              :ok = :sys.suspend(owner)
-              :ok = :sys.suspend(:file_server_2)
-              true = FS.prepared_for?(prepared, receipt)
-              false = FS.prepared_for?(prepared, %{receipt | id: "wrong"})
-              :ok = FS.promote(prepared)
-              false = FS.prepared_for?(prepared, receipt)
-              :ok = :sys.resume(:file_server_2)
-              :ok = :sys.resume(owner)
-            else
-              if window in ["after_rename", "standalone_after_rename"], do: :ok = FS.promote(prepared)
-            end
+            :ok = :sys.suspend(owner)
+            :ok = :sys.suspend(:file_server_2)
+            true = FS.prepared_for?(prepared, receipt)
+            false = FS.prepared_for?(prepared, %{receipt | id: "wrong"})
+            :ok = FS.promote(prepared)
+            false = FS.prepared_for?(prepared, receipt)
+            :ok = :sys.resume(:file_server_2)
+            :ok = :sys.resume(owner)
           end
           {:ok, receipt}
         end

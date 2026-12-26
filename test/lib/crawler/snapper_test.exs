@@ -16,7 +16,7 @@ defmodule Crawler.SnapperTest do
 
     File.mkdir_p!(root)
     File.chmod!(root, 0o700)
-    on_exit(fn -> File.rm_rf!(root) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(root) end)
 
     opts =
       Options.assign_defaults(%{

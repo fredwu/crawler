@@ -8,8 +8,6 @@ defmodule Crawler.ArchiveObservablesHelpers do
   alias Crawler.ReqTestSite
   alias Crawler.Store
 
-  @claims ".crawler-fs-claims"
-
   def crawl(c, path, root, extra \\ []) do
     assert {:ok, opts} = start_crawl(c.url <> path, options(c, root, extra))
     on_exit(fn -> Crawler.stop(opts) end)
@@ -36,7 +34,7 @@ defmodule Crawler.ArchiveObservablesHelpers do
     end)
   end
 
-  def staging(root), do: File.ls!(Path.dirname(root)) -- [@claims, Path.basename(root)]
+  def staging(root), do: Crawler.FilesystemHelpers.staging(Path.dirname(root))
 
   def archive_root do
     parent = tmp(unique_scope("archive-observables"))

@@ -240,6 +240,7 @@ defmodule Crawler.Store.ExportDeadlineTest do
 
         assert File.read!(manifest_path) == manifest
         assert Enum.sort(File.ls!(c.root)) == [".crawler-fs-claims", "archive"]
+        assert Crawler.FilesystemHelpers.staging(c.root) == []
         complete = :sys.get_state(Store)
         assert complete.exports[key].filesystem == nil
         assert complete.exports[key].terminal.result == {:ok, :promoted}

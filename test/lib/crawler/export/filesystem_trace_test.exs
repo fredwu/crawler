@@ -11,7 +11,7 @@ defmodule Crawler.Export.FilesystemTraceTest do
     root = Path.join(Crawler.TestHelpers.physical_tmp(), "crawler-fs-test-" <> random())
     File.mkdir!(root)
     File.chmod!(root, 0o700)
-    on_exit(fn -> File.rm_rf!(root) end)
+    on_exit(fn -> Crawler.TestHelpers.remove(root) end)
     %{root: root}
   end
 
@@ -74,7 +74,7 @@ defmodule Crawler.Export.FilesystemTraceTest do
     assert_receive {:DOWN, ^monitor, :process, ^filesystem, :normal}, 5000
     refute_received {:crawler_filesystem_acquired, _, ^filesystem, _}
     assert File.read!(Path.join(root, "archive/one.bin")) == "one"
-    assert {:ok, :promoted} = FS.recover(receipt)
+    assert {:ok, :published} = recover(receipt)
   end
 
   defp acquisition_trace(events) do

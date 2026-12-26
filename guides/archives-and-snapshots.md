@@ -74,8 +74,56 @@ Snapshot rules:
 - Text input must already be decoded UTF-8. Decode raw response bytes first with `Crawler.Charset.decode/2`. Binary bodies keep their exact bytes.
 - The response `content_type` selects the file extension (for example `.html`, `.css`, `.docx`, or `.bin` for an unknown type). HTML files are written with one UTF-8 byte-order mark (BOM); XHTML files are not.
 - References keep their resolved online URLs, stripped of userinfo.
-- Reusing the same `:public_id` and content type replaces the existing file. Concurrent writers targeting the same file can receive `:destination_owned`.
+- Reusing the same `:public_id` and content type replaces the existing file.
+- Snapshots of different files can run at the same time below one root. Another writer of the same file gets `:destination_owned`, and so does a snapshot below a path that an archive uses.
+- A snapshot that fails leaves the files beside it unchanged. It can leave an empty `resources` directory, which all snapshots share.
 - Filesystem errors return `{:error, {:snapshot, operation, reason}}`. Analysis errors pass through unchanged. Calling `snap/2` with managed-crawl options returns `{:error, {:snapshot, :managed_export_required}}` (use `:save_to` on `Crawler.crawl/2` instead).
+
+## Recovery
+
+While Crawler saves an archive or a snapshot, it holds a claim on the path in the private `.crawler-fs-claims` directory beside the archive (for a snapshot, in the root). The claim also holds the files that are not published yet. Crawler removes both when the save ends, also when it fails. A published archive keeps its claim, so nothing overwrites it.
+
+When the whole VM is killed during a save, the claim stays, and later saves to this path fail with `:destination_owned`. Free the path with `Crawler.recover_archive/2`:
+
+```elixir
+# An archive: the :save_to of the crawl.
+Crawler.recover_archive("/Users/me/archives/elixir-2026-12-01", owners_stopped: true)
+
+# One snapshot: the :save_to of the snapshot, and the path of its file.
+Crawler.recover_archive(existing_root,
+  snapshot: "resources/0123456789abcdef01234567.html",
+  owners_stopped: true
+)
+```
+
+Before you set `owners_stopped: true`, make sure that no other VM, container or host still saves to this path. Crawler finds a live owner only in the same VM. If you confirm wrongly, the other save fails and loses its unpublished files. A published archive or file is never changed or deleted.
+
+| Result | Meaning |
+| --- | --- |
+| `{:ok, :recovered}` | The path is free. The unpublished files are gone. |
+| `{:ok, :published}` | The save was complete before the VM stopped. The archive or file is there, and an archive keeps its claim. |
+| `{:error, :not_confirmed}` | `owners_stopped: true` is missing. Nothing changed. |
+| `{:error, :not_found}` | No claim holds this path. |
+| `{:error, :live_owner}` | A save or another recovery in this VM uses the path. |
+| `{:error, {:refused, reason}}` | The claim does not match its own record, or a file operation failed. What does not match stays. |
+
+You can call it again after a refusal or after a recovery that was cut off.
+
+**A published archive that you deleted:** the claim still holds the path. Call `Crawler.recover_archive/2` with the same options to use the path again. Without the call, a new crawl to this path fails with `:destination_owned`.
+
+**Manual work** is necessary when the call keeps returning `:refused`:
+
+- `:unsupported_record`: Crawler 1.6.0 made the claim.
+- `:incomplete_record`, `:invalid_record` or `:invalid_journal`: the claim is damaged.
+- `:ownership_changed`: a file or directory was replaced, or the volume has another device number since a restart or a new mount.
+
+Then stop all crawls and snapshots that use the parent directory, and delete the claim yourself:
+
+- For an archive, delete `.crawler-fs-claims/<archive name>` beside it.
+- For a snapshot, delete its directory in `.crawler-fs-claims/resources/.crawler-fs-shared/`. A `\` in that name stands for each `/` of the file path. For a claim of Crawler 1.6.0, delete `.crawler-fs-claims/resources`.
+- Crawler 1.6.0 kept unpublished files in `.crawler-fs-*` directories beside the archive. Delete them too, but keep `.crawler-fs-claims`.
+
+A VM that stops at the start or the end of a save can also leave a directory `.crawler-fs-claims/.crawler-fs-*` (not the file `.crawler-fs-owner`). It holds no path. You can delete it when no crawl or snapshot runs there.
 
 ## URL resolution and analysis pipeline
 

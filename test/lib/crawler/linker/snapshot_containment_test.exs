@@ -2,7 +2,7 @@ defmodule Crawler.Linker.SnapshotContainmentTest do
   use ExUnit.Case, async: true
 
   import Crawler.SnapshotHelpers, only: [saved_artifact: 2]
-  import Crawler.TestHelpers, only: [tmp: 1]
+  import Crawler.TestHelpers, only: [tmp: 1, remove: 1]
 
   alias Crawler.ManagedSnapshotHelpers, as: Managed
   alias Crawler.Snapper
@@ -124,7 +124,7 @@ defmodule Crawler.Linker.SnapshotContainmentTest do
 
     on_exit(fn ->
       Crawler.stop(opts)
-      File.rm_rf!(root)
+      remove(root)
     end)
 
     export = Managed.ready_export(opts)

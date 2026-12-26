@@ -312,7 +312,7 @@ defmodule Crawler.Export.FailingRefreshTest do
     wait(fn ->
       assert released(opts) == []
       refute is_map_key(:sys.get_state(Store).exports, key(opts))
-      assert File.ls!(c.parent) -- [".crawler-fs-claims"] == []
+      assert Crawler.FilesystemHelpers.staging(c.parent) == []
     end)
   end
 
@@ -542,7 +542,7 @@ defmodule Crawler.Export.FailingRefreshTest do
       assert record.helper.descriptor_bytes == 0
       assert released(opts) == []
       refute File.exists?(c.root)
-      assert File.ls!(c.parent) -- [".crawler-fs-claims"] == []
+      assert Crawler.FilesystemHelpers.staging(c.parent) == []
     end)
 
     Crawler.stop(opts)
