@@ -31,10 +31,13 @@ defmodule Crawler.HTTP.CallerData do
   end
 
   @doc "Whether the request has caller data that is part of its URL or body."
-  def payload?(request) do
-    body?(request) or
-      Enum.any?(@payload_options, &(request.options[&1] not in [nil, false, [], %{}]))
-  end
+  def payload?(request), do: body?(request) or given?(request, @payload_options)
+
+  @doc "Whether the caller has parameters, which a URL keeps after a relative redirect."
+  def parameters?(request), do: given?(request, [:params, :path_params])
+
+  defp given?(request, options),
+    do: Enum.any?(options, &(request.options[&1] not in [nil, false, [], %{}]))
 
   defp body?(%{body: body}) when is_binary(body) or is_list(body), do: IO.iodata_length(body) > 0
   defp body?(%{body: body}), do: not is_nil(body)

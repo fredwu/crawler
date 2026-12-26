@@ -32,7 +32,7 @@ When both `:allow_private_hosts` and `:allow_unpinned_transport` are `false`, Cr
 
 Requests for the same host share one lookup, and its validated addresses are kept for 30 seconds, for at most 1,024 hosts. Failures and rejected answers are not kept. Set `config :crawler, dns_cache_ttl: 0` to keep no answers.
 
-A `:dns_resolver` option replaces the system resolver for that crawl. It is a function that gets the host name and returns a list of `:inet` address tuples, `{:ok, addresses}`, `{:error, :nxdomain}`, or `{:error, reason}`. It runs in the process of each request, its answers must pass the same checks, and they are neither kept nor shared with other crawls. `:timeout` does not stop it, so it must limit its own time. Only the [deadline of the attempt](options-and-limits.md#limits-and-deadlines) ends a resolver that does not return.
+A `:dns_resolver` option replaces the system resolver for that crawl. It is a function that gets the host name and returns a list of `:inet` address tuples, `{:ok, addresses}`, `{:error, :nxdomain}`, or `{:error, reason}`. It runs in the process of each request, its answers must pass the same checks, and they are neither kept nor shared with other crawls. `:timeout` does not stop it, so it must limit its own time. Only the [deadline](options-and-limits.md#limits-and-deadlines) of the attempt or of the run, whichever is earlier, ends a resolver that does not return.
 
 ### Unpinned transports (`:allow_unpinned_transport`)
 
@@ -118,7 +118,7 @@ The redacted `outcome` map contains `:status` (`:ok` or `:limited`), `:processed
 
 ## Redirects
 
-Crawler follows up to 5 redirects per request. Every redirect hop must pass the URL filter, robots policy, and network safety checks before being fetched.
+Crawler follows up to 5 redirects per request. Every redirect hop must pass the URL filter, robots policy, and network safety checks before being fetched. A URL that your own request step makes after that, like one that it makes for the first request, gets only the network safety checks.
 
 - Pass `req_options: [redirect: false]` to return redirect responses instead of following them.
 - Passing `:follow_redirects` in `:req_options` returns `{:error, {:request_preparation, :unsupported_follow_redirects}}` from `Crawler.crawl/2`; use `:redirect`.

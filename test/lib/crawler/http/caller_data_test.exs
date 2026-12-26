@@ -272,6 +272,72 @@ defmodule Crawler.HTTP.CallerDataTest do
       end
     end
 
+    # Such a location keeps the path or the query of the first request.
+    for {name, url, option, location} <- [
+          {"query", @seed <> "/go", :params, "#top"},
+          {"path", @seed <> "/go/:key", :path_params, "?page=2"}
+        ] do
+      test "cannot move it with a #{name} that has caller parameters", %{log: log} do
+        first? = :counters.new(1, [])
+
+        plug =
+          StubPlug.new(fn conn ->
+            record(conn, log)
+            :counters.add(first?, 1, 1)
+            status = if :counters.get(first?, 1) == 1, do: 302, else: 200
+
+            conn
+            |> Plug.Conn.put_resp_header("location", unquote(location))
+            |> Plug.Conn.resp(status, "")
+          end)
+
+        options = [
+          {unquote(option), [key: @secret]},
+          plug: plug,
+          plugins: next_hop(&put_in(&1.url.host, "other.test"))
+        ]
+
+        assert {:error, {:request_preparation, :caller_data_off_origin}} =
+                 fetch(unquote(url), options)
+
+        assert [%{host: "seed.test"}] = requests(log)
+      end
+    end
+
+    for kind <- [:request_step, :response_step] do
+      test "that replaces the transport as a #{kind} keeps the rule", %{log: log} do
+        routes = %{"/go" => @other <> "/next", "/next" => @other <> "/land"}
+        plug = redirects(log, routes)
+
+        options = [
+          auth: {:bearer, @secret},
+          headers: [{"x-token", @secret}, {"cookie", "own=" <> @secret}],
+          plug: plug,
+          plugins: next_hop(&Req.merge(&1, plug: plug), unquote(kind))
+        ]
+
+        assert {:ok, %{status: 200}} = fetch(@seed <> "/go", options)
+        assert [_seed, %{url: "/next"} = next, %{url: "/land"} = land] = requests(log)
+        refute shown([next, land]) =~ @secret
+      end
+
+      test "cannot opt in to an unpinned transport as a #{kind}", %{log: log} do
+        for {name, change} <- [
+              finch_request:
+                &Req.Request.merge_options(&1, finch_request: fn _, _, _, _ -> flunk("sent") end),
+              adapter: &%{&1 | adapter: fn _request -> flunk("sent") end}
+            ] do
+          options = [
+            plug: site(log, "/go", 302, @seed <> "/land"),
+            plugins: next_hop(change, unquote(kind))
+          ]
+
+          assert {:error, {:unpinned_transport, ^name}} =
+                   fetch(@seed <> "/go", options, allow_unpinned_transport: false)
+        end
+      end
+    end
+
     test "can move it to another host without caller data", %{log: log} do
       options = [
         plug: site(log, "/go", 302, @seed <> "/land?own=1"),

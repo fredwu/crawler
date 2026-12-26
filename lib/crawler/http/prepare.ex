@@ -45,6 +45,7 @@ defmodule Crawler.HTTP.Prepare do
           else: CallerData.drop(request)
 
       payload? = CallerData.payload?(request)
+      parameters? = CallerData.parameters?(request)
 
       with {:ok, request} <- prepare_steps(request),
            request = request |> without_req_retry() |> put_plug(),
@@ -70,12 +71,8 @@ defmodule Crawler.HTTP.Prepare do
           )
 
         with {:ok, request, observation} <- CookieTrace.put(request, url, :unbound, context.port) do
-          hops = pipeline(request)
-
-          hops =
-            if Site.same_origin?(credential_site, url),
-              do: hops,
-              else: Redirect.leave_origin(hops)
+          parameters? = parameters? or CallerData.parameters?(request)
+          hops = Redirect.start(pipeline(request), credential_site, url, parameters?)
 
           {:ok,
            %PreparedRequest{
@@ -236,6 +233,10 @@ defmodule Crawler.HTTP.Prepare do
       request.response_steps
       |> Keyword.drop([:decompress_body, :decode_body])
       |> Keyword.replace(:redirect, &Redirect.follow/1)
+      |> Enum.flat_map(fn
+        {:redirect, _follow} = step -> [{:crawler_exchange, &exchange_last/1}, step]
+        step -> [step]
+      end)
 
     request =
       request
@@ -246,10 +247,19 @@ defmodule Crawler.HTTP.Prepare do
         crawler_redirect: &Redirect.guard/1
       )
       |> Req.Request.append_response_steps(crawler_final_url: &capture_final_url/1)
-      |> Transport.install()
 
-    %{request | adapter: Exchange}
+    exchange(request)
   end
+
+  # The steps of the caller can change the request that a redirect or a digest answer
+  # sends, and its adapter too. So the last step of that request is this one.
+  defp exchange_last({request, response}) do
+    steps = Keyword.delete(request.request_steps, :crawler_exchange)
+    {%{request | request_steps: steps ++ [crawler_exchange: &exchange/1]}, response}
+  end
+
+  defp exchange(%{adapter: Exchange} = request), do: request
+  defp exchange(request), do: %{Transport.install(request) | adapter: Exchange}
 
   defp capture_final_url({request, %Req.Response{} = response}) do
     {request, Req.Response.put_private(response, :crawler_url, URI.to_string(request.url))}

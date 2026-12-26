@@ -20,6 +20,7 @@ defmodule Crawler.HTTP.Exchange do
     :crawler_cleanup,
     :crawler_cookie_limits,
     :crawler_approved_url,
+    :crawler_caller_parameters,
     :crawler_left_origin
   ]
 

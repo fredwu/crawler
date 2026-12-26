@@ -169,8 +169,15 @@ defmodule Crawler.HTTP.Redirect do
 
   defp redirect_allowed?(_allow, _next, _context), do: false
 
-  @doc "Notes that caller data must stay out of the rest of the chain."
-  def leave_origin(request), do: Req.Request.put_private(request, :crawler_left_origin, true)
+  @doc "Notes what `confine/1` has to know about the first request of a chain, for `url`."
+  def start(request, credential_site, url, parameters?) do
+    if Site.same_origin?(credential_site, url),
+      do: Req.Request.put_private(request, :crawler_caller_parameters, parameters?),
+      else: leave_origin(request)
+  end
+
+  # Caller data must stay out of the rest of the chain.
+  defp leave_origin(request), do: Req.Request.put_private(request, :crawler_left_origin, true)
 
   defp left_origin?(request), do: Req.Request.get_private(request, :crawler_left_origin, false)
 
@@ -192,13 +199,18 @@ defmodule Crawler.HTTP.Redirect do
 
     case Req.Request.get_private(request, :crawler_approved_url) do
       # `Crawler.HTTP.Prepare` did it for the first hop, which has no steps after that.
-      nil -> {:ok, approve(request, url)}
-      approved -> confine(request, url, not Site.same_origin?(approved, url))
+      nil ->
+        {:ok, approve(request, url)}
+
+      approved ->
+        with :ok <-
+               NetworkPolicy.check_transport(request, NetworkPolicy.allow_unpinned?(request)),
+             do: confine(request, url, not Site.same_origin?(approved, url))
     end
   end
 
   defp confine(request, url, true) do
-    if CallerData.payload?(request) do
+    if CallerData.payload?(request) or parameters?(request) do
       {:error, CallerData.off_origin()}
     else
       with :ok <- NetworkPolicy.check_url(url, NetworkPolicy.allow_private?(request)),
@@ -212,6 +224,13 @@ defmodule Crawler.HTTP.Redirect do
       CallerData.payload?(request) -> {:error, {:redirect_rejected, url}}
       true -> strip(request, url)
     end
+  end
+
+  # Req removes the options before a redirect, but a location such as `?page=2` or `#top`
+  # keeps a part of the URL.
+  defp parameters?(request) do
+    not left_origin?(request) and
+      Req.Request.get_private(request, :crawler_caller_parameters, false)
   end
 
   defp strip(request, url) do

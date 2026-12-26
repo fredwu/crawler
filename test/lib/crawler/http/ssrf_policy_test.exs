@@ -6,8 +6,10 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
   alias Crawler.HTTP.FinchAdapter
   alias Crawler.HTTP.NetworkPolicy
   alias Crawler.HTTP.Pools
+  alias Crawler.LoopbackServer
   alias Crawler.Store
   alias Crawler.StoreCookieHelpers
+  alias Crawler.StubNetwork
 
   defmodule AllowEverythingFilter do
     @behaviour Crawler.Fetcher.UrlFilter.Spec
@@ -245,42 +247,28 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
     refute Map.has_key?(returned.options, :finch)
   end
 
-  test "pinned HTTPS bodyless 302 redirect preserves logical URL, headers, and cookie domain" do
+  test "pinned redirects keep the logical URL, the host header, and the cookie domain" do
     owner = self()
     scope = "ssrf-pin-redirect-#{System.unique_integer([:positive])}"
     generation = Store.generation(scope)
 
-    stub_stream = fn req, finch_req, _name, _opts ->
-      send(
-        owner,
-        {:hop, URI.to_string(req.url), Req.Request.get_header(req, "host"), finch_req.host,
-         List.keyfind(finch_req.headers, "host", 0), List.keyfind(finch_req.headers, "cookie", 0)}
-      )
+    port =
+      LoopbackServer.start(fn path, head ->
+        fields = for line <- String.split(head, "\r\n"), do: String.split(line, ": ", parts: 2)
+        send(owner, {:hop, path, for([name, value] <- fields, into: %{}, do: {name, value})})
 
-      case finch_req.path do
-        "/start" ->
-          {req,
-           Req.Response.new(
-             status: 302,
-             body: "",
-             headers: [
-               {"location", "/next"},
-               {"set-cookie", "sid=abc; Path=/; Secure"}
-             ]
-           )}
+        case path do
+          "/start" -> moved("/next", "set-cookie: sid=abc; Path=/\r\n")
+          "/next" -> moved("http://other.example/final")
+          "/final" -> "done"
+        end
+      end)
 
-        "/next" ->
-          {req,
-           Req.Response.new(
-             status: 302,
-             body: "",
-             headers: [{"location", "https://other.example/final"}]
-           )}
-
-        "/final" ->
-          {req, Req.Response.new(status: 200, body: "done")}
-      end
-    end
+    network =
+      StubNetwork.req_options(fn address, _left ->
+        send(owner, {:connect, address})
+        {:ok, port}
+      end)
 
     resolver = fn
       "example.com" -> [{93, 184, 216, 34}]
@@ -289,38 +277,32 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
 
     assert {:ok, prepared} =
              Requester.prepare(%{
-               url: "https://example.com/start",
+               url: "http://example.com/start",
                scope: scope,
                generation: generation,
                url_filter: AllowEverythingFilter,
                allow_private_hosts: false,
                allow_unpinned_transport: false,
-               dns_resolver: resolver
+               dns_resolver: resolver,
+               req_options: network
              })
-
-    prepared = %{
-      prepared
-      | request: Req.Request.put_option(prepared.request, :finch_request, stub_stream)
-    }
 
     assert {:ok, %Req.Response{status: 200, body: "done"} = response} =
              Requester.send(prepared, %{scope: scope, generation: generation})
 
-    assert_received {:hop, "https://example.com/start", [], "93.184.216.34",
-                     {"host", "example.com"}, nil}
+    assert_received {:connect, {93, 184, 216, 34}}
+    assert_received {:connect, {93, 184, 216, 35}}
+    assert_received {:hop, "/start", %{"host" => "example.com"} = start}
+    assert_received {:hop, "/next", %{"host" => "example.com", "cookie" => "sid=abc"}}
+    assert_received {:hop, "/final", %{"host" => "other.example"} = final}
+    refute is_map_key(start, "cookie") or is_map_key(final, "cookie")
 
-    assert_received {:hop, "https://example.com/next", [], "93.184.216.34",
-                     {"host", "example.com"}, {"cookie", "sid=abc"}}
+    assert Req.Response.get_private(response, :crawler_url) == "http://other.example/final"
 
-    assert_received {:hop, "https://other.example/final", [], "93.184.216.35",
-                     {"host", "other.example"}, nil}
-
-    assert Req.Response.get_private(response, :crawler_url) == "https://other.example/final"
-
-    assert StoreCookieHelpers.cookie_header(scope, "https://example.com/next", generation) ==
+    assert StoreCookieHelpers.cookie_header(scope, "http://example.com/next", generation) ==
              "sid=abc"
 
-    assert StoreCookieHelpers.cookie_header(scope, "https://93.184.216.34/next", generation) ==
+    assert StoreCookieHelpers.cookie_header(scope, "http://93.184.216.34/next", generation) ==
              nil
   end
 
@@ -460,5 +442,9 @@ defmodule Crawler.HTTP.SSRFPolicyTest do
     Enum.find_value(:sys.get_state(Pools).pools, fn {{_pool, options}, %{pool: pool}} ->
       if pool.tag == finch_req.pool_tag, do: options
     end)
+  end
+
+  defp moved(location, headers \\ "") do
+    {:raw, "HTTP/1.1 302 Found\r\nlocation: #{location}\r\n#{headers}content-length: 0\r\n\r\n"}
   end
 end

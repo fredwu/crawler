@@ -13,7 +13,7 @@ Pass options directly to `Crawler.crawl/2`, or configure application defaults un
 | `:interval` | `0` | Milliseconds between dispatches; `0` disables rate limiting. |
 | `:max_depths` | `3` | Maximum link depth to crawl. |
 | `:max_pages` | `:infinity` | Maximum number of pages in the scope. |
-| `:timeout` | `5_000` | HTTP receive timeout in milliseconds, or `:infinity`. It is also the limit to resolve the host and connect, unless `:req_options` or a modifier sets `connect_options: [timeout: ms]`. Not a full-fetch deadline; see `:attempt_timeout`. |
+| `:timeout` | `5_000` | HTTP receive timeout in milliseconds, or `:infinity`. It is also the limit to resolve the host with the system resolver and connect, unless `:req_options` or a modifier sets `connect_options: [timeout: ms]`. Not a full-fetch deadline; see `:attempt_timeout`. |
 | `:retries` | `2` | Extra attempts after a transient failure. See [Custom Modules](custom-modules.md#retrier). |
 | `:retry_base_delay` | `1_000` | Base backoff in milliseconds for the default retrier. |
 | `:store` | `nil` | `Crawler.Store` to retain page bodies, or a [custom module](custom-modules.md#custom-store). |
