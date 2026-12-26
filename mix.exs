@@ -46,6 +46,8 @@ defmodule Crawler.Mixfile do
   defp deps do
     [
       {:req, "~> 0.7.5"},
+      # `Crawler.HTTP.PooledRequest` uses hidden modules, so each new minor version needs a test.
+      {:finch, ">= 0.22.0 and < 0.26.0"},
       {:floki, "~> 0.38", only: [:dev, :test]},
       {:unicode_idna, "~> 0.2.0"},
       {:opq, "~> 4.0 and >= 4.0.5"},
