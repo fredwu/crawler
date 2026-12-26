@@ -121,12 +121,10 @@ defmodule Crawler.Fetcher do
       {:ok, %Req.Response{status: status, body: body} = response} when status in [200, 203] ->
         fetch_url_200(body || <<>>, response, opts)
 
-      {:ok, %Req.Response{status: status_code} = response}
-      when status_code in [408, 429] or status_code >= 500 ->
-        fetch_url_retryable(response, opts)
-
-      {:ok, %Req.Response{status: status_code}} ->
-        fetch_url_non_200(status_code, opts)
+      {:ok, %Req.Response{} = response} ->
+        if Retryable.transient?(response),
+          do: fetch_url_retryable(response, opts),
+          else: fetch_url_non_200(response.status, opts)
 
       {:error, {:encoding, encoding}} ->
         fetch_url_warn("unsupported content-encoding: #{encoding}", opts)

@@ -7,44 +7,56 @@ defmodule Crawler.Robots.Rules do
   alias Crawler.Robots.Directives
   alias Crawler.URL.Percent
 
-  @url_regex ~r/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>)]+/
+  # The rules of a group are one binary, so a process that reads them copies a
+  # reference, and a file of many short lines takes about as much memory as its text.
+  # Each rule is `<<allow, anchored, size::32, pattern::binary-size(size)>>`. A
+  # canonical pattern has no 0xFF byte, so that byte stands for its `*`.
+
   @token_regex ~r/[A-Za-z0-9_-]+/
+  @wildcard <<0xFF>>
 
   def allow_all, do: %{groups: [], sitemaps: []}
 
-  def disallow_all do
-    %{groups: [%{agents: ["*"], rules: [disallow: compile_rule("/")]}], sitemaps: []}
-  end
+  def disallow_all, do: parse("User-agent: *\nDisallow: /")
 
+  @doc "The parsed rules keep no part of `body` alive."
   def parse(body) when is_binary(body) do
-    {groups, current, sitemaps} =
-      body
-      |> strip_bom()
-      |> :binary.split(["\r\n", "\n", "\r"], [:global])
-      |> Enum.reduce({[], nil, []}, &parse_line/2)
-
+    line_end = :binary.compile_pattern(["\n", "\r"])
+    {groups, current, sitemaps} = parse_lines(strip_bom(body), 0, line_end, {[], nil, []})
     %{groups: push_group(groups, current), sitemaps: Enum.reverse(sitemaps)}
   end
 
-  def parse(_body), do: allow_all()
+  defp parse_lines(body, offset, line_end, acc) do
+    rest = byte_size(body) - offset
+
+    case :binary.match(body, line_end, scope: {offset, rest}) do
+      {at, 1} ->
+        acc = body |> binary_part(offset, at - offset) |> parse_line(acc)
+        parse_lines(body, at + 1, line_end, acc)
+
+      :nomatch ->
+        body |> binary_part(offset, rest) |> parse_line(acc)
+    end
+  end
 
   def allowed?(rules, url, user_agent), do: decide(agent_rules(rules, user_agent), url)
 
   @doc false
-  def agent_rules(rules, _user_agent) when is_list(rules), do: rules
-  def agent_rules(nil, _user_agent), do: []
+  def agent_rules(rules, _user_agent) when is_binary(rules), do: rules
 
   def agent_rules(rules, user_agent) do
     case rules do
       %{agents: %{^user_agent => matched}} -> matched
-      %{groups: groups} -> groups |> matching_groups(user_agent) |> Enum.flat_map(& &1.rules)
-      _ -> []
+      %{groups: groups} -> groups |> matching_groups(user_agent) |> join_rules()
     end
   end
 
   @doc "Precomputes the rules that apply to `user_agent`."
   def compile(rules, user_agent),
     do: Map.put(rules, :agents, %{user_agent => agent_rules(rules, user_agent)})
+
+  defp join_rules([%{rules: rules}]), do: rules
+  defp join_rules(groups), do: groups |> Enum.map(& &1.rules) |> IO.iodata_to_binary()
 
   defp matching_groups(groups, user_agent) do
     tokens = user_agent |> product_tokens() |> Enum.filter(&product_name?/1)
@@ -73,24 +85,23 @@ defmodule Crawler.Robots.Rules do
     tokens |> Enum.reverse() |> Enum.find(&(String.length(&1) == best))
   end
 
-  defp decide(rules, url) do
-    target = request_target(url)
+  defp decide(rules, url), do: decide(rules, request_target(url), -1, true)
 
-    matches =
-      for {kind, %{pieces: pieces, anchored?: anchored?, length: length}} <- rules,
-          matches_rule?(pieces, anchored?, target) do
-        {length, kind}
-      end
+  # The longest matching rule decides, and Allow wins between two of one length.
+  defp decide(<<>>, _target, _length, allowed?), do: allowed?
 
-    case matches do
-      [] ->
-        true
+  defp decide(
+         <<allow, anchored, size::32, pattern::binary-size(size), rest::binary>>,
+         target,
+         length,
+         allowed?
+       ) do
+    rule_length = size + anchored
+    decided? = rule_length < length or (rule_length == length and allowed?)
 
-      _ ->
-        best = matches |> Enum.map(&elem(&1, 0)) |> Enum.max()
-        winners = for {length, kind} <- matches, length == best, do: kind
-        :allow in winners
-    end
+    if decided? or not matches_rule?(pattern, anchored == 1, target),
+      do: decide(rest, target, length, allowed?),
+      else: decide(rest, target, rule_length, allow == 1)
   end
 
   defp request_target(url) do
@@ -108,46 +119,66 @@ defmodule Crawler.Robots.Rules do
     end
   end
 
-  defp compile_rule(pattern) do
-    {body, anchored?} =
-      if String.ends_with?(pattern, "$") do
-        {binary_part(pattern, 0, byte_size(pattern) - 1), true}
-      else
-        {pattern, false}
-      end
+  defp encode_rule(kind, pattern) do
+    size = byte_size(pattern)
 
-    pieces = body |> String.split("*") |> Enum.map(&canonical_piece/1)
-    stars = max(length(pieces) - 1, 0)
+    {pattern, anchored} =
+      if String.ends_with?(pattern, "$"),
+        do: {binary_part(pattern, 0, size - 1), 1},
+        else: {pattern, 0}
 
-    length =
-      Enum.reduce(pieces, stars, fn piece, total -> total + byte_size(piece) end) +
-        if(anchored?, do: 1, else: 0)
-
-    %{pieces: pieces, anchored?: anchored?, length: length}
+    pattern = canonical_pattern(pattern, 0, <<>>)
+    <<if(kind == :allow, do: 1, else: 0), anchored, byte_size(pattern)::32, pattern::binary>>
   end
 
-  defp matches_rule?([first | rest], anchored?, target) do
-    if String.starts_with?(target, first),
-      do: match_pieces(rest, target, byte_size(first), anchored?),
-      else: false
-  end
+  defp canonical_pattern(pattern, offset, acc) do
+    rest = byte_size(pattern) - offset
 
-  defp match_pieces([], target, offset, anchored?),
-    do: not anchored? or offset == byte_size(target)
+    case :binary.match(pattern, "*", scope: {offset, rest}) do
+      {at, 1} ->
+        piece = pattern |> binary_part(offset, at - offset) |> canonical_piece()
+        canonical_pattern(pattern, at + 1, <<acc::binary, piece::binary, @wildcard>>)
 
-  defp match_pieces([last], target, offset, true) do
-    byte_size(last) <= byte_size(target) - offset and String.ends_with?(target, last)
-  end
-
-  defp match_pieces(["" | rest], target, offset, anchored?),
-    do: match_pieces(rest, target, offset, anchored?)
-
-  defp match_pieces([piece | rest], target, offset, anchored?) do
-    case :binary.match(target, piece, scope: {offset, byte_size(target) - offset}) do
-      {at, size} -> match_pieces(rest, target, at + size, anchored?)
-      :nomatch -> false
+      :nomatch ->
+        piece = pattern |> binary_part(offset, rest) |> canonical_piece()
+        <<acc::binary, piece::binary>>
     end
   end
+
+  defp matches_rule?(pattern, anchored?, target) do
+    case :binary.split(pattern, @wildcard) do
+      [text] ->
+        text == target or (not anchored? and String.starts_with?(target, text))
+
+      [text, rest] ->
+        String.starts_with?(target, text) and
+          matches_rest?(rest, target, byte_size(text), anchored?)
+    end
+  end
+
+  defp matches_rest?(pattern, target, offset, anchored?) do
+    left = byte_size(target) - offset
+
+    case :binary.split(pattern, @wildcard) do
+      [text] when anchored? ->
+        byte_size(text) <= left and String.ends_with?(target, text)
+
+      [""] ->
+        true
+
+      ["", rest] ->
+        matches_rest?(rest, target, offset, anchored?)
+
+      [text | rest] ->
+        case {:binary.match(target, text, scope: {offset, left}), rest} do
+          {:nomatch, _rest} -> false
+          {_found, []} -> true
+          {{at, size}, [rest]} -> matches_rest?(rest, target, at + size, anchored?)
+        end
+    end
+  end
+
+  defp canonical_piece(""), do: ""
 
   defp canonical_piece(piece) do
     case String.split(piece, "?", parts: 2) do
@@ -157,11 +188,13 @@ defmodule Crawler.Robots.Rules do
   end
 
   defp compare_text(text, context) do
-    text
-    |> Percent.canonicalize(context)
-    |> String.replace("%2a", "*")
-    |> String.replace("%24", "$")
+    text |> Percent.canonicalize(context) |> decode_marks(<<>>)
   end
+
+  defp decode_marks(<<"%2a", rest::binary>>, acc), do: decode_marks(rest, <<acc::binary, "*">>)
+  defp decode_marks(<<"%24", rest::binary>>, acc), do: decode_marks(rest, <<acc::binary, "$">>)
+  defp decode_marks(<<byte, rest::binary>>, acc), do: decode_marks(rest, <<acc::binary, byte>>)
+  defp decode_marks(<<>>, acc), do: acc
 
   defp product_tokens(user_agent), do: Directives.product_tokens(user_agent)
 
@@ -176,10 +209,10 @@ defmodule Crawler.Robots.Rules do
       cleaned =
         if :binary.match(body, "://") == :nomatch,
           do: body,
-          else: Regex.replace(@url_regex, body, " ")
+          else: Regex.replace(Directives.url_regex(), body, " ")
 
       case Regex.run(@token_regex, cleaned) do
-        [token] -> String.downcase(token)
+        [token] -> String.downcase(token, :ascii)
         nil -> "*"
       end
     end
@@ -203,7 +236,7 @@ defmodule Crawler.Robots.Rules do
   end
 
   defp apply_directive({:sitemap, url}, {groups, current, sitemaps}) do
-    {groups, current, [url | sitemaps]}
+    {groups, current, [:binary.copy(url) | sitemaps]}
   end
 
   defp apply_directive(:skip, acc), do: acc
@@ -223,10 +256,10 @@ defmodule Crawler.Robots.Rules do
     {groups, add_directive(current, entry), sitemaps}
   end
 
-  defp new_group, do: %{agents: [], rules: [], has_rule?: false}
+  defp new_group, do: %{agents: [], rules: <<>>, has_rule?: false}
 
   defp push_group(groups, %{agents: agents, rules: rules}) when agents != [] do
-    [%{agents: Enum.reverse(agents), rules: Enum.reverse(rules)} | groups]
+    [%{agents: Enum.reverse(agents), rules: :binary.copy(rules)} | groups]
   end
 
   defp push_group(groups, _current), do: groups
@@ -236,7 +269,7 @@ defmodule Crawler.Robots.Rules do
   end
 
   defp add_directive(group, {:rule, kind, path}) do
-    %{group | rules: [{kind, compile_rule(path)} | group.rules], has_rule?: true}
+    %{group | rules: <<group.rules::binary, encode_rule(kind, path)::binary>>, has_rule?: true}
   end
 
   defp add_directive(group, :empty_rule) do
@@ -246,7 +279,7 @@ defmodule Crawler.Robots.Rules do
   defp directive(line) do
     case :binary.match(line, ":") do
       {at, 1} ->
-        name = line |> binary_part(0, at) |> String.trim() |> String.downcase()
+        name = line |> binary_part(0, at) |> String.trim() |> String.downcase(:ascii)
         value = line |> binary_part(at + 1, byte_size(line) - at - 1) |> String.trim()
         classify_directive(name, value)
 

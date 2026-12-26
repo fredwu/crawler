@@ -263,11 +263,10 @@ defmodule Crawler.Sitemap do
         when status in 200..299 and is_binary(body) ->
           {:ok, response}
 
-        {:ok, %{status: status} = response} when status in [408, 429] or status >= 500 ->
-          {:error, Retryable.new({:http_status, status}, response)}
-
-        {:ok, %{status: status}} ->
-          {:error, {:http_status, status}}
+        {:ok, %{status: status} = response} ->
+          if Retryable.transient?(response),
+            do: {:error, Retryable.new({:http_status, status}, response)},
+            else: {:error, {:http_status, status}}
 
         {:error, {:encoding, _name}} ->
           {:error, :unsupported_encoding}

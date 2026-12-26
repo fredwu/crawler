@@ -137,7 +137,7 @@ defmodule Crawler.RobotsFailureTest do
              Crawler.Execution.run(opts, fn owned ->
                before = run_receipts(run)
 
-               owned = Map.put(owned, :user_agent, String.duplicate("a", 20_000))
+               owned = Map.put(owned, :user_agent, String.duplicate("a", 100_000))
                result = Robots.parse_result("", owned)
 
                assert run_receipts(run) == before

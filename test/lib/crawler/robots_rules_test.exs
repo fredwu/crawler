@@ -432,6 +432,11 @@ defmodule Crawler.RobotsRulesTest do
            )
   end
 
+  test "a url in a user-agent begins with the first letter of its scheme" do
+    assert Robots.Directives.product_tokens("Bot/1 (9+http://site.test/path) x-y://z Last") ==
+             ["bot", "1", "9", "last"]
+  end
+
   test "words from a url in the user-agent comment do not select a group" do
     ua = Crawler.Options.assign_defaults(%{}).user_agent
     assert ua =~ "https://github.com/fredwu/crawler"

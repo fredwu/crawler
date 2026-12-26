@@ -70,8 +70,7 @@ defmodule Crawler.Store.Server.Cookies do
 
   def handle({:control_document, opts}, {worker, _}, state, _lease) do
     control_transition(state, opts, worker, fn record, scope ->
-      role = if opts[:robots_fetch], do: :robots, else: :sitemap
-      id = {role, Crawler.URL.canonical(opts.url)}
+      id = Crawler.URL.canonical(opts.url)
       documents = Map.get(record, :control_documents, MapSet.new())
 
       cond do

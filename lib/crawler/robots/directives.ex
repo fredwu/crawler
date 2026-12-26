@@ -4,8 +4,9 @@ defmodule Crawler.Robots.Directives do
   alias Crawler.Analysis.Budget
   alias Crawler.HTMLSpans
 
-  # Homepage URL words must not select a product group or agent directive.
-  @url ~r/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>)]+/
+  # Homepage URL words must not select a product group or agent directive. The search
+  # begins only where a word does, so it takes one pass over a long line of a remote file.
+  @url ~r/(?<![A-Za-z0-9+.-])[0-9+.-]*+\K[A-Za-z][A-Za-z0-9+.-]*+:\/\/[^\s<>)]+/
   @product ~r/[A-Za-z0-9_-]+/
 
   @doc "The tags are read one at a time, so they can be a stream."
@@ -19,6 +20,8 @@ defmodule Crawler.Robots.Directives do
       {:ok, blocked, budget}
     end
   end
+
+  def url_regex, do: @url
 
   def product_tokens(user_agent) do
     {:ok, tokens, _budget} = product_tokens_result(user_agent, Budget.unlimited())

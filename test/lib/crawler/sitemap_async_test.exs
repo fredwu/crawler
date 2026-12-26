@@ -70,7 +70,7 @@ defmodule Crawler.SitemapAsyncTest do
     end
 
     {:ok, opts} =
-      start_crawl(context.url <> "/start", options(context, max_control_documents: 4))
+      start_crawl(context.url <> "/start", options(context, max_control_documents: 3))
 
     await_idle(opts)
     assert Store.find_processed({context.url <> "/start", opts.scope})
@@ -78,7 +78,7 @@ defmodule Crawler.SitemapAsyncTest do
     assert_received {:control_requested, 1}
     assert_received {:control_requested, 2}
     refute_received {:control_requested, 3}
-    assert :sys.get_state(Store).scopes[opts.scope].control_documents == 4
+    assert :sys.get_state(Store).scopes[opts.scope].control_documents == 3
     assert Store.ops_count(opts.scope) == 1
   end
 

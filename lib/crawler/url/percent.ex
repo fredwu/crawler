@@ -3,11 +3,14 @@ defmodule Crawler.URL.Percent do
 
   defguardp is_hex(byte) when byte in ?0..?9 or byte in ?a..?f or byte in ?A..?F
 
+  # Most of a URL is made of these, and they always stay as they are.
+  defguardp is_plain(byte)
+            when byte in ?a..?z or byte in ?A..?Z or byte in ?0..?9 or byte in ~c"/-._~"
+
   @doc false
   def canonicalize(text, context) when is_binary(text) do
-    text
-    |> scan(context, <<>>, [])
-    |> IO.iodata_to_binary()
+    # A growing binary has room to spare, which a result that is kept must not keep.
+    text |> scan(context, <<>>, <<>>) |> :binary.copy()
   end
 
   def encode(text, context) when is_binary(text) and context in [:path, :query, :fragment] do
@@ -55,56 +58,54 @@ defmodule Crawler.URL.Percent do
     userinfo_bytes(rest, [acc, encoded])
   end
 
-  defp scan(<<>>, _context, pending, acc), do: [acc, flush(pending)]
+  defp scan(<<byte, rest::binary>>, context, <<>>, acc) when is_plain(byte),
+    do: scan(rest, context, <<>>, <<acc::binary, byte>>)
+
+  defp scan(<<>>, _context, pending, acc), do: emit(pending, acc)
 
   defp scan(<<"%", high, low, rest::binary>>, context, pending, acc)
        when is_hex(high) and is_hex(low) do
     byte = hex_byte(high, low)
 
     if preserve_escape?(byte, context) do
-      escaped = ["%", lower_hex_digit(high), lower_hex_digit(low)]
-      scan(rest, context, <<>>, [acc, flush(pending), escaped])
+      acc = emit(pending, acc)
+      acc = <<acc::binary, "%", lower_hex_digit(high), lower_hex_digit(low)>>
+      scan(rest, context, <<>>, acc)
     else
       scan(rest, context, <<pending::binary, byte>>, acc)
     end
   end
 
   defp scan(<<"%", rest::binary>>, context, pending, acc) when context in [:path, :query] do
-    scan(rest, context, <<>>, [acc, flush(pending), "%"])
+    scan(rest, context, <<>>, <<emit(pending, acc)::binary, "%">>)
   end
 
   defp scan(<<byte, rest::binary>>, context, pending, acc) when byte < 0x80 do
-    scan(rest, context, <<>>, [acc, flush(pending), raw_ascii(byte, context)])
+    acc = emit(pending, acc)
+    scan(rest, context, <<>>, <<acc::binary, raw_ascii(byte, context)::binary>>)
   end
 
   defp scan(binary, context, pending, acc) do
-    case take_utf8(binary) do
-      {:ok, char, rest} ->
-        scan(rest, context, <<>>, [acc, flush(pending), char])
-
-      :error ->
-        <<byte, rest::binary>> = binary
-        scan(rest, context, <<>>, [acc, flush(pending), percent(byte)])
-    end
+    {encoded, rest} = take_encoded(binary)
+    scan(rest, context, <<>>, <<emit(pending, acc)::binary, encoded::binary>>)
   end
-
-  defp flush(<<>>), do: []
-  defp flush(bytes), do: emit(bytes, [])
 
   defp emit(<<>>, acc), do: acc
 
   defp emit(<<byte, rest::binary>>, acc) when byte < 0x80 do
-    emit(rest, [acc, emit_ascii(byte)])
+    emit(rest, <<acc::binary, emit_ascii(byte)::binary>>)
   end
 
   defp emit(bytes, acc) do
-    case take_utf8(bytes) do
-      {:ok, char, rest} ->
-        emit(rest, [acc, char])
+    {encoded, rest} = take_encoded(bytes)
+    emit(rest, <<acc::binary, encoded::binary>>)
+  end
 
-      :error ->
-        <<byte, rest::binary>> = bytes
-        emit(rest, [acc, percent(byte)])
+  # A whole character stays as it is.
+  defp take_encoded(<<byte, rest::binary>> = bytes) do
+    case take_utf8(bytes) do
+      {:ok, char, rest} -> {char, rest}
+      :error -> {percent(byte), rest}
     end
   end
 

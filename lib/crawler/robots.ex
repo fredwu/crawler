@@ -2,6 +2,8 @@ defmodule Crawler.Robots do
   @moduledoc false
 
   alias Crawler.Fetcher.Requester
+  alias Crawler.Fetcher.Retrier
+  alias Crawler.Fetcher.Retryable
   alias Crawler.Robots.Rules
   alias Crawler.Site
   alias Crawler.Sitemap
@@ -9,6 +11,13 @@ defmodule Crawler.Robots do
   alias Crawler.Store.Retained
 
   @initial_body 65_536
+  # The response structure beyond its body bytes.
+  @response_overhead 16_384
+  # What a parse and its rules take at most. The worst files, of many short groups or
+  # one long name, take about 20 bytes for each byte of the file, and any file takes
+  # up to 33 KB more.
+  @parse_overhead 32_768
+  @parse_factor 32
   # A cached failure's map entry, expiry, and receipt records.
   @failure_overhead 1_024
 
@@ -43,11 +52,10 @@ defmodule Crawler.Robots do
 
     with :ok <- Crawler.Deadline.check(opts.crawler_deadline),
          true <- String.valid?(body) || {:error, :invalid_robots_encoding},
-         {:ok, lines} <- count_rule_lines(body, 0, 1, opts),
-         cost = 4096 + 32 * byte_size(body) + 8192 * lines,
+         cost = @parse_overhead + @parse_factor * byte_size(body),
          true <- cost <= opts.max_analysis_bytes || {:error, {:limit, :max_analysis_bytes}},
          {:ok, receipt} <- Store.reserve_resource(opts, :analysis, cost, store) do
-      rules = body |> Rules.parse() |> detach_rules() |> Rules.compile(opts[:user_agent])
+      rules = body |> Rules.parse() |> Rules.compile(opts[:user_agent])
 
       with {:ok, bytes} <- Retained.bytes(rules, cost),
            :ok <- Store.commit_resource(receipt, bytes) do
@@ -59,56 +67,6 @@ defmodule Crawler.Robots do
       end
     end
   end
-
-  defp count_rule_lines(body, offset, count, opts) do
-    remaining = byte_size(body) - offset
-
-    cond do
-      count > opts.max_control_entries ->
-        {:error, {:limit, :max_control_entries}}
-
-      true ->
-        find_rule_line(body, offset, count, opts, remaining)
-    end
-  end
-
-  defp find_rule_line(body, offset, count, opts, remaining) do
-    case :binary.match(body, ["\r", "\n"], scope: {offset, remaining}) do
-      :nomatch ->
-        if remaining <= opts.max_control_token_bytes,
-          do: {:ok, count},
-          else: {:error, {:limit, :max_control_token_bytes}}
-
-      {at, _} ->
-        count_next_rule_line(body, offset, count, opts, at)
-    end
-  end
-
-  defp count_next_rule_line(body, offset, count, opts, at) do
-    if at - offset > opts.max_control_token_bytes do
-      {:error, {:limit, :max_control_token_bytes}}
-    else
-      skip =
-        if :binary.at(body, at) == 13 and at + 1 < byte_size(body) and
-             :binary.at(body, at + 1) == 10,
-           do: 2,
-           else: 1
-
-      with :ok <- Crawler.Deadline.check(opts.crawler_deadline),
-           do: count_rule_lines(body, at + skip, count + 1, opts)
-    end
-  end
-
-  defp detach_rules(binary) when is_binary(binary), do: :binary.copy(binary)
-  defp detach_rules(list) when is_list(list), do: Enum.map(list, &detach_rules/1)
-
-  defp detach_rules(map) when is_map(map),
-    do: Map.new(map, fn {key, value} -> {key, detach_rules(value)} end)
-
-  defp detach_rules(tuple) when is_tuple(tuple),
-    do: tuple |> Tuple.to_list() |> Enum.map(&detach_rules/1) |> List.to_tuple()
-
-  defp detach_rules(term), do: term
 
   defp load(opts) do
     case Site.origin(opts[:url]) do
@@ -214,8 +172,10 @@ defmodule Crawler.Robots do
       else: :ok
   end
 
+  # The same retry policy as for pages and sitemaps. A 4xx answer that is left after
+  # the retries allows the origin, also a 408 or a 429.
   defp fetch(opts, origin) do
-    robots_opts =
+    opts =
       opts
       |> Map.put(:url, origin <> "/robots.txt")
       |> Map.put(:robots_fetch, true)
@@ -224,99 +184,95 @@ defmodule Crawler.Robots do
       |> Map.delete(:credentials)
       |> Map.delete(:page_open)
 
-    funded = min(opts.max_body, @initial_body)
+    retrier = opts[:retrier] || Retrier
 
-    # The body funds its credit as it arrives, like a page body; only the
-    # first bytes are reserved before the request.
-    with {:ok, response_receipt} <-
-           Store.reserve_resource(robots_opts, :response, funded + 16_384) do
-      result = fetch_with_receipt(robots_opts, opts, response_receipt, funded)
-      Store.release_resources(robots_opts, [response_receipt])
-      result
-    end
-  end
+    with {:ok, prepared} <- Requester.prepare(opts) do
+      case Retryable.unwrap(retrier.perform(fn -> attempt(prepared, opts) end, opts)) do
+        {:ok, %Req.Response{} = response} ->
+          result = cache_rules(response.body, opts)
+          receipt = Req.Response.get_private(response, :crawler_response_receipt)
+          Store.release_resources(opts, [receipt])
+          result
 
-  defp fetch_with_receipt(robots_opts, opts, response_receipt, funded) do
-    with :ok <- Store.account_control_document(robots_opts),
-         {:ok, prepared} <- Requester.prepare(robots_opts) do
-      context =
-        Map.merge(robots_opts, %{
-          control_accounting: true,
-          body_receipt: response_receipt,
-          body_funded: funded
-        })
+        {:error, {:http_status, status}} when status in 400..499 ->
+          cache_rules("", opts)
 
-      handle_fetch_result(
-        Requester.send_traced(prepared, context),
-        robots_opts,
-        opts,
-        response_receipt,
-        funded
-      )
-    end
-  end
+        {:error, {kind, _detail}}
+        when kind in [:http_status, :encoding, :redirect_rejected, :transport] ->
+          {:temporary, Rules.disallow_all()}
 
-  defp handle_fetch_result(
-         {{:ok, %{status: status, body: body} = response}, _transported?},
-         robots_opts,
-         opts,
-         response_receipt,
-         funded
-       ) do
-    capacity = Req.Response.get_private(response, :crawler_body_funded, funded) + 16_384
+        {:error, {:local, _reason}} ->
+          {:local, Rules.disallow_all()}
 
-    with {:ok, bytes} <- Retained.bytes({body, response.headers}, opts.max_body + 16_384),
-         :ok <- fit_receipt(robots_opts, response_receipt, capacity, bytes),
-         :ok <- Store.commit_resource(response_receipt, bytes) do
-      cond do
-        status in 200..299 and is_binary(body) -> cache_rules(body, robots_opts)
-        status in 400..499 -> cache_rules("", robots_opts)
-        true -> {:temporary, Rules.disallow_all()}
+        {:error, _reason} = error ->
+          error
+
+        # A custom retrier can return anything.
+        _other ->
+          {:local, Rules.disallow_all()}
       end
     end
   end
 
-  defp handle_fetch_result(
-         {{:error, {kind, _detail}} = error, _transported?},
-         _robots_opts,
-         _opts,
-         _response_receipt,
-         _funded
-       )
-       when kind in [:deadline, :limit],
-       do: error
+  # The body funds its credit as it arrives, like a page body; only the first bytes
+  # are reserved before the request. The rules are parsed from a body that is still
+  # funded, so only an attempt without one returns its credit here.
+  defp attempt(prepared, opts) do
+    funded = min(opts.max_body, @initial_body)
 
-  defp handle_fetch_result(
-         {{:error, :stale} = error, _transported?},
-         _robots_opts,
-         _opts,
-         _response_receipt,
-         _funded
-       ),
-       do: error
+    with {:ok, receipt} <-
+           Store.reserve_resource(opts, :response, funded + @response_overhead) do
+      context =
+        Map.merge(opts, %{
+          control_accounting: true,
+          body_statuses: 200..299,
+          body_receipt: receipt,
+          body_funded: funded
+        })
 
-  defp handle_fetch_result(
-         {{:error, reason}, transported?},
-         _robots_opts,
-         _opts,
-         _response_receipt,
-         _funded
-       ) do
-    remote? = remote?(reason, transported?)
-    {if(remote?, do: :temporary, else: :local), Rules.disallow_all()}
+      result =
+        with {:ok, response} <- answer(Requester.send_traced(prepared, context)),
+             :ok <- commit_response(opts, response, receipt, funded),
+             do: {:ok, Req.Response.put_private(response, :crawler_response_receipt, receipt)}
+
+      if not match?({:ok, _response}, result), do: Store.release_resources(opts, [receipt])
+      result
+    end
   end
 
-  # Failures that the origin or the path to it caused. A step can return the
-  # same exceptions as the adapter, without asking the origin.
-  defp remote?({:encoding, _name}, _transported?), do: true
-  defp remote?({:redirect_rejected, _url}, _transported?), do: true
+  defp answer({{:ok, %{status: status} = response}, _transported?}) do
+    cond do
+      status in 200..299 and is_binary(response.body) -> {:ok, response}
+      Retryable.transient?(response) -> {:error, Retryable.new({:http_status, status}, response)}
+      true -> {:error, {:http_status, status}}
+    end
+  end
 
-  defp remote?({:transport, %module{}}, transported?),
-    do:
-      transported? and
-        module in [Req.TransportError, Req.HTTPError, Req.TooManyRedirectsError]
+  # A step can return the same exceptions as the adapter, without asking the origin.
+  # So only what the origin or the path to it caused is retried, or kept for the origin.
+  defp answer({{:error, {:transport, %module{} = error} = reason}, true})
+       when module in [Req.TransportError, Req.HTTPError, Req.TooManyRedirectsError] do
+    if Retryable.transient?(error),
+      do: {:error, Retryable.new(reason, error)},
+      else: {:error, reason}
+  end
 
-  defp remote?(_reason, _transported?), do: false
+  defp answer({{:error, {kind, _detail}} = error, _transported?})
+       when kind in [:deadline, :limit, :encoding, :redirect_rejected],
+       do: error
+
+  defp answer({{:error, :stale} = error, _transported?}), do: error
+  defp answer({{:error, reason}, _transported?}), do: {:error, {:local, reason}}
+
+  defp commit_response(opts, response, receipt, funded) do
+    capacity = Req.Response.get_private(response, :crawler_body_funded, funded)
+    capacity = capacity + @response_overhead
+    limit = opts.max_body + @response_overhead
+
+    with {:ok, bytes} <- Retained.bytes({response.body, response.headers}, limit),
+         :ok <- fit_receipt(opts, receipt, capacity, bytes),
+         do: Store.commit_resource(receipt, bytes)
+  end
 
   defp fit_receipt(_opts, _receipt, capacity, bytes) when bytes <= capacity, do: :ok
 

@@ -200,7 +200,7 @@ defmodule Crawler.RobotsCrawlTest do
     assert {:ready, %{agents: %{^agent => matched}}} =
              get_in(:sys.get_state(Store).robots, [opts.scope, origin])
 
-    assert [disallow: %{pieces: ["/private"]}] = matched
+    assert byte_size(matched) < 64
 
     assert {:ready, ^matched} =
              Store.claim_robots(opts.scope, origin, opts.generation, opts.queue, agent, %{})
@@ -210,6 +210,65 @@ defmodule Crawler.RobotsCrawlTest do
 
     assert Robots.Rules.allowed?(matched, url, agent)
     refute Robots.Rules.allowed?(other, url, "Other/1")
+  end
+
+  test "crawls with different agents in one scope each obey their own group", context do
+    ReqTestSite.expect_once(context.site, "GET", "/robots.txt", fn conn ->
+      resp(conn, 200, """
+      User-agent: alpha
+      Disallow: /a
+
+      User-agent: beta
+      Disallow: /b
+
+      User-agent: *
+      Disallow: /
+      """)
+    end)
+
+    for path <- ["/start", "/a", "/b"],
+        do: ReqTestSite.stub(context.site, "GET", path, &html(&1, path))
+
+    alpha = crawl(context.url <> "/start", context, user_agent: "Alpha/1")
+    crawl(context.url <> "/a", context, scope: alpha.scope, user_agent: "Alpha/1")
+    crawl(context.url <> "/b", context, scope: alpha.scope, user_agent: "Beta/1")
+    refute Store.find({context.url <> "/a", alpha.scope})
+    refute Store.find({context.url <> "/b", alpha.scope})
+
+    crawl(context.url <> "/a", context, scope: alpha.scope, user_agent: "Beta/1")
+    crawl(context.url <> "/b", context, scope: alpha.scope, user_agent: "Alpha/1")
+    assert Store.find_processed({context.url <> "/a", alpha.scope})
+    assert Store.find_processed({context.url <> "/b", alpha.scope})
+  end
+
+  test "a page with assets on many origins is not limited", context do
+    urls = for index <- 1..140, do: "http://asset-#{index}.test/image.png"
+    page = Enum.map_join(urls, &~s(<img src="#{&1}">))
+
+    adapter = fn %{url: url} = request ->
+      {status, type, body} =
+        case url do
+          %{path: "/robots.txt"} -> {404, "text/html", "no file"}
+          %{path: "/image.png"} -> {200, "image/png", "png"}
+          _page -> {200, "text/html", page}
+        end
+
+      {request, Req.Response.new(status: status, headers: [{"content-type", type}], body: body)}
+    end
+
+    opts =
+      crawl("http://many-origins.test/page", context,
+        assets: ["images"],
+        workers: 4,
+        req_options: [adapter: adapter]
+      )
+
+    assert {:ok, %{state: :succeeded, reported_limit: nil}} = Crawler.run_status(opts)
+    for url <- urls, do: assert(Store.find_processed({url, opts.scope}))
+
+    counts = :sys.get_state(Store).scopes[opts.scope]
+    assert counts.control_documents == 0
+    assert counts.control_bytes == 141 * byte_size("no file")
   end
 
   test "a run deadline releases robots custody without removing completed pages", context do
@@ -576,112 +635,77 @@ defmodule Crawler.RobotsCrawlTest do
     assert state.scopes[opts.scope].control_bytes <= opts.max_control_bytes
   end
 
-  for {failure, reason} <- [
-        overflow: {:limit, :max_body},
-        expiry: {:deadline, :attempt}
-      ] do
-    test "a robots owner #{failure} reaches its waiting target", context do
-      scope = unique_scope("robots-waiter-#{unquote(failure)}")
-      observer = self()
-      calls = :counters.new(2, [:atomics])
-      origin = Crawler.Site.origin(context.url)
-      body = "User-agent: *\nAllow: /\n" <> String.duplicate("#", 2_000)
-      reason = unquote(Macro.escape(reason))
+  test "a robots owner overflow reaches its waiting target", context do
+    reason = {:limit, :max_body}
+    body = "User-agent: *\nAllow: /\n" <> String.duplicate("#", 2_000)
+    calls = held_robots(context, fn conn -> resp(conn, 200, body) end)
+    {first, second, handler} = waiting_pair(context, max_body: 1_000)
+    origin = Crawler.Site.origin(context.url)
+    send(handler, :release_robots_response)
 
-      ReqTestSite.expect_once(context.site, "GET", "/robots.txt", fn conn ->
-        :counters.add(calls, 1, 1)
-        send(observer, {:robots_response_held, self()})
+    wait(fn ->
+      for opts <- [first, second] do
+        assert %{status: :limited, reason: ^reason} =
+                 StoreInspection.target_outcome(opts.target_handle)
 
-        receive do
-          :release_robots_response -> resp(conn, 200, body)
-        end
-      end)
-
-      for path <- ["/robots-owner", "/robots-waiter"] do
-        ReqTestSite.stub(context.site, "GET", path, fn conn ->
-          :counters.add(calls, 2, 1)
-          html(conn, "root must stay unfetched")
-        end)
+        assert {:ok,
+                %{
+                  state: :limited,
+                  root_status: :limited,
+                  reported_limit: ^reason,
+                  reason: ^reason,
+                  terminal?: true,
+                  pending: 0,
+                  inflight: 0
+                }} = Crawler.run_status(opts)
       end
+    end)
 
-      assert {:ok, first} =
-               start_crawl(context.url <> "/robots-owner",
-                 scope: scope,
-                 workers: 2,
-                 store: Store,
-                 retries: 0,
-                 respect_robots: true,
-                 max_body: 1_000,
-                 max_control_bytes: 16_384,
-                 max_analysis_bytes: 2_097_152,
-                 attempt_timeout: if(unquote(failure) == :expiry, do: @expiry, else: 2_000),
-                 run_timeout: 10_000,
-                 req_options: context.req_options
-               )
+    assert :counters.get(calls, 1) == 1
+    assert Store.ops_count(first.scope) == 0
+    refute Store.find({first.url, first.scope})
+    refute Store.find({second.url, first.scope})
+    assert_robots_failure_cleanup(first, origin)
+  end
 
-      assert_receive {:robots_response_held, handler}
-      on_exit(fn -> send(handler, :release_robots_response) end)
+  test "a page that waits asks for robots itself when the attempt of the owner ends", context do
+    calls =
+      held_robots(context, fn conn -> resp(conn, 200, "User-agent: *\nDisallow: /none\n") end)
 
-      assert {:loading, _, owner, queue, []} =
-               get_in(:sys.get_state(Store).robots, [scope, origin])
+    {first, second, _handler} =
+      waiting_pair(context, [attempt_timeout: @expiry], attempt_timeout: 30_000)
 
-      monitor = Process.monitor(owner)
+    assert_receive {:robots_response_held, next}, 5_000
+    on_exit(fn -> send(next, :release_robots_response) end)
 
-      assert {:ok, second} =
-               start_crawl(
-                 context.url <> "/robots-waiter",
-                 Map.put(first, :attempt_timeout, 5_000)
-               )
+    wait(fn ->
+      assert %{status: :limited, reason: {:deadline, :attempt}} =
+               StoreInspection.target_outcome(first.target_handle)
+    end)
 
-      assert second.generation === first.generation
-      assert second.queue === queue
-      refute second.target_handle === first.target_handle
+    send(next, :release_robots_response)
+    wait(fn -> assert Store.find_processed({second.url, second.scope}) end)
+    assert :counters.get(calls, 1) == 2
+    refute Store.find({first.url, first.scope})
+  end
 
-      waiter_deadline =
-        wait(fn ->
-          state = :sys.get_state(Store)
+  test "a page that waits for a slow robots file ends at its own deadline", context do
+    calls =
+      held_robots(context, fn conn -> resp(conn, 200, "User-agent: *\nDisallow: /none\n") end)
 
-          assert {:loading, _, ^owner, ^queue, [{{waiter, _}, ^queue, _agent}]} =
-                   get_in(state.robots, [scope, origin])
+    {first, second, handler} =
+      waiting_pair(context, [attempt_timeout: 30_000], attempt_timeout: @expiry)
 
-          owner_lease = Map.fetch!(state.execution_workers, owner)
-          waiter_lease = Map.fetch!(state.execution_workers, waiter)
-          owner_deadline = state.executions[owner_lease].deadline
-          waiter_deadline = state.executions[waiter_lease].deadline
-          assert owner_deadline.at < waiter_deadline.at
-          assert Crawler.Deadline.check(owner_deadline) == :ok
-          waiter_deadline
-        end)
+    wait(fn ->
+      assert %{status: :limited, reason: {:deadline, :attempt}} =
+               StoreInspection.target_outcome(second.target_handle)
+    end)
 
-      if unquote(failure) == :overflow, do: send(handler, :release_robots_response)
-      assert_receive {:DOWN, ^monitor, :process, ^owner, _}, 5_000
-
-      wait(fn ->
-        for opts <- [first, second] do
-          assert %{status: :limited, reason: ^reason} =
-                   StoreInspection.target_outcome(opts.target_handle)
-
-          assert {:ok,
-                  %{
-                    state: :limited,
-                    root_status: :limited,
-                    reported_limit: ^reason,
-                    reason: ^reason,
-                    terminal?: true,
-                    pending: 0,
-                    inflight: 0
-                  }} = Crawler.run_status(opts)
-        end
-      end)
-
-      assert Crawler.Deadline.check(waiter_deadline) == :ok
-      assert :counters.get(calls, 1) == 1
-      assert :counters.get(calls, 2) == 0
-      assert Store.ops_count(scope) == 0
-      refute Store.find({first.url, scope})
-      refute Store.find({second.url, scope})
-      assert_robots_failure_cleanup(first, origin)
-    end
+    assert {:loading, _, _, _, _} = robots_entry(first)
+    send(handler, :release_robots_response)
+    wait(fn -> assert Store.find_processed({first.url, first.scope}) end)
+    assert :counters.get(calls, 1) == 1
+    refute Store.find({second.url, second.scope})
   end
 
   test "a gzip sitemap above the body cap is not a page", context do
@@ -966,6 +990,57 @@ defmodule Crawler.RobotsCrawlTest do
                {record.opts.scope, record.opts.generation} == run
              end)
     end)
+  end
+
+  # The robots file answers each request when the test says so.
+  defp held_robots(context, answer) do
+    observer = self()
+    calls = :counters.new(1, [:atomics])
+
+    ReqTestSite.stub(context.site, "GET", "/robots.txt", fn conn ->
+      :counters.add(calls, 1, 1)
+      send(observer, {:robots_response_held, self()})
+      receive do: (:release_robots_response -> answer.(conn))
+    end)
+
+    for path <- ["/robots-owner", "/robots-waiter"] do
+      ReqTestSite.stub(context.site, "GET", path, &html(&1, "page"))
+    end
+
+    calls
+  end
+
+  # A page that fetches the robots file, and one of the same run that waits for it.
+  defp waiting_pair(context, owner, waiter \\ []) do
+    opts = [
+      scope: unique_scope("robots-waiter"),
+      workers: 2,
+      store: Store,
+      retries: 0,
+      attempt_timeout: 30_000,
+      req_options: context.req_options
+    ]
+
+    assert {:ok, first} =
+             start_crawl(context.url <> "/robots-owner", Keyword.merge(opts, owner))
+
+    assert_receive {:robots_response_held, handler}, 5_000
+    on_exit(fn -> send(handler, :release_robots_response) end)
+    assert {:loading, _, _, _, []} = robots_entry(first)
+
+    assert {:ok, second} =
+             start_crawl(context.url <> "/robots-waiter", Map.merge(first, Map.new(waiter)))
+
+    assert second.generation === first.generation
+    assert second.queue === first.queue
+    refute second.target_handle === first.target_handle
+
+    wait(fn -> assert {:loading, _, _, _, [_waiter]} = robots_entry(first) end)
+    {first, second, handler}
+  end
+
+  defp robots_entry(opts) do
+    get_in(:sys.get_state(Store).robots, [opts.scope, Crawler.Site.origin(opts.url)])
   end
 
   defp waiting_robots?(scope, origin) do

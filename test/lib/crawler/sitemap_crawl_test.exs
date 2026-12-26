@@ -580,10 +580,10 @@ defmodule Crawler.SitemapCrawlTest do
       ReqTestSite.expect_once(context.site, "GET", "/page-#{index}", &html(&1, "page"))
     end
 
-    opts = crawl("#{context.url}/start", context, max_pages: max_pages, max_control_documents: 5)
+    opts = crawl("#{context.url}/start", context, max_pages: max_pages, max_control_documents: 4)
 
     assert Store.ops_count(opts.scope) == max_pages
-    assert :sys.get_state(Store).scopes[opts.scope].control_documents == 5
+    assert :sys.get_state(Store).scopes[opts.scope].control_documents == 4
 
     assert :sys.get_state(Store).scopes[opts.scope].reported_limit ==
              {:limit, :max_control_documents}

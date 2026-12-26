@@ -466,21 +466,16 @@ defmodule Crawler.Store.ControlTest do
     assert Process.alive?(context.queue)
   end
 
-  test "control document accounting distinguishes inline roles and repeats once" do
+  test "control document accounting counts each sitemap once" do
     scope = make_ref()
     on_exit(fn -> Store.dispose_scope(scope) end)
 
     assert :ok =
              Crawler.Execution.run(
-               %{scope: scope, url: "https://control.test/feed", max_control_documents: 2},
+               %{scope: scope, url: "https://control.test/feed", max_control_documents: 1},
                fn opts ->
                  assert :ok = Store.account_control_document(opts)
                  assert :ok = Store.account_control_document(opts)
-
-                 robots =
-                   Map.put(%{opts | url: "https://control.test/robots.txt"}, :robots_fetch, true)
-
-                 assert :ok = Store.account_control_document(robots)
 
                  assert {:error, {:limit, :max_control_documents}} =
                           Store.account_control_document(%{
@@ -492,6 +487,6 @@ defmodule Crawler.Store.ControlTest do
                end
              )
 
-    assert :sys.get_state(Store).scopes[scope].control_documents == 2
+    assert :sys.get_state(Store).scopes[scope].control_documents == 1
   end
 end

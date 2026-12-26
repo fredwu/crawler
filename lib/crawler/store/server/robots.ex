@@ -205,6 +205,9 @@ defmodule Crawler.Store.Server.Robots do
     end
   end
 
+  # The attempt of the owner ended, not the attempts of those that wait for it.
+  defp robots_reply({:error, {:deadline, :attempt}}), do: :retry
+
   defp robots_reply({:error, reason} = error) do
     if Crawler.Store.RunStatus.limit_reason(reason),
       do: error,
@@ -220,7 +223,7 @@ defmodule Crawler.Store.Server.Robots do
          true <- State.generation(state, opts.scope) === opts.generation,
          true <- Map.has_key?(state.scopes[opts.scope].work, opts.queue) do
       {waiters, state} = State.forget_robots_owner(state, opts.scope, worker, opts.queue)
-      reply_robots(waiters, result)
+      reply_robots(waiters, robots_reply(result))
       state
     else
       _ -> state
