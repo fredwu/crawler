@@ -232,8 +232,7 @@ defmodule Crawler do
   A scope with no remaining work reports `false` even when its queue still
   holds another scope's work. Pages this scope has queued still count until
   their workers finish and the run settles, so `run_status/1` is then terminal.
-  A paused or stopped crawl, and one that its run deadline or a limit of the whole run
-  ended, reports `false`.
+  A paused or stopped crawl, and one that its run deadline ended, reports `false`.
   """
   def running?(opts) do
     opts = Enum.into(opts, %{})

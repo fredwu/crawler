@@ -27,7 +27,7 @@ All later errors, such as a `404`, a `robots.txt` rule, a URL filter, or a faile
 
 ### Checking progress and outcomes
 
-`Crawler.running?(opts)` tells whether the crawl still has work. `false` does not mean success, and a paused crawl also returns `false`. A crawl that its run deadline or a limit of the whole run ended returns `false` at once, although work that has started can still end.
+`Crawler.running?(opts)` tells whether the crawl still has work. `false` does not mean success, and a paused crawl also returns `false`. A crawl that its run deadline ended returns `false` at once, although work that has started can still end.
 
 For the outcome, call `Crawler.run_status(opts)`. It returns `{:ok, status}`, or `{:error, :stale}` when `opts` belongs to a stopped or replaced run.
 
@@ -39,7 +39,7 @@ For the outcome, call `Crawler.run_status(opts)`. It returns `{:ok, status}`, or
 | `:reported_limit` | The first `{:limit, key}` or `{:deadline, kind}` of the run, or `nil`. |
 | `:running?` | `true` while the run has work and is not paused. |
 | `:paused?` | `true` while the queue is paused. |
-| `:terminal?` | `true` when all work of the run has ended. A run deadline, or a limit of the whole run, sets `:state` to `:limited` before that. |
+| `:terminal?` | `true` when all work of the run has ended. A run deadline sets `:state` to `:limited` before that. |
 | `:pending` | Number of jobs that wait. |
 | `:inflight` | Number of jobs that run. |
 
