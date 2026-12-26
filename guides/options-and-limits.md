@@ -16,7 +16,7 @@ Pass options directly to `Crawler.crawl/2`, or configure application defaults un
 | `:timeout` | `5_000` | HTTP receive timeout in milliseconds, or `:infinity`. It is also the limit to resolve the host and connect, unless `:req_options` or a modifier sets `connect_options: [timeout: ms]`. Not a full-fetch deadline; see `:attempt_timeout`. |
 | `:retries` | `2` | Extra attempts after a transient failure. See [Custom Modules](custom-modules.md#retrier). |
 | `:retry_base_delay` | `1_000` | Base backoff in milliseconds for the default retrier. |
-| `:store` | `nil` | `Crawler.Store` to retain page bodies, or a custom module implementing `add_page_data/3`. |
+| `:store` | `nil` | `Crawler.Store` to retain page bodies, or a [custom module](custom-modules.md#custom-store). |
 | `:force` | `false` | Reset the scope before a root crawl: remove its pages, counters, and cookies, and start a new run deadline. |
 | `:scope` | unique per crawl | Seen URLs, cookies, and `:max_pages` belong to one scope. Pass the same scope to share them across crawls. |
 | `:user_agent` | `"Crawler/<version> (https://github.com/fredwu/crawler)"` | `User-Agent` header. Its product token selects the `robots.txt` group. |

@@ -6,7 +6,7 @@ Crawler enforces network safety by default across pages, redirects, subresources
 
 ### Private-host blocking (`:allow_private_hosts`)
 
-`:allow_private_hosts` defaults to `false`. Unless explicitly enabled, Crawler rejects any URL or resolved address targeting a non-global host with `{:error, {:ssrf_blocked, target}}`:
+`:allow_private_hosts` defaults to `false`. Unless explicitly enabled, Crawler blocks each request to a non-global host with the reason `{:ssrf_blocked, target}`. [Running Crawls](running-crawls.md#blocked-addresses) describes how a crawl reports it. Blocked are:
 
 - Local hostnames: `localhost`, `*.localhost`, and `*.local`
 - Loopback: `127.0.0.0/8` and `::1`
@@ -25,7 +25,7 @@ Set `allow_private_hosts: true` only when intentionally crawling local or privat
 
 When both `:allow_private_hosts` and `:allow_unpinned_transport` are `false`, Crawler resolves DNS at the Finch transport boundary before opening a socket:
 
-- If **any** returned address is non-global, the request is rejected with `{:error, {:ssrf_blocked, host}}`.
+- If **any** returned address is non-global, the request is blocked with the reason `{:ssrf_blocked, host}`.
 - Otherwise, Crawler pins the socket connection directly to a validated IP address while preserving the original `Host` header and TLS SNI `hostname`. This prevents DNS rebinding between validation and connection.
 - If an address does not accept a connection, Crawler tries the next one (at most eight) within the same connect limit. After a connection was made, a failure never moves the request to another address.
 - A name that does not exist fails with the transport reason `:nxdomain`, which is final. An empty answer or a resolver failure (`:dns_failure`) and a lookup that takes too long (`:dns_timeout`) are transient, so the default retrier tries them again.
@@ -83,6 +83,7 @@ Each crawl scope maintains an isolated cookie jar governed by browser rules:
 - Accepts any cookie name of printable ASCII characters, such as `cart[0]`.
 - Rebuilds the `Cookie` header from the live jar on every redirect hop.
 - Resetting a scope with `force: true` clears its cookie jar.
+- Does not send a cookie whose value has bytes outside ASCII, such as `city=Zürich`, because the HTTP/1 client cannot send them. The cookie still replaces or deletes an earlier one with its name.
 
 ### Seed-origin isolation of caller data
 
@@ -115,4 +116,4 @@ The redacted `outcome` map contains `:status` (`:ok` or `:limited`), `:processed
 Crawler follows up to 5 redirects per request. Every redirect hop must pass the URL filter, robots policy, and network safety checks before being fetched.
 
 - Pass `req_options: [redirect: false]` to return redirect responses instead of following them.
-- Passing `:follow_redirects` in `:req_options` returns `{:error, {:request_preparation, :unsupported_follow_redirects}}` from `Crawler.crawl/2` (and raises `ArgumentError` on direct low-level request helpers); use `:redirect`.
+- Passing `:follow_redirects` in `:req_options` returns `{:error, {:request_preparation, :unsupported_follow_redirects}}` from `Crawler.crawl/2`; use `:redirect`.
