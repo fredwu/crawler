@@ -44,9 +44,6 @@ defmodule Crawler.CookiesTest do
     assert cookie_entries(store_cookies([], "http://example.com/a", ["id=1; Domain=evil.com"])) ==
              []
 
-    assert cookie_entries(store_cookies([], "http://127.0.0.1/a", ["id=1; Domain=127.0.0.1"])) ==
-             []
-
     assert cookie_header(store_cookies([], "http://127.0.0.1/a", ["id=1"]), "http://127.0.0.1/b") ==
              "id=1"
   end
@@ -220,21 +217,53 @@ defmodule Crawler.CookiesTest do
     assert cookie_header(jar, "http://example.com/b") == "id=1"
   end
 
-  test "a domain attribute on an address is rejected after trailing dots are removed" do
-    assert cookie_entries(store_cookies([], "http://127.0.0.1../a", ["id=1; Domain=127.0.0.1"])) ==
-             []
+  test "a domain attribute that names the address of the host keeps the cookie on that host" do
+    for {host, domain} <- [
+          {"127.0.0.1", "127.0.0.1"},
+          {"127.0.0.1..", "127.0.0.1"},
+          {"127.0.0.1..", "127.0.0.1."},
+          {"[::1]", "[::1]"},
+          {"[::1]", "::1"}
+        ] do
+      jar = store_cookies([], "http://#{host}/a", ["id=1; Domain=#{domain}"])
 
-    assert cookie_entries(store_cookies([], "http://127.0.0.1../a", ["id=1; Domain=127.0.0.1."])) ==
-             []
+      assert [%{host_only?: true}] = cookie_entries(jar)
+      assert cookie_header(jar, "http://#{host}/b") == "id=1"
+      assert cookie_header(jar, "http://evil.127.0.0.1/a") == nil
+    end
 
-    assert cookie_entries(
-             store_cookies([], "http://evil.127.0.0.1/a", ["id=1; Domain=127.0.0.1"])
-           ) == []
+    for {host, domain} <- [
+          {"evil.127.0.0.1", "127.0.0.1"},
+          {"127.0.0.1", "127.0.0.2"},
+          {"127.0.0.1", "0.0.1"},
+          {"127.0.0.1", "example.com"}
+        ] do
+      assert cookie_entries(store_cookies([], "http://#{host}/a", ["id=1; Domain=#{domain}"])) ==
+               []
+    end
+  end
 
-    host_only = store_cookies([], "http://127.0.0.1../a", ["id=1"])
-    assert [%{domain: "127.0.0.1", host_only?: true}] = cookie_entries(host_only)
-    assert cookie_header(host_only, "http://127.0.0.1../b") == "id=1"
-    assert cookie_header(host_only, "http://evil.127.0.0.1/a") == nil
+  test "an empty domain attribute is ignored" do
+    for attribute <- ["Domain=", "Domain= ", "Domain", "Domain=."] do
+      jar = store_cookies([], "http://example.com/a", ["id=1; #{attribute}"])
+
+      assert [%{domain: "example.com", host_only?: true}] = cookie_entries(jar)
+      assert cookie_header(jar, "http://example.com/b") == "id=1"
+      assert cookie_header(jar, "http://www.example.com/b") == nil
+    end
+
+    shared = store_cookies([], "http://example.com/a", ["id=1; Domain=example.com; Domain="])
+    assert cookie_header(shared, "http://www.example.com/b") == "id=1"
+  end
+
+  test "a domain attribute that names the public suffix of the host keeps the cookie on that host" do
+    for host <- ["github.io", "com", "s3.amazonaws.com"], domain <- [host, "." <> host] do
+      jar = store_cookies([], "http://#{host}/a", ["id=1; Domain=#{domain}"])
+
+      assert [%{domain: ^host, host_only?: true}] = cookie_entries(jar)
+      assert cookie_header(jar, "http://#{host}/b") == "id=1"
+      assert cookie_header(jar, "http://a.#{host}/b") == nil
+    end
   end
 
   test "a trailing-dot host-only cookie is replaced on the bare host" do
@@ -681,7 +710,25 @@ defmodule Crawler.CookiesTest do
     refute Cookies.request_navigation?(%{html_tag: "a", reference_tag: "a", page_open: false})
   end
 
-  test "set-cookie rejects control bytes and invalid rfc 6265 token bytes" do
+  test "set-cookie accepts a name with any visible character" do
+    url = "https://example.com/"
+
+    for name <- [
+          "cart[0]",
+          "a b",
+          "a:b",
+          "a/b",
+          "a(b)",
+          ~s(a"b),
+          "a@b",
+          "a,b",
+          "{a}?<b>\\"
+        ] do
+      assert cookie_header(store_cookies([], url, ["#{name}=1"]), url) == "#{name}=1"
+    end
+  end
+
+  test "set-cookie rejects control bytes and a name that a request cannot carry" do
     url = "https://example.com/"
 
     invalid_headers = [
@@ -691,13 +738,7 @@ defmodule Crawler.CookiesTest do
       "id\x1f=1",
       "id\x7f=1",
       "id\t=1",
-      "bad name=1",
-      "bad:name=1",
-      "bad/name=1",
-      "bad(name)=1",
-      ~s(bad"name=1),
-      "bad@name=1",
-      "bad,name=1",
+      "=1",
       "café=1",
       <<0xFF, "=1">>,
       "id=1\r\nX-Injected: 1",

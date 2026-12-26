@@ -11,7 +11,6 @@ defmodule Crawler.Cookies do
   @day_regex ~r/^(\d{1,2})(?:\D.*)?$/
   @year_regex ~r/^(\d{2,4})(?:\D.*)?$/
   @max_expires_at DateTime.new!(~D[9999-12-31], ~T[23:59:59], "Etc/UTC")
-  @token_chars ~c"!#$%&'*+-.^_`|~"
 
   # Limits apply to each scope jar. Capacity eviction removes the oldest-created
   # identity; replacement retains its creation order. Serialized cookie bytes
@@ -274,29 +273,27 @@ defmodule Crawler.Cookies do
   end
 
   defp domain(attrs, host) do
-    case Map.get(attrs, "domain") do
-      nil ->
-        {host, true}
+    domain = Map.get(attrs, "domain", ".")
 
-      domain when is_binary(domain) ->
-        stored = stored_domain(domain)
-        # Trailing dots and IDNA are folded before the address check.
-        ascii = PublicSuffix.normalize(stored)
-        host = PublicSuffix.normalize(host)
+    # A URL has an IPv6 address in brackets.
+    if domain in [".", "[#{host}]"], do: {host, true}, else: named_domain(domain, host)
+  end
 
-        cond do
-          stored == "" or ascii == "" -> :reject
-          not String.valid?(ascii) -> :reject
-          # An empty label is not a registrable name. co..uk must not bypass co.uk.
-          String.contains?(ascii, "..") -> :reject
-          ip?(host) or ip?(ascii) -> :reject
-          not domain_match_normalized?(host, ascii) -> :reject
-          PublicSuffix.public_suffix?(ascii) -> :reject
-          true -> {stored, false}
-        end
+  defp named_domain(domain, host) do
+    stored = stored_domain(domain)
+    # Trailing dots and IDNA are folded before the address check.
+    ascii = PublicSuffix.normalize(stored)
+    normalized = PublicSuffix.normalize(host)
 
-      _ ->
-        :reject
+    cond do
+      ascii == "" or not String.valid?(ascii) -> :reject
+      # An empty label is not a registrable name. co..uk must not bypass co.uk.
+      String.contains?(ascii, "..") -> :reject
+      not domain_match_normalized?(normalized, ascii) -> :reject
+      # Hosts below an address or a public suffix belong to others.
+      not (ip?(normalized) or ip?(ascii) or PublicSuffix.public_suffix?(ascii)) -> {stored, false}
+      normalized == ascii -> {host, true}
+      true -> :reject
     end
   end
 
@@ -497,7 +494,7 @@ defmodule Crawler.Cookies do
   end
 
   defp named_cookie(name, value, attrs) do
-    if valid_cookie_name?(name) and no_ctl_bytes?(value) do
+    if name =~ ~r/\A[\x20-\x7E]+\z/ and no_ctl_bytes?(value) do
       {:ok, name, value, attributes(attrs)}
     else
       :error
@@ -519,28 +516,20 @@ defmodule Crawler.Cookies do
     end
   end
 
-  defp valid_cookie_name?(<<>>), do: false
-  defp valid_cookie_name?(name), do: token_bytes?(name)
-
-  defp token_bytes?(<<>>), do: true
-
-  defp token_bytes?(<<byte, rest::binary>>)
-       when byte in ?0..?9 or byte in ?A..?Z or byte in ?a..?z or byte in @token_chars,
-       do: token_bytes?(rest)
-
-  defp token_bytes?(_binary), do: false
-
   defp no_ctl_bytes?(<<byte, _rest::binary>>) when byte <= 0x1F or byte == 0x7F, do: false
   defp no_ctl_bytes?(<<_byte, rest::binary>>), do: no_ctl_bytes?(rest)
   defp no_ctl_bytes?(<<>>), do: true
 
   defp attributes(segments) do
-    Map.new(segments, fn segment ->
+    segments
+    |> Enum.map(fn segment ->
       case String.split(String.trim(segment), "=", parts: 2) do
         [name, value] -> {name |> String.trim() |> String.downcase(), String.trim(value)}
         [name] -> {name |> String.trim() |> String.downcase(), true}
       end
     end)
+    |> Enum.reject(&(&1 in [{"domain", ""}, {"domain", true}]))
+    |> Map.new()
   end
 
   defp pairs(header) do
