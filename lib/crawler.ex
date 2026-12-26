@@ -100,6 +100,11 @@ defmodule Crawler do
   the configured worker count and rate limit, launching
   `Crawler.Dispatcher.Worker` which calls `Crawler.crawl_now/1`.
 
+  Returns `{:ok, opts}` when the starting URL is accepted, before it is fetched, and
+  `{:error, reason}` when it is not. Raises `ArgumentError` for an option with an invalid
+  value. Errors of the fetch are in `run_status/1`. See
+  [Running Crawls](running-crawls.html#what-crawler-crawl-2-returns) for each error.
+
   Copying crawl options into a different scope acquires authority for that
   scope. A stale token for the same scope stays stale unless `:force` resets it.
 
@@ -226,7 +231,9 @@ defmodule Crawler do
 
   A scope with no remaining work reports `false` even when its queue still
   holds another scope's work. Pages this scope has queued still count until
-  their workers finish. A paused or stopped crawl reports `false`.
+  their workers finish and the run settles, so `run_status/1` is then terminal.
+  A paused or stopped crawl, and one that its run deadline or a limit of the whole run
+  ended, reports `false`.
   """
   def running?(opts) do
     opts = Enum.into(opts, %{})
@@ -253,6 +260,8 @@ defmodule Crawler do
 
   Paused work is not terminal and reports `:running?` as false. A disposed or
   replaced generation, or a target from another run, returns `{:error, :stale}`.
+  See [Running Crawls](running-crawls.html#checking-progress-and-outcomes) for the
+  fields.
   Use `export_status/1` separately to distinguish archive publication states.
   """
   def run_status(opts) do

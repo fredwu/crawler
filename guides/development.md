@@ -31,7 +31,7 @@ done
 
 ## CI workflow
 
-GitHub Actions defines five job groups:
+GitHub Actions defines these jobs:
 
 - **`static`**: compiles `dev` with `--warnings-as-errors`, checks `mix format --check-formatted`, runs Recode via `mix run --no-start .github/recode.exs`, verifies zero `mix xref` cycles and zero `compile-connected` edges, and builds docs with `mix docs --warnings-as-errors`.
 - **`dialyzer`**: runs `mix dialyzer` with cached PLTs.
@@ -45,7 +45,7 @@ Tests run offline using [Req.Test](https://hexdocs.pm/req/Req.Test.html) through
 
 - Use `Crawler.TestCase` for HTTP fixtures and clean lifecycle helpers.
 - Start crawls with `start_crawl/2` so queues and resources are cleaned up automatically when the test exits.
-- Wait for completion with `await_idle/1` before asserting final crawl state or archive output.
+- Wait for completion with `await_idle/1` before asserting final crawl state. For an archive, wait for the state of `Crawler.export_status/1`.
 - Isolate concurrent tests with `unique_scope/1` and distinct temporary destination paths for saved files.
 
 ## License

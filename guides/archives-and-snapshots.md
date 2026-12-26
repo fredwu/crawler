@@ -6,9 +6,7 @@ Set `:save_to` to save a complete offline copy of a crawl. Links between saved f
 
 When a CSS custom property contains a relative URL that resolves to different images across stylesheets, the referenced images are saved, the property keeps its online URL, and its entry in `manifest.json` has no local target.
 
-```elixir
-{:ok, opts} = Crawler.crawl("https://elixir-lang.org", save_to: "/Users/me/archives/elixir-2026-12-01")
-```
+The [README](../README.md#save-an-offline-managed-archive) has a complete example that waits until the archive is ready.
 
 ### Path policy
 

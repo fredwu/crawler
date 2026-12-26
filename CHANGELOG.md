@@ -4,7 +4,7 @@
 
 ### Breaking
 
-- `:allow_private_hosts` now defaults to `false`. Crawler blocks requests to non-global addresses (loopback, RFC 1918 private networks, link-local and cloud metadata ranges, unspecified, CGNAT, IPv6 unique-local, multicast, and wrapped IPv4-mapped/NAT64 addresses) across pages, redirects, subresources, `robots.txt`, and sitemaps, and pins Finch socket connections to the DNS-validated IP.
+- `:allow_private_hosts` now defaults to `false`. Crawler blocks requests to non-global addresses (loopback, RFC 1918 private networks, link-local and cloud metadata ranges, unspecified, CGNAT, IPv6 unique-local, multicast, and wrapped IPv4-mapped/NAT64 addresses) across pages, redirects, subresources, `robots.txt`, and sitemaps, and pins Finch socket connections to the DNS-validated IP, with the original `Host` header and TLS SNI name. A custom `:url_filter` cannot bypass this.
 - `:allow_unpinned_transport` now defaults to `false`. Caller-owned `:finch` pools, `:finch_request` callbacks, HTTP proxies, custom `:adapter` functions/modules, and `:unix_socket` transports require explicit opt-in (`plug:` test adapters remain exempt).
 - Remove unused `Crawler.Parser.HtmlParser`, `Crawler.HTMLSpans.parser_source/1`, `Crawler.URL.Host.fold/1`, `Crawler.URL.Host.domain/1`, and `Crawler.Robots.Rules.product_token/1`.
 - Move `:floki` out of production runtime dependencies (`only: [:dev, :test]`).
@@ -18,7 +18,6 @@
 
 - Keep caller data on the seed origin. Requests to other origins, such as third-party assets, no longer get `:params`, `:path_params`, `:form`, `:form_multipart`, `:json`, `:body`, `:auth`, `:aws_sigv4`, or a client certificate from `:req_options` or a modifier. A cross-origin redirect that would send a caller body again, and a request step that moves caller data to another origin, are refused.
 - Follow exactly the redirect location that was checked, and block 6to4, Teredo, and the other special addresses in `2001::/23`, `2002::/16`, `3fff::/20`, and `192.88.99.0/24`.
-- Enforce non-bypassable SSRF protection and DNS IP pinning (preserving the original `Host` header and TLS SNI `hostname`) independent of custom `:url_filter` modules.
 - Harden DoS resource bounds, HTTP protocol compliance, and resource-leak cleanup paths.
 
 ### Performance
@@ -43,7 +42,6 @@
 - Restructure `README.md` into a concise landing page and split detailed reference and policy documentation into six guides under `guides/`.
 - Make Dialyzer and `--warnings-as-errors` for tests part of the required CI gate, and make every test file pass alone.
 - Remove internal functions, Store routes and job kinds that only tests used.
-- Eliminate test sleeps, isolate temporary test directories, retire Store test-only routes, and increase test suite parallelism.
 - `:max_control_documents` counts only sitemaps. A page with assets on more than 127 origins reached it with their `robots.txt` files. `:max_control_bytes` still includes `robots.txt`.
 - `:max_control_entries` and `:max_control_token_bytes` apply only to sitemaps. The size of `robots.txt` is limited by `:max_analysis_bytes`, and the default accepts any file up to 1.2 MiB.
 - A `robots.txt` or sitemap transfer that fails is charged to `:max_control_bytes` with the bytes that arrived, not with `:max_body`. An adapter that does not stream is still charged `:max_body`.
@@ -58,7 +56,6 @@
 - Try the next address of a host when one does not accept a connection.
 - Report a DNS failure as a transport error (`:dns_failure` or `:dns_timeout`) that is retried, and a missing name as `:nxdomain`. Both were reported as `:ssrf_blocked`.
 - A request that waits too long for a connection of a busy pool fails with the transient transport error `:pool_timeout` instead of a `RuntimeError`.
-- Align managed archive publication documentation with runtime behaviour (`:attempt` deadlines and oversized non-document assets do not block publishing an archive with at least one page).
 - Save snapshots with different IDs below one root at the same time. Each one claimed the whole `resources` directory, so all but one failed with `:destination_owned`. A snapshot that fails no longer removes that directory.
 - Report every exceeded filesystem limit of an archive as `state: :limited` with `{:limit, option}`. `:max_file_bytes`, `:max_fs_entries` and `:max_fs_journal_bytes` were reported as `:failed`.
 - Retry `robots.txt` with the same policy as pages and sitemaps, through the `:retrier` of the crawl. One `503` blocked the whole origin.
@@ -68,13 +65,17 @@
 - Accept an empty body with any `Content-Encoding`, and follow a redirect whose body has an unknown or corrupt encoding.
 - Recognize all labels of UTF-8, and keep the spelling of the author in a saved file.
 - Keep cookies that have an empty `Domain`, a `Domain` that is the IP address or the public suffix of the host itself, or a name such as `cart[0]`.
+- Do not send a cookie whose value has bytes outside ASCII, such as `city=Zürich`. The HTTP/1 client refuses such a header, so every later request to the site failed.
+- `Crawler.running?/1` stays `true` until the run has settled. It could answer `false` a moment before `Crawler.run_status/1` was terminal.
+- Correct the documentation against the code: what `Crawler.crawl/2` returns, the fields of `Crawler.run_status/1`, how blocked addresses are reported, which failures are retried, and what a custom `:store` module gets. The archive and storage examples wait for their result, and tests run them as written.
+- The Google Search example uses only documented modules.
 
 ## v1.6.0 [2026-12-01]
 
 ### Breaking
 
 - Require Elixir 1.17 or later.
-- Replace HTTPoison with Req. `Crawler.Fetcher.Modifier.opts/1` and the new `:req_options` take Req request options, and `:timeout` is the Req receive timeout. Use `:redirect` for redirect policy; `:follow_redirects` raises `ArgumentError`.
+- Replace HTTPoison with Req. `Crawler.Fetcher.Modifier.opts/1` and the new `:req_options` take Req request options, and `:timeout` is the Req receive timeout. Use `:redirect` for redirect policy; `:follow_redirects` returns `{:error, {:request_preparation, :unsupported_follow_redirects}}`.
 - Each crawl gets its own scope unless you pass `:scope`. `:force` now resets the scope before a root crawl: it removes the scope's pages and counters and starts a new run deadline.
 - The default URL filter keeps links, image maps, and meta refresh on the seed site. Scripts, stylesheets, images, and fonts can still come from another host.
 - `:respect_robots` defaults to `true`: Crawler honours `robots.txt`, `nofollow`, meta robots, and `X-Robots-Tag`.
@@ -93,7 +94,7 @@
 ### Added
 
 - Add `Crawler.run_status/1` for the bounded run outcome, `Crawler.export_status/1` for managed archive status, and `Crawler.cookie_outcome/1` for the latest redacted cookie save.
-- Add the `:retries`, `:retry_base_delay`, `:req_options`, `:respect_robots`, `:max_body`, `:javascript_goal`, and `:robots_failure_ttl` options, and the per-crawl limit options listed in the README.
+- Add the `:retries`, `:retry_base_delay`, `:req_options`, `:respect_robots`, `:max_body`, `:javascript_goal`, and `:robots_failure_ttl` options, and the per-crawl limit options in [Options and Limits](guides/options-and-limits.md).
 - Accept a registered `OPQ` name in `:queue`. An unavailable name returns `{:error, {:queue_unavailable, name}}`.
 - Add the `Crawler.Analysis` API for source facts, occurrences, binding, and rendering.
 - Keep cookies per crawl scope with browser `SameSite`, `Secure`, `__Host-`/`__Secure-` prefix, and `Partitioned` rules, and the credentials mode of each request.

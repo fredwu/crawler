@@ -35,27 +35,41 @@ end
 
 ### Crawl and read stored pages
 
-Crawling is asynchronous; keep the returned `opts` for status, control, and lookup calls. Pass `store: Crawler.Store` to retain fetched bodies in memory:
+Crawling is asynchronous; keep the returned `opts` for status, control, and lookup calls. Pass `store: Crawler.Store` to retain fetched bodies in memory, and wait until the run is terminal before you read them:
 
 ```elixir
 url = "https://elixir-lang.org"
 {:ok, opts} = Crawler.crawl(url, max_depths: 2, store: Crawler.Store)
 
-Crawler.running?(opts)
-{:ok, status} = Crawler.run_status(opts)
+# Ask every 100 ms, for 10 minutes at most.
+{:ok, status} =
+  Stream.interval(100)
+  |> Stream.take(6_000)
+  |> Stream.map(fn _ -> Crawler.run_status(opts) end)
+  |> Enum.find(&match?({:ok, %{terminal?: true}}, &1))
 
+status.state # => :succeeded
 page = Crawler.Store.find_processed({url, opts[:scope]})
 urls = Crawler.Store.all_urls()
 ```
 
 ### Save an offline managed archive
 
-Pass a fresh destination path to `:save_to` and wait until `Crawler.export_status/1` reports `:ready`:
+Pass a fresh destination path to `:save_to` and wait until `Crawler.export_status/1` reports the end of the save. Read the files only when it is `:ready`:
 
 ```elixir
 {:ok, opts} = Crawler.crawl("https://elixir-lang.org", save_to: "/path/to/new-archive")
-{:ok, %{state: :ready}} = Crawler.export_status(opts)
+
+{:ok, archive} =
+  Stream.interval(100)
+  |> Stream.take(6_000)
+  |> Stream.map(fn _ -> Crawler.export_status(opts) end)
+  |> Enum.find(&match?({:ok, %{state: s}} when s in [:ready, :failed, :limited, :cancelled], &1))
+
+archive.state # => :ready
 ```
+
+The parent directory must exist, and [the path has other rules](guides/archives-and-snapshots.md#path-policy). `archive.reason` tells why an archive is not ready.
 
 ### Hook in a custom scraper
 
