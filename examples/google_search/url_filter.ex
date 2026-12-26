@@ -3,32 +3,22 @@ defmodule Crawler.Example.GoogleSearch.UrlFilter do
 
   @behaviour Crawler.Fetcher.UrlFilter.Spec
 
-  alias Crawler.Analysis.Budget
-  alias Crawler.URL.Host
+  alias Crawler.Linker
 
   @default_domains ["www.google.com", "github.com"]
 
-  def filter(url, opts) when is_binary(url) do
-    allowed_domains = allowed_domains(opts)
+  def filter(url, opts), do: {:ok, https_host(url) in allowed_domains(opts)}
 
-    case URI.new(url) do
-      {:ok, %URI{scheme: "https", host: host, userinfo: nil}} when is_binary(host) ->
-        {:ok, allowed_host?(host, allowed_domains)}
-
-      _ ->
-        {:ok, false}
+  @doc "The host of an HTTPS URL without credentials, or `nil`."
+  def https_host(url) when is_binary(url) do
+    case URI.new(Linker.url(url, url)) do
+      {:ok, %URI{scheme: "https", host: host, userinfo: nil}} -> host
+      _ -> nil
     end
   end
 
-  def filter(_url, _opts), do: {:ok, false}
+  def https_host(_url), do: nil
 
   defp allowed_domains(%{allowed_domains: domains}) when is_list(domains), do: domains
   defp allowed_domains(_opts), do: @default_domains
-
-  defp allowed_host?(host, allowed_domains) do
-    case Host.domain_result(host, Budget.unlimited()) do
-      {:ok, domain, _budget} -> domain in allowed_domains
-      _ -> false
-    end
-  end
 end

@@ -5,6 +5,7 @@ defmodule Crawler.Example.GoogleSearchTest do
 
   alias Crawler.Example.GoogleSearch
   alias Crawler.Example.GoogleSearch.Scraper
+  alias Crawler.Example.GoogleSearch.UrlFilter
   alias Crawler.Store
   alias Crawler.Store.Page
   alias Crawler.StoreInspection
@@ -98,6 +99,19 @@ defmodule Crawler.Example.GoogleSearchTest do
 
     assert output =~ "crawler"
     assert_cleaned_up(context)
+  end
+
+  test "uses only modules that the documentation shows" do
+    for example <- [GoogleSearch, Scraper, UrlFilter] do
+      {_module, beam, _file} = :code.get_object_code(example)
+      {:ok, {_module, [atoms: atoms]}} = :beam_lib.chunks(beam, [:atoms])
+
+      for {_index, atom} <- atoms,
+          String.starts_with?(Atom.to_string(atom), "Elixir.Crawler."),
+          atom not in [example, GoogleSearch, Scraper, UrlFilter] do
+        assert {:docs_v1, _, _, _, %{}, _, _} = Code.fetch_docs(atom), inspect(atom)
+      end
+    end
   end
 
   test "skips non-HTML and non-binary bodies cleanly", context do

@@ -3,14 +3,13 @@ defmodule Crawler.Example.GoogleSearch.Scraper do
 
   @behaviour Crawler.Scraper.Spec
 
-  alias Crawler.Analysis.Budget
+  alias Crawler.Example.GoogleSearch.UrlFilter
   alias Crawler.Store.Page
-  alias Crawler.URL.Host
 
   def scrape(%Page{url: url, body: body, opts: opts} = page)
       when is_binary(url) and is_binary(body) and is_map(opts) do
     with true <- html_content_type?(opts[:content_type]),
-         true <- github_https_url?(url),
+         "github.com" <- UrlFilter.https_host(url),
          agent when is_pid(agent) <- opts[:results_agent] do
       scrape_project(page, agent)
     else
@@ -19,16 +18,6 @@ defmodule Crawler.Example.GoogleSearch.Scraper do
   end
 
   def scrape(page), do: {:ok, page}
-
-  defp github_https_url?(url) do
-    case URI.new(url) do
-      {:ok, %URI{scheme: "https", host: host, userinfo: nil}} when is_binary(host) ->
-        match?({:ok, "github.com", _budget}, Host.domain_result(host, Budget.unlimited()))
-
-      _ ->
-        false
-    end
-  end
 
   defp html_content_type?(content_type) when is_binary(content_type) do
     media_type =

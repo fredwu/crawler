@@ -1,10 +1,8 @@
 defmodule Crawler.Example.GoogleSearch do
   @moduledoc false
 
-  alias Crawler.Analysis.Budget
   alias Crawler.Example.GoogleSearch.Scraper
   alias Crawler.Example.GoogleSearch.UrlFilter
-  alias Crawler.URL.Host
 
   @site_url "https://www.google.com/search?"
   @search_term "github web scrapers in Elixir"
@@ -126,17 +124,9 @@ defmodule Crawler.Example.GoogleSearch do
     {request, Req.Response.new(status: 200, headers: [{"content-type", "text/html"}], body: body)}
   end
 
-  defp allowed_domains(url) when is_binary(url) do
-    with {:ok, %URI{scheme: "https", host: host, userinfo: nil}} when is_binary(host) <-
-           URI.new(url),
-         {:ok, domain, _budget} <- Host.domain_result(host, Budget.unlimited()) do
-      Enum.uniq([domain, "github.com"])
-    else
-      _ -> ["github.com"]
-    end
+  defp allowed_domains(url) do
+    [UrlFilter.https_host(url), "github.com"] |> Enum.reject(&is_nil/1) |> Enum.uniq()
   end
-
-  defp allowed_domains(_url), do: ["github.com"]
 
   defp wait(opts, timeout, deadline) do
     if Crawler.running?(opts) do
