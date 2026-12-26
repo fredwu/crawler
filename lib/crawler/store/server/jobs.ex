@@ -16,6 +16,7 @@ defmodule Crawler.Store.Server.Jobs do
   alias Crawler.Store.PageCandidates
   alias Crawler.Store.ResourceManager
   alias Crawler.Store.Resources
+  alias Crawler.Store.Scheduler
   alias Crawler.Store.Server.Completion
   alias Crawler.Store.Server.Css
   alias Crawler.Store.Server.Executions
@@ -28,11 +29,11 @@ defmodule Crawler.Store.Server.Jobs do
 
   defguardp is_size(size) when is_integer(size) and size >= 0
 
-  def handle({:admit_job, %{max_frontier_bytes: bytes}, _, _, _}, _from, state, _lease)
+  def handle({:admit_job, %{max_frontier_bytes: bytes}, _, _, _, _}, _from, state, _lease)
       when not is_size(bytes),
       do: {:reply, {:error, :invalid_size}, state}
 
-  def handle({:admit_job, opts, prepared, kind, ingress}, _from, state, lease) do
+  def handle({:admit_job, opts, prepared, kind, ingress, logical}, _from, state, lease) do
     opts = Map.delete(opts, :crawler_ingress)
     scope = opts[:scope]
 
@@ -93,68 +94,22 @@ defmodule Crawler.Store.Server.Jobs do
         if prepared,
           do: Crawler.HTTP.PreparedRequest.bind_cookie_proof(prepared, observation.proof)
 
-      logical = Crawler.URL.canonical(opts.url)
+      revisit =
+        if ingress == :reference and not reset?,
+          do: Scheduler.revisit(tentative.scheduler, opts, prepared, kind, logical)
 
-      succeeded? =
-        not reset? and
-          case DB.lookup({logical, scope}) do
-            [{_, %Page{processed: true, opts: stored, target_handle: target}}] ->
-              stored[:count_page] != false and
-                Shared.counted_target?(tentative, target, {scope, generation})
-
-            _ ->
-              false
-          end
-
-      frontier =
-        Crawler.Frontier.seed(
-          tentative.scheduler.frontier,
-          {scope, generation},
-          logical,
-          succeeded?
-        )
-
-      tentative = %{tentative | scheduler: %{tentative.scheduler | frontier: frontier}}
-
-      case Crawler.Store.Scheduler.admit(tentative.scheduler, opts, prepared, kind, ingress) do
-        {status, handle, scheduler} when status in [:accepted, :existing] ->
-          candidate =
-            Crawler.Store.ExportRun.reserve_settlement(
-              %{tentative | scheduler: scheduler},
-              {scope, generation},
-              handle
-            )
-
-          options = ResourceManager.options(candidate, opts)
-
-          admission =
-            Resources.admission(
-              candidate.resources,
-              {scope, generation},
-              0,
-              Resources.initial_arena({scope, generation}),
-              options
-            )
-
-          commit_job_admission(
+      case revisit do
+        nil ->
+          admit_new(
             state,
-            candidate,
-            scheduler,
-            opts,
-            scope,
-            generation,
-            reset?,
+            tentative,
+            {opts, prepared, kind, ingress, logical},
             deadline,
-            handle,
-            admission
+            reset?
           )
 
-        {:limited, key, _scheduler} ->
-          {:reply, {:error, {:limit, key}},
-           ExportRun.stop_at_limit(state, scope, generation, {:limit, key})}
-
-        {:error, reason, _scheduler} ->
-          {:reply, {:error, reason}, state}
+        {:existing, handle, scheduler} ->
+          admit_again(%{tentative | scheduler: scheduler}, opts, handle)
       end
     else
       false -> {:reply, {:error, :stale}, state}
@@ -163,7 +118,7 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
-  def handle({:admit_direct, opts, prepared, deadline, kind, caller}, from, state, lease)
+  def handle({:admit_direct, opts, prepared, deadline, kind, caller, logical}, from, state, lease)
       when kind in [:fetch, :css_settlement] do
     bytes = 16_384
     options = ResourceManager.options(state, opts)
@@ -182,7 +137,9 @@ defmodule Crawler.Store.Server.Jobs do
       true ->
         candidate = %{state | waiting_bytes: state.waiting_bytes + bytes}
 
-        case handle({:admit_job, opts, prepared, kind, :reference}, from, candidate, lease) do
+        request = {:admit_job, opts, prepared, kind, :reference, logical}
+
+        case handle(request, from, candidate, lease) do
           {:reply, {:ok, admitted}, candidate} ->
             waiter = %{from: from, deadline: deadline, bytes: bytes, caller: caller}
             reply_direct_admission(state, candidate, admitted, waiter)
@@ -208,7 +165,7 @@ defmodule Crawler.Store.Server.Jobs do
          true <- target === job.id,
          {scope, generation, nil} <- job.authority,
          true <- Shared.current_work?(state, execution, scope, generation, nil),
-         scheduler = Crawler.Store.Scheduler.park(state.scheduler, claim, :direct_retry),
+         scheduler = Scheduler.park(state.scheduler, claim, :direct_retry),
          %{status: {:waiting, :direct_retry}} <- scheduler.frontier.jobs[job.id],
          dropped = drop_execution(state, lease, arena),
          # It had its place among those that wait, and is not one more.
@@ -234,7 +191,7 @@ defmodule Crawler.Store.Server.Jobs do
   end
 
   def handle({:checkout_job, queue}, {worker, _}, state, _lease) do
-    case Crawler.Store.Scheduler.checkout(state.scheduler, queue) do
+    case Scheduler.checkout(state.scheduler, queue) do
       {:ok, claim, :terminal, job, scheduler} ->
         {reply, state} = Completion.replay_terminal(%{state | scheduler: scheduler}, claim, job)
         {:reply, reply, Shared.schedule_frontier(state)}
@@ -323,7 +280,7 @@ defmodule Crawler.Store.Server.Jobs do
     with true <- Authority.execution_current?(opts[:execution_lease], worker),
          %{arena: arena} <- state.executions[opts.execution_lease],
          {use, source} when use in [:ok, :own] <-
-           Crawler.Store.Scheduler.response(
+           Scheduler.response(
              state.scheduler,
              opts.scheduler_claim,
              opts.representation_id
@@ -367,9 +324,9 @@ defmodule Crawler.Store.Server.Jobs do
              cookie_proof: observation.proof,
              crawler_deadline: opts.crawler_deadline
            }),
-         {:ok, bytes} <- Crawler.Store.Scheduler.payload_bytes(stored, prepared) do
+         {:ok, bytes} <- Scheduler.payload_bytes(stored, prepared) do
       scheduler =
-        Crawler.Store.Scheduler.prepare_control(
+        Scheduler.prepare_control(
           candidate.scheduler,
           claim,
           prepared,
@@ -449,7 +406,7 @@ defmodule Crawler.Store.Server.Jobs do
     claim = opts[:scheduler_claim]
 
     if Shared.current_claim_execution?(state, opts, worker) do
-      scheduler = Crawler.Store.Scheduler.note_request_result(state.scheduler, claim, outcome)
+      scheduler = Scheduler.note_request_result(state.scheduler, claim, outcome)
       {:reply, :ok, %{state | scheduler: scheduler}}
     else
       {:reply, {:error, :stale}, state}
@@ -467,7 +424,7 @@ defmodule Crawler.Store.Server.Jobs do
       reuse = if valid?, do: reuse, else: nil
 
       scheduler =
-        Crawler.Store.Scheduler.note_response(state.scheduler, opts.scheduler_claim, reuse)
+        Scheduler.note_response(state.scheduler, opts.scheduler_claim, reuse)
 
       state = %{state | scheduler: scheduler}
 
@@ -535,7 +492,7 @@ defmodule Crawler.Store.Server.Jobs do
               Enum.reduce(
                 ids,
                 %{state.scheduler | frontier: frontier},
-                &Crawler.Store.Scheduler.observe_terminal(&2, &1)
+                &Scheduler.observe_terminal(&2, &1)
               )
         }
 
@@ -554,7 +511,7 @@ defmodule Crawler.Store.Server.Jobs do
   end
 
   def info(:frontier_transition, state) do
-    {_status, _visited, scheduler} = Crawler.Store.Scheduler.maintenance(state.scheduler, 32)
+    {_status, _visited, scheduler} = Scheduler.maintenance(state.scheduler, 32)
     {queues, more?, frontier} = Crawler.Frontier.take_wakeups(scheduler.frontier, 32)
     state = %{state | scheduler: %{scheduler | frontier: frontier}, scheduler_scheduled?: false}
     state = resume_representation_forks(state, 16)
@@ -668,7 +625,7 @@ defmodule Crawler.Store.Server.Jobs do
   defp claim_direct_target(state, reference) do
     record = state.direct_waiters[reference]
 
-    case Crawler.Store.Scheduler.claim_target(state.scheduler, record.target) do
+    case Scheduler.claim_target(state.scheduler, record.target) do
       {:ok, claim, mode, job, scheduler} ->
         grant_direct(%{state | scheduler: scheduler}, reference, claim, mode, job)
 
@@ -730,7 +687,7 @@ defmodule Crawler.Store.Server.Jobs do
   defp dispatch_direct(state, 0), do: state
 
   defp dispatch_direct(state, remaining) do
-    case Crawler.Store.Scheduler.checkout(state.scheduler, nil) do
+    case Scheduler.checkout(state.scheduler, nil) do
       {:ok, claim, mode, job, scheduler} ->
         reference = Map.fetch!(state.direct_owners, job.id)
         state = grant_direct(%{state | scheduler: scheduler}, reference, claim, mode, job)
@@ -753,7 +710,7 @@ defmodule Crawler.Store.Server.Jobs do
 
       {:ok, target, _ring} ->
         state = project_terminal_outcome(state, target)
-        {:ok, ^target, scheduler} = Crawler.Store.Scheduler.take_notification(state.scheduler)
+        {:ok, ^target, scheduler} = Scheduler.take_notification(state.scheduler)
         state = %{state | scheduler: scheduler}
 
         case Crawler.Frontier.Ring.take(
@@ -865,7 +822,7 @@ defmodule Crawler.Store.Server.Jobs do
       case Crawler.Frontier.settle_job(state.scheduler.frontier, record.target, outcome) do
         {:ok, frontier} ->
           scheduler =
-            Crawler.Store.Scheduler.observe_terminal(
+            Scheduler.observe_terminal(
               %{state.scheduler | frontier: frontier},
               record.target
             )
@@ -883,7 +840,7 @@ defmodule Crawler.Store.Server.Jobs do
   defp resume_representation_forks(state, 0), do: state
 
   defp resume_representation_forks(state, remaining) do
-    case Crawler.Store.Scheduler.take_fork(state.scheduler) do
+    case Scheduler.take_fork(state.scheduler) do
       :empty ->
         state
 
@@ -946,7 +903,7 @@ defmodule Crawler.Store.Server.Jobs do
          outcome \\ Crawler.Job.Outcome.new(:cancelled, :run_retired),
          dispose? \\ true
        ) do
-    scheduler = Crawler.Store.Scheduler.retire(state.scheduler, key, outcome, dispose?)
+    scheduler = Scheduler.retire(state.scheduler, key, outcome, dispose?)
     state = Crawler.Store.ExportRun.retire(state, key, dispose?)
 
     state = %{
@@ -994,7 +951,7 @@ defmodule Crawler.Store.Server.Jobs do
           Enum.reduce(
             ids,
             %{state.scheduler | frontier: frontier},
-            &Crawler.Store.Scheduler.observe_terminal(&2, &1)
+            &Scheduler.observe_terminal(&2, &1)
           )
 
         state = Pages.cleanup_retired_jobs(%{state | scheduler: scheduler}, ids, claims)
@@ -1010,7 +967,7 @@ defmodule Crawler.Store.Server.Jobs do
         scheduler = %{scheduler | frontier: frontier}
 
         {source_more?, source, marker, scheduler} =
-          case Crawler.Store.Scheduler.take_retired_source(scheduler, key) do
+          case Scheduler.take_retired_source(scheduler, key) do
             {:empty, scheduler} -> {false, nil, nil, scheduler}
             {:ok, source, scheduler} -> {true, source, nil, scheduler}
             {:marker, marker, scheduler} -> {true, nil, marker, scheduler}
@@ -1062,7 +1019,7 @@ defmodule Crawler.Store.Server.Jobs do
 
   # The source gave way before the execution began, so the job requests it again.
   defp reacquire(state, opts) do
-    if Crawler.Store.Scheduler.lost_source?(state.scheduler, opts.scheduler_claim) do
+    if Scheduler.lost_source?(state.scheduler, opts.scheduler_claim) do
       state = CreditWaits.restart(state, opts.execution_lease, :start)
       {:reply, {:error, :representation_deferred}, state}
     else
@@ -1082,13 +1039,13 @@ defmodule Crawler.Store.Server.Jobs do
     do: Completion.reattempt_representation(state, job, job.id)
 
   defp retry_representation(state, job, :credit) do
-    {:ok, scheduler} = Crawler.Store.Scheduler.resume(state.scheduler, job.id)
+    {:ok, scheduler} = Scheduler.resume(state.scheduler, job.id)
     %{state | scheduler: scheduler}
   end
 
   # The source cannot be used, so the job waits for its own response.
   defp defer_representation(state, opts) do
-    scheduler = Crawler.Store.Scheduler.invalidate(state.scheduler, opts.representation_id)
+    scheduler = Scheduler.invalidate(state.scheduler, opts.representation_id)
 
     state =
       if is_nil(opts[:queue]) do
@@ -1101,7 +1058,7 @@ defmodule Crawler.Store.Server.Jobs do
             scheduler: scheduler
         }
       else
-        %{state | scheduler: Crawler.Store.Scheduler.park(scheduler, opts.scheduler_claim)}
+        %{state | scheduler: Scheduler.park(scheduler, opts.scheduler_claim)}
       end
 
     {:reply, {:error, :representation_deferred}, Shared.schedule_frontier(state)}
@@ -1133,7 +1090,7 @@ defmodule Crawler.Store.Server.Jobs do
         cookies?: Map.get(state.executions[lease], :saved_cookies?, false)
       }
 
-      case Crawler.Store.Scheduler.publish(state.scheduler, opts.scheduler_claim, response) do
+      case Scheduler.publish(state.scheduler, opts.scheduler_claim, response) do
         {:ok, scheduler} ->
           state = remember_private(state, lease, response)
           state = retire_replaced_source(%{state | scheduler: scheduler}, previous, receipt)
@@ -1311,6 +1268,89 @@ defmodule Crawler.Store.Server.Jobs do
     end
   end
 
+  # A visit of a page that already has a job adds no work, so it only joins its queue.
+  defp admit_again(state, opts, handle) do
+    state =
+      if State.queue_active?(state, opts[:scope], opts[:queue]),
+        do: state,
+        else: State.register_queue(state, opts[:scope], opts[:queue])
+
+    {:reply, {:ok, admitted(opts, handle)}, Shared.monitor_queue(state, opts[:queue])}
+  end
+
+  # What admission adds to the options of its caller.
+  defp admitted(opts, handle) do
+    opts
+    |> Map.take([:generation, :run_deadline, :cookie_proof])
+    |> Map.put(:target_handle, handle)
+  end
+
+  defp admit_new(state, tentative, {opts, prepared, kind, ingress, logical}, deadline, reset?) do
+    {scope, generation} = {opts[:scope], opts.generation}
+
+    succeeded? =
+      not reset? and
+        case DB.lookup({logical, scope}) do
+          [{_, %Page{processed: true, opts: stored, target_handle: target}}] ->
+            stored[:count_page] != false and
+              Shared.counted_target?(tentative, target, {scope, generation})
+
+          _ ->
+            false
+        end
+
+    frontier =
+      Crawler.Frontier.seed(
+        tentative.scheduler.frontier,
+        {scope, generation},
+        logical,
+        succeeded?
+      )
+
+    scheduler = %{tentative.scheduler | frontier: frontier}
+
+    case Scheduler.admit(scheduler, opts, prepared, kind, ingress, logical) do
+      {status, handle, scheduler} when status in [:accepted, :existing] ->
+        candidate =
+          Crawler.Store.ExportRun.reserve_settlement(
+            %{tentative | scheduler: scheduler},
+            {scope, generation},
+            handle
+          )
+
+        options = ResourceManager.options(candidate, opts)
+
+        admission =
+          Resources.admission(
+            candidate.resources,
+            {scope, generation},
+            0,
+            Resources.initial_arena({scope, generation}),
+            options
+          )
+
+        commit_job_admission(
+          state,
+          candidate,
+          scheduler,
+          opts,
+          scope,
+          generation,
+          reset?,
+          deadline,
+          handle,
+          admission
+        )
+
+      {:limited, key, _scheduler} ->
+        {:reply, {:error, {:limit, key}},
+         ExportRun.stop_at_limit(state, scope, generation, {:limit, key})}
+
+      {:error, reason, _scheduler} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
   defp commit_job_admission(
          state,
          candidate,
@@ -1338,7 +1378,7 @@ defmodule Crawler.Store.Server.Jobs do
           Crawler.Store.ExportRun.merge_admission(
             %{
               State.put_scope(retired, scope, candidate.scopes[scope])
-              | scheduler: Crawler.Store.Scheduler.retire(scheduler, old_key)
+              | scheduler: Scheduler.retire(scheduler, old_key)
             },
             candidate,
             {scope, generation}
@@ -1366,7 +1406,7 @@ defmodule Crawler.Store.Server.Jobs do
 
       candidate = Authority.sync(%{State.put_scope(candidate, scope, run) | scope_runs: runs})
       candidate = Crawler.Store.ExportRun.commit_admission(candidate, opts)
-      {:reply, {:ok, Map.put(opts, :target_handle, handle)}, Shared.schedule_frontier(candidate)}
+      {:reply, {:ok, admitted(opts, handle)}, Shared.schedule_frontier(candidate)}
     else
       reason =
         case admission do
@@ -1406,7 +1446,7 @@ defmodule Crawler.Store.Server.Jobs do
     GenServer.reply(record.from, reply)
     state = remove_direct(state, reference)
 
-    scheduler = Crawler.Store.Scheduler.requeue_notification(state.scheduler, target)
+    scheduler = Scheduler.requeue_notification(state.scheduler, target)
 
     notify_direct(%{state | scheduler: scheduler}, remaining - 1)
   end

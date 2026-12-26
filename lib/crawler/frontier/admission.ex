@@ -31,23 +31,39 @@ defmodule Crawler.Frontier.Admission do
         {:error, :job_id_reused, state}
 
       true ->
-        job = %{job | first_visit: first_visit(state, holder, identity.depth)}
+        first_visit = first_visit(state, holder, identity.depth)
+        job = %{job | first_visit: first_visit, depth: identity.depth}
         admit_shared(state, Sharing.share(state, run, job, identity, payload), metadata)
     end
   end
 
   def admit(state, %Job{}, _identity, _charge), do: {:error, :unprepared_request, state}
 
-  def identified(state, key, %Identity{} = identity, kind) do
+  @doc """
+  The job that an earlier visit of the page has: `{:existing, id}` if it also answers for
+  a visit at the depth of `identity`, or `{:deeper, id}` if it would at that depth,
+  because it is still to run.
+  """
+  def visited(state, key, %Identity{} = identity, kind) do
     identity = Sharing.split_context(identity)
     holder = state.identities[{key, identity.representation, identity.interpretation, kind}]
-    if answers?(state, holder, identity.depth), do: holder
+
+    cond do
+      is_nil(holder) or state.runs[key].retired? -> nil
+      answers?(state, holder, identity.depth) -> {:existing, holder}
+      waiting?(state.jobs[holder]) -> {:deeper, holder}
+      true -> nil
+    end
   end
 
   # What a page links to is one step deeper than the page. So a job answers for a later
   # visit of its page only when that visit is not at a smaller depth.
   defp answers?(_state, nil, _depth), do: false
-  defp answers?(state, holder, depth), do: state.jobs[holder].depth <= depth
+  defp answers?(state, holder, depth), do: state.jobs[holder].job.depth <= depth
+
+  defp waiting?(%{status: :pending}), do: true
+  defp waiting?(%{status: {:waiting, _dependency}}), do: true
+  defp waiting?(_record), do: false
 
   defp first_visit(_state, nil, _depth), do: nil
 
@@ -87,6 +103,9 @@ defmodule Crawler.Frontier.Admission do
         {:error, :stale, state}
     end
   end
+
+  @doc "Gives a job that is still to run the smaller `depth` of a later visit."
+  def bring_up(state, id, depth), do: put_in(state.jobs[id].job.depth, depth)
 
   def retry_unsuccessful(state, target) do
     with %{status: status, outcome: %Outcome{status: ending}} = record
@@ -148,7 +167,6 @@ defmodule Crawler.Frontier.Admission do
       charge: charge,
       outcome: nil,
       identity_key: identity_key,
-      depth: identity.depth,
       representation_key: representation_key,
       representation_class: identity.representation_class,
       request: shared.request,
@@ -202,9 +220,8 @@ defmodule Crawler.Frontier.Admission do
     key = Core.run_key(record.job)
     prepared = prepared || record.job.prepared_request
     payload = payload || record.charge.payload
-    job = %{record.job | opts: opts, prepared_request: prepared}
-
     identity = Sharing.split_context(identity)
+    job = %{record.job | opts: opts, prepared_request: prepared, depth: identity.depth}
     {run, left, left_payload} = Sharing.leave(state.runs[key], record)
     shared = Sharing.share(state, run, job, identity, payload)
     %{job: job, identity: identity, run: run, context: context} = shared
@@ -314,7 +331,6 @@ defmodule Crawler.Frontier.Admission do
       record
       | job: job,
         identity_key: identity_key,
-        depth: identity.depth,
         representation_key: representation_key,
         representation_class: identity.representation_class,
         request: shared.request,

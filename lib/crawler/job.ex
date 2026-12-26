@@ -31,10 +31,12 @@ defmodule Crawler.Job do
     :representation_id,
     :interpretation_id,
     :source_revision,
-    # The first job of the same identity, and the smaller depth of this one.
+    # The first job of the same identity, and the depth that this one was admitted at.
     :first_visit,
     :prepared_request,
     :deadline,
+    # The depth of the page, which a later visit can make smaller than that in `opts`.
+    depth: :none,
     opts: %{},
     control_depth: 0
   ]
@@ -58,7 +60,8 @@ defmodule Crawler.Job do
     do: raise(ArgumentError, "invalid job kind or run authority")
 
   @doc "All options of a job."
-  def options(%{opts: opts}), do: Options.all(opts)
+  def options(%{opts: opts, depth: :none}), do: Options.all(opts)
+  def options(%{opts: opts, depth: depth}), do: opts |> Options.all() |> Map.put(:depth, depth)
 
   @doc "The prepared request of a job, with all options of its redirect rule."
   def prepared_request(
@@ -76,6 +79,8 @@ defmodule Crawler.Job do
 
   @doc "One option of a job."
   def option(job, key, default \\ nil)
+
+  def option(%{depth: depth}, :depth, _default) when depth != :none, do: depth
 
   def option(%{opts: %Options{} = opts}, key, default) do
     cond do

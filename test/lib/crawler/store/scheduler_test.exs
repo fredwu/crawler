@@ -6,6 +6,7 @@ defmodule Crawler.Store.SchedulerTest do
   alias Crawler.Frontier
   alias Crawler.Frontier.Ring
   alias Crawler.HTTP.PreparedRequest
+  alias Crawler.Job
   alias Crawler.Job.Outcome
   alias Crawler.Store.Scheduler
   alias Crawler.Store.Server.Completion
@@ -76,6 +77,50 @@ defmodule Crawler.Store.SchedulerTest do
     assert {:ok, ^late, state} = Scheduler.take_fork(state)
     assert map_size(state.frontier.jobs) == 3
     assert {:existing, ^first, _} = Scheduler.admit(state, opts, prepared, :fetch)
+  end
+
+  describe "a shallower visit of a page" do
+    test "takes a job that is still to run to its depth" do
+      {opts, prepared} = request()
+      visit = &Scheduler.admit(&1, Map.put(opts, :depth, &2), prepared, :fetch)
+      {:accepted, target, state} = visit.(Scheduler.new(), 3)
+      bytes = Frontier.bytes(state.frontier)
+
+      assert {:existing, ^target, state} = visit.(state, 1)
+      assert {:existing, ^target, ^state} = visit.(state, 2)
+      assert map_size(state.frontier.jobs) == 1
+      assert Frontier.bytes(state.frontier) == bytes
+      assert {:ok, _claim, :fetch, %{id: ^target} = job, _state} = checkout(state, opts.queue)
+      assert Job.options(job) == Map.put(opts, :depth, 1)
+    end
+
+    test "takes a job that waits for the response of another job to its depth" do
+      {opts, prepared} = request()
+      {:accepted, _owner, state} = Scheduler.admit(Scheduler.new(), opts, prepared, :fetch)
+      {:ok, _claim, :fetch, _job, state} = checkout(state, opts.queue)
+
+      visit =
+        &Scheduler.admit(&1, Map.merge(opts, %{html_tag: "img", depth: &2}), prepared, :fetch)
+
+      {:accepted, target, state} = visit.(state, 3)
+      status = state.frontier.jobs[target].status
+      assert {:existing, ^target, state} = visit.(state, 1)
+      assert %{status: ^status, job: job} = state.frontier.jobs[target]
+      assert Job.option(job, :depth) == 1
+      assert map_size(state.frontier.jobs) == 2
+    end
+
+    test "has a job of its own when the earlier job has started" do
+      {opts, prepared} = request()
+      visit = &Scheduler.admit(&1, Map.put(opts, :depth, &2), prepared, :fetch)
+      {:accepted, first, state} = visit.(Scheduler.new(), 3)
+      {:ok, _claim, :fetch, _job, state} = checkout(state, opts.queue)
+      assert {:accepted, second, state} = visit.(state, 1)
+      assert second != first
+      assert {:existing, ^second, state} = visit.(state, 2)
+      assert Job.option(state.frontier.jobs[first].job, :depth) == 3
+      assert frontier_counts(state.frontier, {opts.scope, opts.generation}).reserved == 1
+    end
   end
 
   test "a new idle root retries a failed target without changing its retained outcome" do

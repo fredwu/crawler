@@ -233,14 +233,25 @@ defmodule Crawler.Store.Protocol do
   def release_queue(server, queue) when is_pid(queue), do: call(server, {:release_queue, queue})
   def release_queue(_server, _queue), do: :ok
 
-  def admit_job(server, opts, prepared, kind, ingress),
-    do: call(server, {:admit_job, opts, prepared, kind, ingress})
+  # The Store answers with what it adds to the options, which can be large.
+  def admit_job(server, opts, prepared, kind, ingress) do
+    request = {:admit_job, opts, prepared, kind, ingress, logical(opts)}
+
+    with {:ok, admitted} <- call(server, request),
+         do: {:ok, opts |> Map.delete(:crawler_ingress) |> Map.merge(admitted)}
+  end
+
+  # The Store does the work of all callers, so each one canonicalizes its own URL.
+  defp logical(%{url: url}) when is_binary(url), do: URL.canonical(url)
+  defp logical(_opts), do: nil
 
   # A direct admission that current credit cannot pay waits, within its
   # deadline, while other executions hold credit that they will release.
   def admit_direct(server, opts, prepared, deadline, kind, caller) do
+    request = {:admit_direct, opts, prepared, deadline, kind, caller, logical(opts)}
+
     with_credit(server, %{crawler_deadline: deadline}, fn _retry? ->
-      call(server, {:admit_direct, opts, prepared, deadline, kind, caller}, :infinity)
+      call(server, request, :infinity)
     end)
   end
 

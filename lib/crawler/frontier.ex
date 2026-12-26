@@ -36,8 +36,8 @@ defmodule Crawler.Frontier do
 
   defdelegate admit(state, job, identity, charge), to: Admission
 
-  @doc "The job of a run that answers for `identity`, or `nil`."
-  defdelegate identified(state, key, identity, kind), to: Admission
+  defdelegate visited(state, key, identity, kind), to: Admission
+  defdelegate bring_up(state, id, depth), to: Admission
 
   @doc "Charges what the Store keeps for a run until it forgets it."
   defdelegate hold(state, key, bytes), to: Admission

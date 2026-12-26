@@ -309,6 +309,14 @@ defmodule Crawler.Frontier.ChargeTest do
     assert bytes_of(last) - bytes_of(first) >= kept.(last) - kept.(first)
   end
 
+  test "a waiting job that shallower visits bring up is charged at least what is kept", c do
+    c = Map.put(c, :proof, make_ref())
+    before = bring_up(admit(Scheduler.new(), c, 1..64), c, 1..64)
+    state = bring_up(admit(Scheduler.new(), c, 1..96), c, 1..96)
+    assert map_size(state.frontier.jobs) == 96
+    assert bytes(state) - bytes(before) >= size(state) - size(before)
+  end
+
   test "a job is charged for the options of its own", c do
     context = Map.new(1..60, &{&1, "value #{&1}"})
     own = Map.new(@own, &{&1, String.duplicate("long option #{&1} ", 8)})
@@ -480,6 +488,17 @@ defmodule Crawler.Frontier.ChargeTest do
       {:accepted, _target, state} = Scheduler.admit(state, opts, prepared, :fetch)
       state
     end)
+  end
+
+  # Each page is visited again at three smaller depths.
+  defp bring_up(state, c, range) do
+    for n <- range, depth <- -1..-3//-1, reduce: state do
+      state ->
+        {opts, prepared} = request(c, n, %{depth: depth})
+        {:existing, id, state} = Scheduler.admit(state, opts, prepared, :fetch)
+        assert Job.option(state.frontier.jobs[id].job, :depth) == depth
+        state
+    end
   end
 
   defp request(c, n, extra \\ %{}) do

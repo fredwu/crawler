@@ -302,6 +302,7 @@ defmodule Crawler.Frontier.Core do
           :interpretation_id,
           :source_revision,
           :first_visit,
+          :depth,
           :control_depth
         ])
       )

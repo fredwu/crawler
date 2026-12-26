@@ -13,12 +13,19 @@ defmodule Crawler.CrawlDepthTest do
   for depths <- [2, 3, 5] do
     test "50 pages that link to each other are scraped once with #{depths} depths", context do
       paths = for n <- 1..50, do: "/page/#{n}"
-      serve(context, Map.new(["/start" | paths], &{&1, paths}))
-      opts = crawl(context, max_depths: unquote(depths), workers: 10)
+      scope = unique_scope("depth")
+      start = context.url <> "/start"
 
+      # A page that ends before the start page links to all of them would be a shorter way
+      # to some of them.
+      serve(context, Map.new(["/start" | paths], &{&1, paths}), fn path ->
+        if path != "/start", do: await_visit(scope, start, &match?(%{outcome: %{}}, &1))
+      end)
+
+      opts = crawl(context, scope: scope, max_depths: unquote(depths), workers: 10)
       await_idle(opts)
       assert scraped() == Enum.sort(["/start" | paths])
-      assert Store.ops_count(opts.scope) == 51
+      assert Store.ops_count(scope) == 51
     end
   end
 
@@ -36,44 +43,41 @@ defmodule Crawler.CrawlDepthTest do
   }
   @reachable ~w(/below/1 /below/2 /long/1 /long/2 /other /shared /short /start)
 
-  # Two workers: one holds the short way until the deeper visit of /shared is there, and
-  # the other holds that visit in its state until the shallower one came.
+  # Two workers: one has the short way until the deeper visit of /shared is in the state,
+  # and the other keeps it there until the shallower visit came.
   @states [
-    waiting: %{"/short" => {:visits, 1}, "/other" => {:visits, 2}},
-    running: %{"/short" => {:visits, 1}, "/shared" => {:visits, 2}},
-    finished: %{"/short" => {:finished, 1}}
+    waiting: {quote(do: %{status: :pending}), "/other", [2]},
+    running: {quote(do: %{status: {:running, _}}), "/shared", [2, 3]},
+    finished: {quote(do: %{outcome: %{}}), nil, [2, 3]}
   ]
 
-  for {state, held} <- @states do
+  for {state, {reached, held, depths}} <- @states do
     test "a shallower visit follows the links of a page whose deeper job is #{state}",
          context do
       scope = unique_scope("depth")
       url = context.url <> "/shared"
 
-      serve(context, @links, fn path ->
-        case unquote(Macro.escape(held)) do
-          %{^path => {:visits, count}} ->
-            wait(fn -> assert length(visits(scope, url)) >= count end)
-
-          %{^path => {:finished, 1}} ->
-            wait(fn -> assert [%{outcome: %{}}] = visits(scope, url) end)
-
-          _ ->
-            :ok
-        end
+      serve(context, @links, fn
+        "/short" -> await_visit(scope, url, &match?(unquote(reached), &1))
+        unquote(held) -> await_visit(scope, url, &(&1.job.depth == 2))
+        _path -> :ok
       end)
 
       opts = crawl(context, scope: scope, max_depths: 5, workers: 2)
       await_idle(opts)
 
-      assert Enum.sort(for visit <- visits(scope, url), do: visit.depth) == [2, 3]
+      assert Enum.sort(for visit <- visits(scope, url), do: visit.job.depth) == unquote(depths)
       scraped = scraped()
       assert Enum.uniq(scraped) == @reachable
+      again = List.duplicate("/shared", length(unquote(depths)) - 1)
       # Only a page below /shared can come again, if the deeper visit linked to it first.
-      assert (scraped -- @reachable) -- ["/below/1"] == ["/shared"]
+      assert (scraped -- @reachable) -- ["/below/1"] == again
       assert Store.ops_count(scope) == length(@reachable)
     end
   end
+
+  defp await_visit(scope, url, reached?),
+    do: wait(fn -> assert Enum.any?(visits(scope, url), reached?) end)
 
   defp visits(scope, url) do
     for {_id, record} <- :sys.get_state(Store).scheduler.frontier.jobs,
@@ -94,7 +98,7 @@ defmodule Crawler.CrawlDepthTest do
     crawl
   end
 
-  defp serve(context, links, before \\ fn _path -> :ok end) do
+  defp serve(context, links, before) do
     for {path, targets} <- links do
       body = Enum.map_join(targets, &~s(<a href="#{&1}">#{&1}</a>))
 

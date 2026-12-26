@@ -1077,8 +1077,9 @@ defmodule Crawler.FrontierTest do
         {:ok, state} = Frontier.wait(state, rebound.id, :private)
         identity = visit_identity(depth)
         {:ok, _job, state} = Frontier.rebind(state, rebound.id, identity, rebound.opts)
-        held = Frontier.identified(state, Frontier.run_key(rebound), identity, :fetch)
-        assert held == if(holder == :rebound, do: rebound.id, else: shallow.id)
+        id = if holder == :rebound, do: rebound.id, else: shallow.id
+        key = Frontier.run_key(rebound)
+        assert Frontier.visited(state, key, identity, :fetch) == {:existing, id}
       end
     end
   end

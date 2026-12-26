@@ -50,26 +50,62 @@ defmodule Crawler.Store.Scheduler do
     end
   end
 
-  def admit(scheduler, opts, prepared, kind, ingress \\ :reference) do
+  @doc """
+  Admits a visit of a page, whose canonical URL is `logical`. A page that a waiting or an
+  earlier job answers for needs no other job.
+  """
+  def admit(scheduler, opts, prepared, kind, ingress \\ :reference, logical \\ nil) do
+    logical = logical || URL.canonical(opts.url)
     key = {opts[:scope], opts[:generation]}
+    identity = identity(scheduler, opts, prepared, kind, logical)
+    scheduler = retry_root(scheduler, key, identity, kind, ingress)
 
+    with nil <- revisit(scheduler, key, identity, kind),
+         do: admit_new(scheduler, key, identity, opts, prepared, kind, logical)
+  end
+
+  @doc """
+  Answers a visit like `admit/6` if the page has a job for it, or returns `nil`. It
+  measures no options.
+  """
+  def revisit(scheduler, opts, prepared, kind, logical) do
+    key = {opts[:scope], opts[:generation]}
+    revisit(scheduler, key, identity(scheduler, opts, prepared, kind, logical), kind)
+  end
+
+  # The links of a job that is still to run can have the smaller depth of a later visit.
+  defp revisit(%{frontier: frontier} = scheduler, key, identity, kind) do
+    case Frontier.visited(frontier, key, identity, kind) do
+      {:existing, id} ->
+        {:existing, id, scheduler}
+
+      {:deeper, id} ->
+        {_logical, %{depth: depth}} = identity.interpretation
+        {:existing, id, %{scheduler | frontier: Frontier.bring_up(frontier, id, depth)}}
+
+      nil ->
+        nil
+    end
+  end
+
+  defp identity(scheduler, opts, prepared, kind, logical) do
     representation =
       if prepared,
         do: request_identity(scheduler, opts, prepared),
         else: {:intent, kind, make_ref()}
 
-    identity = %Identity{
+    %Identity{
       representation: representation,
       representation_class: if(prepared, do: :prepared, else: :provisional),
-      interpretation: {URL.canonical(opts.url), interpretation(opts)}
+      interpretation: {logical, interpretation(opts)}
     }
+  end
 
+  defp admit_new(scheduler, key, identity, opts, prepared, kind, logical) do
     with {:ok, payload} <- payload_bytes(opts, prepared) do
-      scheduler = retry_root(scheduler, key, identity, kind, ingress)
-
       job =
         Job.new(kind, {opts[:scope], opts[:generation], opts[:queue]}, %{
-          logical_key: URL.canonical(opts.url),
+          logical_key: logical,
           prepared_request: prepared,
           deadline: opts[:run_deadline],
           control_depth: opts[:control_depth] || 0,
@@ -79,9 +115,6 @@ defmodule Crawler.Store.Scheduler do
       case Frontier.admit(scheduler.frontier, job, identity, %{metadata: 0, payload: payload}) do
         {:accepted, job, frontier} ->
           accept(scheduler, job, frontier, key)
-
-        {:existing, handle, frontier} ->
-          {:existing, handle, %{scheduler | frontier: frontier}}
 
         {:limited, reason, frontier} ->
           {:limited, reason, %{scheduler | frontier: frontier}}
@@ -220,11 +253,11 @@ defmodule Crawler.Store.Scheduler do
   defp retry_root(scheduler, _key, _identity, _kind, _ingress), do: scheduler
 
   defp retry_root_identity(scheduler, key, identity, kind) do
-    case Frontier.identified(scheduler.frontier, key, identity, kind) do
+    case Frontier.visited(scheduler.frontier, key, identity, kind) do
       nil ->
         retry_root_representation(scheduler, key, identity, kind)
 
-      target ->
+      {_visit, target} ->
         frontier = Frontier.retry_unsuccessful(scheduler.frontier, target)
 
         if frontier == scheduler.frontier,
