@@ -17,6 +17,7 @@
 ### Security
 
 - Keep caller data on the seed origin. Requests to other origins, such as third-party assets, no longer get `:params`, `:path_params`, `:form`, `:form_multipart`, `:json`, `:body`, `:auth`, `:aws_sigv4`, or a client certificate from `:req_options` or a modifier. A cross-origin redirect that would send a caller body again, and a request step that moves caller data to another origin, are refused.
+- Apply this rule, and the address checks, also to a redirect hop that a Req step of the caller changes.
 - Follow exactly the redirect location that was checked, and block 6to4, Teredo, and the other special addresses in `2001::/23`, `2002::/16`, `3fff::/20`, and `192.88.99.0/24`.
 - Harden DoS resource bounds, HTTP protocol compliance, and resource-leak cleanup paths.
 
@@ -24,6 +25,7 @@
 
 - Requests for one host share a DNS lookup, and its validated addresses are kept for 30 seconds.
 - Find the job of a known link before measuring or copying it. A page with many links to known pages takes about 87% less Store work, and 93% less at `max_depths: 3`.
+- Send the options of a crawl to the Store once for each link, not twice.
 - Replace Store/Queue contention points with an ETS-backed queue roster and a decoupled Store architecture.
 - Optimize HTML, CSS, JavaScript, sitemap, cookie jar, analysis, and fetcher hot paths.
 - Optimize the managed export pipeline, raw filesystem I/O, and `Crawler.Snapper` budget sharing.
