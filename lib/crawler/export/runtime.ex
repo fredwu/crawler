@@ -210,7 +210,10 @@ defmodule Crawler.Export.Runtime do
   end
 
   defp written({:error, :timeout}, runtime, _operation, _rendered), do: deadline_error(runtime)
-  defp written({:error, _} = error, _runtime, _operation, _rendered), do: error
+
+  defp written({:error, reason}, _runtime, _operation, _rendered),
+    do: {:error, Filesystem.archive_reason(reason)}
+
   defp written(_result, _runtime, _operation, _rendered), do: {:error, :invalid_write_result}
 
   defp timeout(runtime), do: Deadline.remaining(runtime.opts.crawler_deadline)

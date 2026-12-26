@@ -432,7 +432,7 @@ defmodule Crawler.Export.FilesystemTest do
     journal = Path.join(receipt.claim, "journal")
     original = File.read!(journal)
     File.write!(journal, String.duplicate("x", 8193))
-    assert {:error, :metadata_limit} = Recovery.settle(receipt)
+    assert {:error, :oversized_record} = Recovery.settle(receipt)
     assert File.dir?(receipt.stage)
 
     # A size that no frame has, no term, and a term that is no step.

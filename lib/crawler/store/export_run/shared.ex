@@ -17,6 +17,7 @@ defmodule Crawler.Store.ExportRun.Shared do
     :max_manifest_bytes,
     :max_staged_bytes,
     :max_staged_metadata_bytes,
+    :max_file_bytes,
     :max_files,
     :max_artifacts,
     :max_edges,
@@ -46,20 +47,22 @@ defmodule Crawler.Store.ExportRun.Shared do
       Map.get(state.css_unsettled, key, 0) == 0
   end
 
-  def failure_reason({:limit, key}) when is_atom(key), do: {:limit, key}
+  def failure_reason(reason), do: reason |> Filesystem.archive_reason() |> public_reason()
 
-  def failure_reason({:limit, {domain, key}}) when is_atom(domain) and is_atom(key),
+  defp public_reason({:limit, key}) when is_atom(key), do: {:limit, key}
+
+  defp public_reason({:limit, {domain, key}}) when is_atom(domain) and is_atom(key),
     do: {:limit, {domain, key}}
 
-  def failure_reason({:deadline, kind}) when kind in [:run, :attempt], do: {:deadline, kind}
-  def failure_reason({:snapshot, reason}) when is_atom(reason), do: {:snapshot, reason}
+  defp public_reason({:deadline, kind}) when kind in [:run, :attempt], do: {:deadline, kind}
+  defp public_reason({:snapshot, reason}) when is_atom(reason), do: {:snapshot, reason}
 
-  def failure_reason({:filesystem_down, reason}) when reason in [:normal, :shutdown, :killed],
+  defp public_reason({:filesystem_down, reason}) when reason in [:normal, :shutdown, :killed],
     do: {:filesystem_down, reason}
 
-  def failure_reason(:stale), do: :stale
-  def failure_reason(reason) when is_atom(reason), do: {:snapshot, reason}
-  def failure_reason(_reason), do: {:snapshot, :export_failed}
+  defp public_reason(:stale), do: :stale
+  defp public_reason(reason) when is_atom(reason), do: {:snapshot, reason}
+  defp public_reason(_reason), do: {:snapshot, :export_failed}
 
   def fail(state, key, reason) do
     reason = failure_reason(reason)
@@ -420,7 +423,7 @@ defmodule Crawler.Store.ExportRun.Shared do
     end
   end
 
-  @doc "An export-wide cap stays exceeded, so the archive cannot complete."
+  @doc "These caps stay exceeded, so the archive cannot complete."
   def export_limit(state, key, {:error, {:limit, limit} = reason}) when limit in @export_limits,
     do: fail(state, key, reason)
 

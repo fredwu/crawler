@@ -88,6 +88,15 @@ defmodule Crawler.Export.Filesystem do
   # One bounded read while a staged file is verified or copied.
   @verify_bytes 65_536
   @uid_cache_key {__MODULE__, :current_uid}
+  # The options that set the limits of a managed archive.
+  @limit_options %{
+    byte_limit: :max_staged_bytes,
+    file_limit: :max_file_bytes,
+    metadata_limit: :max_staged_metadata_bytes,
+    file_count_limit: :max_files,
+    entry_limit: :max_fs_entries,
+    journal_limit: :max_fs_journal_bytes
+  }
   @opaque prepared ::
             {:crawler_filesystem_prepared,
              (:promote | :cancel | {:identity, term()} -> :ok | {:error, term()} | boolean())}
@@ -233,6 +242,12 @@ defmodule Crawler.Export.Filesystem do
   defp claim_names(root, file_path) do
     with :ok <- Policy.relative(file_path), do: {:ok, root, hd(Path.split(file_path))}
   end
+
+  @doc "The reason of an error as a managed archive reports it: a limit has its option's name."
+  def archive_reason(reason) when is_map_key(@limit_options, reason),
+    do: {:limit, @limit_options[reason]}
+
+  def archive_reason(reason), do: reason
 
   @doc """
   `File.lstat/1` without the file server. Every write checks each ancestor of the

@@ -260,7 +260,7 @@ defmodule Crawler.Export.Filesystem.Policy do
     case :file.read(file, limit + 1) do
       :eof -> {:ok, ""}
       {:ok, bytes} when byte_size(bytes) <= limit -> {:ok, bytes}
-      {:ok, _} -> {:error, :metadata_limit}
+      {:ok, _} -> {:error, :oversized_record}
       error -> error
     end
   end

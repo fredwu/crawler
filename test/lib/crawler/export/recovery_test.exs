@@ -196,7 +196,7 @@ defmodule Crawler.Export.RecoveryTest do
            :invalid_record},
           {"no record of this kind", :erlang.term_to_binary({2, %{id: "one"}}), :invalid_record},
           {"the version 1", :erlang.term_to_binary({1, "id", "archive"}), :unsupported_record},
-          {"more than a record", String.duplicate("x", 5000), :metadata_limit}
+          {"more than a record", String.duplicate("x", 5000), :oversized_record}
         ] do
       test "#{name} is refused", %{root: root} do
         receipt = dead_claim(root, :archive)

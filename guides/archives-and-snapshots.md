@@ -37,7 +37,7 @@ Read archive files only when `status.state == :ready`. `Crawler.running?(opts) =
 
 Publication rules:
 
-- Crawler publishes the archive only when no limit or deadline stopped part of the crawl. Otherwise the crawl finishes with `state: :limited` and `:reason` set to the first such limit or deadline.
+- Crawler publishes the archive only when no limit or deadline stopped part of the crawl. Otherwise the crawl finishes with `state: :limited` and `:reason` set to the first such limit or deadline. This includes the limits of the archive's own files, for example `{:limit, :max_files}` or `{:limit, :max_fs_entries}`.
 - Four exceptions do **not** block publishing an archive that has at least one stored page:
   1. `:max_pages`
   2. `:max_body`

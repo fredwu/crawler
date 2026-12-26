@@ -49,6 +49,7 @@
 - A request that waits too long for a connection of a busy pool fails with the transient transport error `:pool_timeout` instead of a `RuntimeError`.
 - Align managed archive publication documentation with runtime behaviour (`:attempt` deadlines and oversized non-document assets do not block publishing an archive with at least one page).
 - Save snapshots with different IDs below one root at the same time. Each one claimed the whole `resources` directory, so all but one failed with `:destination_owned`. A snapshot that fails no longer removes that directory.
+- Report every exceeded filesystem limit of an archive as `state: :limited` with `{:limit, option}`. `:max_file_bytes`, `:max_fs_entries` and `:max_fs_journal_bytes` were reported as `:failed`.
 
 ## v1.6.0 [2026-12-01]
 
