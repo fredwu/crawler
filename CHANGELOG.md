@@ -28,6 +28,7 @@
 - Replace Store/Queue contention points with an ETS-backed queue roster and a decoupled Store architecture.
 - Optimize HTML, CSS, JavaScript, sitemap, cookie jar, analysis, and fetcher hot paths.
 - Optimize the managed export pipeline, raw filesystem I/O, and `Crawler.Snapper` budget sharing.
+- Hash a staged source once each time an archive reads it, and not again in memory. An archive of 40 pages with 3 stylesheets hashes a third less.
 
 ### Changed
 

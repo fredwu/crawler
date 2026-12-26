@@ -450,6 +450,45 @@ defmodule Crawler.Export.StagedFinalizerTest do
     end)
   end
 
+  test "a replay hashes each file that it reads once" do
+    with_context(fn c ->
+      {analysis, original, bound} = analyze("<p>x</p>", "text/html", fn _ -> nil end)
+      {:ok, plan} = plan_metadata(c, "hashed.etf", analysis, original, bound, nil)
+      {:ok, plan, bytes, _} = StagedIO.encode(plan, analysis, original, bound, c.funding)
+      {:ok, _ticket} = write(plan, bytes, c.fs)
+
+      for replay <- [&StagedIO.replay/3, &StagedIO.replay_for_render/3] do
+        assert hashed(fn -> assert {:ok, _} = replay.(plan, c.receipt, c.funding) end) ==
+                 [bytes, "<p>x</p>"]
+      end
+    end)
+  end
+
+  defp hashed(work) do
+    observer = self()
+    tracer = spawn_link(fn -> collect_hashed(observer, []) end)
+    :erlang.trace_pattern({:crypto, :hash, 2}, true, [])
+    :erlang.trace(observer, true, [:call, {:tracer, tracer}])
+    work.()
+    :erlang.trace(observer, false, [:call])
+    :erlang.trace_pattern({:crypto, :hash, 2}, false, [])
+    delivered = :erlang.trace_delivered(observer)
+    assert_receive {:trace_delivered, ^observer, ^delivered}
+    send(tracer, :report)
+    assert_receive {:hashed, hashed}
+    hashed
+  end
+
+  defp collect_hashed(observer, hashed) do
+    receive do
+      {:trace, ^observer, :call, {:crypto, :hash, [:sha256, bytes]}} ->
+        collect_hashed(observer, [bytes | hashed])
+
+      :report ->
+        send(observer, {:hashed, Enum.reverse(hashed)})
+    end
+  end
+
   test "real disk replay preserves immutable capsules, counts and revisions" do
     with_context(fn c ->
       {analysis, original, bound} =

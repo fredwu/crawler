@@ -107,6 +107,7 @@ defmodule Crawler.Export.StagedIO do
     end
   end
 
+  @doc "Plan the metadata of the `source` whose bytes the caller found in `analysis`."
   def plan_metadata(
         path,
         %Plan{kind: :source} = source,
@@ -121,8 +122,7 @@ defmodule Crawler.Export.StagedIO do
              root_ownership in [:borrowed, :retained] and map_size(lineage) == 2 do
     with true <- Paths.relative_file?(path) or {:error, :invalid_path},
          true <-
-           (source.digest === source_digest(analysis) and
-              source.bytes == byte_size(root_source(analysis))) or
+           source.bytes == byte_size(root_source(analysis)) or
              {:error, :source_revision_mismatch},
          {:ok, _} <- Analysis.continuation_budget(analysis, original),
          {:ok, budget} <-
@@ -313,6 +313,7 @@ defmodule Crawler.Export.StagedIO do
          do: Plan.measure(Map.delete(bundle.original, :budget), decoded)
   end
 
+  # `read_exact/2` checked the digest of the attached source.
   defp verify_capsules(plan, bundle, :full), do: capsules(plan, bundle)
   defp verify_capsules(plan, bundle, :render), do: capsules_for_render(plan, bundle)
 
@@ -334,7 +335,6 @@ defmodule Crawler.Export.StagedIO do
        }) do
     if analysis.revision == plan.analysis_revision and
          source_revision == plan.source_revision and
-         source_digest(analysis) == plan.source_digest and
          css_revision == plan.css_revision and
          lineage == %{unavailable: plan.unavailable, root: plan.root_ownership} and
          byte_size(analysis.regions[analysis.root].source) <= plan.root_bytes and
@@ -380,9 +380,6 @@ defmodule Crawler.Export.StagedIO do
 
   defp root_bytes(analysis),
     do: :binary.referenced_byte_size(analysis.regions[analysis.root].source)
-
-  defp source_digest(analysis),
-    do: :crypto.hash(:sha256, analysis.regions[analysis.root].source)
 
   defp same_bindings?([], []), do: true
 

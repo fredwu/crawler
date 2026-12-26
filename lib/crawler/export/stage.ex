@@ -108,9 +108,13 @@ defmodule Crawler.Export.Stage do
        else: {:error, :stale_assignment}
   end
 
-  defp physical_source(%Prepared{source: body, source_revision: revision})
-       when is_binary(body) and is_reference(revision),
-       do: :ok
+  # A digest of the source is one of the analysed source too.
+  defp physical_source(%Prepared{source: body, source_revision: revision, analysis: analysis})
+       when is_binary(body) and is_reference(revision) do
+    if is_nil(analysis) or Prepared.original_source(analysis) === body,
+      do: :ok,
+      else: {:error, :source_revision_mismatch}
+  end
 
   defp physical_source(_prepared), do: {:error, :source_revision_mismatch}
 
@@ -723,10 +727,16 @@ defmodule Crawler.Export.Stage do
   end
 
   defp refresh_row(runtime, epoch, %{lexical: %Plan{kind: :metadata}} = row, prepare) do
-    with_replay(runtime, row.bound || row.lexical, fn replay, credit ->
+    staged = row.bound || row.lexical
+
+    with_replay(runtime, staged, fn replay, credit ->
       prepare.(row, replay, credit, fn prepared, current_credit, bindings ->
         with :ok <- physical_source(prepared),
-             :ok <- matching_source(%{plan: row.source}, prepared),
+             :ok <- matching_source_metadata(%{plan: row.source}, prepared),
+             true <-
+               (row.source.digest === staged.source_digest and
+                  prepared.source === Prepared.original_source(replay.analysis)) or
+                 {:error, :source_revision_mismatch},
              true <-
                prepared.analysis.revision === row.descriptor.analysis_revision or
                  {:error, :lexical_revision_changed} do
