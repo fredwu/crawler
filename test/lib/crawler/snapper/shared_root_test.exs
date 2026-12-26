@@ -97,6 +97,27 @@ defmodule Crawler.Snapper.SharedRootTest do
     end
   end
 
+  test "a symlink above a claim takes nothing out of the registry", %{root: root} do
+    claims = Path.join(root, ".crawler-fs-claims")
+    outside = Path.join(root, "outside")
+    file = "resources/one.bin"
+
+    {:ok, owner, _receipt} = FS.acquire_file(root, "other/one.bin")
+    assert FS.abort(owner) == {:ok, :aborted}
+
+    for link <- ["resources", "resources/.crawler-fs-shared"] do
+      File.mkdir_p!(Path.join(outside, ".crawler-fs-shared"))
+      File.mkdir_p!(Path.dirname(Path.join(claims, link)))
+      File.ln_s!(outside, Path.join(claims, link))
+
+      assert FS.acquire_file(root, file) == {:error, :unsafe_path}
+      assert acquire(root, "resources") == {:error, :destination_owned}
+      assert File.ls!(outside) == [".crawler-fs-shared"]
+      assert File.ls!(Path.join(outside, ".crawler-fs-shared")) == []
+      File.rm!(Path.join(claims, link))
+    end
+  end
+
   test "an archive holds its name alone", %{root: root} do
     {:ok, archive, _receipt} = acquire(root, "resources")
     owned = {:error, {:snapshot, :acquire, :destination_owned}}

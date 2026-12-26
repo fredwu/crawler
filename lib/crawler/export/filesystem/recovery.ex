@@ -181,13 +181,13 @@ defmodule Crawler.Export.Filesystem.Recovery do
   defp remove_staging(receipt, steps, outcome) do
     moved? = receipt.mode == :managed and outcome != :aborted
     areas = for area <- Policy.areas(), do: {area, "", receipt.area_ids[area]}
+    entries = steps.entries ++ areas
+    known = Map.new(Enum.reverse(entries), fn {area, path, id} -> {{area, path}, id} end)
 
-    (steps.entries ++ areas)
+    entries
     |> Enum.reject(fn {area, _path, _id} -> moved? and area == :archive end)
-    |> Enum.reduce_while({:ok, MapSet.new()}, fn {area, path, id}, {:ok, verified} ->
-      full = receipt |> Policy.area_path(area) |> Path.join(path)
-
-      case remove(full, id, verified) do
+    |> Enum.reduce_while({:ok, MapSet.new()}, fn entry, {:ok, verified} ->
+      case remove_entry(receipt, known, entry, verified) do
         {:ok, verified} -> {:cont, {:ok, verified}}
         error -> {:halt, error}
       end
@@ -199,6 +199,31 @@ defmodule Crawler.Export.Filesystem.Recovery do
       error ->
         error
     end
+  end
+
+  defp remove_entry(receipt, known, {area, path, id}, verified) do
+    with :ok <- if(id, do: :ok, else: known_parents(receipt, known, area, path)),
+         do: receipt |> Policy.area_path(area) |> Path.join(path) |> remove(id, verified)
+  end
+
+  # An entry without an identity goes because of where it is, so what is above it has
+  # to be the claim's.
+  defp known_parents(receipt, known, area, path) do
+    path
+    |> Path.split()
+    |> Enum.drop(-1)
+    |> Enum.scan(&Path.join(&2, &1))
+    |> then(&["" | &1])
+    |> Enum.reduce_while(:ok, fn parent, :ok ->
+      full = receipt |> Policy.area_path(area) |> Path.join(parent)
+
+      case {known[{area, parent}], Policy.raw_identity(full)} do
+        {_id, {:error, :enoent}} -> {:halt, :ok}
+        {id, {:ok, found}} when id in [nil, found] -> {:cont, :ok}
+        {_id, {:ok, _other}} -> {:halt, {:error, :ownership_changed}}
+        {_id, error} -> {:halt, error}
+      end
+    end)
   end
 
   defp release(%{mode: :managed}, :promoted), do: :ok

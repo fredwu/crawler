@@ -313,6 +313,24 @@ defmodule Crawler.Export.RecoveryTest do
       end
     end
 
+    test "an entry without an identity stays when a directory above it is another one", %{
+      root: root
+    } do
+      for {area, directory} <- [{:archive, "resources"}, {:source, ""}] do
+        receipt = dead_claim(root, :archive)
+        append(receipt, {:path, area, Path.join(directory, "unknown")})
+        replaced = Path.join([receipt.stage, Atom.to_string(area), directory])
+        File.rename!(replaced, Path.join(root, "moved-#{area}"))
+        File.mkdir!(replaced)
+        File.write!(Path.join(replaced, "unknown"), "keep")
+
+        assert recover_claim(root, :archive) == {:error, {:refused, :ownership_changed}}
+        taken = Path.join([receipt.stage <> "-taken", Atom.to_string(area), directory])
+        assert File.read!(Path.join(taken, "unknown")) == "keep"
+        File.rm_rf!(receipt.claim)
+      end
+    end
+
     test "entries that the journal does not name stay, with their claim", %{root: root} do
       receipt = dead_claim(root, :archive)
       File.write!(Path.join([receipt.stage, "source", "unknown"]), "keep")

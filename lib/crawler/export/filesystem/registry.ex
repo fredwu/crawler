@@ -77,7 +77,11 @@ defmodule Crawler.Export.Filesystem.Registry do
   end
 
   defp join(draft, top, file_path) do
-    case take_name(shared_path(draft, file_path), shared_path(top, file_path)) do
+    joined =
+      with :ok <- shared(top),
+           do: take_name(shared_path(draft, file_path), shared_path(top, file_path))
+
+    case joined do
       :ok ->
         _ = Policy.raw_del_dir(Path.join(draft, @shared))
         _ = Policy.raw_del_dir(draft)
@@ -110,10 +114,25 @@ defmodule Crawler.Export.Filesystem.Registry do
     end
   end
 
+  # A rename follows a symlink above its target, so what is above a claim is checked.
+  defp shared(top) do
+    with :ok <- directory(top), do: directory(Path.join(top, @shared))
+  end
+
+  defp directory(path) do
+    case Policy.raw_info(path) do
+      {:ok, info} when elem(info, 2) == :directory -> :ok
+      {:ok, _info} -> {:error, :unsafe_path}
+      error -> error
+    end
+  end
+
   # Removes a claim directory that nobody holds: one whose last snapshot ended.
   defp vacate(top) do
-    _ = Policy.raw_del_dir(Path.join(top, @shared))
-    _ = Policy.raw_del_dir(top)
+    if directory(top) == :ok do
+      _ = Policy.raw_del_dir(Path.join(top, @shared))
+      _ = Policy.raw_del_dir(top)
+    end
 
     case Policy.raw_info(top) do
       {:error, :enoent} -> :ok
