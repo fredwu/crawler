@@ -106,22 +106,27 @@ defmodule Crawler.QuietVM do
     ]
   end
 
-  # A module that is loaded later would do so in a process that is measured.
   def prepare(module, bytecode, environment) do
     _ = :logger.remove_handler(:default)
     Application.load(:crawler)
     Application.put_all_env(environment)
     {:ok, _started} = Application.ensure_all_started(:crypto)
+    load_modules()
+    {:module, ^module} = :code.load_binary(module, ~c"nofile", bytecode)
+    :ok
+  end
 
+  @doc """
+  Loads what the tests use. A module that is loaded later would do so in a process that
+  is measured, or that has a limit, which it can exceed on a loaded machine.
+  """
+  def load_modules do
     for app <-
           [:crawler, :ex_unit, :elixir, :logger, :stdlib, :kernel, :crypto] ++
             Application.spec(:crawler, :applications) do
       Application.load(app)
       :code.ensure_modules_loaded(Application.spec(app, :modules) || [])
     end
-
-    {:module, ^module} = :code.load_binary(module, ~c"nofile", bytecode)
-    :ok
   end
 
   def run(vm, fun) do

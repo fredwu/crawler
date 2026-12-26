@@ -107,6 +107,7 @@ defmodule Crawler.OwnVM do
     for app <- [:ex_unit, :crawler, :logger], do: Application.load(app)
     Application.put_all_env(environment)
     {:ok, _started} = Application.ensure_all_started(:crawler)
+    QuietVM.load_modules()
 
     ExUnit.start(autorun: false, formatters: [Results], capture_log: true, exclude: [:test])
     Code.require_file(file)
