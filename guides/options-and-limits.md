@@ -61,7 +61,7 @@ Every crawl is bounded by resource, work, and time limits. All values below can 
 | --- | --- | --- |
 | `:attempt_timeout` | `30_000` | Deadline in milliseconds for one fetch attempt, including redirects, retry waits, decoding, and analysis. |
 | `:run_timeout` | `600_000` | Deadline in milliseconds for the whole run. Pausing does not extend it. |
-| `:robots_failure_ttl` | `60_000` | Milliseconds that a failed `robots.txt` fetch disallows its origin. |
+| `:robots_failure_ttl` | `60_000` | Milliseconds that a `robots.txt` fetch that failed after its retries disallows its origin. |
 | `:max_pending` | `5_000` | Admitted jobs waiting to run. |
 | `:max_frontier_bytes` | `16_777_216` | Bytes kept by waiting jobs in the frontier. |
 | `:max_representations` | `10_000` | Distinct effective requests (URL plus credentials and headers). |
@@ -69,11 +69,11 @@ Every crawl is bounded by resource, work, and time limits. All values below can 
 | `:max_retained_bytes` | `67_108_864` | Retained memory for responses, analysis, and archive bookkeeping. Also triggered when one page analysis exceeds 2,000,000 terms. |
 | `:max_queue_tickets` | `32` | Outstanding Crawler notifications on one queue. |
 | `:max_tracked_queues` | `1_024` | Queues tracked by Crawler at once. |
-| `:max_control_documents` | `128` | `robots.txt` and sitemap documents. |
-| `:max_control_bytes` | `33_554_432` | Total bytes across control documents. |
+| `:max_control_documents` | `128` | Sitemap documents. `robots.txt` files do not count. |
+| `:max_control_bytes` | `33_554_432` | Total decoded bytes of all `robots.txt` and sitemap responses, with their redirects and retries. |
 | `:max_control_depth` | `16` | Nested sitemap index depth. |
-| `:max_control_entries` | `50_000` | Entries in one control document. |
-| `:max_control_token_bytes` | `65_536` | Bytes in one token or address inside a control document. |
+| `:max_control_entries` | `50_000` | Entries in one sitemap document. |
+| `:max_control_token_bytes` | `65_536` | Bytes in one token or address inside a sitemap document. |
 | `:max_analysis_bytes` | `41_943_040` | Memory budget to analyze one document and maximum size of its rewritten output. |
 | `:max_analysis_regions` | `100_000` | Source regions in one document. |
 | `:max_analysis_depth` | `16` | Nesting depth of source regions. |

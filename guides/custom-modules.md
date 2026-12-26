@@ -38,7 +38,7 @@ defmodule CustomRetrier do
 end
 ```
 
-One retry policy covers both pages and sitemaps:
+One retry policy covers pages, sitemaps, and `robots.txt`. `opts.url` is the URL of the request, such as that of the `robots.txt` file:
 
 - `fetch_url.()` returns `{:error, %Crawler.Fetcher.Retryable{}}` for transient failures (transport errors such as a timeout, a refused connection, or a DNS failure, or `408`, `429`, and `5xx` responses). Every other result is final.
 - `%Crawler.Fetcher.Retryable{}` includes `:status` and `:retry_after` (parsed `Retry-After` delay in milliseconds, when present).

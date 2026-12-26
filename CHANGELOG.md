@@ -41,6 +41,9 @@
 - Make Dialyzer and `--warnings-as-errors` for tests part of the required CI gate, and make every test file pass alone.
 - Remove internal functions, Store routes and job kinds that only tests used.
 - Eliminate test sleeps, isolate temporary test directories, retire Store test-only routes, and increase test suite parallelism.
+- `:max_control_documents` counts only sitemaps. A page with assets on more than 127 origins reached it with their `robots.txt` files. `:max_control_bytes` still includes `robots.txt`.
+- `:max_control_entries` and `:max_control_token_bytes` apply only to sitemaps. The size of `robots.txt` is limited by `:max_analysis_bytes`, and the default accepts any file up to 1.2 MiB.
+- A `robots.txt` or sitemap transfer that fails is charged to `:max_control_bytes` with the bytes that arrived, not with `:max_body`. An adapter that does not stream is still charged `:max_body`.
 
 ### Fixed
 
@@ -51,6 +54,12 @@
 - Align managed archive publication documentation with runtime behaviour (`:attempt` deadlines and oversized non-document assets do not block publishing an archive with at least one page).
 - Save snapshots with different IDs below one root at the same time. Each one claimed the whole `resources` directory, so all but one failed with `:destination_owned`. A snapshot that fails no longer removes that directory.
 - Report every exceeded filesystem limit of an archive as `state: :limited` with `{:limit, option}`. `:max_file_bytes`, `:max_fs_entries` and `:max_fs_journal_bytes` were reported as `:failed`.
+- Retry `robots.txt` with the same policy as pages and sitemaps, through the `:retrier` of the crawl. One `503` blocked the whole origin.
+- A page that waits for the `robots.txt` fetch of another page makes the fetch itself when the attempt of the other page ends. It ended with that page's deadline.
+- Accept `robots.txt` files with very many or very long lines, and charge their memory by measured use.
+- Read all members of a `gzip` body. Only the first member was read.
+- Accept an empty body with any `Content-Encoding`, and follow a redirect whose body has an unknown or corrupt encoding.
+- Keep cookies that have an empty `Domain`, a `Domain` that is the IP address or the public suffix of the host itself, or a name such as `cart[0]`.
 
 ## v1.6.0 [2026-12-01]
 

@@ -53,8 +53,11 @@ In-memory `plug:` adapters (such as `Req.Test`) do not open network sockets and 
 With `respect_robots: true` (the default):
 
 - Crawler fetches `robots.txt` once per origin and scope. The product token of `:user_agent` selects the matching rule group.
-- A `4xx` response allows crawling that origin.
+- A transient failure is retried with the [retry policy](custom-modules.md#retrier) of pages. The rules below apply to the result after the last retry.
+- A `4xx` response allows crawling that origin, also a `408` or a `429`.
 - Non-`2xx`/non-`4xx` responses, transport failures, and invalid `robots.txt` encodings (`:invalid_robots_encoding`) disallow that origin for `:robots_failure_ttl` milliseconds, after which the next check re-fetches `robots.txt`.
+- Pages of one origin wait for one `robots.txt` fetch, each until its own deadline. If the attempt that makes the fetch ends first, a page that waits makes the fetch.
+- The size of a `robots.txt` file is limited by `:max_analysis_bytes`, of which each byte of the file uses 32. The default accepts 1.2 MiB, with any number and length of lines. A larger file ends the page with `{:error, {:limit, :max_analysis_bytes}}`.
 - Redirects to disallowed URLs are refused.
 - Crawler discovers and crawls sitemaps listed in the seed site's `robots.txt` (sitemap indexes, text lists, and RSS/Atom feeds). Sitemap files do not consume `:max_pages` slots.
 - Page-level `nofollow`, meta robots directives, and `X-Robots-Tag` headers are honoured.
@@ -64,7 +67,8 @@ Set `respect_robots: false` to skip robots checks and avoid fetching `robots.txt
 ## Responses
 
 - **Media-type gating**: Crawler interprets each response by its declared media type—stylesheets only for CSS, scripts only for JavaScript, and HTML only when declared as HTML. A response without a `Content-Type` header is not treated as HTML.
-- **Compression**: `gzip` and `deflate` response bodies are decompressed up to `:max_body`.
+- **Compression**: `gzip` and `deflate` response bodies are decompressed up to `:max_body`. All members of a `gzip` body are read. Bytes after the last member that do not start another one are ignored.
+- **Empty and unread bodies**: A body without bytes is empty, whatever its `Content-Encoding`. The body of a followed redirect, and of a `robots.txt` response other than `2xx`, is not read, so it can have an unknown or corrupt encoding. `:max_body` still limits it.
 - **Character encoding**: Text responses are transcoded to UTF-8 from their BOM, HTTP `charset` parameter, or document declaration before parsing and saving.
 
 ## Cookies and credentials
@@ -72,6 +76,8 @@ Set `respect_robots: false` to skip robots checks and avoid fetching `robots.txt
 Each crawl scope maintains an isolated cookie jar governed by browser rules:
 
 - Enforces `SameSite` (`Lax` by default), `Secure`, `__Host-` and `__Secure-` cookie prefixes, `Partitioned`, and the request's credentials mode (for example from HTML `crossorigin`).
+- Ignores an empty `Domain`. A `Domain` that is the IP address or the public suffix of the host itself keeps the cookie on that host only.
+- Accepts any cookie name of printable ASCII characters, such as `cart[0]`.
 - Rebuilds the `Cookie` header from the live jar on every redirect hop.
 - Resetting a scope with `force: true` clears its cookie jar.
 
