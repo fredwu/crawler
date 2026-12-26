@@ -6,6 +6,7 @@ defmodule Crawler.Store.Server.Scopes do
   # `scopes` through `Crawler.Store.State`.
 
   alias Crawler.Store.Authority
+  alias Crawler.Store.ExportRun
   alias Crawler.Store.Server.Jobs
   alias Crawler.Store.Server.Pages
   alias Crawler.Store.Server.Shared
@@ -96,19 +97,15 @@ defmodule Crawler.Store.Server.Scopes do
   defp pending(state, scope) do
     pending = State.pending(state, scope) + Shared.frontier_count(state, scope, :pending)
 
-    if pending == 0 and Crawler.Store.ExportRun.automatic_pending?(state, scope),
+    if pending == 0 and ExportRun.automatic_pending?(state, scope),
       do: 1,
       else: pending
   end
 
-  # A run that has ended settles no more.
+  # Until all of this is done, `Crawler.run_status/1` calls an open run running. A run that
+  # has ended settles no more.
   defp unsettled?(state, scope) do
-    case state.scopes[scope] do
-      %{outcome: :open} ->
-        Map.get(state.css_unsettled, {scope, State.generation(state, scope)}, 0) > 0
-
-      _ ->
-        false
-    end
+    match?(%{outcome: :open}, state.scopes[scope]) and
+      not ExportRun.quiescent?(state, {scope, State.generation(state, scope)})
   end
 end

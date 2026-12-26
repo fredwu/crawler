@@ -105,11 +105,14 @@ defmodule Crawler.Export.ArchiveObservablesTest do
     assert {:ok, %{state: :limited, reason: {:limit, :max_manifest_bytes}, ready?: false}} =
              terminal_export(opts)
 
-    await_idle(opts)
+    # A limit ends the run at once, and the work that has begun ends after it.
+    refute Crawler.running?(opts)
+    limit = {:limit, :max_manifest_bytes}
 
-    assert {:ok,
-            %{state: :limited, reported_limit: {:limit, :max_manifest_bytes}, terminal?: true}} =
-             Crawler.run_status(opts)
+    wait(fn ->
+      assert {:ok, %{state: :limited, reported_limit: ^limit, terminal?: true}} =
+               Crawler.run_status(opts)
+    end)
 
     wait(fn -> assert staging(root) == [] end)
     refute File.exists?(root)

@@ -87,6 +87,28 @@ defmodule Crawler.RunStatusTest do
     assert_receive :frontier_transition
   end
 
+  test "a crawl runs until its status is terminal", context do
+    html(context, "/status/agree", "page")
+    opts = crawl(context, "/status/agree", %{})
+    await_idle(opts)
+    assert {:ok, %{state: :succeeded, terminal?: true}} = Crawler.run_status(opts)
+    state = :sys.get_state(Store)
+    run = {opts.scope, opts.generation}
+    execution = Crawler.Frontier.Ring.put(Crawler.Frontier.Ring.new(), make_ref())
+
+    for left <- [
+          %{scheduler: Store.Scheduler.requeue_notification(state.scheduler, opts.target_handle)},
+          %{execution_runs: %{run => execution}},
+          %{css_unsettled: %{run => 1}}
+        ] do
+      state = Map.merge(state, left)
+      assert {:ok, %{running?: true}} = Store.RunStatus.read(state, opts, false)
+
+      assert {:reply, true, _} =
+               Store.Server.Scopes.handle({:working?, opts.scope}, nil, state, nil)
+    end
+  end
+
   test "ordinary fanout reports its limit before quiescence and preserves root success",
        context do
     html(context, "/status/root", """
