@@ -234,8 +234,11 @@ defmodule Crawler.HTTP.Prepare do
       |> Keyword.drop([:decompress_body, :decode_body])
       |> Keyword.replace(:redirect, &Redirect.follow/1)
       |> Enum.flat_map(fn
-        {:redirect, _follow} = step -> [{:crawler_exchange, &exchange_last/1}, step]
-        step -> [step]
+        {name, _step} = step when name in [:redirect, :http_digest] ->
+          [{:crawler_exchange, &exchange_last/1}, step]
+
+        step ->
+          [step]
       end)
 
     request =

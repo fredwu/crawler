@@ -338,6 +338,33 @@ defmodule Crawler.HTTP.CallerDataTest do
       end
     end
 
+    test "cannot replace the transport of a digest answer without the redirect step", %{log: log} do
+      plug =
+        StubPlug.new(fn conn ->
+          record(conn, log)
+
+          conn
+          |> Plug.Conn.put_resp_header("www-authenticate", ~s|Digest realm="r", nonce="n"|)
+          |> Plug.Conn.resp(401, "")
+        end)
+
+      without_redirect =
+        &%{&1 | response_steps: Keyword.delete(&1.response_steps, :redirect)}
+
+      change = &%{&1 | adapter: fn _request -> flunk("sent") end}
+
+      options = [
+        auth: {:digest, "user:" <> @secret},
+        plug: plug,
+        plugins: [without_redirect | next_hop(change)]
+      ]
+
+      assert {:error, {:unpinned_transport, :adapter}} =
+               fetch(@seed <> "/", options, allow_unpinned_transport: false)
+
+      assert [_first] = requests(log)
+    end
+
     test "can move it to another host without caller data", %{log: log} do
       options = [
         plug: site(log, "/go", 302, @seed <> "/land?own=1"),
