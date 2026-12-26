@@ -18,7 +18,7 @@ defmodule Crawler.Frontier.Admission do
     key = Core.run_key(job)
     run = Map.get(state.runs, key, Core.new_run())
     identity = Sharing.split_context(identity)
-    holder = state.identities[Core.identity_key(key, identity, job)]
+    holder = state.identities[Core.identity_key(key, identity, job.kind)]
 
     cond do
       run.retired? ->
@@ -46,7 +46,7 @@ defmodule Crawler.Frontier.Admission do
   """
   def visited(state, key, %Identity{} = identity, kind) do
     identity = Sharing.split_context(identity)
-    holder = state.identities[{key, identity.representation, identity.interpretation, kind}]
+    holder = state.identities[Core.identity_key(key, identity, kind)]
 
     cond do
       is_nil(holder) or state.runs[key].retired? -> nil
@@ -150,7 +150,7 @@ defmodule Crawler.Frontier.Admission do
 
   defp commit_admission(state, shared, key, charge, payload, representation_key) do
     %{job: job, identity: identity, run: run, context: context, active: active} = shared
-    identity_key = Core.identity_key(key, identity, job)
+    identity_key = Core.identity_key(key, identity, job.kind)
     representation_id = state.representations[representation_key] || make_ref()
 
     growth =
@@ -305,7 +305,7 @@ defmodule Crawler.Frontier.Admission do
 
     representation = plan.destination || make_ref()
     job = %{job | representation_id: representation}
-    identity_key = Core.identity_key(key, identity, job)
+    identity_key = Core.identity_key(key, identity, job.kind)
 
     identities =
       if state.identities[record.identity_key] == id,

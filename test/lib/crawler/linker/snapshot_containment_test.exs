@@ -130,9 +130,7 @@ defmodule Crawler.Linker.SnapshotContainmentTest do
     export = Managed.ready_export(opts)
 
     assert Crawler.RequestLog.frequencies(requests) ==
-             Map.new(routes, fn {url, _} ->
-               {url, if(url == Crawler.URL.canonical(page), do: 1, else: 2)}
-             end)
+             Map.new(routes, fn {url, _} -> {url, 1} end)
 
     export
   end

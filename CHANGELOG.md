@@ -42,6 +42,7 @@
 
 ### Fixed
 
+- Recognize the known pages of a crawl that has a custom `:url_filter`, or a Req step or adapter of the caller. Each link to such a page fetched, parsed and scraped it again.
 - Try the next address of a host when one does not accept a connection.
 - Report a DNS failure as a transport error (`:dns_failure` or `:dns_timeout`) that is retried, and a missing name as `:nxdomain`. Both were reported as `:ssrf_blocked`.
 - A request that waits too long for a connection of a busy pool fails with the transient transport error `:pool_timeout` instead of a `RuntimeError`.

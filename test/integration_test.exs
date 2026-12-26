@@ -33,19 +33,21 @@ defmodule IntegrationTest do
     page5_raw = "<html><a href='/page6'>6</a> <img src='/image2.png' /></html>"
     css_raw = "img { url(image3.png); }"
 
-    for {site, path, type, bytes, count} <- [
-          {site, "/page1.html", "text/html", page1_raw, 1},
-          {site, "/dir/page2.html", "text/html", page2_raw, 1},
-          {site2, "/page3.html", "text/html", page3_raw, 2},
-          {site2, "/dir/page4", "text/html", page4_raw, 4},
-          {site2, "/page5.html", "text/html", page5_raw, 2},
-          {site2, "/image1.png", "image/png", "png", 4},
-          {site2, "/image2.png", "image/png", "png", 2},
-          {site2, "/image3.png", "image/png", "png", 4},
-          {site2, "/styles.css", "text/css", css_raw, 4},
-          {site2, "/javascript.js", "application/javascript", "js", 4}
+    for {site, path, type, bytes} <- [
+          {site, "/page1.html", "text/html", page1_raw},
+          {site, "/dir/page2.html", "text/html", page2_raw},
+          {site2, "/page3.html", "text/html", page3_raw},
+          {site2, "/dir/page4", "text/html", page4_raw},
+          {site2, "/page5.html", "text/html", page5_raw},
+          {site2, "/image1.png", "image/png", "png"},
+          {site2, "/image2.png", "image/png", "png"},
+          {site2, "/image3.png", "image/png", "png"},
+          {site2, "/styles.css", "text/css", css_raw},
+          {site2, "/javascript.js", "application/javascript", "js"}
         ] do
-      expect_requests(site, path, type, bytes, count)
+      ReqTestSite.expect_once(site, "GET", path, fn conn ->
+        conn |> put_resp_header("content-type", type) |> resp(200, bytes)
+      end)
     end
 
     {:ok, opts} =
@@ -63,69 +65,32 @@ defmodule IntegrationTest do
 
     export = ready_export(opts)
 
+    # Each page is in the archive once, and each reference to it opens that copy.
     first = resource_for_url(export, linked_url1)
-    [second] = bound_targets(export, first, linked_url2, 1)
-    [direct_third] = bound_targets(export, first, linked_url3, 1)
-    [indirect_third] = bound_targets(export, second.resource, linked_url3, 2)
-    thirds = [direct_third, indirect_third]
+    second = reference_target(export, first, linked_url2)
+    third = reference_target(export, first, linked_url3)
+    assert reference_target(export, second, linked_url3) == third
+    fourth = reference_target(export, third, url2 <> "/dir/page4")
+    fifth = reference_target(export, fourth, url2 <> "/page5.html")
 
-    fourths =
-      Enum.flat_map(thirds, fn third ->
-        targets = bound_targets(export, third.resource, url2 <> "/dir/page4", third.depth + 1)
-        assert [_, _] = targets
-        targets
-      end)
+    urls = Enum.map(export.manifest["resources"], & &1["url"])
+    assert Enum.uniq(urls) == urls
 
-    fifths =
-      Enum.flat_map(fourths, fn fourth ->
-        if fourth.depth + 1 < opts.max_depths do
-          [fifth] =
-            bound_targets(export, fourth.resource, url2 <> "/page5.html", fourth.depth + 1)
+    pages = [
+      {first, page1_raw, [linked_url2, linked_url3]},
+      {second, page2_raw, [linked_url3]},
+      {third, page3_raw, [url2 <> "/dir/page4", url2 <> "/dir/page4"]},
+      {fourth, page4_raw,
+       [
+         url2 <> "/javascript.js",
+         url2 <> "/styles.css",
+         url2 <> "/page5.html",
+         url2 <> "/image1.png"
+       ]},
+      {fifth, page5_raw, [url2 <> "/page6", url2 <> "/image2.png"]}
+    ]
 
-          [fifth]
-        else
-          assert fourth.depth + 1 == opts.max_depths
-          []
-        end
-      end)
-
-    for {bindings, url, count} <- [
-          {thirds, linked_url3, 2},
-          {fourths, url2 <> "/dir/page4", 4},
-          {fifths, url2 <> "/page5.html", 2}
-        ] do
-      actual = bindings |> Enum.map(& &1.resource["id"]) |> Enum.sort()
-
-      emitted =
-        export.manifest["resources"]
-        |> Enum.filter(&(&1["url"] == url))
-        |> Enum.map(& &1["id"])
-        |> Enum.sort()
-
-      assert length(actual) == count
-      assert Enum.uniq(actual) == actual
-      assert actual == emitted
-    end
-
-    pages =
-      [
-        {%{resource: first, depth: 0}, page1_raw, [linked_url2, linked_url3]},
-        {second, page2_raw, [linked_url3]}
-      ] ++
-        Enum.map(thirds, &{&1, page3_raw, [url2 <> "/dir/page4", url2 <> "/dir/page4"]}) ++
-        Enum.map(fourths, fn resource ->
-          {resource, page4_raw,
-           [
-             url2 <> "/javascript.js",
-             url2 <> "/styles.css",
-             url2 <> "/page5.html",
-             url2 <> "/image1.png"
-           ]}
-        end) ++
-        Enum.map(fifths, &{&1, page5_raw, [url2 <> "/page6", url2 <> "/image2.png"]})
-
-    for {page, raw, links} <- pages do
-      source = page.resource
+    for {source, raw, links} <- pages do
       body = read_resource(export, source)
 
       originals =
@@ -138,14 +103,8 @@ defmodule IntegrationTest do
 
       expected =
         Enum.reduce(Enum.zip([originals, actual, links]), raw, fn {old, href, target_url}, text ->
-          depth_limited? =
-            page.depth + 1 == opts.max_depths and
-              {source["url"], target_url} in [
-                {url2 <> "/dir/page4", url2 <> "/page5.html"},
-                {url2 <> "/page5.html", url2 <> "/page6"}
-              ]
-
-          if depth_limited? do
+          # This link is one step deeper than the crawl goes.
+          if target_url == url2 <> "/page6" do
             assert [edge] = reference_edges(export, source, target_url)
             assert edge["outcome"] == "rejected"
             assert edge["target"] == nil
@@ -190,28 +149,6 @@ defmodule IntegrationTest do
       assert [_, href] = Regex.run(~r/url\(([^)]+)\)/, read_resource(export, css))
       assert_opens(export, css, image, href)
       assert read_resource(export, css) == "img { url(#{relative_reference(css, image)}); }"
-    end
-  end
-
-  defp expect_requests(site, path, type, bytes, count) do
-    hits = :counters.new(1, [:atomics])
-    on_exit(fn -> assert :counters.get(hits, 1) == count end)
-
-    ReqTestSite.expect(site, "GET", path, fn conn ->
-      :counters.add(hits, 1, 1)
-      assert :counters.get(hits, 1) <= count
-      conn |> put_resp_header("content-type", type) |> resp(200, bytes)
-    end)
-  end
-
-  defp bound_targets(export, source, url, depth) do
-    for edge <- reference_edges(export, source, url) do
-      %{
-        source: source,
-        edge: edge,
-        resource: edge_target(export, source, edge["edge"]),
-        depth: depth
-      }
     end
   end
 

@@ -273,9 +273,8 @@ defmodule Crawler.CrawlIndirectScriptLoadsTest do
       assert_one(hits, url)
     end
 
-    assert [vue, repeated_vue] = requests(hits, "https://www.example.com/vue.js")
-    assert vue == repeated_vue
-    assert vue.cookie == @both
+    assert_one(hits, "https://www.example.com/vue.js")
+    assert_cookie(hits, "https://www.example.com/vue.js", @both)
 
     assert_cookie(hits, "https://www.example.com/dir/mod.js", @both)
     assert_cookie(hits, "https://cdn.example.com/mod.js", @none)

@@ -65,8 +65,7 @@ defmodule Crawler.CrawlRequestCredentialsTest do
          )}
       ])
 
-    assert [app, repeated_app] = requests(hits, "https://www.example.com/app.js")
-    assert app == repeated_app
+    assert [_app] = requests(hits, "https://www.example.com/app.js")
     assert_cookie(hits, "https://www.example.com/app.js", @both)
     assert_cookie(hits, "https://www.example.com/static.js", @both)
     assert_cookie(hits, "https://www.example.com/dynamic.js", @both)

@@ -5,6 +5,7 @@ defmodule Crawler.Frontier.Core do
   alias Crawler.Frontier.Index
   alias Crawler.Frontier.Ring
   alias Crawler.Frontier.Sharing
+  alias Crawler.HTTP.PreparedRequest.Equivalence
   alias Crawler.Job
   alias Crawler.Job.Outcome
 
@@ -35,8 +36,15 @@ defmodule Crawler.Frontier.Core do
     is_integer(max) and max <= run.completed
   end
 
-  def identity_key(key, identity, job),
-    do: {key, identity.representation, identity.interpretation, job.kind}
+  def identity_key(key, identity, kind),
+    do: {key, page_request(identity.representation), identity.interpretation, kind}
+
+  # Two links to a page whose response is private are still links to one page.
+  defp page_request({%Equivalence{private: private} = equivalence, proof})
+       when not is_nil(private),
+       do: {%{equivalence | private: nil}, proof}
+
+  defp page_request(representation), do: representation
 
   def retained(state), do: state.metadata_bytes + state.payload_bytes
 

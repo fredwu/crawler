@@ -115,9 +115,9 @@ defmodule Crawler.HTTP.Prepare do
         request.response_steps,
         request.error_steps,
         {:cookie_jar_partition, :execution_run},
-        context.policy,
-        if(opaque?, do: make_ref())
-      }
+        context.policy
+      },
+      private: if(opaque?, do: make_ref())
     }
   end
 

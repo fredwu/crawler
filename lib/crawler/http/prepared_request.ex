@@ -26,7 +26,9 @@ defmodule Crawler.HTTP.PreparedRequest do
     @moduledoc false
     @derive {Inspect, only: []}
     @enforce_keys [:value]
-    defstruct [:value]
+    # `private` is a reference if a step or a transport of the caller handles the
+    # request. No other request can then use its response, also when `value` is equal.
+    defstruct [:value, :private]
   end
 
   defmodule Context do

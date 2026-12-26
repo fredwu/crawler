@@ -15,7 +15,17 @@ defmodule Crawler.Frontier.ChargeTest do
     %{scope: scope, generation: {make_ref(), scope, make_ref()}}
   end
 
-  test "a waiting job is charged at least what the frontier and the scheduler keep", c do
+  # With a step of the caller, the page of a job is known by a copy of its request identity.
+  def own_step(request), do: Req.Request.append_request_steps(request, own: & &1)
+
+  for {name, own?} <- [{"waiting job", false}, {"waiting job with a step of the caller", true}] do
+    test "a #{name} is charged at least what the frontier and the scheduler keep", c do
+      options = if unquote(own?), do: [plugins: [&__MODULE__.own_step/1]], else: []
+      assert_waiting_charged(Map.put(c, :req_options, options))
+    end
+  end
+
+  defp assert_waiting_charged(c) do
     for count <- [1, 64, 512] do
       before = admit(Scheduler.new(), c, 1..count)
       state = admit(before, c, (count + 1)..(count + 32))
@@ -511,7 +521,7 @@ defmodule Crawler.Frontier.ChargeTest do
         site: "https://charge.test/",
         save_to: "/Users/someone/archives/charge",
         cookie_proof: c[:proof],
-        req_options: []
+        req_options: c[:req_options] || []
       }
       |> Map.merge(extra)
       |> Options.assign_defaults()

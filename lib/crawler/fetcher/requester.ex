@@ -159,14 +159,19 @@ defmodule Crawler.Fetcher.Requester do
     {
       filter,
       Site.origin(opts[:site]),
-      opts[:reference_tag] in [nil, "a", "area", "meta"],
+      reference(opts[:reference_tag], filter),
       opts[:respect_robots] == true,
       opts[:robots_fetch] == true,
       opts[:sitemap_fetch] == true,
-      opts[:user_agent],
-      if(filter != UrlFilter, do: make_ref())
+      opts[:user_agent]
     }
   end
+
+  # The filter also decides on redirects. The default one only asks whether a link leads
+  # to a page, but a filter of the caller can tell the other elements apart.
+  defp reference(tag, _filter) when tag in [nil, "a", "area", "meta"], do: :page
+  defp reference(_tag, UrlFilter), do: :resource
+  defp reference(tag, _filter), do: tag
 
   defp network_policy(opts) do
     for {key, option} <- [

@@ -12,8 +12,21 @@ defmodule Crawler.CrawlDepthTest do
     end
   end
 
-  for depths <- [2, 3, 5] do
-    test "50 pages that link to each other are scraped once with #{depths} depths", context do
+  defmodule Modifier do
+    def headers(_opts), do: []
+    def opts(_opts), do: [plugins: [&Req.Request.append_request_steps(&1, own: fn it -> it end)]]
+  end
+
+  @crawls [
+    {"2 depths", [max_depths: 2]},
+    {"3 depths", [max_depths: 3]},
+    {"5 depths", [max_depths: 5]},
+    {"a URL filter of the caller", [max_depths: 3, url_filter: Crawler.AllowFilter]},
+    {"a request step of the caller", [max_depths: 3, modifier: Modifier]}
+  ]
+
+  for {name, opts} <- @crawls do
+    test "50 pages that link to each other are scraped once with #{name}", context do
       paths = for n <- 1..50, do: "/page/#{n}"
       scope = unique_scope("depth")
       start = context.url <> "/start"
@@ -24,7 +37,7 @@ defmodule Crawler.CrawlDepthTest do
         if path != "/start", do: await_visit(scope, start, &match?(%{outcome: %{}}, &1))
       end)
 
-      opts = crawl(context, scope: scope, max_depths: unquote(depths), workers: 10)
+      opts = crawl(context, [scope: scope, workers: 10] ++ unquote(opts))
       await_idle(opts)
       assert scraped() == Enum.sort(["/start" | paths])
       assert Store.ops_count(scope) == 51
