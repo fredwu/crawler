@@ -5,6 +5,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   alias Crawler.Parser.JsParser.CallSites
   alias Crawler.Parser.JsParser.StringLiteral
   alias Crawler.Parser.Spans
+  alias Crawler.SearchPattern
 
   # `self.location.href` and `location.href` name the same base.
   @known_bases [
@@ -170,7 +171,7 @@ defmodule Crawler.Parser.JsParser.Calls do
   end
 
   defp option_keys(scan, [{first, _stop} | _ends] = ends, state),
-    do: option_keys(scan, ends, first, 0, :binary.compile_pattern(@option_keys), [], state)
+    do: option_keys(scan, ends, first, 0, SearchPattern.get(@option_keys), [], state)
 
   # `stop` is the last end of the options that start before `from`.
   defp option_keys(scan, ends, from, stop, pattern, keys, state) do

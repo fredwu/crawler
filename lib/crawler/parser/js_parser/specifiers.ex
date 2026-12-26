@@ -14,6 +14,7 @@ defmodule Crawler.Parser.JsParser.Specifiers do
   # Matches of one form do not overlap: the form resumes after its last match.
 
   alias Crawler.Analysis.Budget
+  alias Crawler.SearchPattern
 
   @keywords ["import", "export", "from"]
 
@@ -41,7 +42,7 @@ defmodule Crawler.Parser.JsParser.Specifiers do
       held: 0
     }
 
-    state = find(masked, 0, :binary.compile_pattern(@keywords), state)
+    state = find(masked, 0, SearchPattern.get(@keywords), state)
 
     found =
       Enum.flat_map([:from, :side_effect, :dynamic], fn form ->

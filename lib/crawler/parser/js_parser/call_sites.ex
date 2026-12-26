@@ -5,6 +5,8 @@ defmodule Crawler.Parser.JsParser.CallSites do
   # source. The caller rejects a site inside a string, a comment, or a name.
   # Bytes are matched, so a script that is not UTF-8 stays scannable.
 
+  alias Crawler.SearchPattern
+
   # A compiled pattern takes about 2,300 bytes for each state, so it has only the
   # first letters. A longer anchor comes before the one that starts it.
   @anchors ["new", "importScripts", "import", "navigator", "audioWorklet", "paintWorklet"]
@@ -23,7 +25,7 @@ defmodule Crawler.Parser.JsParser.CallSites do
   # Reduces `{kind, start, paren}` in source order. One anchor is searched at a
   # time, so that no list of all anchors is built.
   def reduce(source, acc, fun),
-    do: reduce(source, 0, :binary.compile_pattern(@starts), acc, fun)
+    do: reduce(source, 0, SearchPattern.get(@starts), acc, fun)
 
   defp reduce(source, from, pattern, acc, fun) do
     case :binary.match(source, pattern, scope: {from, byte_size(source) - from}) do

@@ -29,6 +29,7 @@
 - Optimize HTML, CSS, JavaScript, sitemap, cookie jar, analysis, and fetcher hot paths.
 - Optimize the managed export pipeline, raw filesystem I/O, and `Crawler.Snapper` budget sharing.
 - Hash a staged source once each time an archive reads it, and not again in memory. An archive of 40 pages with 3 stylesheets hashes a third less.
+- Read a page with many inline scripts in linear time. The analysis of 4,000 scripts takes about 0.2 seconds, not 1.6.
 - Read an HTML page once when it declares UTF-8 with another spelling, such as `UTF-8`, `utf8`, or `text/html; charset=utf-8`.
 
 ### Changed

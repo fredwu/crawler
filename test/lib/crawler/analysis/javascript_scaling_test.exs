@@ -55,6 +55,17 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
     end
   end
 
+  # The search patterns of a script are constant. If each script built its own, their
+  # off-heap binaries would start 4 times the collections of a growing heap, and those
+  # would keep 17 times the words.
+  quiet_test "the collections of a page grow at most linearly with its inline scripts" do
+    {few, small} = collections(1_000)
+    {many, large} = collections(4_000)
+
+    assert many < 2 * few, "4k scripts started #{many} collections, and 1k scripts #{few}"
+    assert large < 6 * small, "the collections of 4k scripts kept #{large} words, 1k #{small}"
+  end
+
   # A list that closes out of order is copied, but not counted for each token.
   quiet_test "the work of a token does not depend on the depth of unbalanced text" do
     [shallow, deep] =
@@ -187,6 +198,39 @@ defmodule Crawler.Analysis.JavascriptScalingTest do
 
       assert large < 6 * small,
              "#{tag} grew #{Float.round(large / small, 1)}x for 4x the elements"
+    end
+  end
+
+  # The collections of an analysis, and the heap words that they kept.
+  defp collections(scripts) do
+    script = ~s|<script>import("./a.js"); new Worker("b.js", {type: "module"})</script>|
+    source = String.duplicate(script, scripts)
+    opts = Map.merge(@opts, %{url: "https://example.test/", content_type: "text/html"})
+
+    task =
+      Task.async(fn ->
+        receive do: (:start -> :ok)
+        {:ok, analysis} = Analysis.analyze(source, opts)
+        {:ok, refs} = Analysis.occurrences(analysis, opts)
+        length(refs)
+      end)
+
+    :erlang.trace(task.pid, true, [:garbage_collection])
+    send(task.pid, :start)
+    assert Task.await(task, 60_000) == 2 * scripts
+    collected(task.pid, :erlang.trace_delivered(task.pid), {0, 0})
+  end
+
+  defp collected(pid, delivered, {count, words}) do
+    receive do
+      {:trace, ^pid, event, info} when event in [:gc_minor_end, :gc_major_end] ->
+        collected(pid, delivered, {count + 1, words + info[:heap_size]})
+
+      {:trace, ^pid, _event, _info} ->
+        collected(pid, delivered, {count, words})
+
+      {:trace_delivered, ^pid, ^delivered} ->
+        {count, words}
     end
   end
 

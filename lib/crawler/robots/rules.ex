@@ -5,6 +5,7 @@ defmodule Crawler.Robots.Rules do
   # robots loader share them.
 
   alias Crawler.Robots.Directives
+  alias Crawler.SearchPattern
   alias Crawler.URL.Percent
 
   # The rules of a group are one binary, so a process that reads them copies a
@@ -21,7 +22,7 @@ defmodule Crawler.Robots.Rules do
 
   @doc "The parsed rules keep no part of `body` alive."
   def parse(body) when is_binary(body) do
-    line_end = :binary.compile_pattern(["\n", "\r"])
+    line_end = SearchPattern.get(["\n", "\r"])
     {groups, current, sitemaps} = parse_lines(strip_bom(body), 0, line_end, {[], nil, []})
     %{groups: push_group(groups, current), sitemaps: Enum.reverse(sitemaps)}
   end
