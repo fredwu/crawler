@@ -1,7 +1,8 @@
 defmodule Crawler.CrawlReachabilityTest do
   use Crawler.TestCase, async: true
 
-  import Crawler.ManagedSnapshotHelpers, only: [ready_export: 1]
+  import Crawler.ManagedSnapshotHelpers,
+    only: [read_resource: 2, ready_export: 1, relative_reference: 2]
 
   # The start page reaches /shared by a long way and by a short way. Only the short
   # way leaves enough depth for /below/2, and none reaches /below/3.
@@ -46,6 +47,7 @@ defmodule Crawler.CrawlReachabilityTest do
 
       assert requested(requests) == @reachable
       assert archived(export, context.url) == @reachable
+      assert_links_local(export, context.url)
     end
   end
 
@@ -86,9 +88,50 @@ defmodule Crawler.CrawlReachabilityTest do
 
   defp requested(requests), do: requests |> Agent.get(& &1) |> Enum.sort()
 
+  # Each link of an archived page to an archived page opens one copy of it. That of
+  # /shared is the copy that links to as much as the short way reached.
+  defp assert_links_local(export, url) do
+    resources = Enum.group_by(export.manifest["resources"], &path_of(&1["url"], url))
+
+    copies =
+      for {path, sources} <- resources, source <- sources, link <- @links[path], reduce: %{} do
+        copies ->
+          reference = reference(export, source, url <> link)
+
+          if link in @reachable do
+            assert %{"outcome" => "succeeded", "target" => id} = reference
+            target = Enum.find(resources[link], &(&1["id"] == id))
+
+            assert read_resource(export, source) =~
+                     ~s(href="#{relative_reference(source, target)}")
+
+            Map.update(copies, link, [id], &Enum.uniq([id | &1]))
+          else
+            assert reference["target"] == nil
+            assert read_resource(export, source) =~ ~s(href="#{url}#{link}")
+            copies
+          end
+      end
+
+    assert Map.keys(copies) == @reachable -- ["/start"]
+    assert Enum.all?(copies, &match?({_path, [_id]}, &1))
+  end
+
+  defp reference(export, source, url) do
+    assert [reference] =
+             Enum.filter(
+               export.manifest["references"],
+               &(&1["from"] == source["id"] and &1["url"] == url)
+             )
+
+    reference
+  end
+
+  defp path_of(online, url), do: String.replace_prefix(online, url, "")
+
   defp archived(export, url) do
     export.manifest["resources"]
-    |> Enum.map(&String.replace_prefix(&1["url"], url, ""))
+    |> Enum.map(&path_of(&1["url"], url))
     |> Enum.uniq()
     |> Enum.sort()
   end

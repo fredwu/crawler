@@ -153,6 +153,56 @@ defmodule Crawler.Export.ManifestTest do
     end
   end
 
+  # The page has three targets, of which the first is the deepest one.
+  for {succeeded, chosen} <- [
+        {[:deep, :middle, :shallow], :shallow},
+        {[:deep, :middle], :middle},
+        {[:deep, :shallow], :shallow},
+        {[:deep], :deep},
+        {[:middle], :middle},
+        {[], nil}
+      ],
+      order <- [[:deep, :middle, :shallow], [:shallow, :middle, :deep]] do
+    test "references go to the shallowest of #{inspect(succeeded)}, settled as #{inspect(order)}" do
+      succeeded = unquote(succeeded)
+      visits = %{deep: nil, middle: {:deep, 2}, shallow: {:deep, 1}}
+      refs = for target <- Map.keys(visits), do: occurrence(target, target)
+
+      state =
+        Enum.reduce(unquote(order), complete(refs), fn target, state ->
+          {:ok, state} = Manifest.admit(state, target, :rep, target, visits[target])
+
+          if target in succeeded do
+            state
+            |> interpretation(target, String.first("#{target}"))
+            |> edges(target, refs)
+            |> settle(target)
+          else
+            settle(state, target, :failed)
+          end
+        end)
+
+      assert {:ok, snapshot, state} = seal(state, :epoch, :seal)
+      assert Enum.sort(Map.keys(snapshot.artifacts)) == Enum.sort([:page | succeeded])
+
+      # A batch that has only some of the targets resolves them alike.
+      for source <- [:page | succeeded],
+          snapshot <- [snapshot, Manifest.snapshot(state, [source])],
+          ref <- refs do
+        assert Manifest.resolve(snapshot, source, ref) == expected(state, unquote(chosen))
+        [reference | _] = Manifest.references(snapshot, source, snapshot.artifacts[source])
+        assert reference.outcome == if(unquote(chosen), do: :succeeded, else: :failed)
+      end
+    end
+  end
+
+  defp expected(_state, nil), do: {:online, "https://example.com/extensionless"}
+
+  defp expected(state, chosen) do
+    path = Manifest.snapshot(state, [chosen]).artifacts[chosen].path
+    {:local, "./" <> Path.basename(path)}
+  end
+
   test "public metadata is a whitelist and does not expose credentials or private handles" do
     state =
       new()

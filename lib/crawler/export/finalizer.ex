@@ -166,8 +166,7 @@ defmodule Crawler.Export.Finalizer do
   end
 
   defp text_bytes(snapshot) do
-    Enum.reduce(Manifest.unsorted_artifacts(snapshot), {0, 0}, fn {source, artifact},
-                                                                  {text, count} ->
+    Enum.reduce(snapshot.artifacts, {0, 0}, fn {source, artifact}, {text, count} ->
       references = Manifest.unsorted_references(snapshot, source, artifact)
       {text + object_bytes(Manifest.resource(artifact), references), count + 1}
     end)
@@ -195,7 +194,7 @@ defmodule Crawler.Export.Finalizer do
 
   @doc "Encodes the artifacts of a snapshot for the public manifest."
   def add_entries(entries, snapshot) do
-    Enum.reduce(Manifest.unsorted_artifacts(snapshot), entries, fn {source, artifact}, entries ->
+    Enum.reduce(snapshot.artifacts, entries, fn {source, artifact}, entries ->
       resource = Jason.encode!(Manifest.resource(artifact))
       references = encode_all(Manifest.references(snapshot, source, artifact))
       text = byte_size(resource) + byte_size(references) + 2

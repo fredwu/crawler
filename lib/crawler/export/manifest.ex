@@ -55,6 +55,7 @@ defmodule Crawler.Export.Manifest do
     targets: %{},
     responses: %{},
     interpretations: %{},
+    shallowest: %{},
     edges: %{},
     public_ids: MapSet.new(),
     representation_ids: MapSet.new(),
@@ -92,7 +93,11 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  def admit(state, target, representation_id, interpretation_id) do
+  @doc """
+  Admits a target. `first_visit` is `{first, depth}` if its page has an earlier target
+  at a greater depth, of which `first` is the first one.
+  """
+  def admit(state, target, representation_id, interpretation_id, first_visit \\ nil) do
     with :ok <- admitting(state),
          true <-
            Enum.all?([target, representation_id, interpretation_id], &handle?/1) or
@@ -105,11 +110,7 @@ defmodule Crawler.Export.Manifest do
              state.limits.max_representations,
              :max_representations
            ) do
-      record = %{
-        representation_id: representation_id,
-        interpretation_id: interpretation_id,
-        outcome: nil
-      }
+      record = target(representation_id, interpretation_id, first_visit)
 
       if map_size(state.targets) < state.limits.max_targets do
         with {:ok, state} <- put_record(state, :targets, target, record),
@@ -123,14 +124,25 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  @doc "The charge of the record that `admit/4` stores."
-  def admission_bytes(target, representation_id, interpretation_id) do
-    charge(:targets, target, %{
+  defp target(representation_id, interpretation_id, first_visit) do
+    %{
       representation_id: representation_id,
       interpretation_id: interpretation_id,
+      first_visit: first_visit,
       outcome: nil
-    })
+    }
   end
+
+  @doc "The most that `admit/5` and a later `settle/3` of the target add to the charge."
+  def admission_bytes(target, representation_id, interpretation_id, first_visit) do
+    record = target(representation_id, interpretation_id, first_visit)
+    charge(:targets, target, record) + shallowest_bytes(target, first_visit)
+  end
+
+  defp shallowest_bytes(_target, nil), do: 0
+
+  defp shallowest_bytes(target, {first, depth}),
+    do: charge(:shallowest, first, {depth, target})
 
   def reserve(state, ticket, area, path, bytes) do
     with :ok <- writable(state, area),
@@ -303,9 +315,22 @@ defmodule Crawler.Export.Manifest do
               (is_nil(outcome.interpretation_id) or
                  outcome.interpretation_id === record.interpretation_id)) or
              {:error, :outcome_identity_mismatch} do
-      put_record(state, :targets, target, %{record | outcome: outcome.status})
+      record = %{record | outcome: outcome.status}
+
+      with {:ok, state} <- put_record(state, :targets, target, record),
+           do: put_shallowest(state, target, record)
     end
   end
+
+  # The first target of a page is its deepest, so only a later one can take its place.
+  defp put_shallowest(state, target, %{outcome: :succeeded, first_visit: {first, depth}}) do
+    case state.shallowest do
+      %{^first => {held, _target}} when held < depth -> {:ok, state}
+      _ -> put_record(state, :shallowest, first, {depth, target})
+    end
+  end
+
+  defp put_shallowest(state, _target, _record), do: {:ok, state}
 
   defp written?(state), do: Enum.all?(state.writes, fn {_, write} -> elem(write, 3) end)
 
@@ -348,7 +373,7 @@ defmodule Crawler.Export.Manifest do
     end
   end
 
-  # A child that has not succeeded has only its outcome.
+  # A child whose page did not succeed has only its outcome.
   defp child_bytes(state, child, limit) do
     case child(state, child) do
       nil -> {:ok, 0}
@@ -372,8 +397,10 @@ defmodule Crawler.Export.Manifest do
   end
 
   @doc """
-  The artifacts of `targets`, which have succeeded, with their edges, and of each
-  target that an edge names, what a reference to it needs.
+  The artifacts of `targets`, which have succeeded, with their edges, and what a
+  reference to each target that an edge names needs. All references to one page go to
+  its shallowest target that has succeeded, because only the links of that one can lead
+  as far as the crawl went.
   """
   def snapshot(%{state: :finalizing} = state, targets) do
     edges = Map.take(state.edges, targets)
@@ -383,25 +410,35 @@ defmodule Crawler.Export.Manifest do
         children -> put_child(children, child, child(state, child))
       end
 
-    {artifacts, others} = Map.split_with(children, &is_map_key(elem(&1, 1), :path))
-    own = for target <- targets, into: artifacts, do: {target, artifact(state, target)}
-    %{empty_snapshot(state) | artifacts: own, targets: others, edges: edges}
+    artifacts = Map.new(targets, &{&1, artifact(state, &1)})
+    %{empty_snapshot(state) | artifacts: artifacts, targets: children, edges: edges}
   end
 
   defp put_child(children, _child, nil), do: children
   defp put_child(children, child, record), do: Map.put(children, child, record)
 
   defp child(state, target) do
-    case state.targets[target] do
-      nil ->
-        nil
+    with %{} = record <- state.targets[target] do
+      visit = visited(state, target, record)
 
-      %{outcome: :succeeded} = record ->
-        artifact = artifact(state, target, record)
-        %{id: artifact.id, path: artifact.path}
+      case state.targets[visit] do
+        %{outcome: :succeeded} = succeeded ->
+          artifact = artifact(state, visit, succeeded)
+          %{id: artifact.id, path: artifact.path}
 
-      %{outcome: outcome} ->
-        %{outcome: outcome}
+        _ ->
+          %{outcome: record.outcome}
+      end
+    end
+  end
+
+  # The shallowest target of a page that has succeeded, or its first one.
+  defp visited(state, target, record) do
+    first = if record.first_visit, do: elem(record.first_visit, 0), else: target
+
+    case state.shallowest do
+      %{^first => {_depth, shallowest}} -> shallowest
+      _ -> first
     end
   end
 
@@ -449,24 +486,17 @@ defmodule Crawler.Export.Manifest do
     }
   end
 
-  @doc "The artifacts that a snapshot is of, without those that only an edge names."
-  def unsorted_artifacts(%Snapshot{} = snapshot) do
-    for {source, _edges} <- snapshot.edges,
-        {:ok, artifact} <- [Map.fetch(snapshot.artifacts, source)],
-        do: {source, artifact}
-  end
-
   def resolve(%Snapshot{} = snapshot, source, occurrence) do
     with %{analysis_revision: revision, path: path} <- snapshot.artifacts[source],
          true <- occurrence.source_revision === revision,
          target = occurrence.target,
          {:ok, url} <- Paths.online(occurrence.url),
          true <- is_map_key(Map.get(snapshot.edges, source, %{}), {target, url}) do
-      case snapshot.artifacts[target] do
+      case snapshot.targets[target] do
         %{path: target_path} ->
           with {:ok, relative} <- Paths.relative(path, target_path), do: {:local, relative}
 
-        nil ->
+        _ ->
           {:online, url}
       end
     else
@@ -556,22 +586,14 @@ defmodule Crawler.Export.Manifest do
   end
 
   defp reference(snapshot, artifact, index, target, url) do
-    child = snapshot.artifacts[target]
+    {id, outcome} =
+      case snapshot.targets do
+        %{^target => %{id: id}} -> {id, :succeeded}
+        %{^target => %{outcome: outcome}} -> {nil, outcome}
+        _ -> {nil, :absent}
+      end
 
-    %{
-      from: artifact.id,
-      edge: index,
-      target: if(child, do: child.id),
-      outcome: if(child, do: :succeeded, else: outcome(snapshot, target)),
-      url: url
-    }
-  end
-
-  defp outcome(snapshot, target) do
-    case snapshot.targets do
-      %{^target => %{outcome: outcome}} -> outcome
-      _ -> :absent
-    end
+    %{from: artifact.id, edge: index, target: id, outcome: outcome, url: url}
   end
 
   defp indexed(edges) do
@@ -683,6 +705,8 @@ defmodule Crawler.Export.Manifest do
   # A target also names its representation in the set of them, and an
   # interpretation its ID.
   defp charge(:targets, target, record), do: entry(target, record) + @set_entry
+
+  defp charge(:shallowest, first, shallowest), do: entry(first, shallowest)
 
   # The record in `targets` pays for the key of these.
   defp charge(:interpretations, _target, record),

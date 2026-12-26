@@ -167,7 +167,13 @@ defmodule Crawler.Store.Export do
     with {:ok, row} <- row_cost(new_row(@counter), state),
          do:
            {:ok,
-            row + Manifest.admission_bytes(job.id, job.representation_id, job.interpretation_id)}
+            row +
+              Manifest.admission_bytes(
+                job.id,
+                job.representation_id,
+                job.interpretation_id,
+                job.first_visit
+              )}
   end
 
   @doc """
@@ -183,7 +189,13 @@ defmodule Crawler.Store.Export do
   defp admit_manifest(state, job) do
     case state.manifest.targets[job.id] do
       nil ->
-        Manifest.admit(state.manifest, job.id, job.representation_id, job.interpretation_id)
+        Manifest.admit(
+          state.manifest,
+          job.id,
+          job.representation_id,
+          job.interpretation_id,
+          job.first_visit
+        )
 
       %{representation_id: representation, interpretation_id: interpretation}
       when representation === job.representation_id and interpretation === job.interpretation_id ->

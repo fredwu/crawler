@@ -593,22 +593,22 @@ defmodule Crawler.Export.Renders do
   end
 
   # The helper's copy holds only what its render reads: the target's artifact,
-  # its edges, the artifacts those edges name, and its two staged plans.
+  # its edges, the targets those edges name, and its two staged plans.
   defp slice(state, target, artifact, edges) do
-    artifacts =
-      Enum.reduce(edges, %{target => artifact}, fn {{child, _url}, _indexes}, artifacts ->
-        case Map.fetch(state.snapshot.artifacts, child) do
-          {:ok, found} -> Map.put(artifacts, child, found)
-          :error -> artifacts
-        end
-      end)
+    children = for {{child, _url}, _indexes} <- edges, do: child
 
-    snapshot = %{state.snapshot | artifacts: artifacts, targets: %{}, edges: %{target => edges}}
+    snapshot = %{
+      state.snapshot
+      | artifacts: %{target => artifact},
+        targets: Map.take(state.snapshot.targets, children),
+        edges: %{target => edges}
+    }
+
     {snapshot, Map.take(state.staged, [artifact.source_handle, artifact.analysis_handle])}
   end
 
-  # Measures the slice before it exists, from the terms it will copy. An
-  # artifact that several edges name counts once per edge.
+  # Measures the slice before it exists, from the terms it will copy. A
+  # target that several edges name counts once per edge.
   defp slice_bytes(state, target, artifact, edges) do
     limit = state.owned.max_retained_bytes
 
@@ -623,7 +623,7 @@ defmodule Crawler.Export.Renders do
     with {:ok, bytes} <- measure_all(terms, limit) do
       Enum.reduce_while(edges, {:ok, bytes + @slice_overhead}, fn {{child, _url}, _indexes},
                                                                   {:ok, bytes} ->
-        case Plan.measure(Map.get(state.snapshot.artifacts, child), limit) do
+        case Plan.measure(Map.get(state.snapshot.targets, child), limit) do
           {:ok, more} -> {:cont, {:ok, bytes + more + 96}}
           error -> {:halt, error}
         end

@@ -73,7 +73,7 @@ defmodule Crawler.StageHelpers do
 
   @doc "The artifacts of a snapshot, in the order of their paths."
   def artifacts(snapshot),
-    do: snapshot |> Manifest.unsorted_artifacts() |> Enum.sort_by(fn {_, item} -> item.path end)
+    do: Enum.sort_by(snapshot.artifacts, fn {_, item} -> item.path end)
 
   def with_context(opts, consume) do
     with {:ok, export} <- Client.context(opts) do

@@ -1202,10 +1202,11 @@ defmodule Crawler.Store.ExportTest do
 
   test "the bytes reserved for an admission and an invalidation cover them", c do
     charge = fn state -> state.descriptor_bytes + state.manifest.metadata_bytes end
-    job = job(c)
-    {:ok, reserved} = Export.admission_bytes(c.state, job)
 
-    for status <- [:succeeded, :failed, :rejected, :limited, :cancelled] do
+    for first_visit <- [nil, {make_ref(), 1}],
+        job = %{job(c) | first_visit: first_visit},
+        {:ok, reserved} = Export.admission_bytes(c.state, job),
+        status <- [:succeeded, :failed, :rejected, :limited, :cancelled] do
       {:ok, state} = Export.admit(c.state, c.epoch, job)
       {:ok, state} = Export.settle(state, c.epoch, job.id, Outcome.new(status))
       assert charge.(state) - charge.(c.state) <= reserved
